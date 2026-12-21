@@ -588,24 +588,11 @@ public struct OrbitMacComposerGoalShelfView: View {
 
     @ViewBuilder
     private func goalElapsedView(goal: FfiGoalRunRecord, palette: OrbitPalette) -> some View {
-        // Gate the 1Hz `TimelineView` on app visibility so minimized/backgrounded windows stay 0% CPU.
+        // Route through the shared visibility-gated 1Hz clock so minimized/backgrounded windows stay 0% CPU.
         let isLive = (goal.status == .running || goal.status == .verifying)
-            && OrbitMacAppVisibilityState.shared.isVisible
         let record = Self.toShelfRecord(goal)
-        if isLive {
-            TimelineView(.periodic(from: .now, by: 1.0)) { context in
-                let nowMs = Int64(context.date.timeIntervalSince1970 * 1_000)
-                let secs = OrbitGoalShelfModel.computeGoalElapsedSecs(record, nowMs: nowMs)
-                Text(OrbitGoalShelfModel.formatGoalDuration(totalSeconds: secs))
-                    .font(.system(size: 11, design: .monospaced))
-                    .monospacedDigit()
-                    .foregroundStyle(palette.fgMuted)
-            }
-        } else {
-            let secs = OrbitGoalShelfModel.computeGoalElapsedSecs(
-                record,
-                nowMs: Int64(Date().timeIntervalSince1970 * 1_000)
-            )
+        OrbitMacSecondClockView(isActive: isLive) { nowMs in
+            let secs = OrbitGoalShelfModel.computeGoalElapsedSecs(record, nowMs: nowMs)
             Text(OrbitGoalShelfModel.formatGoalDuration(totalSeconds: secs))
                 .font(.system(size: 11, design: .monospaced))
                 .monospacedDigit()

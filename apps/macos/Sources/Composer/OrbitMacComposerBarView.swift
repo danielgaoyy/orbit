@@ -35,8 +35,19 @@ struct OrbitMacComposerBarView: View {
 
     var body: some View {
         let _ = OrbitLocalizationState.shared.revision
-        let activeAgent = store.activeAgent
         let activeScope = store.activeScope
+        let activeStageStore = store.activeStageStore
+        // Prefer `activeStageStore.agentCard` (structurally deduplicated against 30Hz `latestSeq` /
+        // `updatedAtRfc3339` noise) so Composer never subscribes to the entire `store.fleet.hostDetailsById`
+        // dictionary during active streaming or unrelated sibling-session updates.
+        let activeAgent: FfiAgentCard? = {
+            guard !store.isDraftNewSession else { return nil }
+            if let stageCard = activeStageStore?.agentCard,
+               stageCard.agentId == activeScope?.agentId {
+                return stageCard
+            }
+            return store.activeAgent
+        }()
         let composerHostId = store.activeComposerHostId
         let isForegroundRunning = activeAgent?.isForegroundRunning ?? store.activeAgentBusy
         let isAwaitingPermission = store.composer.isAwaitingDecision
@@ -88,14 +99,10 @@ struct OrbitMacComposerBarView: View {
             voiceTranscribing: voiceController.isTranscribing
         )
 
-        let activeMode = store.effectiveComposerMode
+        let activeMode = OrbitMacComposerLogic.normalizePermissionMode(activeAgent?.mode ?? store.draftMode)
         let effectiveProvider = activeAgent?.provider ?? store.draftProvider
         let queuedPrompts = activeAgent?.queuedPrompts ?? []
-        let activeStageStore = store.activeStageStore
-        let hasDockGoalRun: Bool = {
-            guard !store.isDraftNewSession, let scope = activeScope else { return false }
-            return store.dockGoalForSession(hostId: scope.hostId, agentId: scope.agentId) != nil
-        }()
+        let hasDockGoalRun = !store.isDraftNewSession && store.cachedActiveSessionHasDockGoal
         let hasContextTrayContent = !richAttachments.isEmpty
             || !pendingClipboardUploads.isEmpty
             || !inlineMentionRecords.isEmpty

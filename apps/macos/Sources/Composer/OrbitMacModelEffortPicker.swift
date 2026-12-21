@@ -511,7 +511,16 @@ struct OrbitMacUnifiedModelEffortButton: View {
     @State private var isPopoverPresented: Bool = false
 
     var body: some View {
-        let activeAgent = store.activeAgent
+        // Prefer `activeStageStore.agentCard` so 30Hz streaming or sibling-session updates in
+        // `store.fleet.hostDetailsById` never invalidate the model/effort pill.
+        let activeAgent: FfiAgentCard? = {
+            guard !store.isDraftNewSession else { return nil }
+            if let stageCard = store.activeStageStore?.agentCard,
+               stageCard.agentId == store.activeScope?.agentId {
+                return stageCard
+            }
+            return store.activeAgent
+        }()
         let provider = activeAgent?.provider ?? store.draftProvider
         let hostAcpAgents = OrbitMacModelEffortMenuController.resolvedHostAcpAgents(for: store)
         let catalog = store.providerCatalogs(forHostId: store.activeComposerHostId)

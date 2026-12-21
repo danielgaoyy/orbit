@@ -456,7 +456,7 @@ struct OrbitMacRichProseBlockView: View, Equatable {
             && lhs.palette.isDark == rhs.palette.isDark
             && lhs.highlightQuery == rhs.highlightQuery
             && lhs.subagentKeyTag == rhs.subagentKeyTag
-            && lhs.blocks == rhs.blocks
+            && FfiRichBlock.fastArrayEquals(lhs.blocks, rhs.blocks)
     }
 
     static func proseSignature(

@@ -265,11 +265,19 @@ struct OrbitMacStepItemRow: View, Equatable {
                 resetIdentity: OrbitMacStageLogic.timelineItemSeq(item)
             ) {
                 ZStack(alignment: .topTrailing) {
-                    OrbitMacBoundedScrollBox(maxHeight: 210) {
+                    let thoughtFontSize = max(13, round(density.readingFontSize - 2))
+                    let thoughtVersion: Int = {
+                        var h = Hasher()
+                        h.combine(trimmed)
+                        h.combine(thoughtFontSize)
+                        h.combine(highlightQuery)
+                        return h.finalize()
+                    }()
+                    OrbitMacBoundedScrollBox(maxHeight: 210, contentVersion: thoughtVersion) {
                         Text(
                             OrbitMacStageMarkdownView.highlightedPlainAttributedString(
                                 trimmed,
-                                fontSize: max(13, round(density.readingFontSize - 2)),
+                                fontSize: thoughtFontSize,
                                 highlightQuery: highlightQuery
                             )
                         )
@@ -698,8 +706,18 @@ struct OrbitMacStepItemRow: View, Equatable {
         switch detail {
         case let .shell(command, _, _, outputPreview):
             let copyPayload = (outputPreview?.isEmpty == false ? outputPreview : nil) ?? command
+            let shellVersion: Int = {
+                var h = Hasher()
+                h.combine(command)
+                h.combine(outputPreview ?? "")
+                h.combine(status)
+                h.combine(showFullShellOutput)
+                h.combine(monoFontSize)
+                h.combine(highlightQuery)
+                return h.finalize()
+            }()
             ZStack(alignment: .topTrailing) {
-                OrbitMacBoundedScrollBox(maxHeight: 220) {
+                OrbitMacBoundedScrollBox(maxHeight: 220, contentVersion: shellVersion) {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(alignment: .top, spacing: 4) {
                             Text("$")
@@ -776,12 +794,19 @@ struct OrbitMacStepItemRow: View, Equatable {
                     highlightQuery: highlightQuery,
                     onOpenDiffReview: openPath.map { path in { router.onOpenDiff(path) } }
                 )
+                .equatable()
             }
 
         case let .subagent(_, _, promptPreview):
             if !promptPreview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let promptVersion: Int = {
+                    var h = Hasher()
+                    h.combine(promptPreview)
+                    h.combine(highlightQuery)
+                    return h.finalize()
+                }()
                 ZStack(alignment: .topTrailing) {
-                    OrbitMacBoundedScrollBox(maxHeight: 160) {
+                    OrbitMacBoundedScrollBox(maxHeight: 160, contentVersion: promptVersion) {
                         highlightedInlineLabel(
                             promptPreview,
                             fontSize: 12,
@@ -810,8 +835,15 @@ struct OrbitMacStepItemRow: View, Equatable {
         case let .generic(_, argumentsJson):
             let formatted = OrbitMacStageLogic.formatPrettyJSONPreview(argumentsJson)
             if !formatted.isEmpty {
+                let genericVersion: Int = {
+                    var h = Hasher()
+                    h.combine(formatted)
+                    h.combine(monoFontSize)
+                    h.combine(highlightQuery)
+                    return h.finalize()
+                }()
                 ZStack(alignment: .topTrailing) {
-                    OrbitMacBoundedScrollBox(maxHeight: 180) {
+                    OrbitMacBoundedScrollBox(maxHeight: 180, contentVersion: genericVersion) {
                         highlightedInlineLabel(
                             formatted,
                             fontSize: monoFontSize,

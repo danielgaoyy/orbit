@@ -258,12 +258,20 @@ public struct OrbitMacComposerPlanShelfView: View {
         let hasPendingDecisions = !stageStore.pendingPermissions.isEmpty
             || !stageStore.pendingQuestions.isEmpty
             || stageStore.pendingPlanApproval != nil
-        let agent = store.activeAgent ?? stageStore.agentCard
-        let activeGoal = store.activeGoalForSession(hostId: stageStore.scope.hostId, agentId: stageStore.scope.agentId)
-        let armedTimersCount = OrbitMacStageOverviewLogic.armedTimers(
-            for: stageStore.scope.agentId,
-            in: store.fleet.hostDetailsById[stageStore.scope.hostId]
-        ).count
+        let agent = stageStore.agentCard ?? store.activeAgent
+        let hasPotentialPlanSteps = !insightsPlanSteps.isEmpty
+            || (cachedScopeKey == scope && !cachedSteps.isEmpty)
+        // Avoid observing `store.fleet.hostDetailsById` on the 95%+ of sessions that have no plan
+        // steps at all; `agent?.hasArmedTimers` already mirrors timer presence on `stageStore.agentCard`.
+        let activeGoal: FfiGoalRunRecord? = hasPotentialPlanSteps
+            ? store.activeGoalForSession(hostId: stageStore.scope.hostId, agentId: stageStore.scope.agentId)
+            : nil
+        let armedTimersCount: Int = hasPotentialPlanSteps
+            ? OrbitMacStageOverviewLogic.armedTimers(
+                for: stageStore.scope.agentId,
+                in: store.fleet.hostDetailsById[stageStore.scope.hostId]
+            ).count
+            : (agent?.hasArmedTimers == true ? 1 : 0)
         let activityMode = OrbitPlanShelfModel.resolveActivityMode(
             OrbitPlanActivityInput(
                 isForegroundRunning: agent?.isForegroundRunning ?? false,

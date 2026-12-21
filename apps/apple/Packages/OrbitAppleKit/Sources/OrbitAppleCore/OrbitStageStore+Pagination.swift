@@ -57,6 +57,7 @@ extension OrbitStageStore {
                 mergedTurns: turns,
                 keyOf: \.key,
                 needsLiveSubagents: Self.computeTurnNeedsLiveSubagents,
+                hasInlineAgentEmbed: Self.computeTurnHasInlineAgentEmbed,
                 outlineSignature: Self.outlineSignature
             )
             syncIndexVersions()
@@ -225,6 +226,7 @@ extension OrbitStageStore {
                     mergedTurns: turns,
                     keyOf: \.key,
                     needsLiveSubagents: Self.computeTurnNeedsLiveSubagents,
+                    hasInlineAgentEmbed: Self.computeTurnHasInlineAgentEmbed,
                     outlineSignature: Self.outlineSignature
                 )
                 syncIndexVersions()

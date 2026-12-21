@@ -65,8 +65,13 @@ struct OrbitMacStageOverviewPanel: View {
         // with `auxUnchanged == true` NEVER invalidate or re-render Overview.
         let insights = stageStore?.insights
         let sessionTurnDiffs = stageStore?.sessionTurnDiffs ?? []
-        let activeAgent = store.activeAgent
-        let cwd = store.activeCwd
+        let activeAgent: FfiAgentCard? = {
+            if let stageCard = stageStore?.agentCard, stageCard.agentId == agentId {
+                return stageCard
+            }
+            return store.activeAgent
+        }()
+        let cwd = (activeAgent?.cwd.isEmpty == false ? activeAgent?.cwd : nil) ?? store.activeCwd
         let workspaceId = activeAgent?.workspaceId
 
         let reviewSummary = OrbitMacStageOverviewLogic.resolveReviewSummary(
@@ -99,16 +104,25 @@ struct OrbitMacStageOverviewPanel: View {
         let canStopBackground = (activeAgent?.hasBackgroundTasks == true || runningBgTaskCount > 0)
             && !(activeAgent?.isForegroundRunning ?? false)
 
-        let hostsById = Dictionary(uniqueKeysWithValues: store.fleet.hosts.map { ($0.hostId, $0) })
-        let subagents = OrbitMacStageOverviewLogic.collectSubagents(
-            hostId: hostId,
-            parentAgentId: agentId,
-            hostDetailsById: store.fleet.hostDetailsById,
-            hostsById: hostsById,
-            insightsSubagents: insights?.subagents ?? [],
-            archivedProviderSubagentKeys: store.ui.archivedProviderSubagentKeys,
-            backgroundTasks: backgroundTasks
-        )
+        let insightsSubagents = insights?.subagents ?? []
+        let hasSubagentCandidates = !insightsSubagents.isEmpty
+            || activeAgent?.hasRunningSubagents == true
+            || activeAgent?.isBackgroundWaiting == true
+            || !rawBackgroundTasks.isEmpty
+            || store.fleet.totalPendingApprovals > 0
+        let subagents: [OrbitOverviewSubagentItem] = {
+            guard hasSubagentCandidates else { return [] }
+            let hostsById = Dictionary(uniqueKeysWithValues: store.fleet.hosts.map { ($0.hostId, $0) })
+            return OrbitMacStageOverviewLogic.collectSubagents(
+                hostId: hostId,
+                parentAgentId: agentId,
+                hostDetailsById: store.fleet.hostDetailsById,
+                hostsById: hostsById,
+                insightsSubagents: insightsSubagents,
+                archivedProviderSubagentKeys: store.ui.archivedProviderSubagentKeys,
+                backgroundTasks: backgroundTasks
+            )
+        }()
         let subagentAvatarsById = OrbitMacStageOverviewLogic.assignSubagentAvatars(subagents)
         let activeSubagentCount = subagents.filter { $0.status == .running }.count
         let awaitingSubagentCount = subagents.filter { $0.status == .awaitingPermission }.count

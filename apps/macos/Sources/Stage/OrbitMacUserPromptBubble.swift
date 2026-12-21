@@ -6,27 +6,25 @@ import SwiftUI
 
 private struct OrbitPromptClampMaskModifier: ViewModifier {
     let shouldClamp: Bool
-    let fadeColor: Color
 
     @ViewBuilder
     func body(content: Content) -> some View {
         if shouldClamp {
-            // Pure overlay gradient fade avoids offscreen GPU `.mask()` render passes at 120Hz scroll.
+            // Only active when a >6-line prompt is collapsed; true alpha fade dissolves cleanly
+            // into translucent macOS 26+ Liquid Glass while non-clamped prompts pay 0 mask passes.
             content
                 .frame(maxHeight: OrbitMacStageLogic.promptPreviewMaxHeight, alignment: .topLeading)
                 .clipped()
-                .overlay(alignment: .bottom) {
+                .mask {
                     LinearGradient(
                         stops: [
-                            .init(color: fadeColor.opacity(0.0), location: 0.0),
-                            .init(color: fadeColor.opacity(0.88), location: 0.72),
-                            .init(color: fadeColor, location: 1.0),
+                            .init(color: .black, location: 0.0),
+                            .init(color: .black, location: 0.78),
+                            .init(color: .clear, location: 1.0),
                         ],
                         startPoint: .top,
                         endPoint: .bottom
                     )
-                    .frame(height: 36)
-                    .allowsHitTesting(false)
                 }
         } else {
             content
@@ -343,7 +341,7 @@ struct OrbitMacUserPromptPillView<BadgeView: View>: View {
                     }
                 }
             }
-            .modifier(OrbitPromptClampMaskModifier(shouldClamp: shouldClamp, fadeColor: palette.elevated))
+            .modifier(OrbitPromptClampMaskModifier(shouldClamp: shouldClamp))
 
             if presentation.shouldAllowCollapse {
                 Button {
@@ -367,16 +365,9 @@ struct OrbitMacUserPromptPillView<BadgeView: View>: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        // Scrolling prompt bubbles use a crisp GPU-free elevated surface rather than live macOS 26
-        // Liquid Glass (`CABackdropLayer`) so 120Hz scrolling incurs zero backdrop refraction passes.
-        .background(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .fill(palette.elevated)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .strokeBorder(palette.hairline, lineWidth: 0.5)
-        )
+        // Authentic macOS 26+ Liquid Glass (`interactive: false` preserves full refraction & rim
+        // optics while skipping per-pointer specular ripple tracking during 120Hz scrolling).
+        .orbitLiquidGlassSurface(cornerRadius: 20, interactive: false)
     }
 
     @ViewBuilder
@@ -424,41 +415,49 @@ private struct OrbitMacPromptHoverToolbar: View {
 
     var body: some View {
         let isHovered = hoverState.isHovered
-        HStack(spacing: 4) {
-            if let ts = presentation.timestampMs, ts > 0 {
-                OrbitMacRelativeTimestampLabel(timestampMs: ts, isVisible: isHovered)
-            }
-            if !presentation.copyPayload.isEmpty {
-                OrbitMacStageCopyButton(text: presentation.copyPayload)
-            }
-            if let onRequestRewind = router.onRequestRewind, let seq = promptSeq {
-                OrbitMacGhostActionButton(
-                    cornerRadius: OrbitStageFooterStyle.buttonCornerRadius,
-                    horizontalPadding: 0,
-                    minSize: CGSize(
-                        width: OrbitStageFooterStyle.buttonSize,
-                        height: OrbitStageFooterStyle.buttonSize
-                    )
-                ) {
-                    onRequestRewind(seq, presentation.cleanText)
-                } label: { isRewindHovered in
-                    OrbitLucideIcon(
-                        .undo2,
-                        size: OrbitStageFooterStyle.iconSize,
-                        strokeWidth: OrbitStageFooterStyle.iconStrokeWidth
-                    )
-                    .foregroundStyle(
-                        isRewindHovered
-                            ? OrbitStageFooterStyle.hoveredActionForeground(in: palette)
-                            : OrbitStageFooterStyle.restingForeground(in: palette)
-                    )
+        // Reserve exact fixed height (`0pt` layout shift) while lazily mounting hover-only action
+        // controls so resting & scrolling prompt bubbles avoid idle subviews and tracking areas.
+        ZStack(alignment: .trailing) {
+            Color.clear
+                .frame(height: OrbitStageFooterStyle.buttonSize)
+            if isHovered {
+                HStack(spacing: 4) {
+                    if let ts = presentation.timestampMs, ts > 0 {
+                        OrbitMacRelativeTimestampLabel(timestampMs: ts, isVisible: true)
+                    }
+                    if !presentation.copyPayload.isEmpty {
+                        OrbitMacStageCopyButton(text: presentation.copyPayload)
+                    }
+                    if let onRequestRewind = router.onRequestRewind, let seq = promptSeq {
+                        OrbitMacGhostActionButton(
+                            cornerRadius: OrbitStageFooterStyle.buttonCornerRadius,
+                            horizontalPadding: 0,
+                            minSize: CGSize(
+                                width: OrbitStageFooterStyle.buttonSize,
+                                height: OrbitStageFooterStyle.buttonSize
+                            )
+                        ) {
+                            onRequestRewind(seq, presentation.cleanText)
+                        } label: { isRewindHovered in
+                            OrbitLucideIcon(
+                                .undo2,
+                                size: OrbitStageFooterStyle.iconSize,
+                                strokeWidth: OrbitStageFooterStyle.iconStrokeWidth
+                            )
+                            .foregroundStyle(
+                                isRewindHovered
+                                    ? OrbitStageFooterStyle.hoveredActionForeground(in: palette)
+                                    : OrbitStageFooterStyle.restingForeground(in: palette)
+                            )
+                        }
+                        .help(OrbitL10n.tr("Undo to this turn"))
+                    }
                 }
-                .help(OrbitL10n.tr("Undo to this turn"))
+                .padding(.trailing, 8)
+                .transition(.opacity)
             }
         }
-        .padding(.trailing, 8)
         .frame(height: OrbitStageFooterStyle.buttonSize)
-        .opacity(isHovered ? 1 : 0)
         .animation(.easeOut(duration: 0.14), value: isHovered)
     }
 }

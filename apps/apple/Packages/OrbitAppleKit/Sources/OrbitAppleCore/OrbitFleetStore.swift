@@ -30,6 +30,10 @@ public final class OrbitFleetStore {
     public private(set) var hosts: [FfiHostCard] = []
     public private(set) var sidebar: FfiFleetSidebar?
     public private(set) var hostDetailsById: [String: FfiHostDetail] = [:]
+    /// Narrow deduplicated per-host projections so Failover/Status docks never subscribe to
+    /// `hostDetailsById` (which mutates whenever any sibling agent on the host changes).
+    public private(set) var quotasByHostId: [String: [FfiProviderQuota]] = [:]
+    public private(set) var connectionStateByHostId: [String: FfiConnectionState] = [:]
     public private(set) var totalPendingApprovals: UInt32 = 0
     public private(set) var isRefreshingFleet: Bool = false
     public private(set) var lastFleetRevision: UInt64 = 0
@@ -329,6 +333,14 @@ public final class OrbitFleetStore {
                 hostDetailsById = hostDetailsById.filter { liveIds.contains($0.key) }
             }
         }
+        if !quotasByHostId.isEmpty,
+           quotasByHostId.keys.contains(where: { !liveIds.contains($0) }) {
+            quotasByHostId = quotasByHostId.filter { liveIds.contains($0.key) }
+        }
+        if !connectionStateByHostId.isEmpty,
+           connectionStateByHostId.keys.contains(where: { !liveIds.contains($0) }) {
+            connectionStateByHostId = connectionStateByHostId.filter { liveIds.contains($0.key) }
+        }
         if !latestActivityByScope.isEmpty,
            latestActivityByScope.keys.contains(where: { !liveIds.contains($0.hostId) }) {
             latestActivityByScope = latestActivityByScope.filter { liveIds.contains($0.key.hostId) }
@@ -349,6 +361,12 @@ public final class OrbitFleetStore {
 
     public func applyHostDetail(_ detail: FfiHostDetail, forHostId hostId: String) {
         recordHostDetailWatermarks(detail, hostId: hostId)
+        if quotasByHostId[hostId] != detail.quotas {
+            quotasByHostId[hostId] = detail.quotas
+        }
+        if connectionStateByHostId[hostId] != detail.host.connectionState {
+            connectionStateByHostId[hostId] = detail.host.connectionState
+        }
         if !Self.hostDetailEqualsIgnoringRevision(hostDetailsById[hostId], detail) {
             hostDetailsById[hostId] = detail
         }
@@ -563,6 +581,12 @@ public final class OrbitFleetStore {
                         if self.hostDetailsById[hostId] != nil {
                             self.hostDetailsById.removeValue(forKey: hostId)
                         }
+                        if self.quotasByHostId[hostId] != nil {
+                            self.quotasByHostId.removeValue(forKey: hostId)
+                        }
+                        if self.connectionStateByHostId[hostId] != nil {
+                            self.connectionStateByHostId.removeValue(forKey: hostId)
+                        }
                     }
                 }
                 if var flight = self.hostDetailFlightsByHost[hostId],
@@ -701,6 +725,8 @@ public final class OrbitFleetStore {
         hosts = []
         sidebar = nil
         hostDetailsById = [:]
+        quotasByHostId = [:]
+        connectionStateByHostId = [:]
         totalPendingApprovals = 0
         lastFleetRevision = 0
         lastSidebarRevision = 0

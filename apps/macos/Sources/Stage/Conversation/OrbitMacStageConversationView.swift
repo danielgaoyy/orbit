@@ -210,30 +210,9 @@ struct OrbitMacStageConversationView: View {
         let stageInsights = stageStore?.insights
         let hasPlanSteps = !(stageInsights?.planSteps.isEmpty ?? true)
         let stageSubagents = stageInsights?.subagents ?? []
-        // Strip volatile runtime fields (`status`, `lastSeq`, `updatedAtMs`, `promptPreview`) for
-        // historical turns that don't host live subagent tool rows or `<agent-embed>` directives so
-        // 30Hz subagent progress ticks never invalidate `.equatable()` on unrelated turns.
-        let stableSubagentIdentities: [FfiSessionSubagentEntry] = stageSubagents.map { entry in
-            FfiSessionSubagentEntry(
-                id: entry.id,
-                role: entry.role,
-                promptPreview: "",
-                status: .completed,
-                childAgentId: entry.childAgentId,
-                providerSubagentId: entry.providerSubagentId,
-                lastSeq: 0,
-                hostId: entry.hostId,
-                hostName: entry.hostName,
-                parentAgentId: entry.parentAgentId,
-                parentHostId: entry.parentHostId,
-                depth: entry.depth,
-                lineage: [],
-                avatarSlug: entry.avatarSlug,
-                provider: entry.provider,
-                model: entry.model,
-                updatedAtMs: nil
-            )
-        }
+        // O(1) pre-stripped identity snapshot cached on `OrbitStageStore` (rebuilt strictly when
+        // `insights` mutates, never allocated per 32ms streaming tick).
+        let stableSubagentIdentities: [FfiSessionSubagentEntry] = stageStore?.cachedStableSubagentIdentities ?? []
         let foregroundRunning = isForegroundRunning
         let isAwaitingPermission = effectiveAgent?.isAwaitingPermission == true
         let hasPendingDecisions = !(stageStore?.pendingPermissions.isEmpty ?? true)
@@ -280,7 +259,7 @@ struct OrbitMacStageConversationView: View {
             return nil
         }()
         // Only observe `controller.isNearBottom` while windowing or progressive tail mounting still
-        // needs it; once all turns (<=48) are mounted, crossing 96pt from bottom costs 0 body evals!
+        // needs it; once all turns (<=20) are mounted, crossing 96pt from bottom costs 0 body evals!
         let needsNearBottomObservation = shouldWindowLongTranscript
             || (needsProgressiveTailMount && (activeProgressiveStart ?? 1) > 0)
         let isRestingAtBottom = needsNearBottomObservation ? controller.isNearBottom : true
@@ -321,7 +300,7 @@ struct OrbitMacStageConversationView: View {
                 return initialTailStartIndex
             }
             guard needsProgressiveTailMount else { return 0 }
-            // Once the user scrolls up or prepends older history, keep all turns in the <=48 range
+            // Once the user scrolls up or prepends older history, keep all turns in the <=20 range
             // mounted so prepending never collapses visible top turns back into tail placeholders.
             if !isRestingAtBottom || (stageStore?.prependCommitVersion ?? 0) > 0 {
                 return 0
@@ -397,7 +376,13 @@ struct OrbitMacStageConversationView: View {
         }()
 
         let sharedLiveSubagents: [OrbitOverviewSubagentItem] = {
-            guard anyMountedTurnNeedsLiveSubagents, let scope = effectiveScope else { return [] }
+            guard anyMountedTurnNeedsLiveSubagents,
+                  let scope = effectiveScope,
+                  hasLiveSubagentsInStage
+                    || store.fleet.totalPendingApprovals > 0
+                    || stageSubagents.isEmpty else {
+                return []
+            }
             let hostsById = Dictionary(uniqueKeysWithValues: store.fleet.hosts.map { ($0.hostId, $0) })
             return OrbitMacStageOverviewLogic.collectSubagents(
                 hostId: scope.hostId,
@@ -418,16 +403,8 @@ struct OrbitMacStageConversationView: View {
             var gaps: [CGFloat] = []
             gaps.reserveCapacity(currentTurns.count)
             var prevHasFooter: Bool?
+            let lastIdx = currentTurns.count - 1
             for (idx, turn) in currentTurns.enumerated() {
-                let isLast = idx == currentTurns.count - 1
-                let isActive = OrbitMacStageLogic.isTurnLiveActive(
-                    turnKey: turn.key,
-                    isLastTurn: isLast,
-                    activeTurnKey: activeTurnKey,
-                    isForegroundRunning: foregroundRunning,
-                    isAwaitingPermission: isAwaitingPermission,
-                    hasPendingDecisions: hasPendingDecisions
-                )
                 if idx == 0 {
                     gaps.append(hasLeadingBanner ? (compactMode ? 14 : 18) : 0)
                 } else {
@@ -439,14 +416,22 @@ struct OrbitMacStageConversationView: View {
                         )
                     )
                 }
-                let hasFooter = OrbitMacStageLogic.resolveTurnFooter(
+                guard idx < lastIdx else { break }
+                let isActive = OrbitMacStageLogic.isTurnLiveActive(
+                    turnKey: turn.key,
+                    isLastTurn: false,
+                    activeTurnKey: activeTurnKey,
+                    isForegroundRunning: foregroundRunning,
+                    isAwaitingPermission: isAwaitingPermission,
+                    hasPendingDecisions: hasPendingDecisions
+                )
+                prevHasFooter = OrbitMacStageLogic.turnHasFooter(
                     turn: turn,
                     isTurnActive: isActive,
-                    isLastTurn: isLast,
+                    isLastTurn: false,
                     canFork: canForkTurn,
-                    lifecyclePhase: isLast ? lastTurnLifecyclePhase : .settled
-                ) != nil
-                prevHasFooter = hasFooter
+                    lifecyclePhase: .settled
+                )
             }
             return gaps
         }()
@@ -531,7 +516,9 @@ struct OrbitMacStageConversationView: View {
                                             ?? Self.turnNeedsLiveSubagents(turn)
                                     )
                                     let needsMutableSubagentEntries = collapsedHeight == nil && (
-                                        needsLiveSubagents || Self.turnHasInlineAgentEmbed(turn)
+                                        needsLiveSubagents
+                                            || (stageStore?.turnHasInlineAgentEmbed(for: turn.key)
+                                                ?? Self.turnHasInlineAgentEmbed(turn))
                                     )
                                     let turnVersion = stageStore?.turnVersion(for: turn.key) ?? 0
                                     let topGap = idx < turnTopGaps.count ? turnTopGaps[idx] : 0
@@ -903,7 +890,10 @@ struct OrbitMacStageConversationView: View {
     }
 
     static let windowingTurnThreshold: Int = 8
-    static let longTranscriptWindowThreshold: Int = 48
+    /// Collapse far-off-screen turns to exact-height `Color.clear` placeholders above 20 turns so
+    /// Liquid Glass user prompt bubbles stay bounded to the visible + overscan window instead of
+    /// allocating dozens of simultaneous off-screen `CABackdropLayer`s.
+    static let longTranscriptWindowThreshold: Int = 20
     static let initialTailMinimumTurns: Int = 4
     static let initialTailMaximumTurns: Int = 12
     static let initialTailTargetHeightPt: CGFloat = 1_600

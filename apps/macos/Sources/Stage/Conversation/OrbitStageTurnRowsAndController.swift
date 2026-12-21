@@ -147,13 +147,23 @@ struct OrbitMacStageUnifiedTurnRow: View, Equatable {
     let subagentEntries: [FfiSessionSubagentEntry]
 
     static func == (lhs: OrbitMacStageUnifiedTurnRow, rhs: OrbitMacStageUnifiedTurnRow) -> Bool {
+        // Fast O(1) short-circuit for off-screen height placeholders BEFORE comparing subagent arrays
+        // or turn metadata: a collapsed placeholder renders only `Color.clear` at `collapsedHeight` + `topGap`.
+        if let lhsHeight = lhs.collapsedHeight, let rhsHeight = rhs.collapsedHeight {
+            return lhsHeight == rhsHeight
+                && lhs.topGap == rhs.topGap
+                && lhs.scopeKey == rhs.scopeKey
+                && lhs.turn.key == rhs.turn.key
+        }
+        guard lhs.collapsedHeight == nil && rhs.collapsedHeight == nil else {
+            return false
+        }
         guard lhs.router === rhs.router
             && lhs.anchorRegistry === rhs.anchorRegistry
             && lhs.scopeKey == rhs.scopeKey
             && lhs.widthBucket == rhs.widthBucket
             && lhs.fontBucket == rhs.fontBucket
             && lhs.topGap == rhs.topGap
-            && lhs.collapsedHeight == rhs.collapsedHeight
             && lhs.isTurnActive == rhs.isTurnActive
             && lhs.isLastTurn == rhs.isLastTurn
             && lhs.isHighlighted == rhs.isHighlighted
@@ -177,9 +187,6 @@ struct OrbitMacStageUnifiedTurnRow: View, Equatable {
                 requiresLiveStatus: !lhs.liveSubagents.isEmpty || !rhs.liveSubagents.isEmpty
             ) else {
             return false
-        }
-        if lhs.collapsedHeight != nil && rhs.collapsedHeight != nil {
-            return lhs.turn.key == rhs.turn.key
         }
         if lhs.turnVersion > 0 && rhs.turnVersion > 0 {
             return lhs.turnVersion == rhs.turnVersion && lhs.turn.key == rhs.turn.key

@@ -51,6 +51,7 @@ struct OrbitCodeEditorTextViewBridge: NSViewRepresentable {
 
     func makeNSView(context: Context) -> NSScrollView {
         let scrollView = NSScrollView()
+        scrollView.clipsToBounds = true
         scrollView.hasVerticalScroller = true
         scrollView.hasHorizontalScroller = !wordWrap
         scrollView.autohidesScrollers = true

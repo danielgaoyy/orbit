@@ -62,10 +62,18 @@ public struct OrbitMacStageFailoverDock: View {
     }
 
     private var failoverTriggerKey: FailoverTriggerKey {
-        let detail = hostDetail
-        let agent = detail?.agents.first(where: { $0.agentId == agentId })
+        // Read narrow deduplicated projections (`stageStore.agentCard`, `fleet.quotasByHostId`,
+        // `fleet.connectionStateByHostId`) instead of `store.fleet.hostDetailsById[hostId]` so
+        // sibling-session updates never invalidate this always-mounted dock during idle streaming.
+        let stageCard: FfiAgentCard? = {
+            let scope = OrbitSessionScopeKey(hostId: hostId, agentId: agentId)
+            return store.stagePool.existingStore(for: scope)?.agentCard
+        }()
+        let agent = stageCard ?? hostDetail?.agents.first(where: { $0.agentId == agentId })
+        let connectionState = store.fleet.connectionStateByHostId[hostId] ?? hostDetail?.host.connectionState
+        let hostQuotas = store.fleet.quotasByHostId[hostId]
         let relevantQuotas: [FfiProviderQuota] = {
-            guard let quotas = detail?.quotas else { return [] }
+            guard let quotas = hostQuotas else { return [] }
             if let provider = agent?.provider {
                 return quotas.filter { $0.provider == provider }
             }
@@ -86,7 +94,7 @@ public struct OrbitMacStageFailoverDock: View {
         return FailoverTriggerKey(
             hostId: hostId,
             agentId: agentId,
-            connectionState: detail?.host.connectionState,
+            connectionState: connectionState,
             agentProvider: agent?.provider,
             agentAttentionLabel: agent?.attentionLabel,
             agentStatusLabel: agent?.statusLabel,

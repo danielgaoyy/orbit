@@ -315,6 +315,7 @@ struct OrbitMacStageTurnCardView: View, Equatable {
                                 cwd: cwd,
                                 router: router
                             )
+                            .equatable()
                         }
                     }
                     .padding(.horizontal, 8)
@@ -327,6 +328,7 @@ struct OrbitMacStageTurnCardView: View, Equatable {
                             canForkWorktree: canForkWorktree,
                             router: router
                         )
+                        .equatable()
                         .padding(.horizontal, 8)
                     }
                 }

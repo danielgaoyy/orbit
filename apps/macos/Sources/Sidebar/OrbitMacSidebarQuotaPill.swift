@@ -10,21 +10,45 @@ struct OrbitMacSidebarQuotaSummary: Equatable {
     let tier: OrbitOccupancyTier
     let hasKnownWindow: Bool
 
-    static func resolve(from quotas: [FfiProviderQuota]) -> OrbitMacSidebarQuotaSummary {
-        // Multi-account aware: for each provider, take the BEST (highest) remaining % across its
-        // signed-in accounts so one exhausted backup slot never raises a false red alarm while
-        // another account for the same provider still has healthy quota available.
+    static func resolve(
+        from quotas: [FfiProviderQuota],
+        activeProvider: FfiProviderKind? = nil,
+        activeModel: String? = nil
+    ) -> OrbitMacSidebarQuotaSummary {
+        // Multi-account & model-pool aware:
+        // 1. Evaluate each ready account slot via `OrbitAccountsQuotaLogic.resolvePoolAwareQuotaSelection`
+        //    so exhausting one model pool (e.g., Antigravity Claude/GPT or Claude Code Opus) never
+        //    marks an account 0% while its active/other pool (e.g., Gemini or general 5h/7d) is healthy.
+        // 2. For each provider, take the BEST (highest) remaining % across all signed-in accounts so
+        //    one exhausted account never triggers a red alarm while another account still has quota.
+        // 3. When the active conversation's provider has live quota snapshots, reflect that active
+        //    provider's multi-account availability directly (only turning red when ALL accounts for
+        //    that provider/model pool are <= 10%). Otherwise fall back across all signed-in providers
+        //    and only raise `.critical` (red) when EVERY signed-in provider is <= 10%.
         var bestRemainingByProvider: [FfiProviderKind: Double] = [:]
         for quota in quotas {
-            let knownWindows = quota.windows.filter { !$0.unknown && $0.usedPercent.isFinite }
-            guard !knownWindows.isEmpty else { continue }
-            let slotMinRemaining = knownWindows
-                .map { min(100, max(0, 100 - Double($0.usedPercent))) }
-                .min() ?? 100
+            guard quota.status == .ready else { continue }
+            let windowRecords = quota.windows.map { w in
+                OrbitQuotaWindowRecord(
+                    label: w.label,
+                    usedPercent: Double(w.usedPercent),
+                    unknown: w.unknown,
+                    resetsAtMs: nil
+                )
+            }
+            let modelForQuota: String? = (quota.provider == activeProvider) ? activeModel : nil
+            let selection = OrbitAccountsQuotaLogic.resolvePoolAwareQuotaSelection(
+                windows: windowRecords,
+                provider: OrbitSettingsProviderCatalog.providerSlug(quota.provider),
+                model: modelForQuota,
+                preferWeekly: false
+            )
+            guard let remainingInt = selection.remainingPercent else { continue }
+            let slotRemaining = Double(remainingInt)
             if let prev = bestRemainingByProvider[quota.provider] {
-                bestRemainingByProvider[quota.provider] = max(prev, slotMinRemaining)
+                bestRemainingByProvider[quota.provider] = max(prev, slotRemaining)
             } else {
-                bestRemainingByProvider[quota.provider] = slotMinRemaining
+                bestRemainingByProvider[quota.provider] = slotRemaining
             }
         }
         guard !bestRemainingByProvider.isEmpty else {
@@ -34,9 +58,24 @@ struct OrbitMacSidebarQuotaSummary: Equatable {
                 hasKnownWindow: false
             )
         }
+
+        if let activeProvider, let activeBest = bestRemainingByProvider[activeProvider] {
+            let tier: OrbitOccupancyTier = {
+                if activeBest <= 10 { return .critical }
+                if activeBest <= 25 { return .warning }
+                return .normal
+            }()
+            return OrbitMacSidebarQuotaSummary(
+                minRemainingPercent: activeBest,
+                tier: tier,
+                hasKnownWindow: true
+            )
+        }
+
         let minProviderBest = bestRemainingByProvider.values.min() ?? 100
+        let maxProviderBest = bestRemainingByProvider.values.max() ?? 100
         let tier: OrbitOccupancyTier = {
-            if minProviderBest <= 10 { return .critical }
+            if maxProviderBest <= 10 { return .critical }
             if minProviderBest <= 25 { return .warning }
             return .normal
         }()
@@ -62,7 +101,7 @@ struct OrbitMacSidebarQuotaPill: View {
 
     private var keyedQuotas: [OrbitKeyedProviderQuota] {
         guard let hostId = activeHostId,
-              let quotas = store.fleet.hostDetailsById[hostId]?.quotas else {
+              let quotas = store.fleet.quotasByHostId[hostId] else {
             return []
         }
         return OrbitKeyedProviderQuota.build(from: quotas)
@@ -70,7 +109,33 @@ struct OrbitMacSidebarQuotaPill: View {
 
     var body: some View {
         let items = keyedQuotas
-        let summary = OrbitMacSidebarQuotaSummary.resolve(from: items.map(\.quota))
+        let activeAgentCard: FfiAgentCard? = {
+            guard store.workspacePanel == .conversation, !store.isDraftNewSession else { return nil }
+            if let stageCard = store.activeStageStore?.agentCard,
+               stageCard.agentId == store.activeScope?.agentId {
+                return stageCard
+            }
+            return nil
+        }()
+        let activeProvider: FfiProviderKind? = {
+            guard store.workspacePanel == .conversation else { return nil }
+            if store.isDraftNewSession {
+                return store.draftProvider
+            }
+            return activeAgentCard?.provider
+        }()
+        let activeModel: String? = {
+            guard store.workspacePanel == .conversation else { return nil }
+            if store.isDraftNewSession {
+                return store.draftModel
+            }
+            return activeAgentCard?.model
+        }()
+        let summary = OrbitMacSidebarQuotaSummary.resolve(
+            from: items.map(\.quota),
+            activeProvider: activeProvider,
+            activeModel: activeModel
+        )
         let iconColor: Color = {
             switch summary.tier {
             case .critical: return palette.danger

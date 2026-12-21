@@ -4,10 +4,16 @@ import SwiftUI
 
 // MARK: - Native Turn Changes Bar (Links Directly to Diff Review)
 
-struct OrbitMacTurnChangesBar: View {
+struct OrbitMacTurnChangesBar: View, Equatable {
     let diffs: [FfiTurnFileDiffSummary]
     let cwd: String
     let router: OrbitMacStageActionRouter
+
+    static func == (lhs: OrbitMacTurnChangesBar, rhs: OrbitMacTurnChangesBar) -> Bool {
+        lhs.router === rhs.router
+            && lhs.cwd == rhs.cwd
+            && lhs.diffs == rhs.diffs
+    }
 
     @Environment(\.orbitPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -144,12 +150,20 @@ private struct OrbitTurnFooterAnchorProbe: NSViewRepresentable {
     }
 }
 
-struct OrbitMacTurnFooterView: View {
+struct OrbitMacTurnFooterView: View, Equatable {
     let footer: OrbitStageTurnFooterModel
     let isLastTurn: Bool
     @Bindable var hoverState: OrbitTurnHoverState
     let canForkWorktree: Bool
     let router: OrbitMacStageActionRouter
+
+    static func == (lhs: OrbitMacTurnFooterView, rhs: OrbitMacTurnFooterView) -> Bool {
+        lhs.router === rhs.router
+            && lhs.hoverState === rhs.hoverState
+            && lhs.isLastTurn == rhs.isLastTurn
+            && lhs.canForkWorktree == rhs.canForkWorktree
+            && lhs.footer == rhs.footer
+    }
 
     @Environment(\.orbitPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -162,57 +176,66 @@ struct OrbitMacTurnFooterView: View {
 
     var body: some View {
         let _ = OrbitLocalizationState.shared.revision
-        HStack(spacing: 4) {
-            if let replyText = footer.replyText {
-                OrbitMacStageCopyButton(text: replyText)
-            }
-
-            if footer.showFork,
-               let onRequestFork = router.onRequestFork,
-               (isLastTurn || footer.forkUpToSeq != nil) {
-                let targetSeq: UInt64? = isLastTurn ? nil : footer.forkUpToSeq
-                OrbitMacGhostActionButton(
-                    isActive: isForkMenuOpen,
-                    activeTint: palette.fgPrimary,
-                    cornerRadius: OrbitStageFooterStyle.buttonCornerRadius,
-                    horizontalPadding: 0,
-                    minSize: CGSize(
-                        width: OrbitStageFooterStyle.buttonSize,
-                        height: OrbitStageFooterStyle.buttonSize
-                    )
-                ) {
-                    if canForkWorktree {
-                        presentForkMenu(targetSeq: targetSeq, onRequestFork: onRequestFork)
-                    } else {
-                        onRequestFork(targetSeq, false)
+        let isVisible = visible
+        // Keep exact fixed height (`0pt` layout shift) while lazily mounting action buttons and
+        // the AppKit `OrbitTurnFooterAnchorProbe` only when visible (last turn or hovered/open menu).
+        ZStack(alignment: .leading) {
+            Color.clear
+                .frame(height: OrbitStageFooterStyle.buttonSize)
+            if isVisible {
+                HStack(spacing: 4) {
+                    if let replyText = footer.replyText {
+                        OrbitMacStageCopyButton(text: replyText)
                     }
-                } label: { isHovered in
-                    OrbitLucideIcon(
-                        .gitBranch,
-                        size: OrbitStageFooterStyle.iconSize,
-                        strokeWidth: OrbitStageFooterStyle.iconStrokeWidth
-                    )
-                    .foregroundStyle(
-                        (isHovered || isForkMenuOpen)
-                            ? OrbitStageFooterStyle.hoveredActionForeground(in: palette)
-                            : OrbitStageFooterStyle.restingForeground(in: palette)
-                    )
-                }
-                .background(
-                    OrbitTurnFooterAnchorProbe(box: forkAnchorBox)
-                        .allowsHitTesting(false)
-                )
-                .help(OrbitL10n.tr("Fork conversation from here"))
-            }
 
-            if let completedAtMs = footer.completedAtMs, completedAtMs > 0 {
-                OrbitMacRelativeTimestampLabel(timestampMs: completedAtMs, isVisible: visible)
-                    .padding(.leading, 2)
+                    if footer.showFork,
+                       let onRequestFork = router.onRequestFork,
+                       (isLastTurn || footer.forkUpToSeq != nil) {
+                        let targetSeq: UInt64? = isLastTurn ? nil : footer.forkUpToSeq
+                        OrbitMacGhostActionButton(
+                            isActive: isForkMenuOpen,
+                            activeTint: palette.fgPrimary,
+                            cornerRadius: OrbitStageFooterStyle.buttonCornerRadius,
+                            horizontalPadding: 0,
+                            minSize: CGSize(
+                                width: OrbitStageFooterStyle.buttonSize,
+                                height: OrbitStageFooterStyle.buttonSize
+                            )
+                        ) {
+                            if canForkWorktree {
+                                presentForkMenu(targetSeq: targetSeq, onRequestFork: onRequestFork)
+                            } else {
+                                onRequestFork(targetSeq, false)
+                            }
+                        } label: { isHovered in
+                            OrbitLucideIcon(
+                                .gitBranch,
+                                size: OrbitStageFooterStyle.iconSize,
+                                strokeWidth: OrbitStageFooterStyle.iconStrokeWidth
+                            )
+                            .foregroundStyle(
+                                (isHovered || isForkMenuOpen)
+                                    ? OrbitStageFooterStyle.hoveredActionForeground(in: palette)
+                                    : OrbitStageFooterStyle.restingForeground(in: palette)
+                            )
+                        }
+                        .background(
+                            OrbitTurnFooterAnchorProbe(box: forkAnchorBox)
+                                .allowsHitTesting(false)
+                        )
+                        .help(OrbitL10n.tr("Fork conversation from here"))
+                    }
+
+                    if let completedAtMs = footer.completedAtMs, completedAtMs > 0 {
+                        OrbitMacRelativeTimestampLabel(timestampMs: completedAtMs, isVisible: true)
+                            .padding(.leading, 2)
+                    }
+                }
+                .transition(.opacity)
             }
         }
         .frame(height: OrbitStageFooterStyle.buttonSize)
-        .opacity(visible ? 1 : 0)
-        .animation(.easeOut(duration: 0.14), value: visible)
+        .animation(.easeOut(duration: 0.14), value: isVisible)
     }
 
     private func presentForkMenu(

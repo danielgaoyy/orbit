@@ -26,10 +26,6 @@ struct OrbitMacStageScrollObserverBridge: View {
         let prependCommitVersion = stageStore?.prependCommitVersion ?? 0
         let isLoadingOlder = stageStore?.isLoadingOlderTurns ?? false
         let canPaginateTop = (stageStore?.effectiveHasOlderHistory ?? false) && !isLoadingOlder
-        let palette = preferences.resolvedPalette(for: colorScheme)
-        let density = preferences.density
-        let maxColumnWidth = compactMode ? 680.0 : density.stageMaxReadingWidth
-        let subagents = stageStore?.insights?.subagents ?? []
 
         OrbitMacScrollViewObserver(
             scopeKey: scopeKey,
@@ -62,14 +58,27 @@ struct OrbitMacStageScrollObserverBridge: View {
                 }
             },
             onFallbackScrollToTurn: onFallbackScrollToTurn,
-            onReachedTop: {
+            onReachedTop: { observedViewportWidth in
                 guard let stageStore,
                       stageStore.effectiveHasOlderHistory,
                       !stageStore.isLoadingOlderTurns,
                       let core = store.session?.core else {
                     return
                 }
-                let proseWidth = max(200, floor(maxColumnWidth - 16))
+                // Read presentation & insights lazily on pagination trigger so `insights` or
+                // appearance updates never re-run `OrbitMacScrollViewObserver.updateNSView`.
+                let palette = preferences.resolvedPalette(for: colorScheme)
+                let density = preferences.density
+                let maxColumnWidth = compactMode ? 680.0 : density.stageMaxReadingWidth
+                let horizontalInset: CGFloat = compactMode ? 14 : 34
+                let effectiveColumnWidth: CGFloat = {
+                    guard let observedViewportWidth, observedViewportWidth > 0 else {
+                        return maxColumnWidth
+                    }
+                    return min(maxColumnWidth, max(200, observedViewportWidth - horizontalInset * 2))
+                }()
+                let proseWidth = max(200, floor(effectiveColumnWidth - 16))
+                let subagents = stageStore.insights?.subagents ?? []
                 Task { @MainActor in
                     await stageStore.loadOlderTurns(
                         core: core,
@@ -149,7 +158,7 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
     let onActiveTurnChanged: (String?) -> Void
     let onVisibleTurnWindowChanged: (OrbitVisibleTurnWindow?) -> Void
     let onFallbackScrollToTurn: (String) -> Void
-    let onReachedTop: () -> Void
+    let onReachedTop: (CGFloat?) -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator()
@@ -185,7 +194,7 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
         private var onActiveTurnChanged: ((String?) -> Void)?
         private var onVisibleTurnWindowChanged: ((OrbitVisibleTurnWindow?) -> Void)?
         private var onFallbackScrollToTurn: ((String) -> Void)?
-        private var onTop: (() -> Void)?
+        private var onTop: ((CGFloat?) -> Void)?
         private var orderedTurnKeys: [String] = []
         private var anchorRegistry: OrbitMacStageTurnAnchorRegistry?
 
@@ -565,8 +574,9 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
         }
 
         private func publishReachedTop() {
+            let viewportWidth = observedScrollView?.contentSize.width
             DispatchQueue.main.async { [weak self] in
-                self?.onTop?()
+                self?.onTop?(viewportWidth)
             }
         }
 
@@ -1277,7 +1287,7 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
             publishActiveTurn(resolved)
 
             // Keep `visibleTurnWindow` populated whenever scrolled away from bottom or once past
-            // `windowingTurnThreshold` so crossing `longTranscriptWindowThreshold` (48) on an upward
+            // `windowingTurnThreshold` so crossing `longTranscriptWindowThreshold` (20) on an upward
             // prepend NEVER falls back to `initialTailStartIndex` and unmounts visible top turns.
             if orderedTurnKeys.count > OrbitMacStageConversationView.windowingTurnThreshold
                 && (!isPinnedToBottom || orderedTurnKeys.count > OrbitMacStageConversationView.longTranscriptWindowThreshold) {

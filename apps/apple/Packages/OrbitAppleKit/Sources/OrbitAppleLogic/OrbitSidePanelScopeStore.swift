@@ -38,6 +38,10 @@ public final class OrbitSidePanelScopeStore {
     private var debouncedPersistTask: Task<Void, Never>?
     @ObservationIgnored
     private var pendingWidthSyncScope: OrbitSessionScopeKey?
+    /// Invoked whenever LRU capacity eviction drops one or more side-panel scopes so hosts can
+    /// tear down associated `WKWebView` surfaces and transient workbench state.
+    @ObservationIgnored
+    public var onScopesEvicted: (([OrbitSessionScopeKey]) -> Void)?
 
     public init(
         defaults: UserDefaults? = .standard,
@@ -115,7 +119,7 @@ public final class OrbitSidePanelScopeStore {
         guard activeScope != next else { return }
         activeScope = next
         scopeSwitchNonce &+= 1
-        model.touch(next, nowMs: clockMs())
+        mutateModelTrackingEvictions { $0.touch(next, nowMs: clockMs()) }
         syncActiveOpenFlag(fromScopeSwitch: true)
     }
 
@@ -126,7 +130,9 @@ public final class OrbitSidePanelScopeStore {
         activate: Bool = true
     ) {
         guard let target = resolvedScope(scope) else { return }
-        model.openTab(tab, in: target, nowMs: clockMs(), source: source, activate: activate)
+        mutateModelTrackingEvictions {
+            $0.openTab(tab, in: target, nowMs: clockMs(), source: source, activate: activate)
+        }
         syncActiveOpenFlag(fromScopeSwitch: false)
         scheduleDebouncedPersist(delayNs: Self.statePersistDebounceNs)
     }
@@ -277,7 +283,9 @@ public final class OrbitSidePanelScopeStore {
         let draftScope = draftScopeKey(hostId: hostId)
         let targetScope = OrbitSessionScopeKey(hostId: hostId, agentId: toAgentId)
         guard draftScope.isValid, targetScope.isValid, draftScope != targetScope else { return }
-        model.promoteDraftScope(hostId: hostId, toAgentId: toAgentId, nowMs: clockMs(), newCwd: newCwd)
+        mutateModelTrackingEvictions {
+            $0.promoteDraftScope(hostId: hostId, toAgentId: toAgentId, nowMs: clockMs(), newCwd: newCwd)
+        }
         if activeScope == draftScope {
             activeScope = targetScope
             scopeSwitchNonce &+= 1
@@ -292,7 +300,9 @@ public final class OrbitSidePanelScopeStore {
         let oldScope = OrbitSessionScopeKey(hostId: hostId, agentId: oldAgentId)
         let newScope = OrbitSessionScopeKey(hostId: hostId, agentId: newAgentId)
         guard oldScope.isValid, newScope.isValid, oldScope != newScope else { return }
-        model.remapOptimisticScope(hostId: hostId, oldAgentId: oldAgentId, newAgentId: newAgentId, nowMs: clockMs())
+        mutateModelTrackingEvictions {
+            $0.remapOptimisticScope(hostId: hostId, oldAgentId: oldAgentId, newAgentId: newAgentId, nowMs: clockMs())
+        }
         if activeScope == oldScope {
             activeScope = newScope
             scopeSwitchNonce &+= 1
@@ -398,5 +408,19 @@ public final class OrbitSidePanelScopeStore {
         let candidate = explicit ?? activeScope
         guard let candidate, candidate.isValid else { return nil }
         return candidate
+    }
+
+    /// Runs a model mutation that may insert a new scope and trigger LRU eviction, notifying
+    /// `onScopesEvicted` in O(1) fast-path when below `maxScopes`.
+    private func mutateModelTrackingEvictions(_ body: (inout OrbitSidePanelScopeModel) -> Void) {
+        let atCapacity = onScopesEvicted != nil && model.scopes.count >= OrbitSidePanelScopeModel.maxScopes
+        let beforeKeys: Set<OrbitSessionScopeKey>? = atCapacity ? Set(model.scopes.keys) : nil
+        body(&model)
+        if let beforeKeys, let callback = onScopesEvicted {
+            let evicted = beforeKeys.filter { model.scopes[$0] == nil }
+            if !evicted.isEmpty {
+                callback(Array(evicted))
+            }
+        }
     }
 }

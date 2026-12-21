@@ -214,13 +214,35 @@ struct OrbitMacPeerSplitWorkbenchView: View {
             }
 
             if let scope {
-                OrbitMacStageConversationView(
-                    store: store,
-                    preferences: preferences,
-                    controller: peerStageController,
-                    explicitScope: scope,
-                    compactMode: true
-                )
+                let peerStage = store.stagePool.existingStore(for: scope)
+                if peerStage == nil || (peerStage?.hasLoadedStage == false && peerStage?.turns.isEmpty == true) {
+                    OrbitInspectorStateView(
+                        kind: .loading,
+                        title: OrbitL10n.tr("Loading peer transcript…"),
+                        palette: palette
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if peerStage?.turns.isEmpty == true {
+                    OrbitInspectorStateView(
+                        kind: .empty,
+                        systemImage: "person.2",
+                        title: peerTitle,
+                        message: isBusy
+                            ? OrbitL10n.tr("Waiting for peer output…")
+                            : OrbitL10n.tr("No turns recorded yet."),
+                        palette: palette
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    OrbitMacStageConversationView(
+                        store: store,
+                        preferences: preferences,
+                        controller: peerStageController,
+                        explicitScope: scope,
+                        compactMode: true
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
 
                 OrbitMacHairline()
 
@@ -240,8 +262,11 @@ struct OrbitMacPeerSplitWorkbenchView: View {
                     title: OrbitL10n.tr("Select a mission peer to inspect live output"),
                     palette: palette
                 )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(palette.canvas)
         .onAppear {
             syncPinnedStageScope(scope)
         }

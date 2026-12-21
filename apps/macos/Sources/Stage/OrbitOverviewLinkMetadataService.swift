@@ -3,6 +3,7 @@ import CryptoKit
 import Foundation
 import ImageIO
 import Observation
+import OrbitAppleDesign
 import os
 
 // MARK: - Native macOS Link Metadata & Favicon Service (Browser-Tab Title + Site Icon)
@@ -797,32 +798,247 @@ enum OrbitFaviconDecoder {
     }
 }
 
-// MARK: - Redirect-Validating Ephemeral URLSession Delegate
+// MARK: - Shared Chunked Redirect-Validating URLSession Client (Zero Per-URL Sessions / Zero Byte-by-Byte Hops)
 
-private final class OrbitLinkRedirectGuardDelegate: NSObject, URLSessionTaskDelegate, Sendable {
-    let originalURL: URL
-    let allowLoopback: Bool
+private struct OrbitChunkedFetchResult: Sendable {
+    let data: Data
+    let response: URLResponse?
+    let exceededLimit: Bool
+}
 
-    init(originalURL: URL, allowLoopback: Bool) {
-        self.originalURL = originalURL
-        self.allowLoopback = allowLoopback
+private final class OrbitLinkChunkedFetchClient: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private struct TaskState {
+        let originalURL: URL
+        let allowLoopback: Bool
+        let maxBytes: Int
+        let stopAtHeadClose: Bool
+        let failOnLimit: Bool
+        let requireHTMLResponse: Bool
+        let require2xxStatus: Bool
+        var response: URLResponse?
+        var buffer: Data
+        var continuation: CheckedContinuation<OrbitChunkedFetchResult, Error>?
+    }
+
+    private let states = OSAllocatedUnfairLock<[Int: TaskState]>(initialState: [:])
+    private var session: URLSession!
+
+    init(configuration: URLSessionConfiguration) {
+        super.init()
+        self.session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
+    }
+
+    deinit {
+        session?.invalidateAndCancel()
+    }
+
+    func fetch(
+        request: URLRequest,
+        originalURL: URL,
+        allowLoopback: Bool,
+        maxBytes: Int,
+        stopAtHeadClose: Bool,
+        failOnLimit: Bool,
+        requireHTMLResponse: Bool,
+        require2xxStatus: Bool
+    ) async throws -> OrbitChunkedFetchResult {
+        let task = session.dataTask(with: request)
+        let taskId = task.taskIdentifier
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                var buffer = Data()
+                buffer.reserveCapacity(min(maxBytes, 16_384))
+                states.withLock { map in
+                    map[taskId] = TaskState(
+                        originalURL: originalURL,
+                        allowLoopback: allowLoopback,
+                        maxBytes: maxBytes,
+                        stopAtHeadClose: stopAtHeadClose,
+                        failOnLimit: failOnLimit,
+                        requireHTMLResponse: requireHTMLResponse,
+                        require2xxStatus: require2xxStatus,
+                        response: nil,
+                        buffer: buffer,
+                        continuation: continuation
+                    )
+                }
+                task.resume()
+            }
+        } onCancel: { [weak self] in
+            let cont: CheckedContinuation<OrbitChunkedFetchResult, Error>? = self?.states.withLock { map in
+                map.removeValue(forKey: taskId)?.continuation
+            }
+            task.cancel()
+            cont?.resume(throwing: CancellationError())
+        }
     }
 
     func urlSession(
         _ session: URLSession,
         task: URLSessionTask,
         willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest
-    ) async -> URLRequest? {
-        guard let nextURL = request.url,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        let policy: (URL, Bool)? = states.withLock { map in
+            guard let st = map[task.taskIdentifier] else { return nil }
+            return (st.originalURL, st.allowLoopback)
+        }
+        guard let (originalURL, allowLoopback) = policy,
+              let nextURL = request.url,
               OrbitLinkHTMLMetadataParser.isAllowedRedirect(
                   from: originalURL,
                   to: nextURL,
                   allowLoopback: allowLoopback
               ) else {
-            return nil
+            completionHandler(nil)
+            return
         }
-        return request
+        completionHandler(request)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        let taskId = dataTask.taskIdentifier
+        let earlyCompletion: (CheckedContinuation<OrbitChunkedFetchResult, Error>, OrbitChunkedFetchResult)? =
+            states.withLock { map in
+                guard var st = map[taskId] else { return nil }
+                st.response = response
+                if let http = response as? HTTPURLResponse {
+                    if st.require2xxStatus && !(200...299).contains(http.statusCode) {
+                        map.removeValue(forKey: taskId)
+                        if let cont = st.continuation {
+                            return (cont, OrbitChunkedFetchResult(data: Data(), response: response, exceededLimit: false))
+                        }
+                        return nil
+                    }
+                    if st.requireHTMLResponse {
+                        let statusOK = (200...399).contains(http.statusCode)
+                        let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+                        let isHTML = contentType.isEmpty
+                            || contentType.contains("text/html")
+                            || contentType.contains("application/xhtml+xml")
+                        if !statusOK || !isHTML {
+                            map.removeValue(forKey: taskId)
+                            if let cont = st.continuation {
+                                return (cont, OrbitChunkedFetchResult(data: Data(), response: response, exceededLimit: false))
+                            }
+                            return nil
+                        }
+                    }
+                }
+                map[taskId] = st
+                return nil
+            }
+
+        if let (cont, result) = earlyCompletion {
+            completionHandler(.cancel)
+            cont.resume(returning: result)
+            return
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        let taskId = dataTask.taskIdentifier
+        let earlyCompletion: (CheckedContinuation<OrbitChunkedFetchResult, Error>, OrbitChunkedFetchResult)? =
+            states.withLock { map in
+                guard var st = map[taskId] else { return nil }
+                let previousCount = st.buffer.count
+                let remaining = st.maxBytes - previousCount
+
+                if st.failOnLimit {
+                    if previousCount + data.count > st.maxBytes {
+                        map.removeValue(forKey: taskId)
+                        if let cont = st.continuation {
+                            return (cont, OrbitChunkedFetchResult(data: Data(), response: st.response, exceededLimit: true))
+                        }
+                        return nil
+                    }
+                    st.buffer.append(data)
+                } else {
+                    if data.count >= remaining {
+                        if remaining > 0 {
+                            st.buffer.append(data.prefix(remaining))
+                        }
+                        map.removeValue(forKey: taskId)
+                        if let cont = st.continuation {
+                            return (cont, OrbitChunkedFetchResult(data: st.buffer, response: st.response, exceededLimit: false))
+                        }
+                        return nil
+                    }
+                    st.buffer.append(data)
+                }
+
+                if st.stopAtHeadClose && Self.containsHeadClose(in: st.buffer, scanFrom: max(0, previousCount - 6)) {
+                    map.removeValue(forKey: taskId)
+                    if let cont = st.continuation {
+                        return (cont, OrbitChunkedFetchResult(data: st.buffer, response: st.response, exceededLimit: false))
+                    }
+                    return nil
+                }
+
+                map[taskId] = st
+                return nil
+            }
+
+        if let (cont, result) = earlyCompletion {
+            dataTask.cancel()
+            cont.resume(returning: result)
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let taskId = task.taskIdentifier
+        let finished: TaskState? = states.withLock { map in
+            map.removeValue(forKey: taskId)
+        }
+        guard let st = finished, let cont = st.continuation else { return }
+        if let error {
+            cont.resume(throwing: error)
+        } else {
+            cont.resume(returning: OrbitChunkedFetchResult(data: st.buffer, response: st.response, exceededLimit: false))
+        }
+    }
+
+    /// Case-insensitive ASCII scan for `</head>` starting at `scanFrom` with zero allocations.
+    private static func containsHeadClose(in data: Data, scanFrom: Int) -> Bool {
+        let count = data.count
+        guard count >= 7, scanFrom <= count - 7 else { return false }
+        let target: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (
+            UInt8(ascii: "<"),
+            UInt8(ascii: "/"),
+            UInt8(ascii: "h"),
+            UInt8(ascii: "e"),
+            UInt8(ascii: "a"),
+            UInt8(ascii: "d"),
+            UInt8(ascii: ">")
+        )
+        return data.withUnsafeBytes { rawBuf in
+            guard let ptr = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                return false
+            }
+            let lastStart = count - 7
+            var i = scanFrom
+            while i <= lastStart {
+                if ptr[i] == target.0 && ptr[i + 1] == target.1 && ptr[i + 6] == target.6 {
+                    let c2 = ptr[i + 2] | 0x20
+                    let c3 = ptr[i + 3] | 0x20
+                    let c4 = ptr[i + 4] | 0x20
+                    let c5 = ptr[i + 5] | 0x20
+                    if c2 == target.2 && c3 == target.3 && c4 == target.4 && c5 == target.5 {
+                        return true
+                    }
+                }
+                i += 1
+            }
+            return false
+        }
     }
 }
 
@@ -856,10 +1072,11 @@ final class OrbitOverviewLinkMetadataService {
     @ObservationIgnored private var faviconKeyByHost: [String: String] = [:]
     @ObservationIgnored private var diskEntries: [String: DiskEntry] = [:]
     @ObservationIgnored private var inFlightTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var inFlightDiskIconLoads: Set<String> = []
     @ObservationIgnored private var diskPersistTask: Task<Void, Never>?
     @ObservationIgnored private let cacheDirectory: URL
     @ObservationIgnored private let iconsDirectory: URL
-    @ObservationIgnored private let sessionConfiguration: URLSessionConfiguration
+    @ObservationIgnored private let fetchClient: OrbitLinkChunkedFetchClient
     @ObservationIgnored private let maxConcurrentFetches = 4
     @ObservationIgnored private var activeFetchCount = 0
     @ObservationIgnored private var pendingQueue: [(key: String, url: String, isLocal: Bool)] = []
@@ -883,8 +1100,9 @@ final class OrbitOverviewLinkMetadataService {
         self.cacheDirectory = baseDir
         self.iconsDirectory = baseDir.appendingPathComponent("icons", isDirectory: true)
 
+        let resolvedConfiguration: URLSessionConfiguration
         if let sessionConfiguration {
-            self.sessionConfiguration = sessionConfiguration
+            resolvedConfiguration = sessionConfiguration
         } else {
             let config = URLSessionConfiguration.ephemeral
             config.httpShouldSetCookies = false
@@ -894,10 +1112,18 @@ final class OrbitOverviewLinkMetadataService {
             config.waitsForConnectivity = false
             config.timeoutIntervalForRequest = 4.5
             config.timeoutIntervalForResource = 6.0
-            self.sessionConfiguration = config
+            resolvedConfiguration = config
         }
+        self.fetchClient = OrbitLinkChunkedFetchClient(configuration: resolvedConfiguration)
 
         loadDiskIndex()
+        if cacheDirectory == nil {
+            OrbitDesignCacheManager.registerPurgeHook("OrbitOverviewLinkMetadataService") { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.purgeMemoryCaches()
+                }
+            }
+        }
     }
 
     func metadata(for rawURL: String) -> OrbitResolvedLinkMetadata? {
@@ -914,12 +1140,29 @@ final class OrbitOverviewLinkMetadataService {
             if let cached = faviconImageCache.object(forKey: iconFile as NSString) {
                 return cached
             }
-            let fileURL = iconsDirectory.appendingPathComponent(iconFile)
-            if let data = try? Data(contentsOf: fileURL),
-               let img = NSImage(data: data) {
-                img.size = NSSize(width: 16, height: 16)
-                faviconImageCache.setObject(img, forKey: iconFile as NSString)
-                return img
+            // Load persisted favicons off the main thread so `OrbitOverviewLinkRow.body` never
+            // performs synchronous disk `Data(contentsOf:)` I/O during SwiftUI layout or scrolling.
+            if !inFlightDiskIconLoads.contains(iconFile) {
+                inFlightDiskIconLoads.insert(iconFile)
+                let fileURL = iconsDirectory.appendingPathComponent(iconFile)
+                Task.detached(priority: .utility) { [weak self] in
+                    let decodedImage: NSImage? = {
+                        guard let data = try? Data(contentsOf: fileURL),
+                              let img = NSImage(data: data) else {
+                            return nil
+                        }
+                        img.size = NSSize(width: 16, height: 16)
+                        return img
+                    }()
+                    await MainActor.run { [weak self] in
+                        guard let self else { return }
+                        self.inFlightDiskIconLoads.remove(iconFile)
+                        if let decodedImage {
+                            self.faviconImageCache.setObject(decodedImage, forKey: iconFile as NSString)
+                            self.faviconRevision &+= 1
+                        }
+                    }
+                }
             }
         }
         return nil
@@ -967,20 +1210,26 @@ final class OrbitOverviewLinkMetadataService {
 
     func purgeMemoryCaches() {
         faviconImageCache.removeAllObjects()
+        if metadataByURLKey.count > 128 {
+            let trimmed = metadataByURLKey
+                .sorted { $0.value.fetchedAtEpochSec > $1.value.fetchedAtEpochSec }
+                .prefix(128)
+            metadataByURLKey = Dictionary(uniqueKeysWithValues: trimmed.map { ($0.key, $0.value) })
+        }
     }
 
     // MARK: - Fetch Pipeline
 
     private func startFetch(key: String, rawURL: String, isLocal: Bool) {
         activeFetchCount += 1
-        let config = sessionConfiguration
+        let client = fetchClient
         let iconsDir = iconsDirectory
 
         let task = Task<Void, Never> { [weak self] in
             let outcome = await Self.performNetworkFetch(
                 rawURL: rawURL,
                 isLocal: isLocal,
-                sessionConfiguration: config
+                fetchClient: client
             )
             await MainActor.run { [weak self] in
                 guard let self else { return }
@@ -1037,6 +1286,12 @@ final class OrbitOverviewLinkMetadataService {
             fetchedAtEpochSec: now
         )
         metadataByURLKey[key] = resolved
+        if metadataByURLKey.count > Self.maxDiskEntries {
+            let trimmed = metadataByURLKey
+                .sorted { $0.value.fetchedAtEpochSec > $1.value.fetchedAtEpochSec }
+                .prefix(Self.maxDiskEntries)
+            metadataByURLKey = Dictionary(uniqueKeysWithValues: trimmed.map { ($0.key, $0.value) })
+        }
 
         if !isLocal {
             diskEntries[key] = DiskEntry(
@@ -1072,16 +1327,12 @@ final class OrbitOverviewLinkMetadataService {
     private nonisolated static func performNetworkFetch(
         rawURL: String,
         isLocal: Bool,
-        sessionConfiguration: URLSessionConfiguration
+        fetchClient: OrbitLinkChunkedFetchClient
     ) async -> FetchOutcome {
         guard let targetURL = URL(string: rawURL.trimmingCharacters(in: .whitespacesAndNewlines)),
               OrbitLinkHTMLMetadataParser.isAllowedFetchURL(targetURL, allowLoopback: isLocal) else {
             return FetchOutcome(title: nil, siteName: nil, faviconURL: nil, faviconImage: nil, faviconPNG: nil)
         }
-
-        let delegate = OrbitLinkRedirectGuardDelegate(originalURL: targetURL, allowLoopback: isLocal)
-        let session = URLSession(configuration: sessionConfiguration, delegate: delegate, delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
 
         var request = URLRequest(url: targetURL)
         request.httpMethod = "GET"
@@ -1100,47 +1351,29 @@ final class OrbitOverviewLinkMetadataService {
         var finalURL: URL = targetURL
 
         do {
-            let (asyncBytes, response) = try await session.bytes(for: request)
-            if let responseURL = response.url {
+            let pageResult = try await fetchClient.fetch(
+                request: request,
+                originalURL: targetURL,
+                allowLoopback: isLocal,
+                maxBytes: maxHTMLBytes,
+                stopAtHeadClose: true,
+                failOnLimit: false,
+                requireHTMLResponse: true,
+                require2xxStatus: false
+            )
+            if let responseURL = pageResult.response?.url {
                 finalURL = responseURL
             }
-            if let http = response as? HTTPURLResponse {
-                let statusOK = (200...399).contains(http.statusCode)
-                let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
-                let isHTML = contentType.isEmpty
-                    || contentType.contains("text/html")
-                    || contentType.contains("application/xhtml+xml")
-                if statusOK && isHTML {
-                    var buffer = Data()
-                    buffer.reserveCapacity(16_384)
-                    let closeMarkerBytes: [UInt8] = Array("</head>".utf8)
-
-                    for try await byte in asyncBytes {
-                        buffer.append(byte)
-                        if buffer.count >= maxHTMLBytes {
-                            break
-                        }
-                        if byte == UInt8(ascii: ">"), buffer.count >= 7 {
-                            let tail = buffer.suffix(7)
-                            let matchesHeadClose = zip(tail, closeMarkerBytes).allSatisfy { raw, expected in
-                                let lower = (raw >= 65 && raw <= 90) ? (raw + 32) : raw
-                                return lower == expected
-                            }
-                            if matchesHeadClose {
-                                break
-                            }
-                        }
-                    }
-                    let html = OrbitLinkHTMLMetadataParser.decodeHTMLString(
-                        data: buffer,
-                        headerEncodingName: http.textEncodingName
-                    )
-                    parsedMeta = OrbitLinkHTMLMetadataParser.parse(
-                        html: html,
-                        originalURL: targetURL,
-                        finalURL: finalURL
-                    )
-                }
+            if !pageResult.data.isEmpty, let http = pageResult.response as? HTTPURLResponse {
+                let html = OrbitLinkHTMLMetadataParser.decodeHTMLString(
+                    data: pageResult.data,
+                    headerEncodingName: http.textEncodingName
+                )
+                parsedMeta = OrbitLinkHTMLMetadataParser.parse(
+                    html: html,
+                    originalURL: targetURL,
+                    finalURL: finalURL
+                )
             }
         } catch {
             // Fall through to `/favicon.ico` origin attempt below when page GET fails or times out.
@@ -1178,22 +1411,18 @@ final class OrbitOverviewLinkMetadataService {
             )
 
             do {
-                let (iconBytes, iconResp) = try await session.bytes(for: iconReq)
-                if let http = iconResp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                    continue
-                }
-                var iconData = Data()
-                iconData.reserveCapacity(8_192)
-                var exceededLimit = false
-                for try await byte in iconBytes {
-                    iconData.append(byte)
-                    if iconData.count > maxFaviconBytes {
-                        exceededLimit = true
-                        break
-                    }
-                }
-                guard !exceededLimit, !iconData.isEmpty else { continue }
-                if let decoded = OrbitFaviconDecoder.decodeRetinaFavicon(from: iconData) {
+                let iconResult = try await fetchClient.fetch(
+                    request: iconReq,
+                    originalURL: candidate,
+                    allowLoopback: isLocal,
+                    maxBytes: maxFaviconBytes,
+                    stopAtHeadClose: false,
+                    failOnLimit: true,
+                    requireHTMLResponse: false,
+                    require2xxStatus: true
+                )
+                guard !iconResult.exceededLimit, !iconResult.data.isEmpty else { continue }
+                if let decoded = OrbitFaviconDecoder.decodeRetinaFavicon(from: iconResult.data) {
                     resolvedFaviconURL = candidate.absoluteString
                     resolvedImage = decoded.image
                     resolvedPNG = decoded.pngData

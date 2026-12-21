@@ -34,7 +34,42 @@ public final class OrbitStageStore {
     public internal(set) var pendingPermissions: [FfiTimelineItem] = []
     public internal(set) var pendingQuestions: [FfiTimelineItem] = []
     public internal(set) var sessionTurnDiffs: [FfiDiffFile] = []
-    public internal(set) var insights: FfiSessionInsights?
+    public internal(set) var insights: FfiSessionInsights? {
+        didSet {
+            cachedStableSubagentIdentities = Self.buildStableSubagentIdentities(insights?.subagents ?? [])
+        }
+    }
+    /// Pre-stripped identity-only projection of `insights?.subagents` rebuilt strictly when `insights`
+    /// changes so 30Hz streaming frames never re-clone the subagent array on every Stage body pass.
+    @ObservationIgnored
+    public private(set) var cachedStableSubagentIdentities: [FfiSessionSubagentEntry] = []
+
+    private static func buildStableSubagentIdentities(
+        _ entries: [FfiSessionSubagentEntry]
+    ) -> [FfiSessionSubagentEntry] {
+        guard !entries.isEmpty else { return [] }
+        return entries.map { entry in
+            FfiSessionSubagentEntry(
+                id: entry.id,
+                role: entry.role,
+                promptPreview: "",
+                status: .completed,
+                childAgentId: entry.childAgentId,
+                providerSubagentId: entry.providerSubagentId,
+                lastSeq: 0,
+                hostId: entry.hostId,
+                hostName: entry.hostName,
+                parentAgentId: entry.parentAgentId,
+                parentHostId: entry.parentHostId,
+                depth: entry.depth,
+                lineage: [],
+                avatarSlug: entry.avatarSlug,
+                provider: entry.provider,
+                model: entry.model,
+                updatedAtMs: nil
+            )
+        }
+    }
     public internal(set) var latestSeq: UInt64 = 0
 
     public internal(set) var revision: UInt64 = 0
@@ -81,6 +116,7 @@ public final class OrbitStageStore {
 
     public var cachedOrderedTurnKeys: [String] { indexMaps.cachedOrderedTurnKeys }
     public var subagentBearingTurnKeys: Set<String> { indexMaps.subagentBearingTurnKeys }
+    public var inlineAgentEmbedTurnKeys: Set<String> { indexMaps.inlineAgentEmbedTurnKeys }
     public var dirtySearchTurnKeys: Set<String> { indexMaps.dirtySearchTurnKeys }
 
     public init(
@@ -250,6 +286,7 @@ public final class OrbitStageStore {
             nextTurns: next.turns,
             keyOf: \.key,
             needsLiveSubagents: Self.computeTurnNeedsLiveSubagents,
+            hasInlineAgentEmbed: Self.computeTurnHasInlineAgentEmbed,
             outlineSignature: Self.outlineSignature
         )
         if turnsChanged {
@@ -368,6 +405,7 @@ public final class OrbitStageStore {
                     mutation: mutation,
                     keyOf: \.key,
                     needsLiveSubagents: Self.computeTurnNeedsLiveSubagents,
+                    hasInlineAgentEmbed: Self.computeTurnHasInlineAgentEmbed,
                     outlineSignature: Self.outlineSignature
                 )
                 syncIndexVersions()
@@ -393,6 +431,7 @@ public final class OrbitStageStore {
                 nextTurns: delta.changedTurns,
                 keyOf: \.key,
                 needsLiveSubagents: Self.computeTurnNeedsLiveSubagents,
+                hasInlineAgentEmbed: Self.computeTurnHasInlineAgentEmbed,
                 outlineSignature: Self.outlineSignature
             )
             if turnsChanged {

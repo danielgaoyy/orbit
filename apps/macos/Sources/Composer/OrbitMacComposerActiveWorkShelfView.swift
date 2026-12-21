@@ -163,17 +163,49 @@ public struct OrbitMacComposerActiveWorkShelfView: View {
 
     public var body: some View {
         let _ = OrbitLocalizationState.shared.revision
-        let palette = preferences.resolvedPalette(for: colorScheme)
-        let scope = "\(hostId)::\(agentId)"
         let insights = stageStore.insights
         let rawBackgroundTasks = insights?.backgroundTasks ?? []
+        let insightsSubagents = insights?.subagents ?? []
+        let agentCard = stageStore.agentCard
+        // Fast O(1) short-circuit BEFORE touching `store.fleet.hostDetailsById`, `store.fleet.hosts`,
+        // or `store.sidePanel.isOpen` so normal sessions — including sessions with only *settled*
+        // historical subagents/tasks in `insights` — never re-evaluate on unrelated fleet updates.
+        let hasLiveBackgroundTask = rawBackgroundTasks.contains {
+            $0.status == .running && !OrbitMacStageOverviewLogic.isTimerBackgroundTask($0)
+        }
+        let hasLiveInsightsSubagent = insightsSubagents.contains { $0.status == .running }
+        let hasCandidateWork = hasLiveBackgroundTask
+            || hasLiveInsightsSubagent
+            || agentCard?.hasRunningSubagents == true
+            || agentCard?.hasBackgroundTasks == true
+            || agentCard?.isBackgroundWaiting == true
+            || store.fleet.totalPendingApprovals > 0
+        if !hasCandidateWork {
+            EmptyView()
+        } else {
+            activeWorkBody(
+                insightsSubagents: insightsSubagents,
+                rawBackgroundTasks: rawBackgroundTasks,
+                agentCard: agentCard
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func activeWorkBody(
+        insightsSubagents: [FfiSessionSubagentEntry],
+        rawBackgroundTasks: [FfiSessionBackgroundTask],
+        agentCard: FfiAgentCard?
+    ) -> some View {
+        let palette = preferences.resolvedPalette(for: colorScheme)
+        let scope = "\(hostId)::\(agentId)"
         let hostsById = Dictionary(uniqueKeysWithValues: store.fleet.hosts.map { ($0.hostId, $0) })
         let allSubagents = OrbitMacStageOverviewLogic.collectSubagents(
             hostId: hostId,
             parentAgentId: agentId,
             hostDetailsById: store.fleet.hostDetailsById,
             hostsById: hostsById,
-            insightsSubagents: insights?.subagents ?? [],
+            insightsSubagents: insightsSubagents,
             archivedProviderSubagentKeys: store.ui.archivedProviderSubagentKeys,
             backgroundTasks: rawBackgroundTasks
         )
@@ -184,7 +216,7 @@ public struct OrbitMacComposerActiveWorkShelfView: View {
         let hasPendingDecisions = !stageStore.pendingPermissions.isEmpty
             || !stageStore.pendingQuestions.isEmpty
             || stageStore.pendingPlanApproval != nil
-        let isForegroundRunning = stageStore.agentCard?.isForegroundRunning ?? false
+        let isForegroundRunning = agentCard?.isForegroundRunning ?? false
         let canStopBackground = !isForegroundRunning && ((summary?.runningTaskCount ?? 0) > 0)
         let activeSideTab = store.sidePanel.isOpen ? store.sidePanel.activeTab : nil
 
@@ -659,24 +691,19 @@ private struct OrbitActiveWorkBackgroundTaskRow: View {
                 .fill(isHovered ? palette.subtleFill.opacity(0.7) : Color.clear)
         )
         .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: isHovered)
-        .onHover { isHovered = $0 }
+        .onHover { hovering in
+            if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                return
+            }
+            if isHovered != hovering {
+                isHovered = hovering
+            }
+        }
     }
 
     @ViewBuilder
     private func elapsedLabel(startedAtMs: Int64) -> some View {
-        if OrbitMacAppVisibilityState.shared.isVisible {
-            TimelineView(.periodic(from: .now, by: 1.0)) { context in
-                let nowMs = Int64(context.date.timeIntervalSince1970 * 1_000)
-                let elapsed = max(0, nowMs - startedAtMs)
-                if elapsed >= 1_000 {
-                    Text(OrbitMacStageOverviewLogic.formatDurationCompact(milliseconds: elapsed))
-                        .font(.system(size: 11, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundStyle(palette.fgMuted)
-                }
-            }
-        } else {
-            let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+        OrbitMacSecondClockView(isActive: true) { nowMs in
             let elapsed = max(0, nowMs - startedAtMs)
             if elapsed >= 1_000 {
                 Text(OrbitMacStageOverviewLogic.formatDurationCompact(milliseconds: elapsed))

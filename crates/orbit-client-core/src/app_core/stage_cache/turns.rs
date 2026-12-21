@@ -81,6 +81,66 @@ pub(super) fn project_rebuilt_turns(
     }
 }
 
+fn collect_turn_ids_for_stage_turn(t: &stage::StageTurnView) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    let mut push_id = |tid: Option<&str>| {
+        if let Some(s) = tid
+            && !s.is_empty()
+            && !ids.iter().any(|existing| existing == s)
+        {
+            ids.push(s.to_string());
+        }
+    };
+    push_id(t.user_prompt.as_ref().and_then(TimelineItemView::turn_id));
+    push_id(t.agent_message.as_ref().and_then(TimelineItemView::turn_id));
+    push_id(
+        t.terminal_reply
+            .as_ref()
+            .and_then(TimelineItemView::turn_id),
+    );
+    push_id(
+        t.last_assistant_reply
+            .as_ref()
+            .and_then(TimelineItemView::turn_id),
+    );
+    for it in &t.folded_steps {
+        push_id(it.turn_id());
+    }
+    for it in &t.notices {
+        push_id(it.turn_id());
+    }
+    for seg in &t.live_segments {
+        match seg {
+            stage::TurnLiveSegmentView::StepGroup { items, .. } => {
+                for it in items {
+                    push_id(it.turn_id());
+                }
+            }
+            stage::TurnLiveSegmentView::AssistantMessage { item, .. }
+            | stage::TurnLiveSegmentView::AgentMessage { item, .. }
+            | stage::TurnLiveSegmentView::Notice { item, .. } => push_id(item.turn_id()),
+            stage::TurnLiveSegmentView::Compaction { .. }
+            | stage::TurnLiveSegmentView::Wakeup { .. } => {}
+        }
+    }
+    ids
+}
+
+pub(super) fn build_turn_id_lookup(
+    turns: &[Arc<stage::StageTurnView>],
+) -> (Vec<Vec<String>>, HashMap<String, Vec<usize>>) {
+    let mut turn_ids_by_turn = Vec::with_capacity(turns.len());
+    let mut turn_id_to_indices: HashMap<String, Vec<usize>> = HashMap::with_capacity(turns.len());
+    for (idx, turn) in turns.iter().enumerate() {
+        let ids = collect_turn_ids_for_stage_turn(turn.as_ref());
+        for id in &ids {
+            turn_id_to_indices.entry(id.clone()).or_default().push(idx);
+        }
+        turn_ids_by_turn.push(ids);
+    }
+    (turn_ids_by_turn, turn_id_to_indices)
+}
+
 pub(super) fn reproject_changed_turns(
     cached: &mut CachedAgentStage,
     base_item_idx: usize,
@@ -103,36 +163,9 @@ pub(super) fn reproject_changed_turns(
     }
     // Fixpoint widening (R8-02 / R9-02): scan the ENTIRE replay range
     // `cached.items[start_item_idx..]` (not just newly appended `base_item_idx..`)
-    // until fixed point so any item in the replayed suffix whose authoritative
-    // `turn_id` belongs to an earlier preserved turn pulls `replace_from_turn_idx`
-    // back to that turn, keeping incremental projection identical to cold replay.
-    let stage_turn_matches_id = |t: &stage::StageTurnView, tid: &str| -> bool {
-        if t.user_prompt.as_ref().and_then(TimelineItemView::turn_id) == Some(tid)
-            || t.agent_message.as_ref().and_then(TimelineItemView::turn_id) == Some(tid)
-            || t.terminal_reply
-                .as_ref()
-                .and_then(TimelineItemView::turn_id)
-                == Some(tid)
-            || t.last_assistant_reply
-                .as_ref()
-                .and_then(TimelineItemView::turn_id)
-                == Some(tid)
-            || t.folded_steps.iter().any(|it| it.turn_id() == Some(tid))
-            || t.notices.iter().any(|it| it.turn_id() == Some(tid))
-        {
-            return true;
-        }
-        t.live_segments.iter().any(|seg| match seg {
-            stage::TurnLiveSegmentView::StepGroup { items, .. } => {
-                items.iter().any(|it| it.turn_id() == Some(tid))
-            }
-            stage::TurnLiveSegmentView::AssistantMessage { item, .. }
-            | stage::TurnLiveSegmentView::AgentMessage { item, .. }
-            | stage::TurnLiveSegmentView::Notice { item, .. } => item.turn_id() == Some(tid),
-            stage::TurnLiveSegmentView::Compaction { .. }
-            | stage::TurnLiveSegmentView::Wakeup { .. } => false,
-        })
-    };
+    // until fixed point using the O(1) `turn_id_to_indices` reverse index so an
+    // ordinary current-turn `turn_id` never linearly scans all preserved historical turns.
+    let mut seen_suffix_turn_ids: HashSet<&str> = HashSet::new();
     let start_item_idx = loop {
         while replace_from_turn_idx > 0
             && cached.turn_item_starts[replace_from_turn_idx]
@@ -146,11 +179,12 @@ pub(super) fn reproject_changed_turns(
             cached.turn_item_starts[replace_from_turn_idx]
         };
         let mut widened = replace_from_turn_idx;
+        seen_suffix_turn_ids.clear();
         for item in &cached.items[candidate_start..] {
             if let Some(tid) = item.turn_id()
-                && let Some(earlier_idx) = cached.turns[..widened]
-                    .iter()
-                    .rposition(|t| stage_turn_matches_id(t.as_ref(), tid))
+                && seen_suffix_turn_ids.insert(tid)
+                && let Some(indices) = cached.turn_id_to_indices.get(tid)
+                && let Some(earlier_idx) = indices.iter().rev().copied().find(|&idx| idx < widened)
             {
                 widened = earlier_idx;
             }
@@ -162,6 +196,18 @@ pub(super) fn reproject_changed_turns(
     };
     cached.turns.truncate(replace_from_turn_idx);
     cached.turn_item_starts.truncate(replace_from_turn_idx);
+    for removed_ids in cached.turn_ids_by_turn.drain(replace_from_turn_idx..) {
+        for id in removed_ids {
+            if let Some(indices) = cached.turn_id_to_indices.get_mut(&id) {
+                while indices.last().is_some_and(|&i| i >= replace_from_turn_idx) {
+                    indices.pop();
+                }
+                if indices.is_empty() {
+                    cached.turn_id_to_indices.remove(&id);
+                }
+            }
+        }
+    }
 
     let sliced = stage::process_timeline_turns_slice_borrowed(
         &cached.items,
@@ -170,7 +216,20 @@ pub(super) fn reproject_changed_turns(
         cwd,
         split_finish_reports,
     );
-    cached.turns.extend(sliced.turns.into_iter().map(Arc::new));
+    let base_new_idx = cached.turns.len();
+    for (offset, turn) in sliced.turns.into_iter().enumerate() {
+        let idx = base_new_idx + offset;
+        let ids = collect_turn_ids_for_stage_turn(&turn);
+        for id in &ids {
+            cached
+                .turn_id_to_indices
+                .entry(id.clone())
+                .or_default()
+                .push(idx);
+        }
+        cached.turn_ids_by_turn.push(ids);
+        cached.turns.push(Arc::new(turn));
+    }
     cached.turn_item_starts.extend(sliced.turn_item_starts);
     replace_from_turn_idx
 }

@@ -26,6 +26,12 @@ extension OrbitStageStore {
         indexMaps.subagentBearingTurnKeys.contains(turnKey)
     }
 
+    /// Precomputed O(1) check whether a turn contains an inline `<agent-embed` directive in
+    /// any assistant reply, eliminating 30Hz case-insensitive text scans across mounted turns.
+    public func turnHasInlineAgentEmbed(for turnKey: String) -> Bool {
+        indexMaps.inlineAgentEmbedTurnKeys.contains(turnKey)
+    }
+
     /// Lazily computes and memoizes the flattened searchable text for `turn` on demand
     /// (e.g. when Stage Find `⌘F` is open), avoiding synchronous string concatenation on
     /// `@MainActor` during 32ms streaming `refreshDelta` ticks.
@@ -196,6 +202,32 @@ extension OrbitStageStore {
         for seg in segments {
             guard case let .stepGroup(_, _, items, _, _, _, _, _, _, _, _, _) = seg else { continue }
             if items.contains(where: itemNeedsLiveSubagents) {
+                return true
+            }
+        }
+        return false
+    }
+
+    internal static func computeTurnHasInlineAgentEmbed(_ turn: FfiStageTurn) -> Bool {
+        func itemHasEmbed(_ item: FfiTimelineItem) -> Bool {
+            guard case let .assistantMessage(_, _, text, _, _, _) = item else { return false }
+            return text.contains("<") && text.range(of: "<agent-embed", options: .caseInsensitive) != nil
+        }
+
+        let segments: [FfiTurnLiveSegment] = {
+            if let display = turn.displaySegments, !display.isEmpty {
+                return display
+            }
+            return turn.liveSegments
+        }()
+        if segments.isEmpty {
+            if let reply = turn.terminalReply ?? turn.lastAssistantReply {
+                return itemHasEmbed(reply)
+            }
+            return false
+        }
+        for seg in segments {
+            if case let .assistantMessage(_, item) = seg, itemHasEmbed(item) {
                 return true
             }
         }

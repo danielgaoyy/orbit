@@ -15,6 +15,7 @@ struct OrbitMacStageMarkdownView: View, Equatable {
     var isMutedTrace: Bool = false
     var highlightQuery: String = ""
     var isStreaming: Bool = false
+    var liveSubagents: [OrbitOverviewSubagentItem] = []
     var subagentEntries: [FfiSessionSubagentEntry] = []
     let router: OrbitMacStageActionRouter
 
@@ -62,6 +63,9 @@ struct OrbitMacStageMarkdownView: View, Equatable {
         }
         let needsLiveStatus = Self.containsInlineDirectiveOpenTag(lhs.fallbackText)
             || Self.containsInlineDirectiveOpenTag(rhs.fallbackText)
+        if needsLiveStatus && lhs.liveSubagents != rhs.liveSubagents {
+            return false
+        }
         return Self.subagentEntriesEqualForMarkdown(
             lhs.subagentEntries,
             rhs.subagentEntries,
@@ -495,33 +499,18 @@ struct OrbitMacStageMarkdownView: View, Equatable {
     ) -> some View {
         // Distinguish `<agent-embed uri="agent://..." />` subagent cards from artifact cards.
         if let subagentTarget = Self.subagentTarget(from: directive) {
-            let matchedEntry = subagentEntries.first(where: {
-                $0.childAgentId == subagentTarget.agentId
-                    || $0.providerSubagentId == subagentTarget.agentId
-                    || $0.id == subagentTarget.agentId
-            })
-            let entryAvatarStatus: OrbitSubagentAvatarStatus = {
-                switch matchedEntry?.status {
-                case .running: return .running
-                case .completed: return .completed
-                case .failed: return .failed
-                case .denied: return .canceled
-                case nil: return .completed
-                }
-            }()
-            let entrySeed = matchedEntry?.childAgentId
-                ?? matchedEntry?.providerSubagentId
-                ?? subagentTarget.agentId
-            let assignedBySeed = OrbitSubagentAvatarRoster.assign(
-                seeds: subagentEntries.map { $0.childAgentId ?? $0.providerSubagentId ?? $0.id }
+            let matched = OrbitMacStageOverviewLogic.resolveSubagentMatch(
+                childAgentId: subagentTarget.agentId,
+                callId: subagentTarget.agentId,
+                roleOrTitle: subagentTarget.title,
+                liveSubagents: liveSubagents,
+                subagentEntries: subagentEntries
             )
-            let resolvedAsset = OrbitSubagentAvatarRoster.resolve(
-                slug: matchedEntry?.avatarSlug,
-                assigned: assignedBySeed[entrySeed],
-                seed: entrySeed
-            )
+            let entryAvatarStatus: OrbitSubagentAvatarStatus = matched?.status ?? .completed
+            let entrySeed = matched?.seed ?? subagentTarget.agentId
+            let resolvedAsset = matched?.asset
             Button {
-                router.onOpenSubagent(subagentTarget.agentId, subagentTarget.title)
+                router.onOpenSubagent(matched?.openTargetId ?? subagentTarget.agentId, subagentTarget.title)
             } label: {
                 HStack(spacing: 10) {
                     OrbitSubagentAvatarView(

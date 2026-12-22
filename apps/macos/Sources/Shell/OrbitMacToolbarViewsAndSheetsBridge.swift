@@ -446,7 +446,6 @@ private struct OrbitMacToolbarWorkspaceSwitcherStrip: View {
                 .background(Color(nsColor: .quaternarySystemFill), in: Capsule())
             }
             .buttonStyle(OrbitMacTactilePlainButtonStyle())
-            .orbitPointingHandCursor()
             .fixedSize(horizontal: true, vertical: false)
             .layoutPriority(1.5)
             .help("\(OrbitL10n.tr("Workspace Directory")) (\(directoryChord))")
@@ -501,7 +500,6 @@ private struct OrbitMacToolbarWorkspaceSwitcherStrip: View {
                     )
                 }
                 .buttonStyle(OrbitMacTactilePlainButtonStyle())
-                .orbitPointingHandCursor()
                 .help("\(label) · ⌘-Click to split")
             }
         }

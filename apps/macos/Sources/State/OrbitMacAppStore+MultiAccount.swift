@@ -12,11 +12,20 @@ extension OrbitMacAppStore {
         .claudeCode,
     ]
 
-    /// Reactive, zero-reparse snapshot of a host's multi-account slots, capabilities, failover
-    /// policy, and active failovers. Subscribes strictly to `fleet.accountSlotsJsonByHostId[hostId]`
-    /// (plus passive fallback cache), so sibling-agent streaming ticks never invalidate callers.
+    /// Reactive, zero-JSON snapshot of a host's multi-account slots, capabilities, failover
+    /// policy, and active failovers. Subscribes strictly to `fleet.accountSlotsSnapshotByHostId[hostId]`
+    /// (with legacy JSON fallback for unit-test fixtures), so sibling-agent streaming ticks never invalidate callers.
     public func accountSlotsSnapshot(forHostId hostId: String) -> OrbitAccountSlotsSnapshot {
         guard !hostId.isEmpty else { return OrbitAccountSlotsSnapshot() }
+        if let typed = fleet.accountSlotsSnapshotByHostId[hostId] {
+            if let cached = composerParity.typedAccountSlotsCacheByHost[hostId],
+               cached.ffi == typed {
+                return cached.snapshot
+            }
+            let converted = OrbitStageFailoverLogic.fromFfi(typed)
+            composerParity.typedAccountSlotsCacheByHost[hostId] = (typed, converted)
+            return converted
+        }
         if let rawJson = fleet.accountSlotsJsonByHostId[hostId], !rawJson.isEmpty {
             if let cached = composerParity.decodedAccountSlotsCacheByHost[hostId],
                cached.json == rawJson {
@@ -31,7 +40,7 @@ extension OrbitMacAppStore {
     }
 
     /// Ensures account slots have been hydrated for `hostId` when a view mounts before
-    /// `FfiHostDetail.accountSlotsSnapshotJson` arrives.
+    /// `FfiHostDetail.accountSlotsSnapshot` arrives.
     public func ensureAccountSlotsLoaded(hostId: String) {
         guard !hostId.isEmpty,
               let core = session?.core,
@@ -45,8 +54,8 @@ extension OrbitMacAppStore {
             defer { self?.composerParity.inFlightAccountSlotsFetchHosts.remove(hostId) }
             guard let self else { return }
             let fetched: OrbitAccountSlotsSnapshot? = await OrbitCoreExecutor.shared.run(lane: .utility) {
-                guard let json = try? core.listAccountSlotsJson(hostId: hostId) else { return nil }
-                return OrbitStageFailoverLogic.decodeSnapshot(fromJson: json)
+                guard let snap = try? core.listAccountSlots(hostId: hostId) else { return nil }
+                return OrbitStageFailoverLogic.fromFfi(snap)
             }
             guard self.session != nil, let fetched else { return }
             if self.composerParity.fallbackAccountSlotsByHost[hostId] != fetched {
@@ -210,6 +219,7 @@ extension OrbitMacAppStore {
             slotsForProvider: pSlots,
             quotas: quotas,
             newSessionStrategy: snap.newSessionStrategy,
+            slotRoles: snap.slotRoles,
             model: model,
             nowMs: nowMs
         )
@@ -305,7 +315,7 @@ extension OrbitMacAppStore {
             }
             let currentSnap = accountSlotsSnapshot(forHostId: hostId)
             if draftAccountSlotId(hostId: hostId, provider: provider) == slot.slotId,
-               currentSnap.newSessionStrategy != "least_used_weekly" {
+               currentSnap.newSessionStrategy == "default_slot" {
                 setDraftAccountSlot(hostId: hostId, provider: provider, slotId: nil)
             }
             await refreshAndReconcileHostDetail(hostId: hostId, core: core)
@@ -329,8 +339,8 @@ extension OrbitMacAppStore {
         guard !hostId.isEmpty, let core = session?.core else { return }
         let fetched: OrbitAccountSlotsSnapshot? = await OrbitCoreExecutor.shared.run(lane: .utility) {
             _ = try? core.refreshQuotas(hostId: hostId)
-            guard let json = try? core.listAccountSlotsJson(hostId: hostId) else { return nil }
-            return OrbitStageFailoverLogic.decodeSnapshot(fromJson: json)
+            guard let snap = try? core.listAccountSlots(hostId: hostId) else { return nil }
+            return OrbitStageFailoverLogic.fromFfi(snap)
         }
         guard session != nil else { return }
         if let fetched {

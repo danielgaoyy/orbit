@@ -59,6 +59,7 @@ include!("records/stage_sidebar.rs");
 include!("records/workspace_tools.rs");
 include!("records/composer_requests.rs");
 include!("records/usage_sync_push.rs");
+include!("records/accounts.rs");
 include!("helpers.rs");
 
 #[derive(uniffi::Object)]

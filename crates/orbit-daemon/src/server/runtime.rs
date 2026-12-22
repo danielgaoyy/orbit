@@ -323,6 +323,8 @@ pub(crate) struct CachedQuotaSnapshots {
 
 // ==================== DAEMON RUNTIME ====================
 
+type LastAccountResetFired = (chrono::DateTime<chrono::Utc>, std::time::Instant);
+
 pub struct DaemonRuntime {
     pub(crate) exporter: std::sync::OnceLock<Arc<telemetry::Exporter>>,
     pub(crate) rpc_count: std::sync::atomic::AtomicU64,
@@ -377,6 +379,9 @@ pub struct DaemonRuntime {
     provider_catalogs_auth_fingerprints:
         Arc<RwLock<Option<orbit_providers::ProviderAuthFingerprints>>>,
     quota_cache: Arc<RwLock<Option<CachedQuotaSnapshots>>>,
+    account_reset_wakeup_gen: Arc<std::sync::atomic::AtomicU64>,
+    account_reset_wakeup_target: Arc<RwLock<Option<chrono::DateTime<chrono::Utc>>>>,
+    account_reset_last_fired: Arc<RwLock<Option<LastAccountResetFired>>>,
     pub mcp_probe_cache: Arc<RwLock<HashMap<String, orbit_protocol::McpProbeResult>>>,
     pub mcp_config_lock: Arc<AsyncMutex<()>>,
     pub relay_url: Arc<RwLock<Option<String>>>,
@@ -954,6 +959,9 @@ impl DaemonRuntime {
             provider_catalogs,
             provider_catalogs_auth_fingerprints: Arc::new(RwLock::new(None)),
             quota_cache: Arc::new(RwLock::new(None)),
+            account_reset_wakeup_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            account_reset_wakeup_target: Arc::new(RwLock::new(None)),
+            account_reset_last_fired: Arc::new(RwLock::new(None)),
             mcp_probe_cache: Arc::new(RwLock::new(HashMap::new())),
             mcp_config_lock: Arc::new(AsyncMutex::new(())),
             relay_url: Arc::new(RwLock::new(persisted_relay)),
@@ -1127,6 +1135,44 @@ impl DaemonRuntime {
                     .orchestrator
                     .broadcast_tx
                     .send(crate::manager::DaemonBroadcast::AccountSlotsUpdated);
+            }
+            rt_warm.schedule_next_account_reset_wakeup().await;
+        });
+
+        // 5b. Event-driven account reset wakeup watcher: whenever a quota refresh or quota-blocked
+        // failover arrives, arm (or cancel) a single targeted `resets_at + 15s` probe timer so
+        // exhausted accounts recover promptly without aggressive background polling.
+        let rt_reset = Arc::downgrade(self);
+        let mut reset_rx = self.orchestrator.broadcast_tx.subscribe();
+        tokio::spawn(async move {
+            loop {
+                match reset_rx.recv().await {
+                    Ok(
+                        DaemonBroadcast::AccountSlotsUpdated
+                        | DaemonBroadcast::QuotasUpdated { .. },
+                    ) => {
+                        let Some(rt) = rt_reset.upgrade() else {
+                            break;
+                        };
+                        rt.schedule_next_account_reset_wakeup().await;
+                    }
+                    Ok(DaemonBroadcast::ConversationFailoverUpdated(state))
+                        if state.status.is_quota_blocked() =>
+                    {
+                        let Some(rt) = rt_reset.upgrade() else {
+                            break;
+                        };
+                        rt.schedule_next_account_reset_wakeup().await;
+                    }
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let Some(rt) = rt_reset.upgrade() else {
+                            break;
+                        };
+                        rt.schedule_next_account_reset_wakeup().await;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
             }
         });
 
@@ -1330,6 +1376,158 @@ impl DaemonRuntime {
         (snapshots, freshly_probed || any_slot_freshly_probed)
     }
 
+    /// Arm (or reschedule) a single targeted background timer firing `15s` after the earliest
+    /// exhausted account slot's `resets_at` timestamp (clamped to `[5s, 24h]`), so depleted
+    /// accounts re-probe promptly and auto-resume blocked sessions / paused goals once reset.
+    pub async fn schedule_next_account_reset_wakeup(self: &Arc<Self>) {
+        let next_reset = self.account_slots.next_exhausted_slot_reset_at().await;
+        let next_key =
+            next_reset.and_then(|ts| chrono::DateTime::from_timestamp(ts.timestamp(), 0));
+        if let Some(nk) = next_key
+            && let Some((last_ts, last_at)) = *self.account_reset_last_fired.read().await
+            && (nk == last_ts
+                || (nk <= chrono::Utc::now() && last_at.elapsed() < Duration::from_secs(90)))
+        {
+            return;
+        }
+        {
+            let mut target = self.account_reset_wakeup_target.write().await;
+            if *target == next_key {
+                return;
+            }
+            *target = next_key;
+        }
+        let seq = self
+            .account_reset_wakeup_gen
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1);
+        let Some(mut reset_at) = next_reset else {
+            return;
+        };
+        let rt_weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                let target_at = reset_at + chrono::Duration::seconds(15);
+                let delay_secs = (target_at - chrono::Utc::now())
+                    .num_seconds()
+                    .clamp(5, 24 * 60 * 60) as u64;
+                tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+                let Some(rt) = rt_weak.upgrade() else {
+                    return;
+                };
+                if rt.account_reset_wakeup_gen.load(Ordering::SeqCst) != seq {
+                    return;
+                }
+                if let Some(fired_key) = chrono::DateTime::from_timestamp(reset_at.timestamp(), 0) {
+                    *rt.account_reset_last_fired.write().await =
+                        Some((fired_key, std::time::Instant::now()));
+                }
+                *rt.account_reset_wakeup_target.write().await = None;
+                // Invalidate the short-TTL host quota cache so both default and isolated slots probe fresh.
+                *rt.quota_cache.write().await = None;
+                let (snapshots, freshly_probed) =
+                    rt.refresh_and_record_provider_quotas(true, None).await;
+                if !freshly_probed {
+                    rt.auto_recover_quota_blocked_sessions(&snapshots).await;
+                }
+                if rt.account_reset_wakeup_gen.load(Ordering::SeqCst) != seq {
+                    return;
+                }
+                let Some(following) = rt.account_slots.next_exhausted_slot_reset_at().await else {
+                    return;
+                };
+                // Avoid tight spin-probing if an upstream clock still reports the same already-past timestamp.
+                if following <= chrono::Utc::now() {
+                    return;
+                }
+                let following_key = chrono::DateTime::from_timestamp(following.timestamp(), 0);
+                *rt.account_reset_wakeup_target.write().await = following_key;
+                reset_at = following;
+            }
+        });
+    }
+
+    /// After a fresh quota refresh (from either ordinary polling or the targeted `resets_at`
+    /// wakeup), clear any self-recovered failover states and—when `AutoAfterOptIn` is confirmed—
+    /// automatically resume or switch non-archived, non-running quota-blocked conversations & goals.
+    async fn auto_recover_quota_blocked_sessions(&self, snapshots: &[ProviderQuotaSnapshot]) {
+        let policy = self.account_slots.get_policy().await;
+        let auto_enabled = policy.mode == orbit_protocol::AccountFailoverMode::AutoAfterOptIn
+            && policy.opt_in_confirmed;
+
+        // 1. Self-slot recovery (conversation's own slot reset and has confirmed > 5% headroom).
+        let self_recovered = self
+            .account_slots
+            .clear_self_recovered_failovers(snapshots)
+            .await;
+        for (agent_id, state, expected_msg_id) in self_recovered {
+            let _ = self
+                .orchestrator
+                .broadcast_tx
+                .send(crate::manager::DaemonBroadcast::ConversationFailoverUpdated(state));
+            if auto_enabled {
+                let orch = Arc::clone(&self.orchestrator);
+                tokio::spawn(async move {
+                    orch.resume_self_recovered_agent(&agent_id, expected_msg_id.as_deref())
+                        .await;
+                });
+            }
+        }
+
+        // 2. Spare-slot recovery under AutoAfterOptIn (previously AllExhausted -> OfferAvailable).
+        if !auto_enabled {
+            return;
+        }
+        let failovers = self.account_slots.list_active_failovers().await;
+        for state in failovers {
+            if state.status != orbit_protocol::ConversationFailoverStatus::OfferAvailable {
+                continue;
+            }
+            let Some(best) = state.candidates.first() else {
+                continue;
+            };
+            let aid_check = state.agent_id.clone();
+            let store = Arc::clone(&self.store);
+            let eligible = tokio::task::spawn_blocking(move || {
+                store.get_agent(&aid_check).ok().flatten().is_some_and(|a| {
+                    a.archived_at.is_none()
+                        && !matches!(
+                            a.status,
+                            orbit_protocol::AgentStatus::Running { .. }
+                                | orbit_protocol::AgentStatus::Initializing
+                        )
+                })
+            })
+            .await
+            .unwrap_or(false);
+            if !eligible {
+                continue;
+            }
+            let orch = Arc::clone(&self.orchestrator);
+            let agent_id = state.agent_id.clone();
+            let target_slot_id = best.slot_id.clone();
+            tokio::spawn(async move {
+                if let Err(err) = orch
+                    .switch_conversation_account_with_options(
+                        &agent_id,
+                        None,
+                        Some(target_slot_id),
+                        false,
+                        false,
+                        None,
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        agent_id = %agent_id,
+                        error = %err,
+                        "auto account recovery switch after quota reset failed"
+                    );
+                }
+            });
+        }
+    }
+
     /// Invalidate caches, refresh detected default CLI logins, and propagate a host-wide default
     /// credential change (`agy login`, `codex login`, `claude auth login`) to existing same-provider
     /// sessions — including headless sessions with no UI client connected.
@@ -1416,6 +1614,7 @@ impl DaemonRuntime {
                     origin_session_id,
                     snapshots: snapshots.clone(),
                 });
+            self.auto_recover_quota_blocked_sessions(&snapshots).await;
         }
         (snapshots, freshly_probed)
     }

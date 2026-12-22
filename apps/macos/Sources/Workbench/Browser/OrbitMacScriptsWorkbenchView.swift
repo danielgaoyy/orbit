@@ -37,16 +37,22 @@ struct OrbitMacScriptsWorkbenchView: View {
         let runningCount = scripts.filter { $0.status == .running }.count
 
         VStack(spacing: 0) {
-            OrbitInspectorPaneHeader(palette: palette) {
-                Image(systemName: "play.square.stack")
-                    .font(.system(size: 11, weight: .medium))
+            if !scripts.isEmpty {
+                OrbitInspectorPaneHeader(palette: palette) {
+                    Circle()
+                        .fill(runningCount > 0 ? palette.direct : palette.fgFaint)
+                        .frame(width: 6, height: 6)
+
+                    Text(
+                        runningCount > 0
+                            ? OrbitL10n.fmt("%d running of %d", runningCount, scripts.count)
+                            : OrbitL10n.fmt("%d configured", scripts.count)
+                    )
+                    .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(palette.fgSecondary)
 
-                Text(OrbitL10n.tr("Workspace Services"))
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(palette.fgPrimary)
+                    Spacer()
 
-                if !scripts.isEmpty {
                     Text("\(runningCount)/\(scripts.count)")
                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
                         .monospacedDigit()
@@ -55,13 +61,11 @@ struct OrbitMacScriptsWorkbenchView: View {
                         .padding(.vertical, 2)
                         .background((runningCount > 0 ? palette.direct : palette.fgMuted).opacity(0.12), in: Capsule())
                 }
-
-                Spacer()
             }
 
             if scripts.isEmpty {
                 OrbitInspectorStateView(
-                    kind: .empty(systemImage: "play.square.stack"),
+                    kind: .empty(systemImage: OrbitMacInspectorView.iconName(for: .scripts)),
                     title: OrbitL10n.tr("No workspace services configured"),
                     detail: OrbitL10n.tr("Define dev servers or background tasks in .orbit/workspace.toml or package scripts."),
                     palette: palette
@@ -75,6 +79,7 @@ struct OrbitMacScriptsWorkbenchView: View {
                     }
                     .padding(12)
                 }
+                .orbitGlassScrollEdgeEffect(.top)
                 .background(palette.canvas)
             }
         }

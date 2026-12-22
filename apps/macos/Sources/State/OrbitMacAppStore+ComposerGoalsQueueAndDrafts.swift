@@ -81,7 +81,12 @@ extension OrbitMacAppStore {
         }
     }
 
-    public func editQueuedPrompt(hostId: String, agentId: String, item: FfiQueuedPrompt) {
+    public func editQueuedPrompt(
+        hostId: String,
+        agentId: String,
+        item: FfiQueuedPrompt,
+        onRestored: ((_ text: String, _ badges: [FfiPromptBadge]) -> Void)? = nil
+    ) {
         guard !hostId.isEmpty, !agentId.isEmpty, !item.queueId.isEmpty, let core = session?.core else { return }
         let desktop = session?.desktop
         let expectedDraftKey = OrbitComposerDomainStore.draftKey(hostId: hostId, agentId: agentId)
@@ -102,9 +107,11 @@ extension OrbitMacAppStore {
                     }
                 }
                 guard let self, self.session != nil else { return }
-                if self.composer.activeDraftKey == expectedDraftKey {
+                let restoredText = item.displayText.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let onRestored {
+                    onRestored(restoredText, item.badges)
+                } else if self.composer.activeDraftKey == expectedDraftKey {
                     let existingText = self.composer.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let restoredText = item.displayText.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !restoredText.isEmpty {
                         self.composer.text = existingText.isEmpty
                             ? restoredText

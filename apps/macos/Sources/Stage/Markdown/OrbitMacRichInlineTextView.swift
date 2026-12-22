@@ -48,6 +48,7 @@ extension NSAttributedString.Key {
     static let orbitBlockQuoteAccent = NSAttributedString.Key("com.orbit.blockQuoteAccent")
     static let orbitLinkKind = NSAttributedString.Key("com.orbit.linkKind")
     static let orbitLinkTooltip = NSAttributedString.Key("com.orbit.linkTooltip")
+    static let orbitCopyText = NSAttributedString.Key("com.orbit.copyText")
 }
 
 /// Custom TextKit 1 `NSLayoutManager` rendering crisp rounded inline-code capsules with subtle
@@ -632,7 +633,7 @@ final class OrbitInlineLinkTextView: NSTextView {
         }
         let range = selectedRange()
         if range.length > 0, let storage = textStorage, NSMaxRange(range) <= storage.length {
-            let sub = (storage.string as NSString).substring(with: range)
+            let sub = OrbitStageCrossBlockSelectionCoordinator.extractPlainText(from: storage, range: range)
             let formatted = OrbitStageCrossBlockSelectionCoordinator.assembleCopiedText(
                 from: [(sub, selectionRole)]
             )
@@ -873,9 +874,9 @@ struct OrbitMacRichInlineTextView: View, Equatable {
             && lhs.spans == rhs.spans
     }
 
-    private enum InlineSegment {
-        case spans([FfiInlineSpan])
-        case math(latex: String, mathMl: String?, unicodeFallback: String?)
+    private struct AsyncInlineMathItem {
+        let latex: String
+        let mathMl: String?
     }
 
     private var mightContainInlineMath: Bool {
@@ -909,19 +910,9 @@ struct OrbitMacRichInlineTextView: View, Equatable {
     }
 
     var body: some View {
-        let parsedSegments: [InlineSegment]? = mightContainInlineMath ? buildSegmentsIfHasMath() : nil
-        if let segments = parsedSegments {
-            let _ = mathSnapshotVersion
-            buildCombinedText(segments: segments)
-                .lineSpacing(lineSpacing)
-                .foregroundStyle(foregroundColor)
-                .tint(palette.link)
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
-                .task(id: mathTaskKey(for: segments)) {
-                    await populateInlineMathCache(for: segments)
-                }
-        } else if shouldUseInteractiveAppKitText || participatesInCrossBlockSelection {
+        let asyncMathItems: [AsyncInlineMathItem] = mightContainInlineMath ? extractAsyncWebKitMathItems() : []
+        if shouldUseInteractiveAppKitText || participatesInCrossBlockSelection || mightContainInlineMath {
+            let effectiveMathVersion = asyncMathItems.isEmpty ? 0 : mathSnapshotVersion
             let nsColor = NSColor(foregroundColor)
             let inkTag = nsColor.hashValue
             let nsAttr = OrbitMacStageMarkdownView.buildInteractiveNSAttributedString(
@@ -937,6 +928,7 @@ struct OrbitMacRichInlineTextView: View, Equatable {
                 highlightQuery: highlightQuery,
                 subagentMatcher: subagentMatcher,
                 subagentKeyTag: subagentKeyTag,
+                mathSnapshotVersion: effectiveMathVersion,
                 skipCacheWrite: isStreamingTail
             )
             if nsAttr.length > 0 {
@@ -957,6 +949,7 @@ struct OrbitMacRichInlineTextView: View, Equatable {
                         h.combine(span.strikethrough)
                         h.combine(span.inlineCode)
                         h.combine(span.linkUrl)
+                        h.combine(span.mathMl)
                         h.combine(span.mathUnicode)
                     }
                     h.combine(baseSize)
@@ -967,6 +960,7 @@ struct OrbitMacRichInlineTextView: View, Equatable {
                     h.combine(highlightQuery)
                     h.combine(subagentKeyTag)
                     h.combine(inkTag)
+                    h.combine(effectiveMathVersion)
                     h.combine(textAlignment == .leading ? 0 : (textAlignment == .center ? 1 : 2))
                     return h.finalize()
                 }()
@@ -977,7 +971,7 @@ struct OrbitMacRichInlineTextView: View, Equatable {
                 default: .regular
                 }
                 let firstBaseline = ceil(NSFont.systemFont(ofSize: baseSize, weight: nsWeight).ascender)
-                OrbitMacInteractiveInlineTextView(
+                let textView = OrbitMacInteractiveInlineTextView(
                     attributed: nsAttr,
                     signature: sig,
                     isDark: palette.isDark,
@@ -989,6 +983,15 @@ struct OrbitMacRichInlineTextView: View, Equatable {
                     }
                 )
                 .alignmentGuide(.firstTextBaseline) { _ in firstBaseline }
+
+                if asyncMathItems.isEmpty {
+                    textView
+                } else {
+                    textView
+                        .task(id: mathTaskKey(for: asyncMathItems)) {
+                            await populateInlineMathCache(for: asyncMathItems)
+                        }
+                }
             }
         } else {
             let attr = OrbitMacStageMarkdownView.buildAttributedString(
@@ -1013,103 +1016,39 @@ struct OrbitMacRichInlineTextView: View, Equatable {
         }
     }
 
-    private func buildCombinedText(segments: [InlineSegment]) -> Text {
-        var combined = Text("")
-        for segment in segments {
-            switch segment {
-            case let .spans(chunk):
-                let attr = OrbitMacStageMarkdownView.buildAttributedString(
-                    from: chunk,
-                    baseSize: baseSize,
-                    baseWeight: baseWeight,
-                    codeSize: codeSize,
-                    isDark: palette.isDark,
-                    highlightQuery: highlightQuery,
-                    subagentMatcher: subagentMatcher,
-                    subagentKeyTag: subagentKeyTag,
-                    skipCacheWrite: isStreamingTail
-                )
-                combined = Text("\(combined)\(Text(attr))")
-
-            case let .math(latex, _, unicodeFallback):
-                if let cached = OrbitMathLatexRenderer.shared.peekCached(
-                    latex: latex,
-                    isDisplay: false,
-                    isDark: palette.isDark,
-                    fontSize: baseSize
-                ) {
-                    let offset = -max(1.5, (cached.logicalSize.height - baseSize) * 0.35)
-                    let imgText = Text(Image(nsImage: cached.image)).baselineOffset(offset)
-                    combined = Text("\(combined)\(imgText)")
-                } else {
-                    let fallback = (unicodeFallback?.isEmpty == false ? unicodeFallback : nil)
-                        ?? OrbitMathLatexRenderer.latexToUnicodeFallback(latex)
-                    var piece = AttributedString(fallback.isEmpty ? latex : fallback)
-                    piece.font = .system(size: baseSize, weight: baseWeight, design: .serif).italic()
-                    combined = Text("\(combined)\(Text(piece))")
-                }
-            }
-        }
-        return combined
-    }
-
-    private func buildSegmentsIfHasMath() -> [InlineSegment]? {
-        var out: [InlineSegment] = []
-        var buffer: [FfiInlineSpan] = []
-        var foundMath = false
-
-        func flushBuffer() {
-            if !buffer.isEmpty {
-                out.append(.spans(buffer))
-                buffer.removeAll(keepingCapacity: true)
-            }
-        }
-
+    private func extractAsyncWebKitMathItems() -> [AsyncInlineMathItem] {
+        var out: [AsyncInlineMathItem] = []
         for span in spans {
             if let mml = span.mathMl, !mml.isEmpty {
-                flushBuffer()
-                out.append(.math(latex: span.text, mathMl: mml, unicodeFallback: span.mathUnicode))
-                foundMath = true
+                if !OrbitMathLatexRenderer.canRenderNativelyAsAttributedString(span.text) {
+                    out.append(AsyncInlineMathItem(latex: span.text, mathMl: mml))
+                }
                 continue
             }
             if !span.inlineCode && span.linkUrl == nil && span.text.contains("$") {
                 let parts = Self.splitInlineDollarMath(span.text)
-                if parts.contains(where: { $0.isMath }) {
-                    foundMath = true
-                    for part in parts {
-                        if part.isMath {
-                            flushBuffer()
-                            out.append(.math(latex: part.text, mathMl: nil, unicodeFallback: nil))
-                        } else if !part.text.isEmpty {
-                            var sub = span
-                            sub.text = part.text
-                            buffer.append(sub)
-                        }
+                for part in parts where part.isMath {
+                    if !OrbitMathLatexRenderer.canRenderNativelyAsAttributedString(part.text) {
+                        out.append(AsyncInlineMathItem(latex: part.text, mathMl: nil))
                     }
-                    continue
                 }
             }
-            buffer.append(span)
         }
-        guard foundMath else { return nil }
-        flushBuffer()
         return out
     }
 
-    private func mathTaskKey(for segments: [InlineSegment]) -> String {
+    private func mathTaskKey(for items: [AsyncInlineMathItem]) -> String {
         var hasher = Hasher()
         hasher.combine(palette.isDark)
         hasher.combine(Int((baseSize * 10).rounded()))
         hasher.combine(isStreamingTail)
-        for seg in segments {
-            if case let .math(latex, _, _) = seg {
-                hasher.combine(latex)
-            }
+        for item in items {
+            hasher.combine(item.latex)
         }
         return String(hasher.finalize())
     }
 
-    private func populateInlineMathCache(for segments: [InlineSegment]) async {
+    private func populateInlineMathCache(for items: [AsyncInlineMathItem]) async {
         if isStreamingTail {
             do {
                 try await Task.sleep(nanoseconds: 280_000_000)
@@ -1119,24 +1058,22 @@ struct OrbitMacRichInlineTextView: View, Equatable {
             guard !Task.isCancelled else { return }
         }
         var didUpdate = false
-        for seg in segments {
+        for item in items {
             guard !Task.isCancelled else { return }
-            if case let .math(latex, mathMl, _) = seg {
-                if OrbitMathLatexRenderer.shared.peekCached(
-                    latex: latex,
+            if OrbitMathLatexRenderer.shared.peekCached(
+                latex: item.latex,
+                isDisplay: false,
+                isDark: palette.isDark,
+                fontSize: baseSize
+            ) == nil {
+                if await OrbitMathLatexRenderer.shared.render(
+                    latex: item.latex,
+                    mathMl: item.mathMl,
                     isDisplay: false,
                     isDark: palette.isDark,
                     fontSize: baseSize
-                ) == nil {
-                    if await OrbitMathLatexRenderer.shared.render(
-                        latex: latex,
-                        mathMl: mathMl,
-                        isDisplay: false,
-                        isDark: palette.isDark,
-                        fontSize: baseSize
-                    ) != nil {
-                        didUpdate = true
-                    }
+                ) != nil {
+                    didUpdate = true
                 }
             }
         }

@@ -55,7 +55,6 @@ extension OrbitMacComposerHeroHeaderView {
             }
             .buttonStyle(.plain)
             .fixedSize()
-            .orbitPointingHandCursor()
             .popover(isPresented: $isWorktreePopoverOpen, arrowEdge: .bottom) {
                 worktreePopoverContent(gitInfo: gitInfo, palette: palette)
                     .environment(\.orbitPalette, palette)
@@ -232,7 +231,6 @@ extension OrbitMacComposerHeroHeaderView {
         .buttonStyle(.plain)
         .fixedSize()
         .disabled(isSwitchingBranch)
-        .orbitPointingHandCursor(!isSwitchingBranch)
         .help(
             gitInfo.effectiveUsingWorktree
                 ? OrbitL10n.tr("Base branch")
@@ -410,7 +408,6 @@ extension OrbitMacComposerHeroHeaderView {
                     }
                     .buttonStyle(.plain)
                     .disabled(isSwitchingBranch)
-                    .orbitPointingHandCursor(!isSwitchingBranch)
                     .transition(.opacity.combined(with: .scale(scale: 0.92)))
                 }
             }
@@ -700,7 +697,6 @@ struct OrbitHeroHoverActionRow<Content: View>: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .orbitPointingHandCursor()
         .onHover { isHovered = $0 }
 
         if let tooltip, !tooltip.isEmpty {
@@ -736,7 +732,6 @@ struct OrbitHeroPopoverSearchField: View {
                         .foregroundStyle(palette.fgMuted)
                 }
                 .buttonStyle(.plain)
-                .orbitPointingHandCursor()
             }
         }
         .padding(.horizontal, 9)
@@ -801,7 +796,6 @@ struct OrbitHeroPillChrome<Content: View>: View {
                 .fill(isHovered ? palette.subtleFill : Color.clear)
         )
         .contentShape(Capsule())
-        .orbitPointingHandCursor()
         .onHover { hovering in
             isHovered = hovering
         }

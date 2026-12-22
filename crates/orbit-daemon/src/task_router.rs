@@ -44,6 +44,8 @@ pub struct RoutingSlotAvailability {
     pub remaining_percent: Option<f32>,
     pub ready: bool,
     pub is_default: bool,
+    pub is_standby: bool,
+    pub preference_rank: Option<usize>,
 }
 
 /// Complete environmental inputs needed to resolve a task route deterministically.
@@ -919,11 +921,21 @@ fn quota_exhausted_and_remaining(
         .filter(|s| s.provider == provider)
         .collect();
     if !matching_slots.is_empty() {
-        let best_ready = matching_slots.iter().filter(|s| s.ready).max_by(|a, b| {
-            let ra = a.remaining_percent.unwrap_or(50.0);
-            let rb = b.remaining_percent.unwrap_or(50.0);
-            ra.total_cmp(&rb)
-                .then_with(|| a.is_default.cmp(&b.is_default))
+        let best_ready = matching_slots.iter().filter(|s| s.ready).min_by(|a, b| {
+            a.is_standby.cmp(&b.is_standby).then_with(|| {
+                match (a.preference_rank, b.preference_rank) {
+                    (Some(ra), Some(rb)) => ra.cmp(&rb),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => {
+                        let rem_a = a.remaining_percent.unwrap_or(50.0);
+                        let rem_b = b.remaining_percent.unwrap_or(50.0);
+                        rem_b
+                            .total_cmp(&rem_a)
+                            .then_with(|| b.is_default.cmp(&a.is_default))
+                    }
+                }
+            })
         });
         if let Some(slot) = best_ready {
             return (slot.remaining_percent, false, Some(slot.slot_id.clone()));
@@ -2131,6 +2143,8 @@ mod tests {
                 remaining_percent: Some(0.0),
                 ready: false,
                 is_default: true,
+                is_standby: false,
+                preference_rank: None,
             },
             RoutingSlotAvailability {
                 slot_id: "slot_2".into(),
@@ -2139,6 +2153,8 @@ mod tests {
                 remaining_percent: Some(88.0),
                 ready: true,
                 is_default: false,
+                is_standby: false,
+                preference_rank: Some(0),
             },
         ];
         let multi_ready = vec![

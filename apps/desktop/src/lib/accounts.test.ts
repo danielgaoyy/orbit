@@ -11,6 +11,7 @@ import {
   getSlotResetAt,
   getSlotUsedPercent,
   isSlotExhausted,
+  predictAutoSelectedSlot,
   predictLeastUsedWeeklySlot,
   projectAccountSlotKey,
   resolveActiveSlotForAgent,
@@ -18,6 +19,7 @@ import {
   resolveEffectiveFailoverCandidates,
   resolveProjectAccountSlotId,
   resolveRefreshLoginTargetSlot,
+  summarizeProviderAvailability,
 } from "./accounts.ts";
 import type {
   ConversationFailoverState,
@@ -475,4 +477,129 @@ test("project account pinning resolves exact + longest ancestor prefix and honor
   assert.equal(fromAuto.source, "auto_least_used");
   assert.equal(fromAuto.slot?.slot_id, "slot_2");
   assert.equal(fromAuto.explicitRequestSlotId, null);
+
+  // 4. DefaultSlot skips exhausted default; SoonestReset enforces headroom floor & roles.
+  const nowMs = Date.parse("2026-12-22T00:00:00Z");
+  const soonQuotas: ProviderQuotaSnapshot[] = [
+    {
+      provider: "antigravity",
+      account_slot_id: null,
+      account_label: null,
+      windows: [
+        {
+          label: "Claude & GPT Models · 5-Hour Quota",
+          used_percent: 100,
+          resets_at: new Date(nowMs + 3_600_000).toISOString(),
+          unknown: false,
+        },
+      ],
+      credits_remaining: null,
+      error: null,
+      updated_at: "2026-12-22T00:00:00Z",
+    },
+    {
+      provider: "antigravity",
+      account_slot_id: "slot_1",
+      account_label: null,
+      windows: [
+        {
+          label: "Claude & GPT Models · 5-Hour Quota",
+          used_percent: 45,
+          resets_at: new Date(nowMs + 7_200_000).toISOString(),
+          unknown: false,
+        },
+        {
+          label: "Claude & GPT Models · Weekly Quota",
+          used_percent: 30,
+          resets_at: new Date(nowMs + 96 * 3_600_000).toISOString(),
+          unknown: false,
+        },
+      ],
+      credits_remaining: null,
+      error: null,
+      updated_at: "2026-12-22T00:00:00Z",
+    },
+    {
+      provider: "antigravity",
+      account_slot_id: "slot_2",
+      account_label: null,
+      windows: [
+        {
+          label: "Claude & GPT Models · 5-Hour Quota",
+          used_percent: 92, // 8% remaining < 15% floor
+          resets_at: new Date(nowMs + 1_800_000).toISOString(),
+          unknown: false,
+        },
+        {
+          label: "Claude & GPT Models · Weekly Quota",
+          used_percent: 20,
+          resets_at: new Date(nowMs + 120 * 3_600_000).toISOString(),
+          unknown: false,
+        },
+      ],
+      credits_remaining: null,
+      error: null,
+      updated_at: "2026-12-22T00:00:00Z",
+    },
+  ];
+  const defSkip = resolveEffectiveDraftAccount({
+    draftOverrideSlotId: null,
+    projectPinnedSlotId: null,
+    slotsForProvider: [sDefault, s1, s2],
+    quotas: soonQuotas,
+    newSessionStrategy: "default_slot",
+    model: "claude-opus-4-6",
+    nowMs,
+  });
+  assert.equal(defSkip.source, "auto_fallback");
+  assert.equal(defSkip.slot?.slot_id, "slot_1");
+  assert.equal(defSkip.skippedExhaustedPreferred, true);
+  assert.equal(defSkip.explicitRequestSlotId, null);
+
+  const projectSkip = resolveEffectiveDraftAccount({
+    draftOverrideSlotId: null,
+    projectPinnedSlotId: "default",
+    slotsForProvider: [sDefault, s1, s2],
+    quotas: soonQuotas,
+    newSessionStrategy: "soonest_reset",
+    model: "claude-opus-4-6",
+    nowMs,
+  });
+  assert.equal(projectSkip.source, "auto_fallback");
+  assert.equal(projectSkip.slot?.slot_id, "slot_1");
+  assert.equal(projectSkip.skippedExhaustedPreferred, true);
+  assert.equal(projectSkip.explicitRequestSlotId, null);
+
+  const soonest = resolveEffectiveDraftAccount({
+    draftOverrideSlotId: null,
+    projectPinnedSlotId: null,
+    slotsForProvider: [sDefault, s1, s2],
+    quotas: soonQuotas,
+    newSessionStrategy: "soonest_reset",
+    model: "claude-opus-4-6",
+    nowMs,
+  });
+  assert.equal(soonest.source, "auto_soonest_reset");
+  assert.equal(soonest.slot?.slot_id, "slot_1");
+
+  const pausedFallback = predictAutoSelectedSlot(
+    [sDefault, s1, s2],
+    soonQuotas,
+    "soonest_reset",
+    { "antigravity::slot_1": "paused" },
+    "claude-opus-4-6",
+    nowMs,
+  );
+  assert.equal(pausedFallback?.slot_id, "slot_2");
+
+  const avail = summarizeProviderAvailability(
+    [sDefault, s1, s2],
+    soonQuotas,
+    { "antigravity::slot_1": "paused" },
+    "claude-opus-4-6",
+    nowMs,
+  );
+  assert.equal(avail.readyCount, 1);
+  assert.equal(avail.totalSignedIn, 3);
+  assert.equal(avail.earliestExhaustedResetAt, new Date(nowMs + 3_600_000).toISOString());
 });

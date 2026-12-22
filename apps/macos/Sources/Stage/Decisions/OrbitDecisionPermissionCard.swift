@@ -410,7 +410,6 @@ struct OrbitDecisionPermissionCard: View {
                                 }
                             }
                             .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
-                            .orbitPointingHandCursor(!isBusy)
                             .disabled(isBusy)
                         } else if isAlways {
                             Button {

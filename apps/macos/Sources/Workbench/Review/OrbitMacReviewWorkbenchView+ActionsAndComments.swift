@@ -14,54 +14,68 @@ extension OrbitMacReviewWorkbenchView {
         headerText: String,
         palette: OrbitPalette
     ) -> some View {
-        HStack(spacing: 6) {
-            Text(headerText)
-                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                .foregroundStyle(palette.fgSecondary)
-                .lineLimit(1)
-                .truncationMode(.tail)
+        let parts = OrbitDiffHunkHeaderFormatter.splitHeader(headerText)
+
+        VStack(spacing: 0) {
+            OrbitMacHairline()
+            HStack(spacing: 6) {
+                HStack(spacing: 6) {
+                    Text(parts.range)
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(palette.fgMuted)
+                        .fixedSize()
+                    if let ctx = parts.context {
+                        Text(ctx)
+                            .font(.system(size: 11, weight: .regular, design: .monospaced))
+                            .foregroundStyle(palette.fgSecondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-            if reviewScope == .workingTree && !hunk.truncated {
-                ViewThatFits(in: .horizontal) {
-                    hunkMutationButtons(
-                        scope: scope,
-                        filePath: filePath,
-                        hunk: hunk,
-                        compact: false,
-                        palette: palette
-                    )
-                    hunkMutationButtons(
-                        scope: scope,
-                        filePath: filePath,
-                        hunk: hunk,
-                        compact: true,
-                        palette: palette
-                    )
+                if reviewScope == .workingTree && !hunk.truncated {
+                    ViewThatFits(in: .horizontal) {
+                        hunkMutationButtons(
+                            scope: scope,
+                            filePath: filePath,
+                            hunk: hunk,
+                            compact: false,
+                            palette: palette
+                        )
+                        hunkMutationButtons(
+                            scope: scope,
+                            filePath: filePath,
+                            hunk: hunk,
+                            compact: true,
+                            palette: palette
+                        )
+                    }
+                    .fixedSize()
                 }
-                .fixedSize()
-            }
 
-            Button {
-                let snippet = OrbitReviewAdapters.hunkTextSnippet(filePath: filePath, hunk: hunk)
-                scope.openSideQuestionWithContext(
-                    title: "/btw · \(OrbitPathLogic.basename(filePath))",
-                    contextSnippet: snippet,
-                    store: store
-                )
-            } label: {
-                Image(systemName: "bubble.left.and.text.bubble.right")
-                    .font(.system(size: 11))
-                    .foregroundStyle(palette.fgMuted)
+                Button {
+                    let snippet = OrbitReviewAdapters.hunkTextSnippet(filePath: filePath, hunk: hunk)
+                    scope.openSideQuestionWithContext(
+                        title: "/btw · \(OrbitPathLogic.basename(filePath))",
+                        contextSnippet: snippet,
+                        store: store
+                    )
+                } label: {
+                    Image(systemName: "bubble.left.and.text.bubble.right")
+                        .font(.system(size: 11))
+                        .foregroundStyle(palette.fgMuted)
+                }
+                .buttonStyle(.plain)
+                .fixedSize()
+                .help(OrbitL10n.tr("Ask /btw about this hunk"))
             }
-            .buttonStyle(.plain)
-            .fixedSize()
-            .help(OrbitL10n.tr("Ask /btw about this hunk"))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(palette.subtleFill.opacity(palette.isDark ? 0.55 : 0.65))
+            OrbitMacHairline()
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 4)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(palette.subtleFill.opacity(0.55))
     }
 
     @ViewBuilder

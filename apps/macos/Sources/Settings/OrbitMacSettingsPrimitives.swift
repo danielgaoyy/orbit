@@ -367,7 +367,17 @@ enum OrbitSettingsFormatters {
 
     static func formatResetCountdown(_ rfc3339: String?) -> String? {
         guard let date = parseIso8601Date(rfc3339) else { return nil }
-        let delta = date.timeIntervalSinceNow
+        return formatResetCountdown(deltaSeconds: date.timeIntervalSinceNow)
+    }
+
+    static func formatResetCountdownMs(_ resetsAtMs: Int64?, nowMs: Int64) -> String? {
+        guard let resetsAtMs else { return nil }
+        let delta = Double(resetsAtMs - nowMs) / 1000.0
+        guard delta > 0 else { return nil }
+        return formatResetCountdown(deltaSeconds: delta)
+    }
+
+    private static func formatResetCountdown(deltaSeconds delta: TimeInterval) -> String {
         if delta <= 60 { return OrbitL10n.tr("Resets soon") }
         let totalMinutes = Int(delta / 60)
         let days = totalMinutes / (60 * 24)
@@ -380,6 +390,24 @@ enum OrbitSettingsFormatters {
             return OrbitL10n.fmt("Resets in %dh %dm", hours, minutes)
         }
         return OrbitL10n.fmt("Resets in %dm", max(1, minutes))
+    }
+
+    static func formatCompactResetDurationMs(_ resetsAtMs: Int64?, nowMs: Int64) -> String? {
+        guard let resetsAtMs else { return nil }
+        let delta = Double(resetsAtMs - nowMs) / 1000.0
+        guard delta > 0 else { return nil }
+        if delta < 60 { return "<1m" }
+        let totalMinutes = Int((delta / 60.0).rounded())
+        let days = totalMinutes / (60 * 24)
+        let hours = (totalMinutes % (60 * 24)) / 60
+        let minutes = totalMinutes % 60
+        if days > 0 {
+            return hours > 0 ? "\(days)d \(hours)h" : "\(days)d"
+        }
+        if hours > 0 {
+            return minutes > 0 ? "\(hours)h \(minutes)m" : "\(hours)h"
+        }
+        return "\(max(1, minutes))m"
     }
 
     static func formatHours(_ hours: Double) -> String {

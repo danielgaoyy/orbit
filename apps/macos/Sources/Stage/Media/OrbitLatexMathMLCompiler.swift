@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 
 // MARK: - Typographic Unicode Math Fallback & Pure-Swift LaTeX -> MathML Compiler
@@ -693,6 +694,505 @@ extension OrbitMathLatexRenderer {
             out.append(ch)
             i += 1
         }
+        return out
+    }
+
+    // MARK: - Native STIX / Serif NSAttributedString Fast Path for Simple Inline Math (Zero WebKit)
+
+    private nonisolated static let nativeDisallowedCommands: Set<String> = [
+        "frac", "dfrac", "tfrac", "cfrac", "binom", "dbinom", "tbinom",
+        "sqrt", "root", "begin", "end",
+        "overset", "underset", "stackrel", "overbrace", "underbrace", "substack",
+        "atop", "choose", "cancel", "bcancel", "xcancel", "boxed",
+        "matrix", "pmatrix", "bmatrix", "Bmatrix", "vmatrix", "Vmatrix", "cases",
+        "overline", "underline", "widehat", "widetilde", "overrightarrow", "overleftarrow",
+        "vec", "hat", "bar", "tilde", "dot", "ddot", "check", "acute", "grave", "breve",
+        "sum", "prod", "coprod", "int", "iint", "iiint", "oint", "bigcup", "bigcap", "lim",
+        "limsup", "liminf", "arg", "color", "textcolor", "colorbox", "phantom", "hphantom", "vphantom",
+    ]
+
+    private nonisolated static let nativeOperatorNames: Set<String> = [
+        "max", "min", "sin", "cos", "tan", "cot", "sec", "csc",
+        "arcsin", "arccos", "arctan", "sinh", "cosh", "tanh",
+        "log", "ln", "exp", "det", "dim", "ker", "deg", "gcd", "lcm",
+        "inf", "sup", "Pr", "mod", "bmod", "pmod", "sgn", "Re", "Im", "Tr", "rank", "span",
+    ]
+
+    private nonisolated static let nativeRomanTextCommands: Set<String> = [
+        "text", "textrm", "mathrm", "mathsf", "mathtt", "operatorname",
+    ]
+
+    private nonisolated static let nativeBoldCommands: Set<String> = [
+        "mathbf", "boldsymbol", "bm",
+    ]
+
+    private nonisolated static let nativeDelimiterModifiers: Set<String> = [
+        "left", "right", "big", "Big", "bigg", "Bigg",
+        "bigl", "bigr", "Bigl", "Bigr", "biggl", "biggr", "Biggl", "Biggr",
+        "textstyle", "displaystyle", "scriptstyle",
+    ]
+
+    private nonisolated static let nativeSpacingMap: [String: String] = [
+        ",": "\u{2009}",
+        ";": "\u{2005}",
+        ":": "\u{2005}",
+        "!": "",
+        " ": " ",
+        "quad": "  ",
+        "qquad": "    ",
+    ]
+
+    private nonisolated static let nativeEscapedLiteralMap: [String: String] = [
+        "|": "‖",
+        "{": "{",
+        "}": "}",
+        "%": "%",
+        "_": "_",
+        "&": "&",
+        "#": "#",
+        "$": "$",
+    ]
+
+    private nonisolated static let nativeBinaryRelationOperators: Set<String> = [
+        "=", "<", ">", "≤", "≥", "≠", "≈", "≡", "∼", "≃", "≅", "∝", "≪", "≫", "≐",
+        "∈", "∉", "∋", "⊂", "⊃", "⊆", "⊇", "∪", "∩", "∖",
+        "→", "←", "↔", "⇒", "⇐", "⇔", "↦", "±", "∓", "×", "÷", "·", "∘", "⊕", "⊗", "⊙",
+        "∧", "∨", "∣",
+    ]
+
+    private enum NativeMathStyle {
+        case italicMath
+        case roman
+        case boldRoman
+    }
+
+    private enum NativeMathScript {
+        case baseline
+        case superscript
+        case `subscript`
+    }
+
+    private struct NativeMathRun {
+        let text: String
+        let style: NativeMathStyle
+        let script: NativeMathScript
+    }
+
+    private struct NativeInlineMathParser {
+        let chars: [Character]
+        var index: Int = 0
+        var failed: Bool = false
+
+        init(source: String) {
+            self.chars = Array(source)
+        }
+
+        private var isAtEnd: Bool { index >= chars.count }
+
+        private mutating func skipSpaces() {
+            while index < chars.count && (chars[index] == " " || chars[index] == "\t" || chars[index] == "\n" || chars[index] == "\r") {
+                index += 1
+            }
+        }
+
+        private mutating func readCommandName() -> String? {
+            guard index < chars.count && chars[index] == "\\" else { return nil }
+            index += 1
+            guard index < chars.count else {
+                failed = true
+                return nil
+            }
+            if !chars[index].isLetter {
+                let single = String(chars[index])
+                index += 1
+                return single
+            }
+            let start = index
+            while index < chars.count && chars[index].isLetter {
+                index += 1
+            }
+            return String(chars[start..<index])
+        }
+
+        private mutating func readRawTextGroup() -> String? {
+            skipSpaces()
+            guard !isAtEnd else {
+                failed = true
+                return nil
+            }
+            if chars[index] != "{" {
+                let ch = String(chars[index])
+                index += 1
+                return ch
+            }
+            index += 1
+            var out = ""
+            var depth = 0
+            while !isAtEnd {
+                let ch = chars[index]
+                index += 1
+                if ch == "\\" && !isAtEnd {
+                    let next = chars[index]
+                    if let lit = OrbitMathLatexRenderer.nativeEscapedLiteralMap[String(next)] {
+                        out.append(lit)
+                        index += 1
+                        continue
+                    }
+                    // Reject complex nested macros inside \text{} to stay conservative.
+                    failed = true
+                    return nil
+                }
+                if ch == "{" {
+                    depth += 1
+                    out.append(ch)
+                } else if ch == "}" {
+                    if depth == 0 {
+                        return out
+                    }
+                    depth -= 1
+                    out.append(ch)
+                } else {
+                    out.append(ch)
+                }
+            }
+            failed = true
+            return nil
+        }
+
+        mutating func parseAll(
+            style: NativeMathStyle,
+            script: NativeMathScript,
+            stopAtClosingBrace: Bool,
+            out: inout [NativeMathRun]
+        ) {
+            var lastWasValueAtom = false
+            var lastWasScriptMarker: NativeMathScript? = nil
+
+            while !isAtEnd && !failed {
+                if style != .roman || script != .baseline {
+                    // Preserve spaces inside \text{}; skip math whitespace elsewhere.
+                }
+                let ch = chars[index]
+                if ch == " " || ch == "\t" || ch == "\n" || ch == "\r" {
+                    index += 1
+                    continue
+                }
+                if stopAtClosingBrace && ch == "}" {
+                    index += 1
+                    return
+                }
+                if ch == "}" {
+                    failed = true
+                    return
+                }
+                if ch == "^" || ch == "_" {
+                    let nextScript: NativeMathScript = ch == "^" ? .superscript : .`subscript`
+                    // Reject nested scripts (`a_{b_c}`) or stacked simultaneous scripts (`a_i^2`).
+                    if script != .baseline || (lastWasScriptMarker != nil && lastWasScriptMarker != nextScript) {
+                        failed = true
+                        return
+                    }
+                    index += 1
+                    parseScriptAtom(style: style, script: nextScript, out: &out)
+                    lastWasScriptMarker = nextScript
+                    lastWasValueAtom = true
+                    continue
+                }
+
+                lastWasScriptMarker = nil
+
+                if ch == "{" {
+                    index += 1
+                    parseAll(style: style, script: script, stopAtClosingBrace: true, out: &out)
+                    lastWasValueAtom = true
+                    continue
+                }
+
+                if ch == "\\" {
+                    guard let cmd = readCommandName() else { return }
+                    if OrbitMathLatexRenderer.nativeDisallowedCommands.contains(cmd) {
+                        failed = true
+                        return
+                    }
+                    if OrbitMathLatexRenderer.nativeDelimiterModifiers.contains(cmd) {
+                        if cmd == "left" || cmd == "right" {
+                            skipSpaces()
+                            if !isAtEnd && chars[index] == "." {
+                                index += 1
+                            }
+                        }
+                        continue
+                    }
+                    if let spacing = OrbitMathLatexRenderer.nativeSpacingMap[cmd] {
+                        if !spacing.isEmpty {
+                            out.append(NativeMathRun(text: spacing, style: .roman, script: script))
+                        }
+                        continue
+                    }
+                    if let lit = OrbitMathLatexRenderer.nativeEscapedLiteralMap[cmd] {
+                        out.append(NativeMathRun(text: lit, style: .roman, script: script))
+                        lastWasValueAtom = (lit == "}" || lit == "‖")
+                        continue
+                    }
+                    if OrbitMathLatexRenderer.nativeRomanTextCommands.contains(cmd) {
+                        guard let content = readRawTextGroup() else { return }
+                        if !content.isEmpty {
+                            out.append(NativeMathRun(text: content, style: .roman, script: script))
+                        }
+                        lastWasValueAtom = true
+                        continue
+                    }
+                    if OrbitMathLatexRenderer.nativeBoldCommands.contains(cmd) {
+                        parseStyledGroup(style: .boldRoman, script: script, out: &out)
+                        lastWasValueAtom = true
+                        continue
+                    }
+                    if cmd == "mathit" {
+                        parseStyledGroup(style: .italicMath, script: script, out: &out)
+                        lastWasValueAtom = true
+                        continue
+                    }
+                    if cmd == "mathbb" {
+                        guard let inner = readRawTextGroup() else { return }
+                        let mapped: String = switch inner {
+                        case "R": "ℝ"
+                        case "N": "ℕ"
+                        case "Z": "ℤ"
+                        case "Q": "ℚ"
+                        case "C": "ℂ"
+                        case "E": "𝔼"
+                        case "P": "ℙ"
+                        default: inner
+                        }
+                        out.append(NativeMathRun(text: mapped, style: .roman, script: script))
+                        lastWasValueAtom = true
+                        continue
+                    }
+                    if OrbitMathLatexRenderer.nativeOperatorNames.contains(cmd) {
+                        let name = cmd == "bmod" ? "mod" : cmd
+                        if lastWasValueAtom {
+                            out.append(NativeMathRun(text: "\u{2009}", style: .roman, script: script))
+                        }
+                        out.append(NativeMathRun(text: name, style: .roman, script: script))
+                        lastWasValueAtom = false
+                        continue
+                    }
+                    if let sym = OrbitMathLatexRenderer.symbolMap[cmd] {
+                        let isGreekLower = OrbitMathLatexRenderer.greekCommands.contains(cmd)
+                            && (cmd.first?.isLowercase ?? false)
+                            && cmd != "infty" && cmd != "emptyset" && cmd != "varnothing"
+                        let isBinOp = OrbitMathLatexRenderer.nativeBinaryRelationOperators.contains(sym)
+                        if isBinOp && script == .baseline {
+                            out.append(NativeMathRun(text: " \(sym) ", style: .roman, script: script))
+                            lastWasValueAtom = false
+                        } else {
+                            out.append(
+                                NativeMathRun(
+                                    text: sym,
+                                    style: isGreekLower ? .italicMath : .roman,
+                                    script: script
+                                )
+                            )
+                            lastWasValueAtom = !isBinOp
+                        }
+                        continue
+                    }
+                    // Unrecognized LaTeX command -> fall back safely to WebKit MathML.
+                    failed = true
+                    return
+                }
+
+                // Regular characters: numbers, ASCII letters, punctuation, operators
+                index += 1
+                if ch.isNumber || ch == "." {
+                    var num = String(ch)
+                    while !isAtEnd && (chars[index].isNumber || chars[index] == ".") {
+                        num.append(chars[index])
+                        index += 1
+                    }
+                    out.append(NativeMathRun(text: num, style: .roman, script: script))
+                    lastWasValueAtom = true
+                } else if ch.isASCII && ch.isLetter {
+                    out.append(NativeMathRun(text: String(ch), style: style, script: script))
+                    lastWasValueAtom = true
+                } else if ch == "+" || ch == "-" {
+                    let glyph = ch == "-" ? "−" : "+"
+                    if script == .baseline && lastWasValueAtom {
+                        out.append(NativeMathRun(text: " \(glyph) ", style: .roman, script: script))
+                    } else {
+                        out.append(NativeMathRun(text: glyph, style: .roman, script: script))
+                    }
+                    lastWasValueAtom = false
+                } else if ch == "=" || ch == "<" || ch == ">" {
+                    let s = String(ch)
+                    if script == .baseline {
+                        let lead = lastWasValueAtom ? " " : ""
+                        // Check if anything follows (for fragments like `$0 =$` keep trailing space clean)
+                        var lookahead = index
+                        while lookahead < chars.count && chars[lookahead].isWhitespace { lookahead += 1 }
+                        let hasFollowing = lookahead < chars.count && chars[lookahead] != "}"
+                        let trail = hasFollowing ? " " : ""
+                        out.append(NativeMathRun(text: "\(lead)\(s)\(trail)", style: .roman, script: script))
+                    } else {
+                        out.append(NativeMathRun(text: s, style: .roman, script: script))
+                    }
+                    lastWasValueAtom = false
+                } else if ch == "," || ch == ";" {
+                    let trail = script == .baseline ? " " : ""
+                    out.append(NativeMathRun(text: "\(ch)\(trail)", style: .roman, script: script))
+                    lastWasValueAtom = false
+                } else if ch == "'" {
+                    out.append(NativeMathRun(text: "′", style: .roman, script: script))
+                    lastWasValueAtom = true
+                } else if ch == "(" || ch == "[" || ch == "|" {
+                    out.append(NativeMathRun(text: String(ch), style: .roman, script: script))
+                    lastWasValueAtom = (ch == "|")
+                } else if ch == ")" || ch == "]" {
+                    out.append(NativeMathRun(text: String(ch), style: .roman, script: script))
+                    lastWasValueAtom = true
+                } else {
+                    out.append(NativeMathRun(text: String(ch), style: .roman, script: script))
+                    lastWasValueAtom = !ch.isWhitespace
+                }
+            }
+        }
+
+        private mutating func parseStyledGroup(
+            style: NativeMathStyle,
+            script: NativeMathScript,
+            out: inout [NativeMathRun]
+        ) {
+            skipSpaces()
+            guard !isAtEnd else {
+                failed = true
+                return
+            }
+            if chars[index] == "{" {
+                index += 1
+                parseAll(style: style, script: script, stopAtClosingBrace: true, out: &out)
+            } else {
+                let ch = chars[index]
+                index += 1
+                out.append(NativeMathRun(text: String(ch), style: style, script: script))
+            }
+        }
+
+        private mutating func parseScriptAtom(
+            style: NativeMathStyle,
+            script: NativeMathScript,
+            out: inout [NativeMathRun]
+        ) {
+            skipSpaces()
+            guard !isAtEnd else {
+                failed = true
+                return
+            }
+            if chars[index] == "{" {
+                index += 1
+                parseAll(style: style, script: script, stopAtClosingBrace: true, out: &out)
+                return
+            }
+            if chars[index] == "\\" {
+                guard let cmd = readCommandName() else { return }
+                if let sym = OrbitMathLatexRenderer.symbolMap[cmd],
+                   !OrbitMathLatexRenderer.nativeDisallowedCommands.contains(cmd) {
+                    let isGreekLower = OrbitMathLatexRenderer.greekCommands.contains(cmd)
+                        && (cmd.first?.isLowercase ?? false)
+                    out.append(NativeMathRun(text: sym, style: isGreekLower ? .italicMath : .roman, script: script))
+                } else {
+                    failed = true
+                }
+                return
+            }
+            let ch = chars[index]
+            index += 1
+            let resolvedStyle: NativeMathStyle = (ch.isASCII && ch.isLetter) ? style : .roman
+            out.append(NativeMathRun(text: String(ch), style: resolvedStyle, script: script))
+        }
+    }
+
+    private nonisolated static func parseNativeInlineRuns(_ latex: String) -> [NativeMathRun]? {
+        var source = latex.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !source.isEmpty else { return nil }
+        if source.hasPrefix("$$") && source.hasSuffix("$$") && source.count >= 4 {
+            source = String(source.dropFirst(2).dropLast(2)).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if source.hasPrefix("$") && source.hasSuffix("$") && source.count >= 2 {
+            source = String(source.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard !source.isEmpty else { return nil }
+        var parser = NativeInlineMathParser(source: source)
+        var runs: [NativeMathRun] = []
+        runs.reserveCapacity(12)
+        parser.parseAll(style: .italicMath, script: .baseline, stopAtClosingBrace: false, out: &runs)
+        guard !parser.failed, !runs.isEmpty else { return nil }
+        return runs
+    }
+
+    /// Returns `true` when `latex` can be typeset natively in AppKit `NSAttributedString` using
+    /// STIX / serif typography (real sub/superscripts, Greek, operators, `\text{}`) with zero
+    /// WebKit process cold-start and 100% native character-level blue selection.
+    public nonisolated static func canRenderNativelyAsAttributedString(_ latex: String) -> Bool {
+        parseNativeInlineRuns(latex) != nil
+    }
+
+    @MainActor
+    private static func mathFont(size: CGFloat, style: NativeMathStyle) -> NSFont {
+        switch style {
+        case .roman:
+            if let stix = NSFont(name: "STIXTwoMath-Regular", size: size) { return stix }
+            if let times = NSFont(name: "TimesNewRomanPSMT", size: size) { return times }
+            let desc = NSFont.systemFont(ofSize: size, weight: .regular).fontDescriptor.withDesign(.serif)
+            return desc.flatMap { NSFont(descriptor: $0, size: size) } ?? NSFont.systemFont(ofSize: size, weight: .regular)
+        case .italicMath:
+            if let timesItalic = NSFont(name: "TimesNewRomanPS-ItalicMT", size: size) { return timesItalic }
+            if let georgiaItalic = NSFont(name: "Georgia-Italic", size: size) { return georgiaItalic }
+            let desc = NSFont.systemFont(ofSize: size, weight: .regular)
+                .fontDescriptor
+                .withDesign(.serif)?
+                .withSymbolicTraits(.italic)
+            return desc.flatMap { NSFont(descriptor: $0, size: size) } ?? NSFont.systemFont(ofSize: size, weight: .regular)
+        case .boldRoman:
+            if let timesBold = NSFont(name: "TimesNewRomanPS-BoldMT", size: size) { return timesBold }
+            let desc = NSFont.systemFont(ofSize: size, weight: .bold).fontDescriptor.withDesign(.serif)
+            return desc.flatMap { NSFont(descriptor: $0, size: size) } ?? NSFont.systemFont(ofSize: size, weight: .bold)
+        }
+    }
+
+    /// Typesets simple inline LaTeX into a native `NSAttributedString` for direct embedding inside
+    /// `OrbitInlineLinkTextView` (zero WebKit, zero white box, native sky-blue selection & copy).
+    @MainActor
+    public static func renderNativeInlineAttributedString(
+        latex: String,
+        baseSize: CGFloat,
+        baseBaselineOffset: CGFloat,
+        textColor: NSColor,
+        paragraphStyle: NSParagraphStyle
+    ) -> NSAttributedString? {
+        guard let runs = parseNativeInlineRuns(latex) else { return nil }
+        let mathSize = (baseSize * 1.04).rounded(.toNearestOrAwayFromZero)
+        let scriptSize = max(9.5, (mathSize * 0.72).rounded(.toNearestOrAwayFromZero))
+        let out = NSMutableAttributedString()
+        out.beginEditing()
+        for run in runs {
+            let fontSize = run.script == .baseline ? mathSize : scriptSize
+            let font = mathFont(size: fontSize, style: run.style)
+            let scriptShift: CGFloat = switch run.script {
+            case .baseline: 0
+            case .superscript: mathSize * 0.30
+            case .`subscript`: -mathSize * 0.16
+            }
+            var attrs: [NSAttributedString.Key: Any] = [
+                .font: font,
+                .foregroundColor: textColor,
+                .paragraphStyle: paragraphStyle,
+            ]
+            let totalBaseline = baseBaselineOffset + scriptShift
+            if abs(totalBaseline) > 0.01 {
+                attrs[.baselineOffset] = totalBaseline
+            }
+            out.append(NSAttributedString(string: run.text, attributes: attrs))
+        }
+        out.endEditing()
         return out
     }
 }

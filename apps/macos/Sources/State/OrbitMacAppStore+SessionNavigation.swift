@@ -996,6 +996,13 @@ extension OrbitMacAppStore {
         let isFinished = attention == "finished"
         let hasNewSeq = currentLatest > (lastMarkedSeenSeqByScope[scope] ?? 0)
         guard isFinished || hasNewSeq else { return }
+        let now = Date()
+        if !isFinished,
+           let lastSent = lastAutoMarkReadAtByScope[scope],
+           now.timeIntervalSince(lastSent) < 1.5 {
+            return
+        }
+        lastAutoMarkReadAtByScope[scope] = now
         markScopeReadImmediately(
             hostId: scope.hostId,
             agentId: scope.agentId,

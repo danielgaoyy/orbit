@@ -257,6 +257,8 @@ pub struct FfiHostDetail {
     pub workspace_scripts: Option<HashMap<String, Vec<FfiWorkspaceScriptInfo>>>,
     #[uniffi(default = None)]
     pub account_slots_snapshot_json: Option<String>,
+    #[uniffi(default = None)]
+    pub account_slots_snapshot: Option<FfiAccountSlotsSnapshot>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]

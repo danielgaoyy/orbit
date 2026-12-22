@@ -448,7 +448,11 @@ extension OrbitMacAppStore {
         await store.refreshDelta(core: core, lane: .userInitiated)
     }
 
-    public func sendDirectMessage(to scope: OrbitSessionScopeKey, prompt: String) async {
+    public func sendDirectMessage(
+        to scope: OrbitSessionScopeKey,
+        prompt: String,
+        steerOverride: Bool? = nil
+    ) async {
         guard let core = session?.core, scope.isValid else { return }
         do {
             _ = try await dispatchPromptRespectingActiveTurnBehavior(
@@ -456,7 +460,7 @@ extension OrbitMacAppStore {
                 prompt: prompt,
                 displayPrompt: prompt,
                 badges: [],
-                steerOverride: nil,
+                steerOverride: steerOverride,
                 core: core
             )
         } catch {

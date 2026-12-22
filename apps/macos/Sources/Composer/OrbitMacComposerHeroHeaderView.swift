@@ -239,7 +239,6 @@ public struct OrbitMacComposerHeroHeaderView: View {
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
-        .orbitPointingHandCursor()
         .help(OrbitL10n.tr("Select target host for new session"))
     }
 
@@ -272,7 +271,6 @@ public struct OrbitMacComposerHeroHeaderView: View {
         }
         .buttonStyle(.plain)
         .fixedSize()
-        .orbitPointingHandCursor()
         .help(OrbitProjectMatcher.formatTildeProjectPath(cleanSelectedCwd))
         .popover(isPresented: $isProjectPopoverOpen, arrowEdge: .bottom) {
             projectPickerPopoverContent(
@@ -531,7 +529,6 @@ public struct OrbitMacComposerHeroHeaderView: View {
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
-        .orbitPointingHandCursor()
         .help(OrbitL10n.tr("Assign new session to a curated workspace group"))
     }
 }

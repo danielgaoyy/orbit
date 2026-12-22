@@ -80,7 +80,6 @@ struct OrbitMacQueuedImageThumbView: View {
                 content
             }
             .buttonStyle(.plain)
-            .orbitPointingHandCursor()
         } else {
             content
         }
@@ -161,7 +160,6 @@ struct OrbitQueuedTextActionButton: View {
                 .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
         .buttonStyle(.plain)
-        .orbitPointingHandCursor()
         .onHover { isHovered = $0 }
         .help(tooltip)
     }
@@ -258,7 +256,6 @@ struct OrbitMacQueuedPromptRowView: View {
                     disabled: false,
                     action: onRemove
                 )
-                .orbitPointingHandCursor()
             }
             .opacity(isAnyDragging ? 0.45 : 1.0)
             .allowsHitTesting(!isAnyDragging)

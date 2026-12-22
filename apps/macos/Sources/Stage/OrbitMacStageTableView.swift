@@ -1,7 +1,62 @@
 import OrbitAppleDesign
+import os
 import SwiftUI
 
-// MARK: - Native Markdown Table View (Shared OrbitAppleDesign Column Solver + Custom Grid Layout)
+// MARK: - Native Markdown Table View (Shared OrbitAppleDesign Column Solver + Single-Pass Grid Layout)
+
+/// Thread-safe synchronous viewport-width bridge populated by `OrbitTableViewportWidthCaptureLayout`
+/// before `ScrollView(.horizontal)` measures `OrbitMacTableGridLayout` in the exact same layout pass
+/// (eliminating `GeometryReader` + `@State containerWidth` double-pass re-layouts).
+final class OrbitTableViewportWidthBox: Sendable {
+    private let state = OSAllocatedUnfairLock<CGFloat>(initialState: 0)
+
+    var width: CGFloat {
+        state.withLock { $0 }
+    }
+
+    func update(_ raw: CGFloat) {
+        guard raw.isFinite, raw > 1 else { return }
+        let quantized = floor(raw)
+        state.withLock { current in
+            if abs(current - quantized) > 0.5 {
+                current = quantized
+            }
+        }
+    }
+}
+
+private struct OrbitTableViewportWidthCaptureLayout: Layout {
+    let box: OrbitTableViewportWidthBox
+
+    func sizeThatFits(
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) -> CGSize {
+        guard let child = subviews.first else { return .zero }
+        if let w = proposal.width, w.isFinite, w > 1 {
+            box.update(w)
+        }
+        return child.sizeThatFits(proposal)
+    }
+
+    func placeSubviews(
+        in bounds: CGRect,
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) {
+        guard let child = subviews.first else { return }
+        if bounds.width.isFinite, bounds.width > 1 {
+            box.update(bounds.width)
+        }
+        child.place(
+            at: bounds.origin,
+            anchor: .topLeading,
+            proposal: ProposedViewSize(width: bounds.width, height: bounds.height)
+        )
+    }
+}
 
 /// Forwarding alias around `OrbitAppleDesign.OrbitTableColumnWidthSolver` preserving 100% test & call-site compatibility.
 enum OrbitMacTableColumnWidthSolver {
@@ -29,14 +84,17 @@ struct OrbitMacTableGridLayout: Layout {
     let hasHeader: Bool
     let alignments: [FfiTableAlignment]
     let viewportWidth: CGFloat
+    var viewportWidthBox: OrbitTableViewportWidthBox? = nil
 
     private var underlyingLayout: OrbitTableGridLayout {
-        OrbitTableGridLayout(
+        let boxWidth = viewportWidthBox?.width ?? 0
+        let resolvedViewport = boxWidth > 1 ? boxWidth : viewportWidth
+        return OrbitTableGridLayout(
             columnCount: columnCount,
             rowCount: rowCount,
             hasHeader: hasHeader,
             alignments: alignments.map(Self.mapAlignment),
-            viewportWidth: viewportWidth,
+            viewportWidth: resolvedViewport,
             dividerHeight: 0.5
         )
     }
@@ -86,7 +144,7 @@ struct OrbitMacStageTableView: View, Equatable {
     let subagentMatcher: OrbitSubagentNameMatcher?
     let subagentKeyTag: Int
 
-    @State private var containerWidth: CGFloat = 0
+    @State private var viewportWidthBox = OrbitTableViewportWidthBox()
 
     static func == (lhs: OrbitMacStageTableView, rhs: OrbitMacStageTableView) -> Bool {
         lhs.fontSize == rhs.fontSize
@@ -111,67 +169,52 @@ struct OrbitMacStageTableView: View, Equatable {
         let totalRows = totalRowCount
         if cols > 0 && totalRows > 0 {
             let dividerCount = max(0, totalRows - 1)
-            ScrollView(.horizontal, showsIndicators: true) {
-                OrbitMacTableGridLayout(
-                    columnCount: cols,
-                    rowCount: totalRows,
-                    hasHeader: hasHeader,
-                    alignments: alignments,
-                    viewportWidth: containerWidth
-                ) {
-                    if hasHeader {
-                        Rectangle()
-                            .fill(palette.code.opacity(palette.isDark ? 0.90 : 0.85))
-                    }
+            OrbitTableViewportWidthCaptureLayout(box: viewportWidthBox) {
+                ScrollView(.horizontal, showsIndicators: true) {
+                    OrbitMacTableGridLayout(
+                        columnCount: cols,
+                        rowCount: totalRows,
+                        hasHeader: hasHeader,
+                        alignments: alignments,
+                        viewportWidth: 0,
+                        viewportWidthBox: viewportWidthBox
+                    ) {
+                        if hasHeader {
+                            Rectangle()
+                                .fill(palette.code.opacity(palette.isDark ? 0.90 : 0.85))
+                        }
 
-                    ForEach(0..<dividerCount, id: \.self) { divIdx in
-                        Rectangle()
-                            .fill(hasHeader && divIdx == 0 ? palette.borderDefault : palette.hairline)
-                    }
+                        ForEach(0..<dividerCount, id: \.self) { divIdx in
+                            Rectangle()
+                                .fill(hasHeader && divIdx == 0 ? palette.borderDefault : palette.hairline)
+                        }
 
-                    if hasHeader {
-                        ForEach(0..<cols, id: \.self) { col in
-                            let cell = col < headers.count ? headers[col] : FfiTableCell(spans: [])
-                            cellView(cell: cell, rowIndex: 0, column: col, isHeader: true)
+                        if hasHeader {
+                            ForEach(0..<cols, id: \.self) { col in
+                                let cell = col < headers.count ? headers[col] : FfiTableCell(spans: [])
+                                cellView(cell: cell, rowIndex: 0, column: col, isHeader: true)
+                            }
+                        }
+
+                        ForEach(0..<(rows.count * cols), id: \.self) { flatIdx in
+                            let rowIdx = flatIdx / cols
+                            let col = flatIdx % cols
+                            let row = rows[rowIdx]
+                            let cell = col < row.cells.count ? row.cells[col] : FfiTableCell(spans: [])
+                            cellView(cell: cell, rowIndex: (hasHeader ? 1 : 0) + rowIdx, column: col, isHeader: false)
                         }
                     }
-
-                    ForEach(0..<(rows.count * cols), id: \.self) { flatIdx in
-                        let rowIdx = flatIdx / cols
-                        let col = flatIdx % cols
-                        let row = rows[rowIdx]
-                        let cell = col < row.cells.count ? row.cells[col] : FfiTableCell(spans: [])
-                        cellView(cell: cell, rowIndex: (hasHeader ? 1 : 0) + rowIdx, column: col, isHeader: false)
-                    }
                 }
+                .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                GeometryReader { proxy in
-                    Color.clear
-                        .onAppear {
-                            updateContainerWidth(proxy.size.width)
-                        }
-                        .onChange(of: proxy.size.width) { _, next in
-                            updateContainerWidth(next)
-                        }
-                }
-            )
             .background(palette.isDark ? palette.elevated.opacity(0.55) : palette.elevated)
             .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 11, style: .continuous)
                     .strokeBorder(palette.hairline, lineWidth: 0.5)
             )
-        }
-    }
-
-    private func updateContainerWidth(_ rawWidth: CGFloat) {
-        guard rawWidth.isFinite, rawWidth > 1 else { return }
-        let quantized = floor(rawWidth)
-        if abs(quantized - containerWidth) > 0.5 {
-            containerWidth = quantized
         }
     }
 

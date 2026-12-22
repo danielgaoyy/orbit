@@ -37,7 +37,11 @@ extension OrbitMacInspectorView {
         guard !scope.hostId.isEmpty else { return nil }
         let cwd = scope.effectiveCwd
         let rawKey = OrbitMacAppStore.filePreviewCacheKey(hostId: scope.hostId, cwd: cwd, path: path)
-        let relPath = OrbitInspectorTabScopeContext.normalizeWorkspaceRelativePath(path, cwd: cwd)
+        let relPath = OrbitInspectorTabScopeContext.normalizeWorkspaceRelativePath(
+            path,
+            cwd: cwd,
+            allowLocalSymlinkResolution: scope.isLocalHost
+        )
         let normKey: String? = (!relPath.isEmpty && relPath != path)
             ? OrbitMacAppStore.filePreviewCacheKey(hostId: scope.hostId, cwd: cwd, path: relPath)
             : nil
@@ -317,7 +321,11 @@ extension OrbitMacInspectorView {
 
     func closeWorkbenchTab(_ tab: OrbitSidePanelTab) {
         cleanupResourcesForClosingTab(tab)
-        store.sidePanel.closeTab(id: tab.id)
+        store.sidePanel.closeTab(id: tab.id, keepOpenWhenEmpty: true)
+        if store.sidePanel.tabs.isEmpty {
+            let scopeKey = store.activeInspectorScope?.storageKey ?? "__draft__"
+            store.workbench.isLaunchpadActiveByScopeKey[scopeKey] = true
+        }
     }
 }
 
@@ -365,25 +373,6 @@ struct OrbitInspectorOverviewPaneView: View {
         let subagents = cachedSubagents
 
         VStack(spacing: 0) {
-            OrbitInspectorPaneHeader(palette: palette) {
-                Image(systemName: "list.bullet")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(palette.fgMuted)
-                Text(OrbitL10n.tr("Overview"))
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(palette.fgPrimary)
-                Spacer()
-                if let branch = reviewBranch, !branch.isEmpty {
-                    Text(branch)
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(palette.fgMuted)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(palette.subtleFill, in: Capsule())
-                        .lineLimit(1)
-                }
-            }
-
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     if let agent = scopedAgent {
@@ -437,12 +426,12 @@ struct OrbitInspectorOverviewPaneView: View {
                     }
 
                     LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
-                        quickCard(title: "Review", icon: "arrow.left.arrow.right", kind: .review, scope: scope)
-                        quickCard(title: "Files", icon: "folder", kind: .files, scope: scope)
-                        quickCard(title: "Terminal", icon: "terminal", kind: .terminal, scope: scope)
-                        quickCard(title: "Side Question", icon: "bubble.left.and.text.bubble.right", kind: .sideQuestion, scope: scope)
-                        quickCard(title: "Board", icon: "rectangle.3.group", kind: .board, scope: scope)
-                        quickCard(title: "Artifacts", icon: "sparkles.rectangle.stack", kind: .artifacts, scope: scope)
+                        quickCard(title: "Review", icon: OrbitMacInspectorView.iconName(for: .review), kind: .review, scope: scope)
+                        quickCard(title: "Files", icon: OrbitMacInspectorView.iconName(for: .files), kind: .files, scope: scope)
+                        quickCard(title: "Terminal", icon: OrbitMacInspectorView.iconName(for: .terminal), kind: .terminal, scope: scope)
+                        quickCard(title: "Side Question", icon: OrbitMacInspectorView.iconName(for: .sideQuestion), kind: .sideQuestion, scope: scope)
+                        quickCard(title: "Board", icon: OrbitMacInspectorView.iconName(for: .board), kind: .board, scope: scope)
+                        quickCard(title: "Artifacts", icon: OrbitMacInspectorView.iconName(for: .artifacts), kind: .artifacts, scope: scope)
                     }
 
                     if !subagents.isEmpty {
@@ -548,7 +537,7 @@ struct OrbitInspectorOverviewPaneView: View {
                                     scope.openInspectorTab(.artifacts, title: item.title, targetId: item.artifactId, store: store)
                                 } label: {
                                     HStack(spacing: 6) {
-                                        Image(systemName: "sparkles.rectangle.stack")
+                                        Image(systemName: OrbitMacInspectorView.iconName(for: .artifacts))
                                             .font(.system(size: 11))
                                             .foregroundStyle(palette.fgMuted)
                                         Text(item.title)
@@ -603,6 +592,7 @@ struct OrbitInspectorOverviewPaneView: View {
                 }
                 .padding(12)
             }
+            .orbitGlassScrollEdgeEffect(.top)
             .background(palette.canvas)
         }
         .onAppear {

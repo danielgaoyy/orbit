@@ -81,7 +81,18 @@ final class OrbitPtyFallbackTextView: NSTextView {
         super.mouseDown(with: event)
     }
 
-    // MARK: - Crisp Visible Block / Hollow Terminal Cursor (`P1-INSP-07`)
+    // MARK: - Crisp Native Terminal Beam Cursor (`P1-INSP-07`)
+
+    static func cursorBeamRect(for cellRect: NSRect, isFocused: Bool) -> NSRect {
+        let insetY: CGFloat = cellRect.height >= 16 ? 1.0 : 0.0
+        let beamW: CGFloat = isFocused ? min(2.0, cellRect.width) : min(1.5, cellRect.width)
+        return NSRect(
+            x: cellRect.minX,
+            y: cellRect.minY + insetY,
+            width: beamW,
+            height: max(10.0, cellRect.height - insetY * 2.0)
+        )
+    }
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
@@ -91,32 +102,16 @@ final class OrbitPtyFallbackTextView: NSTextView {
               let cellRect = computeCursorCellRect(for: cursor) else {
             return
         }
-        guard cellRect.intersects(dirtyRect) else { return }
-
         let isFocused = (window?.firstResponder === self) && (window?.isKeyWindow == true)
+        let beamRect = Self.cursorBeamRect(for: cellRect, isFocused: isFocused)
+        guard beamRect.intersects(dirtyRect) else { return }
+
         NSGraphicsContext.saveGraphicsState()
         defer { NSGraphicsContext.restoreGraphicsState() }
 
-        if isFocused {
-            let blockPath = NSBezierPath(roundedRect: cellRect, xRadius: 1.5, yRadius: 1.5)
-            cursor.cursorColor.withAlphaComponent(0.28).setFill()
-            blockPath.fill()
-
-            let beamRect = NSRect(
-                x: cellRect.minX,
-                y: cellRect.minY,
-                width: min(2.0, cellRect.width),
-                height: cellRect.height
-            )
-            cursor.cursorColor.withAlphaComponent(0.92).setFill()
-            NSBezierPath(roundedRect: beamRect, xRadius: 1.0, yRadius: 1.0).fill()
-        } else {
-            let insetRect = cellRect.insetBy(dx: 0.5, dy: 0.5)
-            let outlinePath = NSBezierPath(roundedRect: insetRect, xRadius: 1.5, yRadius: 1.5)
-            outlinePath.lineWidth = 1.0
-            cursor.cursorColor.withAlphaComponent(0.55).setStroke()
-            outlinePath.stroke()
-        }
+        let alpha: CGFloat = isFocused ? 0.88 : 0.28
+        cursor.cursorColor.withAlphaComponent(alpha).setFill()
+        NSBezierPath(roundedRect: beamRect, xRadius: beamRect.width * 0.5, yRadius: beamRect.width * 0.5).fill()
     }
 
     private func computeCursorCellRect(for cursor: OrbitTerminalCursorOverlaySnapshot) -> NSRect? {

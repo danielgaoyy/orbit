@@ -176,20 +176,30 @@ extension OrbitStageStore {
 
     internal static func computeTurnNeedsLiveSubagents(_ turn: FfiStageTurn) -> Bool {
         func itemNeedsLiveSubagents(_ item: FfiTimelineItem) -> Bool {
-            guard case let .toolCall(_, _, _, _, _, detail, _, _, _) = item else { return false }
-            switch detail {
-            case .subagent:
+            switch item {
+            case .agentMessage:
                 return true
-            case let .generic(toolName, argumentsJson):
-                return OrbitStageParityLogic.parseWaitAgentsToolCall(
-                    toolName: toolName,
-                    argumentsJson: argumentsJson
-                ) != nil || OrbitStageParityLogic.classifyGenericSubagentTool(toolName) != nil
+            case let .toolCall(_, _, _, _, _, detail, stepDescriptor, _, _):
+                if stepDescriptor?.iconKind == .subagent { return true }
+                switch detail {
+                case .subagent:
+                    return true
+                case let .generic(toolName, argumentsJson):
+                    return OrbitStageParityLogic.parseWaitAgentsToolCall(
+                        toolName: toolName,
+                        argumentsJson: argumentsJson
+                    ) != nil || OrbitStageParityLogic.classifyGenericSubagentTool(toolName) != nil
+                default:
+                    return false
+                }
             default:
                 return false
             }
         }
 
+        if turn.agentMessage != nil {
+            return true
+        }
         let segments: [FfiTurnLiveSegment] = {
             if let display = turn.displaySegments, !display.isEmpty {
                 return display
@@ -200,9 +210,15 @@ extension OrbitStageStore {
             return turn.foldedSteps.contains(where: itemNeedsLiveSubagents)
         }
         for seg in segments {
-            guard case let .stepGroup(_, _, items, _, _, _, _, _, _, _, _, _) = seg else { continue }
-            if items.contains(where: itemNeedsLiveSubagents) {
+            switch seg {
+            case .agentMessage:
                 return true
+            case let .stepGroup(_, _, items, _, _, _, _, _, _, _, _, _):
+                if items.contains(where: itemNeedsLiveSubagents) {
+                    return true
+                }
+            default:
+                continue
             }
         }
         return false

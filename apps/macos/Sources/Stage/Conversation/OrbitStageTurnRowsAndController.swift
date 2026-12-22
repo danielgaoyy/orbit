@@ -108,22 +108,64 @@ final class OrbitStageRewindSheetState {
     var request: (hostId: String, agentId: String, seq: UInt64, promptText: String)?
 }
 
+// MARK: - Unified Floating-Dock Layout Metrics (Main Stage + Compact Floating Conversation Surfaces)
+
+enum OrbitMacConversationDockMetrics {
+    static func bottomSpacerHeight(
+        compactMode: Bool,
+        hasFloatingBottomDock: Bool,
+        bottomDockInset: CGFloat,
+        isLastTurnStreamingWithoutFooter: Bool
+    ) -> CGFloat {
+        let clampedInset = bottomDockInset.isFinite ? max(0, bottomDockInset) : 0
+        if !compactMode {
+            // Keep the last turn's footer slightly above the 28pt bottom scroll feather when resting
+            // at bottom so resting turns stay 100% crisp while scrolling up glides seamlessly into the veil.
+            let baseInset = max(112, clampedInset + 30)
+            // Reserve +36pt (`14pt` inner gap + `22pt` footer bar) while the last turn is actively streaming
+            // without a footer so when streaming ends and `OrbitMacTurnFooterView` mounts, net height delta is 0pt.
+            let streamingFooterCushion: CGFloat = isLastTurnStreamingWithoutFooter ? 36 : 0
+            return baseInset + streamingFooterCushion
+        }
+        if hasFloatingBottomDock {
+            return max(76, clampedInset + 22)
+        }
+        return 24
+    }
+
+    static func jumpToLatestBottomInset(
+        compactMode: Bool,
+        hasFloatingBottomDock: Bool,
+        bottomDockInset: CGFloat
+    ) -> CGFloat {
+        let clampedInset = bottomDockInset.isFinite ? max(0, bottomDockInset) : 0
+        if !compactMode {
+            return max(96, clampedInset + 12)
+        }
+        if hasFloatingBottomDock {
+            return max(64, clampedInset + 10)
+        }
+        return 16
+    }
+}
+
 // MARK: - Isolated Stage Subviews (Decouple Root Turn List from Volatile State)
 
 struct OrbitMacStageBottomSpacer: View {
     @Bindable var controller: OrbitMacStageConversationController
     let compactMode: Bool
+    var hasFloatingBottomDock: Bool = false
     let isLastTurnStreamingWithoutFooter: Bool
 
     var body: some View {
-        // Keep the last turn's footer slightly above the 28pt bottom scroll feather when resting
-        // at bottom so resting turns stay 100% crisp while scrolling up glides seamlessly into the veil.
-        let baseInset: CGFloat = compactMode ? 24 : max(112, controller.bottomDockInset + 30)
-        // Reserve +36pt (`14pt` inner gap + `22pt` footer bar) while the last turn is actively streaming
-        // without a footer so when streaming ends and `OrbitMacTurnFooterView` mounts, net height delta is 0pt.
-        let streamingFooterCushion: CGFloat = (!compactMode && isLastTurnStreamingWithoutFooter) ? 36 : 0
+        let height = OrbitMacConversationDockMetrics.bottomSpacerHeight(
+            compactMode: compactMode,
+            hasFloatingBottomDock: hasFloatingBottomDock,
+            bottomDockInset: controller.bottomDockInset,
+            isLastTurnStreamingWithoutFooter: isLastTurnStreamingWithoutFooter
+        )
         Color.clear
-            .frame(height: baseInset + streamingFooterCushion)
+            .frame(height: height)
     }
 }
 
@@ -279,38 +321,117 @@ struct OrbitMacStageActivityWaveContainer: View {
     let isForegroundRunning: Bool
     let topPadding: CGFloat
 
+    private var isOverviewVisible: Bool {
+        store.workspacePanel == .conversation
+            && store.activeScope != nil
+            && (store.stageCanDockOverview ? preferences.isOverviewPanelOpen : store.isOverviewPopoverOpen)
+    }
+
     var body: some View {
         if isForegroundRunning && store.fleet.totalPendingApprovals == 0 {
             EmptyView()
         } else {
-            let hostDetail = store.fleet.hostDetailsById[scope.hostId]
             let insights = stageStore.insights
-            let hostsById = Dictionary(uniqueKeysWithValues: store.fleet.hosts.map { ($0.hostId, $0) })
-            let subagents = OrbitMacStageOverviewLogic.collectSubagents(
-                hostId: scope.hostId,
-                parentAgentId: scope.agentId,
-                hostDetailsById: store.fleet.hostDetailsById,
-                hostsById: hostsById,
-                insightsSubagents: insights?.subagents ?? [],
-                archivedProviderSubagentKeys: store.ui.archivedProviderSubagentKeys,
-                backgroundTasks: insights?.backgroundTasks ?? []
-            )
+            let agentCard = stageStore.agentCard
+            let hostDetail = store.fleet.hostDetailsById[scope.hostId]
             let armedTimers = OrbitMacStageOverviewLogic.armedTimers(for: scope.agentId, in: hostDetail)
             let activeGoal = OrbitMacStageOverviewLogic.activeGoal(for: scope.agentId, in: hostDetail)
+            let rawBackgroundTasks = insights?.backgroundTasks ?? []
+            let insightsSubagents = insights?.subagents ?? []
+            let hasCandidateActivity = !armedTimers.isEmpty
+                || activeGoal != nil
+                || rawBackgroundTasks.contains(where: { $0.status == .running })
+                || insightsSubagents.contains(where: { $0.status == .running })
+                || agentCard?.hasRunningSubagents == true
+                || agentCard?.hasBackgroundTasks == true
+                || agentCard?.hasArmedTimers == true
+                || agentCard?.hasPendingAsyncWork == true
+                || agentCard?.isBackgroundWaiting == true
+                || store.fleet.totalPendingApprovals > 0
 
-            if let wave = OrbitMacStageOverviewLogic.resolveActivityWave(
-                isForegroundRunning: isForegroundRunning,
-                subagents: subagents,
-                backgroundTasks: insights?.backgroundTasks ?? [],
-                armedTimers: armedTimers,
-                activeGoal: activeGoal
-            ) {
-                OrbitMacStageOverviewActivityWaveView(model: wave) { section in
-                    store.ui.openOverviewSectionRequest = section
-                    store.toggleOverviewPanel(preferences: preferences, openOverride: true)
+            if !hasCandidateActivity {
+                EmptyView()
+            } else {
+                let hostsById = Dictionary(uniqueKeysWithValues: store.fleet.hosts.map { ($0.hostId, $0) })
+                let subagents = OrbitMacStageOverviewLogic.collectSubagents(
+                    hostId: scope.hostId,
+                    parentAgentId: scope.agentId,
+                    hostDetailsById: store.fleet.hostDetailsById,
+                    hostsById: hostsById,
+                    insightsSubagents: insightsSubagents,
+                    archivedProviderSubagentKeys: store.ui.archivedProviderSubagentKeys,
+                    backgroundTasks: rawBackgroundTasks
+                )
+
+                if let wave = OrbitMacStageOverviewLogic.resolveActivityWave(
+                    isForegroundRunning: isForegroundRunning,
+                    subagents: subagents,
+                    backgroundTasks: rawBackgroundTasks,
+                    armedTimers: armedTimers,
+                    activeGoal: activeGoal
+                ) {
+                    let tapAction = OrbitMacStageOverviewLogic.resolveActivityWaveTapAction(
+                        model: wave,
+                        isOverviewVisible: isOverviewVisible
+                    )
+                    let tooltip: String? = {
+                        switch tapAction {
+                        case .none:
+                            return nil
+                        case let .openSubagent(item):
+                            return OrbitL10n.fmt("Open %@", item.title)
+                        case .openOverviewSection:
+                            return OrbitL10n.tr("Open Overview")
+                        }
+                    }()
+                    OrbitMacStageOverviewActivityWaveView(
+                        model: wave,
+                        isInteractive: tapAction != .none,
+                        tooltip: tooltip
+                    ) {
+                        performTapAction(tapAction)
+                    }
+                    .padding(.top, topPadding)
                 }
-                .padding(.top, topPadding)
             }
+        }
+    }
+
+    private func performTapAction(_ action: OrbitActivityWaveTapAction) {
+        switch action {
+        case .none:
+            return
+        case let .openSubagent(item):
+            if let childId = item.childAgentId, !childId.isEmpty {
+                let targetId = (!item.hostId.isEmpty && item.hostId != scope.hostId)
+                    ? "\(item.hostId)::\(childId)"
+                    : childId
+                store.openInspectorTab(
+                    .subagent,
+                    title: item.title,
+                    targetId: targetId,
+                    parentAgentId: item.parentAgentId ?? scope.agentId,
+                    explicitHostId: item.hostId.isEmpty ? nil : item.hostId
+                )
+            } else if let pid = item.providerSubagentId, !pid.isEmpty {
+                let targetId = (!item.hostId.isEmpty && item.hostId != scope.hostId)
+                    ? "\(item.hostId)::\(pid)"
+                    : pid
+                store.openInspectorTab(
+                    .subagent,
+                    title: item.title,
+                    targetId: targetId,
+                    providerSubagentId: pid,
+                    parentAgentId: item.parentAgentId ?? scope.agentId,
+                    explicitHostId: item.hostId.isEmpty ? nil : item.hostId
+                )
+            } else {
+                store.ui.openOverviewSectionRequest = .subagents
+                store.toggleOverviewPanel(preferences: preferences, openOverride: true)
+            }
+        case let .openOverviewSection(section):
+            store.ui.openOverviewSectionRequest = section
+            store.toggleOverviewPanel(preferences: preferences, openOverride: true)
         }
     }
 }

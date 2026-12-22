@@ -432,7 +432,6 @@ struct OrbitMacSidebarUpdatePill: View {
                 }
                 .buttonStyle(OrbitMacTactilePlainButtonStyle())
                 .fixedSize()
-                .orbitPointingHandCursor()
                 .onHover { isActionHovered = $0 }
             }
 
@@ -447,7 +446,6 @@ struct OrbitMacSidebarUpdatePill: View {
                         )
                 }
                 .buttonStyle(OrbitMacTactilePlainButtonStyle())
-                .orbitPointingHandCursor()
                 .onHover { isDismissHovered = $0 }
                 .accessibilityLabel(OrbitL10n.tr("Dismiss"))
             }
@@ -606,7 +604,6 @@ struct OrbitMacSidebarFooterView: View {
                     }
                     .buttonStyle(OrbitMacTactilePlainButtonStyle())
                     .fixedSize()
-                    .orbitPointingHandCursor()
                     .orbitKbdTooltip(
                         OrbitL10n.tr("Settings"),
                         shortcut: store.shortcuts.effectiveChord(for: .openSettings).macDisplayString

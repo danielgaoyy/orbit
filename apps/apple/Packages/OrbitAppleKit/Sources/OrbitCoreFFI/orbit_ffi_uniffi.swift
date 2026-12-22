@@ -1203,11 +1203,15 @@ public protocol OrbitDesktopCoreProtocol: AnyObject, Sendable {
     
     func getAuditChainStatusJson(hostId: String) throws  -> String
     
+    func getCachedSessionTelemetry(hostId: String, agentId: String)  -> FfiSessionTelemetrySnapshot?
+    
     func getCachedSessionTelemetryJson(hostId: String, agentId: String) throws  -> String?
     
     func getOrchestrationConfigJson(hostId: String) throws  -> String
     
     func getPersonalRouterStatusJson(hostId: String) throws  -> String
+    
+    func getSessionTelemetry(hostId: String, agentId: String) throws  -> FfiSessionTelemetrySnapshot
     
     func getSessionTelemetryJson(hostId: String, agentId: String) throws  -> String
     
@@ -1972,6 +1976,17 @@ open func getAuditChainStatusJson(hostId: String)throws  -> String  {
 })
 }
     
+open func getCachedSessionTelemetry(hostId: String, agentId: String) -> FfiSessionTelemetrySnapshot?  {
+    return try!  FfiConverterOptionTypeFfiSessionTelemetrySnapshot.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_get_cached_session_telemetry(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(agentId),uniffiCallStatus
+    )
+})
+}
+    
 open func getCachedSessionTelemetryJson(hostId: String, agentId: String)throws  -> String?  {
     return try  FfiConverterOptionString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
         uniffiCallStatus in
@@ -1999,6 +2014,17 @@ open func getPersonalRouterStatusJson(hostId: String)throws  -> String  {
     uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_get_personal_router_status_json(
             self.uniffiCloneHandle(),
         FfiConverterString.lower(hostId),uniffiCallStatus
+    )
+})
+}
+    
+open func getSessionTelemetry(hostId: String, agentId: String)throws  -> FfiSessionTelemetrySnapshot  {
+    return try  FfiConverterTypeFfiSessionTelemetrySnapshot_lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_get_session_telemetry(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(agentId),uniffiCallStatus
     )
 })
 }
@@ -3334,6 +3360,8 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     func interruptAgentAndContinue(hostId: String, agentId: String) 
     
     func killTerminal(hostId: String, terminalId: String) 
+    
+    func listAccountSlots(hostId: String) throws  -> FfiAccountSlotsSnapshot
     
     func listAccountSlotsJson(hostId: String) throws  -> String
     
@@ -4785,6 +4813,16 @@ open func killTerminal(hostId: String, terminalId: String)  {try! rustCall() {
         FfiConverterString.lower(terminalId),uniffiCallStatus
     )
 }
+}
+    
+open func listAccountSlots(hostId: String)throws  -> FfiAccountSlotsSnapshot  {
+    return try  FfiConverterTypeFfiAccountSlotsSnapshot_lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_list_account_slots(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),uniffiCallStatus
+    )
+})
 }
     
 open func listAccountSlotsJson(hostId: String)throws  -> String  {
@@ -8030,6 +8068,138 @@ public func FfiConverterTypeDagStepSpec_lift(_ buf: RustBuffer) throws -> DagSte
 #endif
 public func FfiConverterTypeDagStepSpec_lower(_ value: DagStepSpec) -> RustBuffer {
     return FfiConverterTypeDagStepSpec.lower(value)
+}
+
+
+public struct FfiAccountFailoverPolicy: Equatable, Hashable {
+    public var mode: FfiAccountFailoverMode
+    public var optInConfirmed: Bool
+    public var maxBurstRetries: UInt8
+    public var spareProbeIntervalSecs: UInt64
+    public var newSessionStrategy: FfiAccountSelectionStrategy
+    public var slotRoles: [String: FfiAccountSlotSchedulingRole]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(mode: FfiAccountFailoverMode, optInConfirmed: Bool, maxBurstRetries: UInt8, spareProbeIntervalSecs: UInt64, newSessionStrategy: FfiAccountSelectionStrategy, slotRoles: [String: FfiAccountSlotSchedulingRole]) {
+        self.mode = mode
+        self.optInConfirmed = optInConfirmed
+        self.maxBurstRetries = maxBurstRetries
+        self.spareProbeIntervalSecs = spareProbeIntervalSecs
+        self.newSessionStrategy = newSessionStrategy
+        self.slotRoles = slotRoles
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiAccountFailoverPolicy: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiAccountFailoverPolicy: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiAccountFailoverPolicy {
+        return
+            try FfiAccountFailoverPolicy(
+                mode: FfiConverterTypeFfiAccountFailoverMode.read(from: &buf), 
+                optInConfirmed: FfiConverterBool.read(from: &buf), 
+                maxBurstRetries: FfiConverterUInt8.read(from: &buf), 
+                spareProbeIntervalSecs: FfiConverterUInt64.read(from: &buf), 
+                newSessionStrategy: FfiConverterTypeFfiAccountSelectionStrategy.read(from: &buf), 
+                slotRoles: FfiConverterDictionaryStringTypeFfiAccountSlotSchedulingRole.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiAccountFailoverPolicy, into buf: inout [UInt8]) {
+        FfiConverterTypeFfiAccountFailoverMode.write(value.mode, into: &buf)
+        FfiConverterBool.write(value.optInConfirmed, into: &buf)
+        FfiConverterUInt8.write(value.maxBurstRetries, into: &buf)
+        FfiConverterUInt64.write(value.spareProbeIntervalSecs, into: &buf)
+        FfiConverterTypeFfiAccountSelectionStrategy.write(value.newSessionStrategy, into: &buf)
+        FfiConverterDictionaryStringTypeFfiAccountSlotSchedulingRole.write(value.slotRoles, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAccountFailoverPolicy_lift(_ buf: RustBuffer) throws -> FfiAccountFailoverPolicy {
+    return try FfiConverterTypeFfiAccountFailoverPolicy.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAccountFailoverPolicy_lower(_ value: FfiAccountFailoverPolicy) -> RustBuffer {
+    return FfiConverterTypeFfiAccountFailoverPolicy.lower(value)
+}
+
+
+public struct FfiAccountSlotsSnapshot: Equatable, Hashable {
+    public var slots: [FfiProviderAccountSlot]
+    public var capabilities: [FfiProviderMultiAccountCapability]
+    public var policy: FfiAccountFailoverPolicy
+    public var activeFailovers: [FfiConversationFailoverState]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(slots: [FfiProviderAccountSlot], capabilities: [FfiProviderMultiAccountCapability], policy: FfiAccountFailoverPolicy, activeFailovers: [FfiConversationFailoverState]) {
+        self.slots = slots
+        self.capabilities = capabilities
+        self.policy = policy
+        self.activeFailovers = activeFailovers
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiAccountSlotsSnapshot: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiAccountSlotsSnapshot: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiAccountSlotsSnapshot {
+        return
+            try FfiAccountSlotsSnapshot(
+                slots: FfiConverterSequenceTypeFfiProviderAccountSlot.read(from: &buf), 
+                capabilities: FfiConverterSequenceTypeFfiProviderMultiAccountCapability.read(from: &buf), 
+                policy: FfiConverterTypeFfiAccountFailoverPolicy.read(from: &buf), 
+                activeFailovers: FfiConverterSequenceTypeFfiConversationFailoverState.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiAccountSlotsSnapshot, into buf: inout [UInt8]) {
+        FfiConverterSequenceTypeFfiProviderAccountSlot.write(value.slots, into: &buf)
+        FfiConverterSequenceTypeFfiProviderMultiAccountCapability.write(value.capabilities, into: &buf)
+        FfiConverterTypeFfiAccountFailoverPolicy.write(value.policy, into: &buf)
+        FfiConverterSequenceTypeFfiConversationFailoverState.write(value.activeFailovers, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAccountSlotsSnapshot_lift(_ buf: RustBuffer) throws -> FfiAccountSlotsSnapshot {
+    return try FfiConverterTypeFfiAccountSlotsSnapshot.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAccountSlotsSnapshot_lower(_ value: FfiAccountSlotsSnapshot) -> RustBuffer {
+    return FfiConverterTypeFfiAccountSlotsSnapshot.lower(value)
 }
 
 
@@ -11787,6 +11957,112 @@ public func FfiConverterTypeFfiControlOperationStatus_lower(_ value: FfiControlO
 }
 
 
+public struct FfiConversationFailoverState: Equatable, Hashable {
+    public var agentId: String
+    public var provider: FfiProviderKind
+    public var currentSlotId: String?
+    public var status: FfiConversationFailoverStatus
+    public var epoch: UInt64
+    public var generation: UInt64
+    public var burstRetries: UInt8
+    public var pendingMsgId: String?
+    public var candidates: [FfiFailoverCandidateSummary]
+    public var earliestResetAtRfc3339: String?
+    public var partialTurnSummary: String?
+    public var detail: String?
+    public var defaultCredentialChanged: Bool
+    public var detectedDefaultAccount: String?
+    public var updatedAtRfc3339: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(agentId: String, provider: FfiProviderKind, currentSlotId: String?, status: FfiConversationFailoverStatus, epoch: UInt64, generation: UInt64, burstRetries: UInt8, pendingMsgId: String?, candidates: [FfiFailoverCandidateSummary], earliestResetAtRfc3339: String?, partialTurnSummary: String?, detail: String?, defaultCredentialChanged: Bool, detectedDefaultAccount: String?, updatedAtRfc3339: String) {
+        self.agentId = agentId
+        self.provider = provider
+        self.currentSlotId = currentSlotId
+        self.status = status
+        self.epoch = epoch
+        self.generation = generation
+        self.burstRetries = burstRetries
+        self.pendingMsgId = pendingMsgId
+        self.candidates = candidates
+        self.earliestResetAtRfc3339 = earliestResetAtRfc3339
+        self.partialTurnSummary = partialTurnSummary
+        self.detail = detail
+        self.defaultCredentialChanged = defaultCredentialChanged
+        self.detectedDefaultAccount = detectedDefaultAccount
+        self.updatedAtRfc3339 = updatedAtRfc3339
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiConversationFailoverState: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiConversationFailoverState: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiConversationFailoverState {
+        return
+            try FfiConversationFailoverState(
+                agentId: FfiConverterString.read(from: &buf), 
+                provider: FfiConverterTypeFfiProviderKind.read(from: &buf), 
+                currentSlotId: FfiConverterOptionString.read(from: &buf), 
+                status: FfiConverterTypeFfiConversationFailoverStatus.read(from: &buf), 
+                epoch: FfiConverterUInt64.read(from: &buf), 
+                generation: FfiConverterUInt64.read(from: &buf), 
+                burstRetries: FfiConverterUInt8.read(from: &buf), 
+                pendingMsgId: FfiConverterOptionString.read(from: &buf), 
+                candidates: FfiConverterSequenceTypeFfiFailoverCandidateSummary.read(from: &buf), 
+                earliestResetAtRfc3339: FfiConverterOptionString.read(from: &buf), 
+                partialTurnSummary: FfiConverterOptionString.read(from: &buf), 
+                detail: FfiConverterOptionString.read(from: &buf), 
+                defaultCredentialChanged: FfiConverterBool.read(from: &buf), 
+                detectedDefaultAccount: FfiConverterOptionString.read(from: &buf), 
+                updatedAtRfc3339: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiConversationFailoverState, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.agentId, into: &buf)
+        FfiConverterTypeFfiProviderKind.write(value.provider, into: &buf)
+        FfiConverterOptionString.write(value.currentSlotId, into: &buf)
+        FfiConverterTypeFfiConversationFailoverStatus.write(value.status, into: &buf)
+        FfiConverterUInt64.write(value.epoch, into: &buf)
+        FfiConverterUInt64.write(value.generation, into: &buf)
+        FfiConverterUInt8.write(value.burstRetries, into: &buf)
+        FfiConverterOptionString.write(value.pendingMsgId, into: &buf)
+        FfiConverterSequenceTypeFfiFailoverCandidateSummary.write(value.candidates, into: &buf)
+        FfiConverterOptionString.write(value.earliestResetAtRfc3339, into: &buf)
+        FfiConverterOptionString.write(value.partialTurnSummary, into: &buf)
+        FfiConverterOptionString.write(value.detail, into: &buf)
+        FfiConverterBool.write(value.defaultCredentialChanged, into: &buf)
+        FfiConverterOptionString.write(value.detectedDefaultAccount, into: &buf)
+        FfiConverterString.write(value.updatedAtRfc3339, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiConversationFailoverState_lift(_ buf: RustBuffer) throws -> FfiConversationFailoverState {
+    return try FfiConverterTypeFfiConversationFailoverState.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiConversationFailoverState_lower(_ value: FfiConversationFailoverState) -> RustBuffer {
+    return FfiConverterTypeFfiConversationFailoverState.lower(value)
+}
+
+
 public struct FfiConversationSearchHit: Equatable, Hashable {
     public var hostId: String
     public var hostName: String
@@ -13111,6 +13387,68 @@ public func FfiConverterTypeFfiExtractedCodeBlock_lift(_ buf: RustBuffer) throws
 #endif
 public func FfiConverterTypeFfiExtractedCodeBlock_lower(_ value: FfiExtractedCodeBlock) -> RustBuffer {
     return FfiConverterTypeFfiExtractedCodeBlock.lower(value)
+}
+
+
+public struct FfiFailoverCandidateSummary: Equatable, Hashable {
+    public var slotId: String
+    public var label: String
+    public var remainingPercent: Float?
+    public var resetsAtRfc3339: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(slotId: String, label: String, remainingPercent: Float?, resetsAtRfc3339: String?) {
+        self.slotId = slotId
+        self.label = label
+        self.remainingPercent = remainingPercent
+        self.resetsAtRfc3339 = resetsAtRfc3339
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiFailoverCandidateSummary: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiFailoverCandidateSummary: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiFailoverCandidateSummary {
+        return
+            try FfiFailoverCandidateSummary(
+                slotId: FfiConverterString.read(from: &buf), 
+                label: FfiConverterString.read(from: &buf), 
+                remainingPercent: FfiConverterOptionFloat.read(from: &buf), 
+                resetsAtRfc3339: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiFailoverCandidateSummary, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.slotId, into: &buf)
+        FfiConverterString.write(value.label, into: &buf)
+        FfiConverterOptionFloat.write(value.remainingPercent, into: &buf)
+        FfiConverterOptionString.write(value.resetsAtRfc3339, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiFailoverCandidateSummary_lift(_ buf: RustBuffer) throws -> FfiFailoverCandidateSummary {
+    return try FfiConverterTypeFfiFailoverCandidateSummary.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiFailoverCandidateSummary_lower(_ value: FfiFailoverCandidateSummary) -> RustBuffer {
+    return FfiConverterTypeFfiFailoverCandidateSummary.lower(value)
 }
 
 
@@ -14482,10 +14820,11 @@ public struct FfiHostDetail: Equatable, Hashable {
     public var archivedWorkspaces: [FfiWorkspaceSummary]
     public var workspaceScripts: [String: [FfiWorkspaceScriptInfo]]?
     public var accountSlotsSnapshotJson: String?
+    public var accountSlotsSnapshot: FfiAccountSlotsSnapshot?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(revision: UInt64, host: FfiHostCard, discoveredProjects: [FfiDiscoveredProject], directoryListing: FfiDirectoryListing?, providerCatalogs: [FfiProviderModelCatalog], workspaces: [FfiWorkspaceSummary], agents: [FfiAgentCard], archivedAgents: [FfiAgentCard], lastCreatedAgentId: String?, replacedOptimisticAgents: [String: String], quotas: [FfiProviderQuota], terminals: [FfiTerminalSummary], activeTerminalId: String?, activeTerminalSlot: UInt8, schedules: [FfiScheduleSpec], providerSubagents: [String: [FfiProviderSubagentDescriptor]], gitReposByCwd: [String: FfiGitReposInspection], workspaceBoards: [String: FfiWorkspaceBoardSnapshot], workspaceEvents: [String: [FfiWorkspaceEvent]], workspaceOrganizeStatus: [String: FfiWorkspaceOrganizeStatus], acpAgents: [FfiAcpAgentAvailability], artifacts: [FfiArtifactSummary], conditionalTimers: [FfiConditionalTimerRecord], goalRuns: [FfiGoalRunRecord], monitorWatches: [FfiMonitorWatchRecord], workflowRuns: [FfiWorkflowRunRecord], archivedWorkspaces: [FfiWorkspaceSummary] = [], workspaceScripts: [String: [FfiWorkspaceScriptInfo]]? = nil, accountSlotsSnapshotJson: String? = nil) {
+    public init(revision: UInt64, host: FfiHostCard, discoveredProjects: [FfiDiscoveredProject], directoryListing: FfiDirectoryListing?, providerCatalogs: [FfiProviderModelCatalog], workspaces: [FfiWorkspaceSummary], agents: [FfiAgentCard], archivedAgents: [FfiAgentCard], lastCreatedAgentId: String?, replacedOptimisticAgents: [String: String], quotas: [FfiProviderQuota], terminals: [FfiTerminalSummary], activeTerminalId: String?, activeTerminalSlot: UInt8, schedules: [FfiScheduleSpec], providerSubagents: [String: [FfiProviderSubagentDescriptor]], gitReposByCwd: [String: FfiGitReposInspection], workspaceBoards: [String: FfiWorkspaceBoardSnapshot], workspaceEvents: [String: [FfiWorkspaceEvent]], workspaceOrganizeStatus: [String: FfiWorkspaceOrganizeStatus], acpAgents: [FfiAcpAgentAvailability], artifacts: [FfiArtifactSummary], conditionalTimers: [FfiConditionalTimerRecord], goalRuns: [FfiGoalRunRecord], monitorWatches: [FfiMonitorWatchRecord], workflowRuns: [FfiWorkflowRunRecord], archivedWorkspaces: [FfiWorkspaceSummary] = [], workspaceScripts: [String: [FfiWorkspaceScriptInfo]]? = nil, accountSlotsSnapshotJson: String? = nil, accountSlotsSnapshot: FfiAccountSlotsSnapshot? = nil) {
         self.revision = revision
         self.host = host
         self.discoveredProjects = discoveredProjects
@@ -14515,6 +14854,7 @@ public struct FfiHostDetail: Equatable, Hashable {
         self.archivedWorkspaces = archivedWorkspaces
         self.workspaceScripts = workspaceScripts
         self.accountSlotsSnapshotJson = accountSlotsSnapshotJson
+        self.accountSlotsSnapshot = accountSlotsSnapshot
     }
 
     
@@ -14561,7 +14901,8 @@ public struct FfiConverterTypeFfiHostDetail: FfiConverterRustBuffer {
                 workflowRuns: FfiConverterSequenceTypeFfiWorkflowRunRecord.read(from: &buf), 
                 archivedWorkspaces: FfiConverterSequenceTypeFfiWorkspaceSummary.read(from: &buf), 
                 workspaceScripts: FfiConverterOptionDictionaryStringSequenceTypeFfiWorkspaceScriptInfo.read(from: &buf), 
-                accountSlotsSnapshotJson: FfiConverterOptionString.read(from: &buf)
+                accountSlotsSnapshotJson: FfiConverterOptionString.read(from: &buf), 
+                accountSlotsSnapshot: FfiConverterOptionTypeFfiAccountSlotsSnapshot.read(from: &buf)
         )
     }
 
@@ -14595,6 +14936,7 @@ public struct FfiConverterTypeFfiHostDetail: FfiConverterRustBuffer {
         FfiConverterSequenceTypeFfiWorkspaceSummary.write(value.archivedWorkspaces, into: &buf)
         FfiConverterOptionDictionaryStringSequenceTypeFfiWorkspaceScriptInfo.write(value.workspaceScripts, into: &buf)
         FfiConverterOptionString.write(value.accountSlotsSnapshotJson, into: &buf)
+        FfiConverterOptionTypeFfiAccountSlotsSnapshot.write(value.accountSlotsSnapshot, into: &buf)
     }
 }
 
@@ -16726,6 +17068,170 @@ public func FfiConverterTypeFfiPromptBadge_lower(_ value: FfiPromptBadge) -> Rus
 }
 
 
+public struct FfiProviderAccountSlot: Equatable, Hashable {
+    public var slotId: String
+    public var provider: FfiProviderKind
+    public var label: String
+    public var isolationKind: FfiAccountIsolationKind
+    public var accountEmail: String?
+    public var isSystemDefault: Bool
+    public var principalHash: String?
+    public var isDefault: Bool
+    public var authState: FfiAccountSlotAuthState
+    public var cooldownUntilMs: Int64?
+    public var createdAtMs: Int64
+    public var lastUsedAtMs: Int64?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(slotId: String, provider: FfiProviderKind, label: String, isolationKind: FfiAccountIsolationKind, accountEmail: String?, isSystemDefault: Bool, principalHash: String?, isDefault: Bool, authState: FfiAccountSlotAuthState, cooldownUntilMs: Int64?, createdAtMs: Int64, lastUsedAtMs: Int64?) {
+        self.slotId = slotId
+        self.provider = provider
+        self.label = label
+        self.isolationKind = isolationKind
+        self.accountEmail = accountEmail
+        self.isSystemDefault = isSystemDefault
+        self.principalHash = principalHash
+        self.isDefault = isDefault
+        self.authState = authState
+        self.cooldownUntilMs = cooldownUntilMs
+        self.createdAtMs = createdAtMs
+        self.lastUsedAtMs = lastUsedAtMs
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiProviderAccountSlot: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiProviderAccountSlot: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiProviderAccountSlot {
+        return
+            try FfiProviderAccountSlot(
+                slotId: FfiConverterString.read(from: &buf), 
+                provider: FfiConverterTypeFfiProviderKind.read(from: &buf), 
+                label: FfiConverterString.read(from: &buf), 
+                isolationKind: FfiConverterTypeFfiAccountIsolationKind.read(from: &buf), 
+                accountEmail: FfiConverterOptionString.read(from: &buf), 
+                isSystemDefault: FfiConverterBool.read(from: &buf), 
+                principalHash: FfiConverterOptionString.read(from: &buf), 
+                isDefault: FfiConverterBool.read(from: &buf), 
+                authState: FfiConverterTypeFfiAccountSlotAuthState.read(from: &buf), 
+                cooldownUntilMs: FfiConverterOptionInt64.read(from: &buf), 
+                createdAtMs: FfiConverterInt64.read(from: &buf), 
+                lastUsedAtMs: FfiConverterOptionInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiProviderAccountSlot, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.slotId, into: &buf)
+        FfiConverterTypeFfiProviderKind.write(value.provider, into: &buf)
+        FfiConverterString.write(value.label, into: &buf)
+        FfiConverterTypeFfiAccountIsolationKind.write(value.isolationKind, into: &buf)
+        FfiConverterOptionString.write(value.accountEmail, into: &buf)
+        FfiConverterBool.write(value.isSystemDefault, into: &buf)
+        FfiConverterOptionString.write(value.principalHash, into: &buf)
+        FfiConverterBool.write(value.isDefault, into: &buf)
+        FfiConverterTypeFfiAccountSlotAuthState.write(value.authState, into: &buf)
+        FfiConverterOptionInt64.write(value.cooldownUntilMs, into: &buf)
+        FfiConverterInt64.write(value.createdAtMs, into: &buf)
+        FfiConverterOptionInt64.write(value.lastUsedAtMs, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiProviderAccountSlot_lift(_ buf: RustBuffer) throws -> FfiProviderAccountSlot {
+    return try FfiConverterTypeFfiProviderAccountSlot.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiProviderAccountSlot_lower(_ value: FfiProviderAccountSlot) -> RustBuffer {
+    return FfiConverterTypeFfiProviderAccountSlot.lower(value)
+}
+
+
+public struct FfiProviderLoginMethodOption: Equatable, Hashable {
+    public var id: String
+    public var label: String
+    public var isolationKind: FfiAccountIsolationKind
+    public var acceptsCodeInput: Bool
+    public var requiresPlugin: String?
+    public var isCustom: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(id: String, label: String, isolationKind: FfiAccountIsolationKind, acceptsCodeInput: Bool, requiresPlugin: String?, isCustom: Bool) {
+        self.id = id
+        self.label = label
+        self.isolationKind = isolationKind
+        self.acceptsCodeInput = acceptsCodeInput
+        self.requiresPlugin = requiresPlugin
+        self.isCustom = isCustom
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiProviderLoginMethodOption: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiProviderLoginMethodOption: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiProviderLoginMethodOption {
+        return
+            try FfiProviderLoginMethodOption(
+                id: FfiConverterString.read(from: &buf), 
+                label: FfiConverterString.read(from: &buf), 
+                isolationKind: FfiConverterTypeFfiAccountIsolationKind.read(from: &buf), 
+                acceptsCodeInput: FfiConverterBool.read(from: &buf), 
+                requiresPlugin: FfiConverterOptionString.read(from: &buf), 
+                isCustom: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiProviderLoginMethodOption, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.id, into: &buf)
+        FfiConverterString.write(value.label, into: &buf)
+        FfiConverterTypeFfiAccountIsolationKind.write(value.isolationKind, into: &buf)
+        FfiConverterBool.write(value.acceptsCodeInput, into: &buf)
+        FfiConverterOptionString.write(value.requiresPlugin, into: &buf)
+        FfiConverterBool.write(value.isCustom, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiProviderLoginMethodOption_lift(_ buf: RustBuffer) throws -> FfiProviderLoginMethodOption {
+    return try FfiConverterTypeFfiProviderLoginMethodOption.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiProviderLoginMethodOption_lower(_ value: FfiProviderLoginMethodOption) -> RustBuffer {
+    return FfiConverterTypeFfiProviderLoginMethodOption.lower(value)
+}
+
+
 public struct FfiProviderModelCatalog: Equatable, Hashable {
     public var provider: FfiProviderKind
     public var models: [FfiProviderModelSpec]
@@ -16859,6 +17365,84 @@ public func FfiConverterTypeFfiProviderModelSpec_lift(_ buf: RustBuffer) throws 
 #endif
 public func FfiConverterTypeFfiProviderModelSpec_lower(_ value: FfiProviderModelSpec) -> RustBuffer {
     return FfiConverterTypeFfiProviderModelSpec.lower(value)
+}
+
+
+public struct FfiProviderMultiAccountCapability: Equatable, Hashable {
+    public var provider: FfiProviderKind
+    public var supported: Bool
+    public var maxSlots: UInt8
+    public var isolationKind: FfiAccountIsolationKind
+    public var supportedIsolationKinds: [FfiAccountIsolationKind]
+    public var reason: String?
+    public var alternatives: [String]
+    public var loginMethods: [FfiProviderLoginMethodOption]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(provider: FfiProviderKind, supported: Bool, maxSlots: UInt8, isolationKind: FfiAccountIsolationKind, supportedIsolationKinds: [FfiAccountIsolationKind], reason: String?, alternatives: [String], loginMethods: [FfiProviderLoginMethodOption]) {
+        self.provider = provider
+        self.supported = supported
+        self.maxSlots = maxSlots
+        self.isolationKind = isolationKind
+        self.supportedIsolationKinds = supportedIsolationKinds
+        self.reason = reason
+        self.alternatives = alternatives
+        self.loginMethods = loginMethods
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiProviderMultiAccountCapability: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiProviderMultiAccountCapability: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiProviderMultiAccountCapability {
+        return
+            try FfiProviderMultiAccountCapability(
+                provider: FfiConverterTypeFfiProviderKind.read(from: &buf), 
+                supported: FfiConverterBool.read(from: &buf), 
+                maxSlots: FfiConverterUInt8.read(from: &buf), 
+                isolationKind: FfiConverterTypeFfiAccountIsolationKind.read(from: &buf), 
+                supportedIsolationKinds: FfiConverterSequenceTypeFfiAccountIsolationKind.read(from: &buf), 
+                reason: FfiConverterOptionString.read(from: &buf), 
+                alternatives: FfiConverterSequenceString.read(from: &buf), 
+                loginMethods: FfiConverterSequenceTypeFfiProviderLoginMethodOption.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiProviderMultiAccountCapability, into buf: inout [UInt8]) {
+        FfiConverterTypeFfiProviderKind.write(value.provider, into: &buf)
+        FfiConverterBool.write(value.supported, into: &buf)
+        FfiConverterUInt8.write(value.maxSlots, into: &buf)
+        FfiConverterTypeFfiAccountIsolationKind.write(value.isolationKind, into: &buf)
+        FfiConverterSequenceTypeFfiAccountIsolationKind.write(value.supportedIsolationKinds, into: &buf)
+        FfiConverterOptionString.write(value.reason, into: &buf)
+        FfiConverterSequenceString.write(value.alternatives, into: &buf)
+        FfiConverterSequenceTypeFfiProviderLoginMethodOption.write(value.loginMethods, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiProviderMultiAccountCapability_lift(_ buf: RustBuffer) throws -> FfiProviderMultiAccountCapability {
+    return try FfiConverterTypeFfiProviderMultiAccountCapability.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiProviderMultiAccountCapability_lower(_ value: FfiProviderMultiAccountCapability) -> RustBuffer {
+    return FfiConverterTypeFfiProviderMultiAccountCapability.lower(value)
 }
 
 
@@ -19272,6 +19856,174 @@ public func FfiConverterTypeFfiSessionSubagentEntry_lower(_ value: FfiSessionSub
 }
 
 
+public struct FfiSessionTelemetrySnapshot: Equatable, Hashable {
+    public var agentId: String
+    public var lastTurn: FfiTurnTelemetry?
+    public var sessionUsage: FfiSessionUsage
+    public var sessionStats: FfiSessionTelemetryStats
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(agentId: String, lastTurn: FfiTurnTelemetry?, sessionUsage: FfiSessionUsage, sessionStats: FfiSessionTelemetryStats) {
+        self.agentId = agentId
+        self.lastTurn = lastTurn
+        self.sessionUsage = sessionUsage
+        self.sessionStats = sessionStats
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiSessionTelemetrySnapshot: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiSessionTelemetrySnapshot: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiSessionTelemetrySnapshot {
+        return
+            try FfiSessionTelemetrySnapshot(
+                agentId: FfiConverterString.read(from: &buf), 
+                lastTurn: FfiConverterOptionTypeFfiTurnTelemetry.read(from: &buf), 
+                sessionUsage: FfiConverterTypeFfiSessionUsage.read(from: &buf), 
+                sessionStats: FfiConverterTypeFfiSessionTelemetryStats.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiSessionTelemetrySnapshot, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.agentId, into: &buf)
+        FfiConverterOptionTypeFfiTurnTelemetry.write(value.lastTurn, into: &buf)
+        FfiConverterTypeFfiSessionUsage.write(value.sessionUsage, into: &buf)
+        FfiConverterTypeFfiSessionTelemetryStats.write(value.sessionStats, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiSessionTelemetrySnapshot_lift(_ buf: RustBuffer) throws -> FfiSessionTelemetrySnapshot {
+    return try FfiConverterTypeFfiSessionTelemetrySnapshot.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiSessionTelemetrySnapshot_lower(_ value: FfiSessionTelemetrySnapshot) -> RustBuffer {
+    return FfiConverterTypeFfiSessionTelemetrySnapshot.lower(value)
+}
+
+
+public struct FfiSessionTelemetryStats: Equatable, Hashable {
+    public var turns: UInt64
+    public var steps: UInt64
+    public var modelDurationMs: UInt64
+    public var toolDurationMs: UInt64
+    public var activeGenerationMs: UInt64
+    public var ttftSumMs: UInt64
+    public var ttftSamples: UInt64
+    public var outputTps: Double?
+    public var inputTokens: UInt64
+    public var outputTokens: UInt64
+    public var cacheReadTokens: UInt64
+    public var cacheWriteTokens: UInt64
+    public var costUsd: Double
+    public var cacheSavingsUsd: Double
+    public var costIsOfficial: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(turns: UInt64, steps: UInt64, modelDurationMs: UInt64, toolDurationMs: UInt64, activeGenerationMs: UInt64, ttftSumMs: UInt64, ttftSamples: UInt64, outputTps: Double?, inputTokens: UInt64, outputTokens: UInt64, cacheReadTokens: UInt64, cacheWriteTokens: UInt64, costUsd: Double, cacheSavingsUsd: Double, costIsOfficial: Bool) {
+        self.turns = turns
+        self.steps = steps
+        self.modelDurationMs = modelDurationMs
+        self.toolDurationMs = toolDurationMs
+        self.activeGenerationMs = activeGenerationMs
+        self.ttftSumMs = ttftSumMs
+        self.ttftSamples = ttftSamples
+        self.outputTps = outputTps
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
+        self.cacheReadTokens = cacheReadTokens
+        self.cacheWriteTokens = cacheWriteTokens
+        self.costUsd = costUsd
+        self.cacheSavingsUsd = cacheSavingsUsd
+        self.costIsOfficial = costIsOfficial
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiSessionTelemetryStats: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiSessionTelemetryStats: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiSessionTelemetryStats {
+        return
+            try FfiSessionTelemetryStats(
+                turns: FfiConverterUInt64.read(from: &buf), 
+                steps: FfiConverterUInt64.read(from: &buf), 
+                modelDurationMs: FfiConverterUInt64.read(from: &buf), 
+                toolDurationMs: FfiConverterUInt64.read(from: &buf), 
+                activeGenerationMs: FfiConverterUInt64.read(from: &buf), 
+                ttftSumMs: FfiConverterUInt64.read(from: &buf), 
+                ttftSamples: FfiConverterUInt64.read(from: &buf), 
+                outputTps: FfiConverterOptionDouble.read(from: &buf), 
+                inputTokens: FfiConverterUInt64.read(from: &buf), 
+                outputTokens: FfiConverterUInt64.read(from: &buf), 
+                cacheReadTokens: FfiConverterUInt64.read(from: &buf), 
+                cacheWriteTokens: FfiConverterUInt64.read(from: &buf), 
+                costUsd: FfiConverterDouble.read(from: &buf), 
+                cacheSavingsUsd: FfiConverterDouble.read(from: &buf), 
+                costIsOfficial: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiSessionTelemetryStats, into buf: inout [UInt8]) {
+        FfiConverterUInt64.write(value.turns, into: &buf)
+        FfiConverterUInt64.write(value.steps, into: &buf)
+        FfiConverterUInt64.write(value.modelDurationMs, into: &buf)
+        FfiConverterUInt64.write(value.toolDurationMs, into: &buf)
+        FfiConverterUInt64.write(value.activeGenerationMs, into: &buf)
+        FfiConverterUInt64.write(value.ttftSumMs, into: &buf)
+        FfiConverterUInt64.write(value.ttftSamples, into: &buf)
+        FfiConverterOptionDouble.write(value.outputTps, into: &buf)
+        FfiConverterUInt64.write(value.inputTokens, into: &buf)
+        FfiConverterUInt64.write(value.outputTokens, into: &buf)
+        FfiConverterUInt64.write(value.cacheReadTokens, into: &buf)
+        FfiConverterUInt64.write(value.cacheWriteTokens, into: &buf)
+        FfiConverterDouble.write(value.costUsd, into: &buf)
+        FfiConverterDouble.write(value.cacheSavingsUsd, into: &buf)
+        FfiConverterBool.write(value.costIsOfficial, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiSessionTelemetryStats_lift(_ buf: RustBuffer) throws -> FfiSessionTelemetryStats {
+    return try FfiConverterTypeFfiSessionTelemetryStats.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiSessionTelemetryStats_lower(_ value: FfiSessionTelemetryStats) -> RustBuffer {
+    return FfiConverterTypeFfiSessionTelemetryStats.lower(value)
+}
+
+
 public struct FfiSessionTouchedFile: Equatable, Hashable {
     public var path: String
     public var displayPath: String
@@ -19339,6 +20091,84 @@ public func FfiConverterTypeFfiSessionTouchedFile_lift(_ buf: RustBuffer) throws
 #endif
 public func FfiConverterTypeFfiSessionTouchedFile_lower(_ value: FfiSessionTouchedFile) -> RustBuffer {
     return FfiConverterTypeFfiSessionTouchedFile.lower(value)
+}
+
+
+public struct FfiSessionUsage: Equatable, Hashable {
+    public var agentId: String
+    public var turns: UInt64
+    public var inputTokens: UInt64
+    public var outputTokens: UInt64
+    public var cacheReadTokens: UInt64
+    public var cacheWriteTokens: UInt64
+    public var estimatedCostUsd: Double
+    public var cacheSavingsUsd: Double
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(agentId: String, turns: UInt64, inputTokens: UInt64, outputTokens: UInt64, cacheReadTokens: UInt64, cacheWriteTokens: UInt64, estimatedCostUsd: Double, cacheSavingsUsd: Double) {
+        self.agentId = agentId
+        self.turns = turns
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
+        self.cacheReadTokens = cacheReadTokens
+        self.cacheWriteTokens = cacheWriteTokens
+        self.estimatedCostUsd = estimatedCostUsd
+        self.cacheSavingsUsd = cacheSavingsUsd
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiSessionUsage: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiSessionUsage: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiSessionUsage {
+        return
+            try FfiSessionUsage(
+                agentId: FfiConverterString.read(from: &buf), 
+                turns: FfiConverterUInt64.read(from: &buf), 
+                inputTokens: FfiConverterUInt64.read(from: &buf), 
+                outputTokens: FfiConverterUInt64.read(from: &buf), 
+                cacheReadTokens: FfiConverterUInt64.read(from: &buf), 
+                cacheWriteTokens: FfiConverterUInt64.read(from: &buf), 
+                estimatedCostUsd: FfiConverterDouble.read(from: &buf), 
+                cacheSavingsUsd: FfiConverterDouble.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiSessionUsage, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.agentId, into: &buf)
+        FfiConverterUInt64.write(value.turns, into: &buf)
+        FfiConverterUInt64.write(value.inputTokens, into: &buf)
+        FfiConverterUInt64.write(value.outputTokens, into: &buf)
+        FfiConverterUInt64.write(value.cacheReadTokens, into: &buf)
+        FfiConverterUInt64.write(value.cacheWriteTokens, into: &buf)
+        FfiConverterDouble.write(value.estimatedCostUsd, into: &buf)
+        FfiConverterDouble.write(value.cacheSavingsUsd, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiSessionUsage_lift(_ buf: RustBuffer) throws -> FfiSessionUsage {
+    return try FfiConverterTypeFfiSessionUsage.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiSessionUsage_lower(_ value: FfiSessionUsage) -> RustBuffer {
+    return FfiConverterTypeFfiSessionUsage.lower(value)
 }
 
 
@@ -21307,6 +22137,132 @@ public func FfiConverterTypeFfiTurnFoldHint_lift(_ buf: RustBuffer) throws -> Ff
 #endif
 public func FfiConverterTypeFfiTurnFoldHint_lower(_ value: FfiTurnFoldHint) -> RustBuffer {
     return FfiConverterTypeFfiTurnFoldHint.lower(value)
+}
+
+
+public struct FfiTurnTelemetry: Equatable, Hashable {
+    public var outputTps: Double?
+    public var ttftMs: UInt64?
+    public var activeGenerationMs: UInt64
+    public var totalDurationMs: UInt64
+    public var steps: UInt32
+    public var modelDurationMs: UInt64
+    public var toolDurationMs: UInt64
+    public var ttftSumMs: UInt64
+    public var ttftSamples: UInt32
+    public var inputTokens: UInt64
+    public var outputTokens: UInt64
+    public var timedOutputTokens: UInt64
+    public var cacheReadTokens: UInt64
+    public var cacheWriteTokens: UInt64
+    public var estimatedCostUsd: Double
+    public var costIsOfficial: Bool
+    public var isStreaming: Bool
+    public var isEstimated: Bool
+    public var model: String?
+    public var updatedAtMs: Int64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(outputTps: Double?, ttftMs: UInt64?, activeGenerationMs: UInt64, totalDurationMs: UInt64, steps: UInt32, modelDurationMs: UInt64, toolDurationMs: UInt64, ttftSumMs: UInt64, ttftSamples: UInt32, inputTokens: UInt64, outputTokens: UInt64, timedOutputTokens: UInt64, cacheReadTokens: UInt64, cacheWriteTokens: UInt64, estimatedCostUsd: Double, costIsOfficial: Bool, isStreaming: Bool, isEstimated: Bool, model: String?, updatedAtMs: Int64) {
+        self.outputTps = outputTps
+        self.ttftMs = ttftMs
+        self.activeGenerationMs = activeGenerationMs
+        self.totalDurationMs = totalDurationMs
+        self.steps = steps
+        self.modelDurationMs = modelDurationMs
+        self.toolDurationMs = toolDurationMs
+        self.ttftSumMs = ttftSumMs
+        self.ttftSamples = ttftSamples
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
+        self.timedOutputTokens = timedOutputTokens
+        self.cacheReadTokens = cacheReadTokens
+        self.cacheWriteTokens = cacheWriteTokens
+        self.estimatedCostUsd = estimatedCostUsd
+        self.costIsOfficial = costIsOfficial
+        self.isStreaming = isStreaming
+        self.isEstimated = isEstimated
+        self.model = model
+        self.updatedAtMs = updatedAtMs
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiTurnTelemetry: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiTurnTelemetry: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiTurnTelemetry {
+        return
+            try FfiTurnTelemetry(
+                outputTps: FfiConverterOptionDouble.read(from: &buf), 
+                ttftMs: FfiConverterOptionUInt64.read(from: &buf), 
+                activeGenerationMs: FfiConverterUInt64.read(from: &buf), 
+                totalDurationMs: FfiConverterUInt64.read(from: &buf), 
+                steps: FfiConverterUInt32.read(from: &buf), 
+                modelDurationMs: FfiConverterUInt64.read(from: &buf), 
+                toolDurationMs: FfiConverterUInt64.read(from: &buf), 
+                ttftSumMs: FfiConverterUInt64.read(from: &buf), 
+                ttftSamples: FfiConverterUInt32.read(from: &buf), 
+                inputTokens: FfiConverterUInt64.read(from: &buf), 
+                outputTokens: FfiConverterUInt64.read(from: &buf), 
+                timedOutputTokens: FfiConverterUInt64.read(from: &buf), 
+                cacheReadTokens: FfiConverterUInt64.read(from: &buf), 
+                cacheWriteTokens: FfiConverterUInt64.read(from: &buf), 
+                estimatedCostUsd: FfiConverterDouble.read(from: &buf), 
+                costIsOfficial: FfiConverterBool.read(from: &buf), 
+                isStreaming: FfiConverterBool.read(from: &buf), 
+                isEstimated: FfiConverterBool.read(from: &buf), 
+                model: FfiConverterOptionString.read(from: &buf), 
+                updatedAtMs: FfiConverterInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiTurnTelemetry, into buf: inout [UInt8]) {
+        FfiConverterOptionDouble.write(value.outputTps, into: &buf)
+        FfiConverterOptionUInt64.write(value.ttftMs, into: &buf)
+        FfiConverterUInt64.write(value.activeGenerationMs, into: &buf)
+        FfiConverterUInt64.write(value.totalDurationMs, into: &buf)
+        FfiConverterUInt32.write(value.steps, into: &buf)
+        FfiConverterUInt64.write(value.modelDurationMs, into: &buf)
+        FfiConverterUInt64.write(value.toolDurationMs, into: &buf)
+        FfiConverterUInt64.write(value.ttftSumMs, into: &buf)
+        FfiConverterUInt32.write(value.ttftSamples, into: &buf)
+        FfiConverterUInt64.write(value.inputTokens, into: &buf)
+        FfiConverterUInt64.write(value.outputTokens, into: &buf)
+        FfiConverterUInt64.write(value.timedOutputTokens, into: &buf)
+        FfiConverterUInt64.write(value.cacheReadTokens, into: &buf)
+        FfiConverterUInt64.write(value.cacheWriteTokens, into: &buf)
+        FfiConverterDouble.write(value.estimatedCostUsd, into: &buf)
+        FfiConverterBool.write(value.costIsOfficial, into: &buf)
+        FfiConverterBool.write(value.isStreaming, into: &buf)
+        FfiConverterBool.write(value.isEstimated, into: &buf)
+        FfiConverterOptionString.write(value.model, into: &buf)
+        FfiConverterInt64.write(value.updatedAtMs, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTurnTelemetry_lift(_ buf: RustBuffer) throws -> FfiTurnTelemetry {
+    return try FfiConverterTypeFfiTurnTelemetry.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTurnTelemetry_lower(_ value: FfiTurnTelemetry) -> RustBuffer {
+    return FfiConverterTypeFfiTurnTelemetry.lower(value)
 }
 
 
@@ -26824,6 +27780,399 @@ public func FfiConverterTypeConnectedHostStatus_lower(_ value: ConnectedHostStat
 
 
 
+public enum FfiAccountFailoverMode: Equatable, Hashable {
+    
+    case manual
+    case autoAfterOptIn
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiAccountFailoverMode: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiAccountFailoverMode: FfiConverterRustBuffer {
+    typealias SwiftType = FfiAccountFailoverMode
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiAccountFailoverMode {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .manual
+        
+        case 2: return .autoAfterOptIn
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiAccountFailoverMode, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .manual:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .autoAfterOptIn:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAccountFailoverMode_lift(_ buf: RustBuffer) throws -> FfiAccountFailoverMode {
+    return try FfiConverterTypeFfiAccountFailoverMode.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAccountFailoverMode_lower(_ value: FfiAccountFailoverMode) -> RustBuffer {
+    return FfiConverterTypeFfiAccountFailoverMode.lower(value)
+}
+
+
+
+
+public enum FfiAccountIsolationKind: Equatable, Hashable {
+    
+    case envDir
+    case gcpAdc
+    case apiKey
+    case singleHostUnsupported
+    case wrapperPinnedUnsupported
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiAccountIsolationKind: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiAccountIsolationKind: FfiConverterRustBuffer {
+    typealias SwiftType = FfiAccountIsolationKind
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiAccountIsolationKind {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .envDir
+        
+        case 2: return .gcpAdc
+        
+        case 3: return .apiKey
+        
+        case 4: return .singleHostUnsupported
+        
+        case 5: return .wrapperPinnedUnsupported
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiAccountIsolationKind, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .envDir:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .gcpAdc:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .apiKey:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .singleHostUnsupported:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .wrapperPinnedUnsupported:
+            writeInt(&buf, Int32(5))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAccountIsolationKind_lift(_ buf: RustBuffer) throws -> FfiAccountIsolationKind {
+    return try FfiConverterTypeFfiAccountIsolationKind.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAccountIsolationKind_lower(_ value: FfiAccountIsolationKind) -> RustBuffer {
+    return FfiConverterTypeFfiAccountIsolationKind.lower(value)
+}
+
+
+
+
+public enum FfiAccountSelectionStrategy: Equatable, Hashable {
+    
+    case defaultSlot
+    case leastUsedWeekly
+    case soonestReset
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiAccountSelectionStrategy: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiAccountSelectionStrategy: FfiConverterRustBuffer {
+    typealias SwiftType = FfiAccountSelectionStrategy
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiAccountSelectionStrategy {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .defaultSlot
+        
+        case 2: return .leastUsedWeekly
+        
+        case 3: return .soonestReset
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiAccountSelectionStrategy, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .defaultSlot:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .leastUsedWeekly:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .soonestReset:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAccountSelectionStrategy_lift(_ buf: RustBuffer) throws -> FfiAccountSelectionStrategy {
+    return try FfiConverterTypeFfiAccountSelectionStrategy.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAccountSelectionStrategy_lower(_ value: FfiAccountSelectionStrategy) -> RustBuffer {
+    return FfiConverterTypeFfiAccountSelectionStrategy.lower(value)
+}
+
+
+
+
+public enum FfiAccountSlotAuthState: Equatable, Hashable {
+    
+    case ready
+    case unauthenticated
+    case authRequired
+    case cooldown
+    case exhausted
+    case unknown
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiAccountSlotAuthState: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiAccountSlotAuthState: FfiConverterRustBuffer {
+    typealias SwiftType = FfiAccountSlotAuthState
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiAccountSlotAuthState {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .ready
+        
+        case 2: return .unauthenticated
+        
+        case 3: return .authRequired
+        
+        case 4: return .cooldown
+        
+        case 5: return .exhausted
+        
+        case 6: return .unknown
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiAccountSlotAuthState, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .ready:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .unauthenticated:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .authRequired:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .cooldown:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .exhausted:
+            writeInt(&buf, Int32(5))
+        
+        
+        case .unknown:
+            writeInt(&buf, Int32(6))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAccountSlotAuthState_lift(_ buf: RustBuffer) throws -> FfiAccountSlotAuthState {
+    return try FfiConverterTypeFfiAccountSlotAuthState.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAccountSlotAuthState_lower(_ value: FfiAccountSlotAuthState) -> RustBuffer {
+    return FfiConverterTypeFfiAccountSlotAuthState.lower(value)
+}
+
+
+
+
+public enum FfiAccountSlotSchedulingRole: Equatable, Hashable {
+    
+    case auto
+    case standby
+    case paused
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiAccountSlotSchedulingRole: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiAccountSlotSchedulingRole: FfiConverterRustBuffer {
+    typealias SwiftType = FfiAccountSlotSchedulingRole
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiAccountSlotSchedulingRole {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .auto
+        
+        case 2: return .standby
+        
+        case 3: return .paused
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiAccountSlotSchedulingRole, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .auto:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .standby:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .paused:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAccountSlotSchedulingRole_lift(_ buf: RustBuffer) throws -> FfiAccountSlotSchedulingRole {
+    return try FfiConverterTypeFfiAccountSlotSchedulingRole.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAccountSlotSchedulingRole_lower(_ value: FfiAccountSlotSchedulingRole) -> RustBuffer {
+    return FfiConverterTypeFfiAccountSlotSchedulingRole.lower(value)
+}
+
+
+
+
 public enum FfiAcpAgentSource: Equatable, Hashable {
     
     case builtinCatalog
@@ -28595,6 +29944,107 @@ public func FfiConverterTypeFfiContextOccupancyLevel_lift(_ buf: RustBuffer) thr
 #endif
 public func FfiConverterTypeFfiContextOccupancyLevel_lower(_ value: FfiContextOccupancyLevel) -> RustBuffer {
     return FfiConverterTypeFfiContextOccupancyLevel.lower(value)
+}
+
+
+
+
+public enum FfiConversationFailoverStatus: Equatable, Hashable {
+    
+    case idle
+    case burstBackoff
+    case offerAvailable
+    case switching
+    case pausedPartialTurn
+    case deliveryUncertain
+    case allExhausted
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiConversationFailoverStatus: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiConversationFailoverStatus: FfiConverterRustBuffer {
+    typealias SwiftType = FfiConversationFailoverStatus
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiConversationFailoverStatus {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .idle
+        
+        case 2: return .burstBackoff
+        
+        case 3: return .offerAvailable
+        
+        case 4: return .switching
+        
+        case 5: return .pausedPartialTurn
+        
+        case 6: return .deliveryUncertain
+        
+        case 7: return .allExhausted
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiConversationFailoverStatus, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .idle:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .burstBackoff:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .offerAvailable:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .switching:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .pausedPartialTurn:
+            writeInt(&buf, Int32(5))
+        
+        
+        case .deliveryUncertain:
+            writeInt(&buf, Int32(6))
+        
+        
+        case .allExhausted:
+            writeInt(&buf, Int32(7))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiConversationFailoverStatus_lift(_ buf: RustBuffer) throws -> FfiConversationFailoverStatus {
+    return try FfiConverterTypeFfiConversationFailoverStatus.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiConversationFailoverStatus_lower(_ value: FfiConversationFailoverStatus) -> RustBuffer {
+    return FfiConverterTypeFfiConversationFailoverStatus.lower(value)
 }
 
 
@@ -36008,6 +37458,30 @@ fileprivate struct FfiConverterOptionInt64: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionFloat: FfiConverterRustBuffer {
+    typealias SwiftType = Float?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterFloat.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterFloat.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionDouble: FfiConverterRustBuffer {
     typealias SwiftType = Double?
 
@@ -36144,6 +37618,30 @@ fileprivate struct FfiConverterOptionTypeAgentWaitingSummary: FfiConverterRustBu
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeAgentWaitingSummary.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeFfiAccountSlotsSnapshot: FfiConverterRustBuffer {
+    typealias SwiftType = FfiAccountSlotsSnapshot?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiAccountSlotsSnapshot.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiAccountSlotsSnapshot.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -36656,6 +38154,30 @@ fileprivate struct FfiConverterOptionTypeFfiSandboxPolicy: FfiConverterRustBuffe
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeFfiSessionTelemetrySnapshot: FfiConverterRustBuffer {
+    typealias SwiftType = FfiSessionTelemetrySnapshot?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiSessionTelemetrySnapshot.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiSessionTelemetrySnapshot.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeFfiTerminalByteChunk: FfiConverterRustBuffer {
     typealias SwiftType = FfiTerminalByteChunk?
 
@@ -36768,6 +38290,30 @@ fileprivate struct FfiConverterOptionTypeFfiTurnFoldHint: FfiConverterRustBuffer
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeFfiTurnFoldHint.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeFfiTurnTelemetry: FfiConverterRustBuffer {
+    typealias SwiftType = FfiTurnTelemetry?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiTurnTelemetry.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiTurnTelemetry.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -38215,6 +39761,31 @@ fileprivate struct FfiConverterSequenceTypeFfiControlOperationItem: FfiConverter
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeFfiConversationFailoverState: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiConversationFailoverState]
+
+    public static func write(_ value: [FfiConversationFailoverState], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiConversationFailoverState.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiConversationFailoverState] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiConversationFailoverState]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiConversationFailoverState.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeFfiConversationSearchHit: FfiConverterRustBuffer {
     typealias SwiftType = [FfiConversationSearchHit]
 
@@ -38407,6 +39978,31 @@ fileprivate struct FfiConverterSequenceTypeFfiExtractedCodeBlock: FfiConverterRu
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeFfiExtractedCodeBlock.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiFailoverCandidateSummary: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiFailoverCandidateSummary]
+
+    public static func write(_ value: [FfiFailoverCandidateSummary], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiFailoverCandidateSummary.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiFailoverCandidateSummary] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiFailoverCandidateSummary]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiFailoverCandidateSummary.read(from: &buf))
         }
         return seq
     }
@@ -38965,6 +40561,56 @@ fileprivate struct FfiConverterSequenceTypeFfiPromptBadge: FfiConverterRustBuffe
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeFfiProviderAccountSlot: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiProviderAccountSlot]
+
+    public static func write(_ value: [FfiProviderAccountSlot], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiProviderAccountSlot.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiProviderAccountSlot] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiProviderAccountSlot]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiProviderAccountSlot.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiProviderLoginMethodOption: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiProviderLoginMethodOption]
+
+    public static func write(_ value: [FfiProviderLoginMethodOption], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiProviderLoginMethodOption.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiProviderLoginMethodOption] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiProviderLoginMethodOption]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiProviderLoginMethodOption.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeFfiProviderModelCatalog: FfiConverterRustBuffer {
     typealias SwiftType = [FfiProviderModelCatalog]
 
@@ -39007,6 +40653,31 @@ fileprivate struct FfiConverterSequenceTypeFfiProviderModelSpec: FfiConverterRus
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeFfiProviderModelSpec.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiProviderMultiAccountCapability: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiProviderMultiAccountCapability]
+
+    public static func write(_ value: [FfiProviderMultiAccountCapability], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiProviderMultiAccountCapability.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiProviderMultiAccountCapability] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiProviderMultiAccountCapability]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiProviderMultiAccountCapability.read(from: &buf))
         }
         return seq
     }
@@ -40315,6 +41986,31 @@ fileprivate struct FfiConverterSequenceTypeSessionPlanStepView: FfiConverterRust
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeFfiAccountIsolationKind: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiAccountIsolationKind]
+
+    public static func write(_ value: [FfiAccountIsolationKind], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiAccountIsolationKind.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiAccountIsolationKind] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiAccountIsolationKind]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiAccountIsolationKind.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeFfiComposerContextInput: FfiConverterRustBuffer {
     typealias SwiftType = [FfiComposerContextInput]
 
@@ -40662,6 +42358,32 @@ fileprivate struct FfiConverterDictionaryStringTypeFfiWorkspaceOrganizeStatus: F
         for _ in 0..<len {
             let key = try FfiConverterString.read(from: &buf)
             let value = try FfiConverterTypeFfiWorkspaceOrganizeStatus.read(from: &buf)
+            dict[key] = value
+        }
+        return dict
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterDictionaryStringTypeFfiAccountSlotSchedulingRole: FfiConverterRustBuffer {
+    public static func write(_ value: [String: FfiAccountSlotSchedulingRole], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for (key, value) in value {
+            FfiConverterString.write(key, into: &buf)
+            FfiConverterTypeFfiAccountSlotSchedulingRole.write(value, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [String: FfiAccountSlotSchedulingRole] {
+        let len: Int32 = try readInt(&buf)
+        var dict = [String: FfiAccountSlotSchedulingRole]()
+        dict.reserveCapacity(Int(len))
+        for _ in 0..<len {
+            let key = try FfiConverterString.read(from: &buf)
+            let value = try FfiConverterTypeFfiAccountSlotSchedulingRole.read(from: &buf)
             dict[key] = value
         }
         return dict
@@ -41264,6 +42986,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_kill_terminal() != 53980) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_list_account_slots() != 21877) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_list_account_slots_json() != 14562) {
@@ -42040,6 +43765,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_get_audit_chain_status_json() != 42022) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_get_cached_session_telemetry() != 19773) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_get_cached_session_telemetry_json() != 9621) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -42047,6 +43775,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_get_personal_router_status_json() != 33134) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_get_session_telemetry() != 44316) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_get_session_telemetry_json() != 25480) {

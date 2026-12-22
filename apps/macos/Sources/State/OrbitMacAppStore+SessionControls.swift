@@ -214,7 +214,7 @@ extension OrbitMacAppStore {
             OrbitActiveSubagentMiniSummary(
                 id: item.id,
                 hostId: item.hostId,
-                targetAgentId: item.childAgentId ?? item.id,
+                targetAgentId: item.childAgentId ?? item.providerSubagentId ?? item.id,
                 title: item.title,
                 role: item.role,
                 isAwaitingPermission: item.status == .awaitingPermission,

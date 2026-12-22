@@ -12,6 +12,7 @@ struct OrbitMacInlineAgentMessageCard: View {
     let blocks: [FfiRichBlock]
     let density: OrbitPlatformDensity
     let highlightQuery: String
+    var liveSubagents: [OrbitOverviewSubagentItem] = []
     var subagentEntries: [FfiSessionSubagentEntry] = []
     let router: OrbitMacStageActionRouter
     var kind: FfiAgentMessageKind = .directMessage
@@ -56,21 +57,24 @@ struct OrbitMacInlineAgentMessageCard: View {
                             isExpanded = !effectiveExpanded
                         }
                     } label: {
-                        let avatarSeed = resolvedAgentId ?? resolvedTitle
-                        let matchedSlug = resolvedAgentId.flatMap { aid in
-                            subagentEntries.first(where: {
-                                $0.childAgentId == aid || $0.providerSubagentId == aid || $0.id == aid
-                            })?.avatarSlug
-                        }
+                        let matched = OrbitMacStageOverviewLogic.resolveSubagentMatch(
+                            childAgentId: resolvedAgentId,
+                            callId: resolvedAgentId,
+                            roleOrTitle: resolvedTitle,
+                            liveSubagents: liveSubagents,
+                            subagentEntries: subagentEntries
+                        )
+                        let avatarSeed = matched?.seed ?? resolvedAgentId ?? resolvedTitle
                         let messageAvatarStatus: OrbitSubagentAvatarStatus = permissionContext != nil
                             ? .awaitingPermission
-                            : .completed
+                            : (matched?.status ?? .completed)
                         HStack(spacing: 6) {
                             OrbitSubagentAvatarView(
                                 seed: avatarSeed,
                                 size: 18,
-                                assetOverride: OrbitSubagentAvatarRoster.asset(forSlug: matchedSlug),
-                                status: messageAvatarStatus
+                                assetOverride: matched?.asset,
+                                status: messageAvatarStatus,
+                                showStatusBadge: !messageAvatarStatus.isActive
                             )
 
                             Text(resolvedTitle)
@@ -202,6 +206,7 @@ struct OrbitMacPersonalAgentFinishReportCard: View {
     let permissionContext: FfiPermissionCheckpointRef?
     let density: OrbitPlatformDensity
     let highlightQuery: String
+    var liveSubagents: [OrbitOverviewSubagentItem] = []
     var subagentEntries: [FfiSessionSubagentEntry] = []
     let router: OrbitMacStageActionRouter
     var onResolvePermissionCheckpoint: ((String, String, String, String) async -> Bool)? = nil
@@ -233,19 +238,24 @@ struct OrbitMacPersonalAgentFinishReportCard: View {
             ? (sourceTitle ?? OrbitL10n.tr("Worker"))
             : OrbitL10n.tr("Worker")
         let badge = statusBadge
-        let avatarSeed = sourceAgentId ?? workerTitle
-        let matchedSlug = sourceAgentId.flatMap { aid in
-            subagentEntries.first(where: {
-                $0.childAgentId == aid || $0.providerSubagentId == aid || $0.id == aid
-            })?.avatarSlug
-        }
-        let reportAvatarStatus: OrbitSubagentAvatarStatus = {
+        let matched = OrbitMacStageOverviewLogic.resolveSubagentMatch(
+            childAgentId: sourceAgentId,
+            callId: sourceAgentId,
+            roleOrTitle: workerTitle,
+            liveSubagents: liveSubagents,
+            subagentEntries: subagentEntries
+        )
+        let avatarSeed = matched?.seed ?? sourceAgentId ?? workerTitle
+        let fallbackReportStatus: OrbitSubagentAvatarStatus = {
             let lower = (event ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if lower.contains("fail") || lower.contains("error") { return .failed }
             if lower.contains("permission") || lower.contains("attention") { return .awaitingPermission }
             if lower.contains("cancel") || lower.contains("stop") { return .canceled }
             return .completed
         }()
+        let reportAvatarStatus: OrbitSubagentAvatarStatus = permissionContext != nil
+            ? .awaitingPermission
+            : (matched?.status ?? fallbackReportStatus)
         let matchesSearch = !highlightQuery.isEmpty
             && OrbitStageTraceSearchHelper.containsQuery(cleanBody, query: highlightQuery)
         let effectiveExpanded = isExpanded || matchesSearch
@@ -261,7 +271,7 @@ struct OrbitMacPersonalAgentFinishReportCard: View {
                         OrbitSubagentAvatarView(
                             seed: avatarSeed,
                             size: 20,
-                            assetOverride: OrbitSubagentAvatarRoster.asset(forSlug: matchedSlug),
+                            assetOverride: matched?.asset,
                             status: reportAvatarStatus,
                             showStatusBadge: !reportAvatarStatus.isActive
                         )

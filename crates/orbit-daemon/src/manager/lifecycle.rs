@@ -1656,13 +1656,14 @@ impl AgentOrchestrator {
             agent_labels.insert(orbit_protocol::LABEL_ACCOUNT_SLOT_PINNED.into(), "1".into());
         } else if provider != ProviderKind::Acp
             && let Some(mgr) = self.account_slots().await
-            && mgr.get_policy().await.new_session_strategy
-                == orbit_protocol::AccountSelectionStrategy::LeastUsedWeekly
-            && let Some(selected_slot) = mgr
-                .select_slot_for_new_session(provider, model.as_deref())
-                .await
         {
-            agent_labels.insert(orbit_protocol::LABEL_ACCOUNT_SLOT_ID.into(), selected_slot);
+            let running_load = self.live_running_counts_by_provider_slot().await;
+            if let Some(selected_slot) = mgr
+                .select_slot_for_new_session_with_load(provider, model.as_deref(), &running_load)
+                .await
+            {
+                agent_labels.insert(orbit_protocol::LABEL_ACCOUNT_SLOT_ID.into(), selected_slot);
+            }
         }
         let allocated_handle = allocate_unique_handle(
             spec.handle.as_deref(),
@@ -4507,6 +4508,76 @@ impl AgentOrchestrator {
         ))
     }
 
+    /// Resume a quota-blocked conversation whose **own current account slot** has just reset and
+    /// recovered quota (`clear_self_recovered_failovers`), replaying ONLY the exact blocked prompt
+    /// captured at quota exhaustion (never a newer in-flight human prompt or an archived session),
+    /// and waking an auto-paused goal without needlessly switching slots.
+    pub async fn resume_self_recovered_agent(
+        self: &Arc<Self>,
+        agent_id: &str,
+        expected_msg_id: Option<&str>,
+    ) {
+        let Some(mgr) = self.account_slots().await else {
+            return;
+        };
+        let aid_check = agent_id.to_string();
+        let Ok(Some(ag)) = self.try_store(move |s| s.get_agent(&aid_check)).await else {
+            return;
+        };
+        if ag.archived_at.is_some()
+            || matches!(
+                ag.status,
+                AgentStatus::Running { .. } | AgentStatus::Initializing
+            )
+        {
+            return;
+        }
+        let lock = {
+            let slot = self.slots.get_or_create(agent_id);
+            Arc::clone(&slot.account_switch_lock)
+        };
+        let _guard = lock.lock().await;
+        let mut replayed_blocked_prompt = false;
+        if let Some(exp_id) = expected_msg_id
+            && let Some(peeked) = mgr.peek_blocked_prompt(agent_id).await
+            && peeked.msg_id == exp_id
+            && self.get_or_resume_driver(agent_id).await.is_ok()
+            && self.wait_for_driver_ready(agent_id).await.is_ok()
+            && let Some(blocked) = mgr.take_blocked_prompt_matching(agent_id, exp_id).await
+        {
+            let replay_msg_id = format!("{}_reset", blocked.msg_id);
+            if let Err(err) = self
+                .dispatch_user_prompt_with_handoff(
+                    agent_id,
+                    blocked.prompt.clone(),
+                    None,
+                    Vec::new(),
+                    None,
+                    ActiveTurnBehavior::Queue,
+                    Some(replay_msg_id),
+                    false,
+                    true,
+                )
+                .await
+            {
+                mgr.restore_blocked_prompt_if_absent(agent_id, blocked)
+                    .await;
+                tracing::warn!(
+                    agent_id = %agent_id,
+                    error = %err,
+                    "failed to replay blocked prompt after account quota reset"
+                );
+            } else {
+                replayed_blocked_prompt = true;
+            }
+        }
+        if let Some(goals) = self.goals().await {
+            goals
+                .on_agent_account_switched(agent_id, replayed_blocked_prompt)
+                .await;
+        }
+    }
+
     pub(super) fn has_pending_account_slot_switch(&self, agent_id: &str) -> bool {
         self.slots
             .with_existing_state(agent_id, |st| {
@@ -4926,11 +4997,14 @@ impl AgentOrchestrator {
                 .stop_and_wait_driver_with_cleanup(agent_id, PendingGateCleanup::ResolveInTimeline)
                 .await;
 
-            // 2. Retire any heartbeats & armed conditional timers bound to this agent
+            // 2. Retire any heartbeats, armed conditional timers, and stale failover state bound to this agent
             if let Some(timers) = self.conditional_timers().await {
                 timers
                     .cancel_all_for_agent(agent_id, "Agent archived")
                     .await;
+            }
+            if let Some(mgr) = self.account_slots().await {
+                mgr.clear_failover_for_archived_agent(agent_id).await;
             }
             // 3. Soft-archive record in SQLite, settle running provider subagents/bg tasks & delete heartbeats
             let aid_arch = agent_id.to_string();

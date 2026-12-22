@@ -2,6 +2,70 @@ import AppKit
 import Foundation
 import SwiftUI
 
+// MARK: - Git Diff Plumbing Meta Filter & Hunk Header Formatter
+
+enum OrbitDiffMetaFilter {
+    /// Returns `true` for redundant raw git plumbing lines (`diff --git`, `index ...`, `--- a/...`,
+    /// `+++ b/...`) that duplicate the Review file header bar, while preserving meaningful metadata
+    /// such as binary file notices, renames, file mode changes, and `\ No newline at end of file`.
+    static func shouldHidePlumbingMetaLine(_ line: FfiDiffLine) -> Bool {
+        guard line.kind == .meta else { return false }
+        let text = line.content
+        return text.hasPrefix("diff --git ")
+            || text.hasPrefix("index ")
+            || text.hasPrefix("--- ")
+            || text.hasPrefix("+++ ")
+    }
+
+    /// Overload for side-by-side header rows that carry raw text without an `FfiDiffLine` wrapper.
+    static func shouldHidePlumbingHeaderText(_ text: String) -> Bool {
+        text.hasPrefix("diff --git ")
+            || text.hasPrefix("index ")
+            || text.hasPrefix("--- ")
+            || text.hasPrefix("+++ ")
+    }
+}
+
+enum OrbitDiffHunkHeaderFormatter {
+    /// Splits a standard unified hunk header (`@@ -15,9 +15,11 @@ extension Foo {`) into its
+    /// monospaced range token and optional trailing symbol/function context for crisp two-tone display.
+    static func splitHeader(_ raw: String) -> (range: String, context: String?) {
+        let trimmed = raw.trimmingCharacters(in: .newlines)
+        guard trimmed.hasPrefix("@@") else {
+            return (trimmed, nil)
+        }
+        let afterOpen = trimmed.index(trimmed.startIndex, offsetBy: 2)
+        guard let closeRange = trimmed.range(of: "@@", range: afterOpen..<trimmed.endIndex) else {
+            return (trimmed, nil)
+        }
+        let rangePart = String(trimmed[..<closeRange.upperBound])
+        let contextPart = String(trimmed[closeRange.upperBound...]).trimmingCharacters(in: .whitespaces)
+        return (rangePart, contextPart.isEmpty ? nil : contextPart)
+    }
+
+    static func attributedNSHeader(_ raw: String, palette: OrbitPalette) -> NSAttributedString {
+        let parts = splitHeader(raw)
+        let out = NSMutableAttributedString()
+        out.append(NSAttributedString(
+            string: parts.range,
+            attributes: [
+                .font: NSFont.monospacedSystemFont(ofSize: 11, weight: .semibold),
+                .foregroundColor: NSColor(palette.fgMuted),
+            ]
+        ))
+        if let ctx = parts.context {
+            out.append(NSAttributedString(
+                string: "  \(ctx)",
+                attributes: [
+                    .font: NSFont.monospacedSystemFont(ofSize: 11, weight: .regular),
+                    .foregroundColor: NSColor(palette.fgSecondary),
+                ]
+            ))
+        }
+        return out
+    }
+}
+
 // MARK: - Side-by-Side Diff Pairing Engine (Pure Logic, Unit Tested by `OrbitMacTests`)
 
 public struct OrbitSideBySideDiffRow: Identifiable, Equatable, Sendable {

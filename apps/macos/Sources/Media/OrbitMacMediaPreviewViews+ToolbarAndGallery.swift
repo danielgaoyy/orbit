@@ -30,7 +30,6 @@ private struct OrbitMediaCiteTimestampButton: View {
             .background(palette.subtleFill, in: Capsule())
         }
         .buttonStyle(OrbitMacTactilePlainButtonStyle())
-        .orbitPointingHandCursor()
         .help(OrbitL10n.tr("Cite current timestamp in Composer"))
     }
 }
@@ -248,7 +247,6 @@ extension OrbitMacMediaPreviewSheetView {
             .background(palette.subtleFill, in: Capsule())
         }
         .buttonStyle(OrbitMacTactilePlainButtonStyle())
-        .orbitPointingHandCursor()
         .help(OrbitL10n.fmt("Cite page %d in Composer", currentPdfPage))
     }
 
@@ -294,7 +292,6 @@ extension OrbitMacMediaPreviewSheetView {
                 .background(isSelected ? palette.elevated : Color.clear, in: Capsule())
         }
         .buttonStyle(OrbitMacTactilePlainButtonStyle())
-        .orbitPointingHandCursor()
     }
 
     // MARK: - Window-Mode Media Body & Gallery Chrome
@@ -436,7 +433,6 @@ extension OrbitMacMediaPreviewSheetView {
                         .orbitLiquidGlassCapsule(interactive: true)
                 }
                 .buttonStyle(OrbitMacTactilePlainButtonStyle())
-                .orbitPointingHandCursor()
                 .padding(.leading, 18)
             }
             Spacer()
@@ -449,7 +445,6 @@ extension OrbitMacMediaPreviewSheetView {
                         .orbitLiquidGlassCapsule(interactive: true)
                 }
                 .buttonStyle(OrbitMacTactilePlainButtonStyle())
-                .orbitPointingHandCursor()
                 .padding(.trailing, 18)
             }
         }
@@ -480,7 +475,6 @@ extension OrbitMacMediaPreviewSheetView {
                                 .opacity(isSelected ? 1.0 : 0.62)
                         }
                         .buttonStyle(OrbitMacTactilePlainButtonStyle())
-                        .orbitPointingHandCursor()
                         .id(idx)
                         .help(thumbItem.displayTitle)
                     }

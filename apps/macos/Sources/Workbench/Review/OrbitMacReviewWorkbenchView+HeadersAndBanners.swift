@@ -23,25 +23,97 @@ private struct OrbitReviewModeSegmentedHeaderView: View {
     }
 
     var body: some View {
-        let unstagedLabel = unstagedCount > 0 && !isCompact
-            ? "\(OrbitL10n.tr("Unstaged")) \(unstagedCount)"
-            : OrbitL10n.tr("Unstaged")
-        let stagedLabel = stagedCount > 0 && !isCompact
-            ? "\(OrbitL10n.tr("Staged")) \(stagedCount)"
-            : OrbitL10n.tr("Staged")
-        let turnLabel = turnCount > 0 && !isCompact
-            ? "\(OrbitL10n.tr("Turn")) \(turnCount)"
-            : OrbitL10n.tr("Turn")
-
         OrbitInspectorSegmentedControl(
-            options: [
-                (value: OrbitMacReviewWorkbenchView.HeaderReviewMode.unstaged, label: unstagedLabel),
-                (value: OrbitMacReviewWorkbenchView.HeaderReviewMode.staged, label: stagedLabel),
-                (value: OrbitMacReviewWorkbenchView.HeaderReviewMode.turn, label: turnLabel),
+            segments: [
+                .init(
+                    value: OrbitMacReviewWorkbenchView.HeaderReviewMode.unstaged,
+                    label: OrbitL10n.tr("Unstaged"),
+                    countBadge: (!isCompact && unstagedCount > 0) ? "\(unstagedCount)" : nil
+                ),
+                .init(
+                    value: OrbitMacReviewWorkbenchView.HeaderReviewMode.staged,
+                    label: OrbitL10n.tr("Staged"),
+                    countBadge: (!isCompact && stagedCount > 0) ? "\(stagedCount)" : nil
+                ),
+                .init(
+                    value: OrbitMacReviewWorkbenchView.HeaderReviewMode.turn,
+                    label: OrbitL10n.tr("Turn"),
+                    countBadge: (!isCompact && turnCount > 0) ? "\(turnCount)" : nil
+                ),
             ],
             selection: $selection,
             palette: palette
         )
+        .fixedSize()
+    }
+}
+
+// MARK: - Quiet Hover-Aware Capsule Action Button (Never Wraps Vertically)
+
+struct OrbitReviewHeaderCapsuleButton: View {
+    let title: String
+    var systemImage: String? = nil
+    var isProminent: Bool = false
+    var isActive: Bool = false
+    var hasIndicatorDot: Bool = false
+    var indicatorColor: Color? = nil
+    var isDisabled: Bool = false
+    let palette: OrbitPalette
+    let action: () -> Void
+
+    @State private var isHovered: Bool = false
+
+    var body: some View {
+        let fg: Color = {
+            if isDisabled { return palette.fgFaint }
+            if isProminent { return palette.onPrimary }
+            if isActive || isHovered { return palette.fgPrimary }
+            return palette.fgSecondary
+        }()
+        let bg: Color = {
+            if isProminent {
+                return isHovered ? palette.primary.opacity(0.88) : palette.primary
+            }
+            if isActive { return palette.activeRowFill }
+            if isHovered && !isDisabled { return palette.activeRowFill.opacity(0.8) }
+            return palette.subtleFill.opacity(0.75)
+        }()
+
+        Button(action: action) {
+            HStack(spacing: 4) {
+                if hasIndicatorDot, let indicatorColor {
+                    Circle()
+                        .fill(indicatorColor)
+                        .frame(width: 5, height: 5)
+                }
+                if let systemImage {
+                    Image(systemName: systemImage)
+                        .font(.system(size: 10.5, weight: .semibold))
+                }
+                Text(title)
+                    .font(.system(size: 11, weight: isProminent || isActive ? .semibold : .medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(fg)
+            .padding(.horizontal, 9)
+            .frame(height: 22)
+            .background(bg, in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(
+                        isProminent ? Color.clear : palette.hairline.opacity(0.75),
+                        lineWidth: 0.5
+                    )
+            )
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .disabled(isDisabled)
+        .onHover { hovering in
+            if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling { return }
+            if isHovered != hovering { isHovered = hovering }
+        }
     }
 }
 
@@ -74,6 +146,8 @@ extension OrbitMacReviewWorkbenchView {
         inspectorWidth: CGFloat
     ) -> some View {
         let isCompact = inspectorWidth < 400
+        let showBranchName = inspectorWidth >= 520
+        let showQuickWrapToggle = inspectorWidth >= 380
         let scopedStashes = store.workbench.gitStashesByWorkspaceKey[wsKey] ?? []
         let modeBinding = Binding<HeaderReviewMode>(
             get: { currentHeaderMode },
@@ -91,7 +165,7 @@ extension OrbitMacReviewWorkbenchView {
             }
         )
 
-        OrbitInspectorPaneHeader(palette: palette) {
+        OrbitInspectorPaneHeader(palette: palette, height: 34) {
             OrbitReviewModeSegmentedHeaderView(
                 store: store,
                 scope: scope,
@@ -103,36 +177,41 @@ extension OrbitMacReviewWorkbenchView {
             )
         } trailing: {
             if review?.isGitRepo == true, let cwd = scope.validCwd {
+                let branchDisplay = review?.branch ?? OrbitL10n.tr("HEAD")
                 Button {
                     showBranchPopover.toggle()
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "arrow.triangle.branch")
                             .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(palette.fgMuted)
-                        if inspectorWidth >= 375 {
-                            Text(review?.branch ?? OrbitL10n.tr("HEAD"))
+                            .foregroundStyle(showBranchPopover ? palette.fgPrimary : palette.fgMuted)
+                        if showBranchName {
+                            Text(branchDisplay)
                                 .font(.system(size: 11, weight: .medium, design: .monospaced))
                                 .foregroundStyle(palette.fgSecondary)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
-                                .frame(maxWidth: inspectorWidth >= 460 ? 110 : 68)
+                                .frame(maxWidth: inspectorWidth >= 640 ? 148 : 104)
                         }
                         if let review, review.ahead > 0, inspectorWidth >= 360 {
                             Text("↑\(review.ahead)")
                                 .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .monospacedDigit()
                                 .foregroundStyle(palette.direct)
+                                .fixedSize()
                         }
                     }
-                    .padding(.horizontal, 6)
-                    .frame(height: 24)
+                    .padding(.horizontal, showBranchName || (review?.ahead ?? 0) > 0 ? 7 : 0)
+                    .frame(minWidth: 24, minHeight: 24, maxHeight: 24)
                     .background(
                         showBranchPopover ? palette.activeRowFill : Color.clear,
-                        in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        in: Capsule()
                     )
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
-                .help(review?.branch ?? OrbitL10n.tr("Switch Git branch…"))
+                .fixedSize()
+                .help("\(OrbitL10n.tr("Switch Git branch…")) (\(branchDisplay))")
                 .popover(isPresented: $showBranchPopover, arrowEdge: .bottom) {
                     OrbitMacGitBranchSwitcherPopover(
                         store: store,
@@ -146,36 +225,41 @@ extension OrbitMacReviewWorkbenchView {
                 }
 
                 if reviewScope == .workingTree {
-                    let hasDraftOrStaged = stagedCount > 0
-                        || !commitMessageDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    Button {
-                        commitDrawerExpanded.toggle()
-                    } label: {
-                        HStack(spacing: 4) {
-                            if hasDraftOrStaged {
-                                Circle()
-                                    .fill(stagedCount > 0 ? palette.direct : palette.accentSky)
-                                    .frame(width: 5, height: 5)
-                            }
-                            if inspectorWidth >= 340 {
-                                Text(OrbitL10n.tr("Commit"))
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundStyle(commitDrawerExpanded ? palette.fgPrimary : palette.fgSecondary)
-                            } else {
-                                Image(systemName: "checkmark.circle")
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundStyle(commitDrawerExpanded ? palette.fgPrimary : palette.fgSecondary)
-                            }
+                    let hasDraft = !commitMessageDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    if inspectorWidth >= 350 {
+                        OrbitReviewHeaderCapsuleButton(
+                            title: OrbitL10n.tr("Commit"),
+                            isProminent: stagedCount > 0 && !commitDrawerExpanded,
+                            isActive: commitDrawerExpanded,
+                            hasIndicatorDot: hasDraft && stagedCount == 0,
+                            indicatorColor: palette.accentSky,
+                            palette: palette
+                        ) {
+                            commitDrawerExpanded.toggle()
                         }
-                        .padding(.horizontal, inspectorWidth >= 340 ? 7 : 5)
-                        .frame(height: 24)
-                        .background(
-                            commitDrawerExpanded ? palette.activeRowFill : palette.subtleFill.opacity(0.65),
-                            in: RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        )
+                        .help(OrbitL10n.tr("Toggle Commit Drawer"))
+                    } else {
+                        OrbitInspectorIconButton(
+                            systemName: "checkmark.circle",
+                            help: OrbitL10n.tr("Toggle Commit Drawer"),
+                            isActive: commitDrawerExpanded,
+                            tint: stagedCount > 0 ? palette.direct : nil,
+                            palette: palette
+                        ) {
+                            commitDrawerExpanded.toggle()
+                        }
                     }
-                    .buttonStyle(.plain)
-                    .help(OrbitL10n.tr("Toggle Commit Drawer"))
+                }
+            }
+
+            if showQuickWrapToggle {
+                OrbitInspectorIconButton(
+                    systemName: "text.word.spacing",
+                    help: wrapLines ? OrbitL10n.tr("Disable Line Wrap") : OrbitL10n.tr("Wrap Lines"),
+                    isActive: wrapLines,
+                    palette: palette
+                ) {
+                    wrapLines.toggle()
                 }
             }
 
@@ -295,9 +379,10 @@ extension OrbitMacReviewWorkbenchView {
                 }
             } label: {
                 Image(systemName: "ellipsis")
-                    .font(.system(size: 13, weight: .medium))
+                    .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(palette.fgMuted)
-                    .frame(width: 26, height: 26)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Circle())
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
@@ -336,61 +421,84 @@ extension OrbitMacReviewWorkbenchView {
         let currentIndex = activeDiffFile.flatMap { cur in
             filteredFiles.firstIndex(where: { $0.path == cur.path })
         }
-        let isCompactBar = inspectorWidth < 380
+        let isCompactBar = inspectorWidth < 360
         let isUltraNarrow = inspectorWidth < 290
+        let showStageTextPill = inspectorWidth >= 500
+        let showInlineParentDir = inspectorWidth >= 620
 
         HStack(spacing: isCompactBar ? 4 : 6) {
             Button {
                 showFilePickerPopover.toggle()
             } label: {
-                HStack(spacing: 4) {
+                HStack(spacing: 5) {
                     if showAllFiles {
                         Image(systemName: "square.stack.3d.up")
-                            .font(.system(size: 11))
+                            .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(palette.fgMuted)
                         Text(OrbitL10n.fmt("All Files (%d)", filteredFiles.count))
-                            .font(.system(size: 11, weight: .semibold))
+                            .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(palette.fgPrimary)
                             .lineLimit(1)
                     } else if let file = activeDiffFile {
                         let isViewed = viewedPaths.contains(file.path)
+                        let basename = OrbitPathLogic.basename(file.path)
+                        let parentDir = (file.path as NSString).deletingLastPathComponent
                         Image(
                             systemName: isViewed
                                 ? "checkmark.circle.fill"
-                                : OrbitFileTreeModel.sfSymbolName(forFilename: OrbitPathLogic.basename(file.path))
+                                : OrbitFileTreeModel.sfSymbolName(forFilename: basename)
                         )
-                        .font(.system(size: 11))
+                        .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(isViewed ? palette.direct : palette.fgMuted)
+                        .fixedSize()
 
-                        Text(OrbitPathLogic.basename(file.path))
-                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        if showInlineParentDir && !parentDir.isEmpty && parentDir != "." {
+                            Text("\(OrbitPathLogic.shortPath(parentDir))/")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(palette.fgFaint)
+                                .lineLimit(1)
+                                .truncationMode(.head)
+                                .frame(maxWidth: 140, alignment: .trailing)
+                        }
+
+                        Text(basename)
+                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
                             .foregroundStyle(palette.fgPrimary)
                             .lineLimit(1)
                             .truncationMode(.middle)
 
                         if !isCompactBar {
-                            Text("+\(file.additions)")
-                                .font(.system(size: 11, design: .monospaced).monospacedDigit())
-                                .foregroundStyle(palette.added)
-                            Text("-\(file.deletions)")
-                                .font(.system(size: 11, design: .monospaced).monospacedDigit())
-                                .foregroundStyle(palette.removed)
+                            HStack(spacing: 3) {
+                                Text("+\(file.additions)")
+                                    .foregroundStyle(palette.added)
+                                Text("-\(file.deletions)")
+                                    .foregroundStyle(palette.removed)
+                            }
+                            .font(.system(size: 11, weight: .medium, design: .monospaced).monospacedDigit())
+                            .fixedSize()
                         }
                     }
 
                     Image(systemName: "chevron.down")
-                        .font(.system(size: 11, weight: .medium))
+                        .font(.system(size: 9, weight: .semibold))
                         .foregroundStyle(palette.fgFaint)
+                        .fixedSize()
                 }
-                .padding(.horizontal, isCompactBar ? 6 : 8)
+                .padding(.horizontal, isCompactBar ? 7 : 9)
                 .frame(height: 24)
                 .background(
-                    showFilePickerPopover ? palette.activeRowFill : palette.subtleFill.opacity(0.65),
-                    in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    showFilePickerPopover ? palette.activeRowFill : palette.subtleFill.opacity(0.75),
+                    in: Capsule()
                 )
+                .overlay(
+                    Capsule()
+                        .strokeBorder(palette.hairline.opacity(0.75), lineWidth: 0.5)
+                )
+                .contentShape(Capsule())
             }
             .buttonStyle(.plain)
             .layoutPriority(1)
+            .help(activeDiffFile?.path ?? OrbitL10n.tr("Switch changed file"))
             .popover(isPresented: $showFilePickerPopover, arrowEdge: .bottom) {
                 OrbitReviewFilePickerPopover(
                     rawFiles: rawFiles,
@@ -412,142 +520,139 @@ extension OrbitMacReviewWorkbenchView {
                 )
             }
 
-            Spacer(minLength: 2)
+            Spacer(minLength: 4)
 
             if !showAllFiles, let file = activeDiffFile {
                 let isViewed = viewedPaths.contains(file.path)
                 let isUntracked = untrackedSet.contains(file.path)
 
-                OrbitInspectorIconButton(
-                    systemName: isViewed ? "checkmark.circle.fill" : "circle",
-                    help: OrbitL10n.tr("Mark file as viewed"),
-                    isActive: isViewed,
-                    tint: isViewed ? palette.direct : nil,
-                    size: isCompactBar ? 22 : 24,
-                    palette: palette
-                ) {
-                    var set = store.workbench.viewedDiffPathsByScopeKey[scopeKey] ?? []
-                    if isViewed {
-                        set.remove(file.path)
-                    } else {
-                        set.insert(file.path)
+                HStack(spacing: isCompactBar ? 2 : 3) {
+                    OrbitInspectorIconButton(
+                        systemName: isViewed ? "checkmark.circle.fill" : "checkmark.circle",
+                        help: isViewed ? OrbitL10n.tr("Marked as viewed") : OrbitL10n.tr("Mark file as viewed"),
+                        isActive: isViewed,
+                        tint: isViewed ? palette.direct : nil,
+                        size: isCompactBar ? 22 : 24,
+                        palette: palette
+                    ) {
+                        var set = store.workbench.viewedDiffPathsByScopeKey[scopeKey] ?? []
+                        if isViewed {
+                            set.remove(file.path)
+                        } else {
+                            set.insert(file.path)
+                        }
+                        store.workbench.viewedDiffPathsByScopeKey[scopeKey] = set
                     }
-                    store.workbench.viewedDiffPathsByScopeKey[scopeKey] = set
-                }
 
-                if reviewScope == .workingTree {
-                    if showStaged {
-                        if isCompactBar {
-                            OrbitInspectorIconButton(
-                                systemName: "minus.circle",
-                                help: OrbitL10n.tr("Unstage"),
-                                isDisabled: isMutating,
-                                size: 22,
-                                palette: palette
-                            ) {
-                                unstagePaths(scope: scope, paths: [file.path])
+                    if reviewScope == .workingTree {
+                        if showStaged {
+                            if showStageTextPill {
+                                OrbitReviewHeaderCapsuleButton(
+                                    title: OrbitL10n.tr("Unstage"),
+                                    isDisabled: isMutating,
+                                    palette: palette
+                                ) {
+                                    unstagePaths(scope: scope, paths: [file.path])
+                                }
+                            } else {
+                                OrbitInspectorIconButton(
+                                    systemName: "minus.circle",
+                                    help: OrbitL10n.tr("Unstage"),
+                                    isDisabled: isMutating,
+                                    size: isCompactBar ? 22 : 24,
+                                    palette: palette
+                                ) {
+                                    unstagePaths(scope: scope, paths: [file.path])
+                                }
                             }
                         } else {
-                            Button {
-                                unstagePaths(scope: scope, paths: [file.path])
-                            } label: {
-                                Text(OrbitL10n.tr("Unstage"))
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundStyle(palette.fgSecondary)
-                                    .padding(.horizontal, 7)
-                                    .frame(height: 22)
-                                    .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            if showStageTextPill {
+                                OrbitReviewHeaderCapsuleButton(
+                                    title: OrbitL10n.tr("Stage"),
+                                    isDisabled: isMutating,
+                                    palette: palette
+                                ) {
+                                    stagePaths(scope: scope, paths: [file.path])
+                                }
+                            } else {
+                                OrbitInspectorIconButton(
+                                    systemName: "plus.circle",
+                                    help: OrbitL10n.tr("Stage"),
+                                    isDisabled: isMutating,
+                                    size: isCompactBar ? 22 : 24,
+                                    palette: palette
+                                ) {
+                                    stagePaths(scope: scope, paths: [file.path])
+                                }
                             }
-                            .buttonStyle(.plain)
-                            .disabled(isMutating)
-                        }
-                    } else {
-                        if isCompactBar {
+
                             OrbitInspectorIconButton(
-                                systemName: "plus.circle",
-                                help: OrbitL10n.tr("Stage"),
+                                systemName: "arrow.uturn.backward",
+                                help: OrbitL10n.tr("Discard file changes"),
                                 isDisabled: isMutating,
-                                size: 22,
+                                hoverTint: palette.danger,
+                                size: isCompactBar ? 22 : 24,
                                 palette: palette
                             ) {
-                                stagePaths(scope: scope, paths: [file.path])
+                                pendingDiscardFile = (path: file.path, isUntracked: isUntracked)
                             }
-                        } else {
-                            Button {
-                                stagePaths(scope: scope, paths: [file.path])
-                            } label: {
-                                Text(OrbitL10n.tr("Stage"))
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundStyle(palette.fgSecondary)
-                                    .padding(.horizontal, 7)
-                                    .frame(height: 22)
-                                    .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(isMutating)
-                        }
-
-                        OrbitInspectorIconButton(
-                            systemName: "arrow.uturn.backward",
-                            help: OrbitL10n.tr("Discard file changes"),
-                            isDisabled: isMutating,
-                            size: isCompactBar ? 22 : 24,
-                            palette: palette
-                        ) {
-                            pendingDiscardFile = (path: file.path, isUntracked: isUntracked)
                         }
                     }
-                }
 
-                OrbitInspectorIconButton(
-                    systemName: "doc.text",
-                    help: OrbitL10n.tr("Open File"),
-                    size: isCompactBar ? 22 : 24,
-                    palette: palette
-                ) {
-                    scope.openFileAtLocation(path: file.path, store: store)
+                    OrbitInspectorIconButton(
+                        systemName: "doc.text",
+                        help: OrbitL10n.tr("Open File"),
+                        size: isCompactBar ? 22 : 24,
+                        palette: palette
+                    ) {
+                        scope.openFileAtLocation(path: file.path, store: store)
+                    }
                 }
+                .fixedSize()
             }
 
             if !showAllFiles && filteredFiles.count > 1, let idx = currentIndex {
+                Rectangle()
+                    .fill(palette.hairline)
+                    .frame(width: 0.5, height: 14)
+
                 HStack(spacing: 1) {
-                    Button {
+                    OrbitInspectorIconButton(
+                        systemName: "chevron.left",
+                        help: OrbitL10n.tr("Previous File"),
+                        size: isUltraNarrow ? 18 : 22,
+                        iconSize: 10,
+                        palette: palette
+                    ) {
                         let prev = OrbitDiffFindLogic.wrappedIndex(current: idx, delta: -1, total: filteredFiles.count)
                         selectedFilePath = filteredFiles[prev].path
-                    } label: {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(palette.fgMuted)
-                            .frame(width: isUltraNarrow ? 16 : 20, height: 22)
                     }
-                    .buttonStyle(.plain)
-                    .help(OrbitL10n.tr("Previous File"))
 
                     if !isUltraNarrow {
                         Text("\(idx + 1)/\(filteredFiles.count)")
                             .font(.system(size: 11, design: .monospaced).monospacedDigit())
-                            .foregroundStyle(palette.fgFaint)
+                            .foregroundStyle(palette.fgMuted)
                             .fixedSize()
+                            .padding(.horizontal, 2)
                     }
 
-                    Button {
+                    OrbitInspectorIconButton(
+                        systemName: "chevron.right",
+                        help: OrbitL10n.tr("Next File"),
+                        size: isUltraNarrow ? 18 : 22,
+                        iconSize: 10,
+                        palette: palette
+                    ) {
                         let next = OrbitDiffFindLogic.wrappedIndex(current: idx, delta: 1, total: filteredFiles.count)
                         selectedFilePath = filteredFiles[next].path
-                    } label: {
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(palette.fgMuted)
-                            .frame(width: isUltraNarrow ? 16 : 20, height: 22)
                     }
-                    .buttonStyle(.plain)
-                    .help(OrbitL10n.tr("Next File"))
                 }
                 .fixedSize()
             }
         }
-        .padding(.horizontal, isCompactBar ? 8 : 10)
-        .frame(height: 32)
-        .background(palette.drawer)
+        .padding(.horizontal, isCompactBar ? 8 : 12)
+        .frame(height: 34)
+        .background(palette.canvas)
     }
 
     // MARK: - Scoped Conflict / Rebase Banner (`P2-INSP-01`)

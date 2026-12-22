@@ -288,6 +288,7 @@ public struct OrbitMacTerminalTabItem: Identifiable, Equatable, Sendable {
     public var terminalId: String
     public let slot: UInt8
     public var title: String
+    public var isCustomTitle: Bool
     public var cwd: String
     public var isDetached: Bool
 
@@ -297,6 +298,7 @@ public struct OrbitMacTerminalTabItem: Identifiable, Equatable, Sendable {
         terminalId: String,
         slot: UInt8,
         title: String,
+        isCustomTitle: Bool = false,
         cwd: String,
         isDetached: Bool = false
     ) {
@@ -305,6 +307,7 @@ public struct OrbitMacTerminalTabItem: Identifiable, Equatable, Sendable {
         self.terminalId = terminalId
         self.slot = slot
         self.title = title
+        self.isCustomTitle = isCustomTitle
         self.cwd = cwd
         self.isDetached = isDetached
     }

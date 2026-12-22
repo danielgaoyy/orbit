@@ -69,10 +69,10 @@ extension OrbitMacStageLogic {
 
     public static func formatRelativeTime(timestampMs: Int64, nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) -> String {
         let deltaSec = max(0, Int((nowMs - timestampMs) / 1_000))
-        if deltaSec < 45 {
+        if deltaSec < 60 {
             return OrbitL10n.tr("just now")
         }
-        let minutes = deltaSec / 60
+        let minutes = max(1, deltaSec / 60)
         if minutes < 60 {
             return OrbitL10n.fmt("%dm ago", minutes)
         }

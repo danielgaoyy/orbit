@@ -32,13 +32,54 @@ extension MainWorkspaceWindowController {
     func syncDynamicToolbarItems() {
         guard let toolbar = window?.toolbar else { return }
 
-        // Ensure `···` Conversation Actions stays anchored inside the Stage segment
-        // (strictly before `workbenchTrackingSeparator`, never drifting above Inspector).
+        // 1. Ensure `···` Conversation Actions stays anchored inside the Stage segment
+        //    (strictly before `workbenchTrackingSeparator`, never drifting above Inspector).
         if !toolbar.items.contains(where: { $0.itemIdentifier == ToolbarID.conversationActions }) {
             let insertIndex = toolbar.items.firstIndex { $0.itemIdentifier == ToolbarID.workbenchTrackingSeparator }
                 ?? toolbar.items.firstIndex { $0.itemIdentifier == ToolbarID.toggleInspector }
                 ?? toolbar.items.count
             toolbar.insertItem(withItemIdentifier: ToolbarID.conversationActions, at: insertIndex)
+        }
+
+        // 2. Sync Right Inspector's unified 52pt Liquid Glass tab strip strictly after
+        //    `workbenchTrackingSeparator` ONLY while Inspector is open (top-right keeps ONLY `◫`).
+        let showInspectorHeaderItems = !inspectorSplitItem.isCollapsed && !isInspectorCollapseAnimating
+        if showInspectorHeaderItems {
+            if let sepIdx = toolbar.items.firstIndex(where: { $0.itemIdentifier == ToolbarID.workbenchTrackingSeparator }),
+               !toolbar.items.contains(where: { $0.itemIdentifier == ToolbarID.inspectorTabStrip }) {
+                toolbar.insertItem(withItemIdentifier: ToolbarID.inspectorTabStrip, at: sepIdx + 1)
+            }
+            updateInspectorTabStripMaxWidth()
+        } else {
+            for idx in stride(from: toolbar.items.count - 1, through: 0, by: -1) {
+                if toolbar.items[idx].itemIdentifier == ToolbarID.inspectorTabStrip {
+                    toolbar.removeItem(at: idx)
+                }
+            }
+        }
+    }
+
+    func resolvedInspectorTabStripMaxWidth(explicitInspectorWidth: CGFloat? = nil) -> CGFloat {
+        let liveWidth: CGFloat = {
+            if let explicit = explicitInspectorWidth, explicit > 1 {
+                return explicit
+            }
+            let panes = splitViewController.splitView.arrangedSubviews
+            if !inspectorSplitItem.isCollapsed, panes.count >= 3, panes[2].frame.width >= CGFloat(OrbitSidePanelScopeModel.minWidth) - 1 {
+                return panes[2].frame.width
+            }
+            return CGFloat(OrbitSidePanelScopeModel.clampWidth(store.sidePanel.panelWidth))
+        }()
+        // Reserve ~64pt inside the Inspector toolbar segment for `[◫]` + margins so the
+        // Liquid Glass title/tab capsule expands cleanly across 320–1400pt without overflowing into `>>`.
+        return max(160, floor(liveWidth - 64))
+    }
+
+    func updateInspectorTabStripMaxWidth(explicitInspectorWidth: CGFloat? = nil) {
+        guard let constraint = inspectorTabStripMaxWidthConstraint else { return }
+        let target = resolvedInspectorTabStripMaxWidth(explicitInspectorWidth: explicitInspectorWidth)
+        if abs(constraint.constant - target) >= 1.0 {
+            constraint.constant = target
         }
     }
 
@@ -242,6 +283,7 @@ extension MainWorkspaceWindowController {
         }
         let currentWidth = panes[2].frame.width
         guard currentWidth >= CGFloat(OrbitSidePanelScopeModel.minWidth) - 1 else { return }
+        updateInspectorTabStripMaxWidth(explicitInspectorWidth: currentWidth)
         let combinedWidth = panes[1].frame.width + currentWidth
         let viewportWidth = Double(max(combinedWidth, currentWidth + Self.minStageWidth))
 
@@ -384,18 +426,10 @@ extension MainWorkspaceWindowController {
         if let scope = store.activeInspectorScope {
             let isVisuallyCollapsed = inspectorSplitItem.isCollapsed
             inspectorAutoCollapsedForNarrowWidth = false
-            if isVisuallyCollapsed {
-                if store.sidePanel.tabs.isEmpty {
-                    store.workbench.isLaunchpadActiveByScopeKey[scope.storageKey] = true
-                }
-                if !store.sidePanel.isOpen {
-                    store.sidePanel.setOpen(true, in: scope)
-                }
-                setInspectorCollapsed(false)
-            } else {
-                store.sidePanel.setOpen(false, in: scope)
-                setInspectorCollapsed(true)
+            if isVisuallyCollapsed && store.sidePanel.tabs.isEmpty {
+                store.workbench.isLaunchpadActiveByScopeKey[scope.storageKey] = true
             }
+            setInspectorCollapsed(!isVisuallyCollapsed)
         } else {
             setInspectorCollapsed(!inspectorSplitItem.isCollapsed)
         }
@@ -448,6 +482,12 @@ extension MainWorkspaceWindowController {
             pendingInspectorRefreshTask?.cancel()
             pendingInspectorRefreshTask = nil
             setWindowInspectorFocused(false)
+        } else {
+            pendingInspectorTeardownTask?.cancel()
+            pendingInspectorTeardownTask = nil
+            if inspectorContainerController.view.isHidden {
+                inspectorContainerController.view.isHidden = false
+            }
         }
 
         let shouldYieldSidebar = !collapsed && shouldYieldLeadingSidebarForInspector()
@@ -482,6 +522,9 @@ extension MainWorkspaceWindowController {
                 isInspectorTransitionAnimating = true
                 isInspectorCollapseAnimating = collapsed
                 if collapsed {
+                    // Remove the Inspector toolbar tab capsule up-front so AppKit's Tahoe toolbar
+                    // never mutates & re-layouts right on top of `endSplitTransition()`.
+                    syncDynamicToolbarItems()
                     let panes = splitViewController.splitView.arrangedSubviews
                     let currentInspW = (panes.count >= 3 && panes[2].frame.width >= CGFloat(OrbitSidePanelScopeModel.minWidth) - 1)
                         ? panes[2].frame.width
@@ -521,14 +564,24 @@ extension MainWorkspaceWindowController {
                             self.isInspectorCollapseAnimating = false
                             self.inspectorContainerController.unlockWidthAfterSlide()
                             if self.inspectorSplitItem.isCollapsed {
-                                if self.inspectorHostState.isVisible {
-                                    self.inspectorHostState.isVisible = false
+                                // Settle Stage FIRST so the final animated frame never competes with
+                                // synchronous offscreen SwiftUI workbench teardown.
+                                if let stageGen {
+                                    self.stageController.endSplitTransition(generation: stageGen)
                                 }
+                                self.inspectorContainerController.view.isHidden = true
+                                self.syncDynamicToolbarItems()
+                                self.refreshNativeToolbarToggleAppearance()
                                 self.updateResponsiveSidebarCollapseIfNeeded()
+                                self.scheduleDeferredOffscreenInspectorTeardown(generation: inspGen)
+                                return
                             } else {
                                 // Settle exact divider position BEFORE unlocking Stage so Stage
                                 // unlocks straight onto its exact final width with 0pt post-settle jump!
                                 self.applyStoredInspectorWidth(animated: false)
+                                self.syncDynamicToolbarItems()
+                                self.updateInspectorTabStripMaxWidth()
+                                self.refreshNativeToolbarToggleAppearance()
                             }
                         }
                         if let stageGen {
@@ -544,12 +597,21 @@ extension MainWorkspaceWindowController {
                 inspectorContainerController.unlockWidthAfterSlide()
                 inspectorSplitItem.isCollapsed = collapsed
                 if collapsed {
+                    inspectorContainerController.view.isHidden = true
                     if inspectorHostState.isVisible {
                         inspectorHostState.isVisible = false
                     }
                 } else if wasHidden {
                     applyStoredInspectorWidth(animated: false)
                 }
+                syncDynamicToolbarItems()
+                if !collapsed {
+                    updateInspectorTabStripMaxWidth()
+                }
+            }
+            if !collapsed && shouldAnimate {
+                syncDynamicToolbarItems()
+                updateInspectorTabStripMaxWidth(explicitInspectorWidth: futureInspectorWidth)
             }
             isSyncingInspectorCollapse = false
             if collapsed && !shouldAnimate {
@@ -586,6 +648,9 @@ extension MainWorkspaceWindowController {
 
     func handleInspectorSplitCollapsedChanged(_ collapsed: Bool) {
         guard isObservingWindowState, !isSyncingInspectorCollapse else { return }
+        pendingInspectorTeardownTask?.cancel()
+        pendingInspectorTeardownTask = nil
+        inspectorContainerController.view.isHidden = collapsed
         if collapsed {
             setWindowInspectorFocused(false)
         }
@@ -600,11 +665,32 @@ extension MainWorkspaceWindowController {
             isSyncingInspectorCollapse = false
         }
         if collapsed {
+            syncDynamicToolbarItems()
             updateResponsiveSidebarCollapseIfNeeded()
         } else {
             applyStoredInspectorWidth(animated: false)
+            syncDynamicToolbarItems()
+            updateInspectorTabStripMaxWidth()
             Task { @MainActor [weak self] in
                 await self?.store.refreshActiveInspectorContent()
+            }
+        }
+    }
+
+    private func scheduleDeferredOffscreenInspectorTeardown(generation: UInt64) {
+        pendingInspectorTeardownTask?.cancel()
+        pendingInspectorTeardownTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            guard !Task.isCancelled,
+                  let self,
+                  self.isObservingWindowState,
+                  self.inspectorTransitionGeneration == generation,
+                  self.inspectorSplitItem.isCollapsed,
+                  !self.isInspectorTransitionAnimating else {
+                return
+            }
+            if self.inspectorHostState.isVisible {
+                self.inspectorHostState.isVisible = false
             }
         }
     }
@@ -617,6 +703,10 @@ extension MainWorkspaceWindowController {
             Task { @MainActor [weak self] in
                 guard let self, self.isObservingWindowState else { return }
                 let desiredCollapsed = !self.store.sidePanel.isActiveScopeOpen
+                if self.isInspectorTransitionAnimating && self.isInspectorCollapseAnimating == desiredCollapsed {
+                    self.observeInspectorOpenState()
+                    return
+                }
                 let shouldAnimate = !self.store.sidePanel.lastOpenTransitionWasScopeSwitch
                 if !desiredCollapsed {
                     self.inspectorAutoCollapsedForNarrowWidth = false
@@ -644,7 +734,9 @@ extension MainWorkspaceWindowController {
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self, self.isObservingWindowState else { return }
-                self.refreshNativeToolbarToggleAppearance()
+                if !self.isInspectorTransitionAnimating {
+                    self.refreshNativeToolbarToggleAppearance()
+                }
                 self.observeToolbarToggleBadges()
             }
         }

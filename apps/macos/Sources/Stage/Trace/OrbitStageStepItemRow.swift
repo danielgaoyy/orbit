@@ -107,8 +107,9 @@ struct OrbitMacStepItemRow: View, Equatable {
             case let .assistantMessage(_, _, text, _, blocks, _):
                 interimMessageRow(text: text, blocks: blocks)
 
-            case let .toolCall(_, _, status, summaryTitle, previewBody, detail, stepDescriptor, diffFiles, _):
+            case let .toolCall(_, callId, status, summaryTitle, previewBody, detail, stepDescriptor, diffFiles, _):
                 toolCallRow(
+                    callId: callId,
                     status: status,
                     summaryTitle: summaryTitle,
                     previewBody: previewBody,
@@ -249,7 +250,6 @@ struct OrbitMacStepItemRow: View, Equatable {
                 .contentShape(Rectangle())
             }
             .buttonStyle(OrbitMacTactilePlainButtonStyle())
-            .orbitPointingHandCursor(!trimmed.isEmpty)
             .onHover { hovering in
                 if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
                     return
@@ -317,6 +317,7 @@ struct OrbitMacStepItemRow: View, Equatable {
                             compact: true,
                             isMutedTrace: true,
                             highlightQuery: highlightQuery,
+                            liveSubagents: liveSubagents,
                             subagentEntries: subagentEntries,
                             router: router
                         )
@@ -358,7 +359,6 @@ struct OrbitMacStepItemRow: View, Equatable {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(OrbitMacTactilePlainButtonStyle())
-                    .orbitPointingHandCursor()
                     .onHover { hovering in
                         if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
                             return
@@ -380,6 +380,7 @@ struct OrbitMacStepItemRow: View, Equatable {
                             compact: true,
                             isMutedTrace: true,
                             highlightQuery: highlightQuery,
+                            liveSubagents: liveSubagents,
                             subagentEntries: subagentEntries,
                             router: router
                         )
@@ -394,6 +395,7 @@ struct OrbitMacStepItemRow: View, Equatable {
 
     @ViewBuilder
     private func toolCallRow(
+        callId: String,
         status: FfiToolStatus,
         summaryTitle: String,
         previewBody: String?,
@@ -424,6 +426,7 @@ struct OrbitMacStepItemRow: View, Equatable {
                 )
             case .standard:
                 standardToolCallRow(
+                    callId: callId,
                     status: status,
                     summaryTitle: summaryTitle,
                     previewBody: previewBody,
@@ -434,6 +437,7 @@ struct OrbitMacStepItemRow: View, Equatable {
             }
         } else {
             standardToolCallRow(
+                callId: callId,
                 status: status,
                 summaryTitle: summaryTitle,
                 previewBody: previewBody,
@@ -446,6 +450,7 @@ struct OrbitMacStepItemRow: View, Equatable {
 
     @ViewBuilder
     private func standardToolCallRow(
+        callId: String,
         status: FfiToolStatus,
         summaryTitle: String,
         previewBody: String?,
@@ -453,7 +458,7 @@ struct OrbitMacStepItemRow: View, Equatable {
         stepDescriptor: FfiToolStepDescriptor?,
         diffFiles: [FfiDiffFile]
     ) -> some View {
-        let step = OrbitMacStageLogic.resolveToolStep(
+        let initialStep = OrbitMacStageLogic.resolveToolStep(
             status: status,
             summaryTitle: summaryTitle,
             detail: detail,
@@ -461,47 +466,82 @@ struct OrbitMacStepItemRow: View, Equatable {
             diffFiles: diffFiles,
             cwd: cwd
         )
+        let detailSubagentInfo: (childId: String?, role: String)? = {
+            if case let .subagent(childAgentId, role, _) = detail {
+                let cleanChild = childAgentId?.trimmingCharacters(in: .whitespacesAndNewlines)
+                return (cleanChild?.isEmpty == false ? cleanChild : nil, role.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+            return nil
+        }()
+        let isSubagentStep = initialStep.kind == .subagent || detailSubagentInfo != nil
+        let matchedSubagent: OrbitMacStageOverviewLogic.ResolvedSubagentMatch? = {
+            guard isSubagentStep else { return nil }
+            let roleCandidate = (detailSubagentInfo?.role.isEmpty == false ? detailSubagentInfo?.role : nil)
+                ?? (initialStep.target.isEmpty ? nil : initialStep.target)
+            return OrbitMacStageOverviewLogic.resolveSubagentMatch(
+                childAgentId: detailSubagentInfo?.childId,
+                callId: callId,
+                roleOrTitle: roleCandidate,
+                liveSubagents: liveSubagents,
+                subagentEntries: subagentEntries
+            )
+        }()
+        // Align the step row's verb/status with the live subagent's real status whenever an async
+        // launcher (`invoke_subagent` / `create_agent`) returned `.completed` while the spawned
+        // subagent is still running or awaiting approval.
+        let effectiveToolStatus: FfiToolStatus = {
+            guard isSubagentStep, let matched = matchedSubagent else { return status }
+            if status == .failed || status == .denied {
+                return matched.status.isActive ? .running : status
+            }
+            switch matched.status {
+            case .running, .awaitingPermission:
+                return .running
+            case .failed:
+                return .failed
+            case .canceled:
+                return .denied
+            case .completed, .idle:
+                return .completed
+            }
+        }()
+        let step = effectiveToolStatus == status
+            ? initialStep
+            : OrbitMacStageLogic.resolveToolStep(
+                status: effectiveToolStatus,
+                summaryTitle: summaryTitle,
+                detail: detail,
+                descriptor: stepDescriptor,
+                diffFiles: diffFiles,
+                cwd: cwd
+            )
         let isError = step.isFailed || step.isDenied
         let canOpenFileRead = step.kind == .fileRead && step.openPath != nil
         let canOpenFileDiff = (step.kind == .fileEdit || step.kind == .fileCreate) && step.openPath != nil
         let open = effectiveIsExpanded && step.hasExpandableDetail
         let subagentTarget: (id: String, role: String)? = {
-            if case let .subagent(childAgentId, role, _) = detail,
-               let childAgentId, !childAgentId.isEmpty {
-                return (childAgentId, role.isEmpty ? OrbitL10n.tr("Subagent") : role)
-            }
-            return nil
+            guard isSubagentStep else { return nil }
+            let resolvedId = matchedSubagent?.openTargetId ?? detailSubagentInfo?.childId
+            guard let resolvedId, !resolvedId.isEmpty else { return nil }
+            let roleLabel: String = {
+                if let r = detailSubagentInfo?.role, !r.isEmpty { return r }
+                if let t = matchedSubagent?.title, !t.isEmpty { return t }
+                return OrbitL10n.tr("Subagent")
+            }()
+            return (resolvedId, roleLabel)
         }()
         let subagentAvatarInfo: (seed: String, asset: OrbitSubagentAvatarAsset?, status: OrbitSubagentAvatarStatus)? = {
-            guard step.kind == .subagent || subagentTarget != nil else { return nil }
-            let avatarsById = OrbitMacStageOverviewLogic.assignSubagentAvatars(liveSubagents)
-            if let cid = subagentTarget?.id {
-                if let match = liveSubagents.first(where: {
-                    $0.childAgentId == cid || $0.providerSubagentId == cid || $0.rawEntryId == cid || $0.id.hasSuffix("::\(cid)")
-                }) {
-                    return (match.avatarSeed, avatarsById[match.id], match.avatarStatus)
-                }
-                if let entry = subagentEntries.first(where: {
-                    $0.childAgentId == cid || $0.providerSubagentId == cid || $0.id == cid
-                }) {
-                    let seed = entry.childAgentId ?? entry.providerSubagentId ?? entry.id
-                    let entryStatus: OrbitSubagentAvatarStatus = {
-                        switch entry.status {
-                        case .running: return .running
-                        case .completed: return .completed
-                        case .failed: return .failed
-                        case .denied: return .canceled
-                        }
-                    }()
-                    let asset = OrbitSubagentAvatarRoster.resolve(slug: entry.avatarSlug, seed: seed)
-                    return (seed, asset, entryStatus)
-                }
-                let fallbackStatus: OrbitSubagentAvatarStatus = step.isRunning
-                    ? .running
-                    : (step.isDenied ? .canceled : (step.isFailed ? .failed : .completed))
-                return (cid, nil, fallbackStatus)
+            guard isSubagentStep else { return nil }
+            if let matched = matchedSubagent {
+                let effectiveAvatarStatus: OrbitSubagentAvatarStatus = {
+                    if (status == .failed || status == .denied) && !matched.status.isActive {
+                        return status == .denied ? .canceled : .failed
+                    }
+                    return matched.status
+                }()
+                return (matched.seed, matched.asset, effectiveAvatarStatus)
             }
-            let fallbackSeed = step.target.isEmpty ? summaryTitle : step.target
+            let fallbackSeed = detailSubagentInfo?.childId ?? (step.target.isEmpty ? summaryTitle : step.target)
             let fallbackStatus: OrbitSubagentAvatarStatus = step.isRunning
                 ? .running
                 : (step.isDenied ? .canceled : (step.isFailed ? .failed : .completed))

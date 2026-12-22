@@ -47,6 +47,16 @@ impl OrbitMobileCore {
         ))?)
     }
 
+    pub fn list_account_slots(
+        &self,
+        host_id: String,
+    ) -> Result<FfiAccountSlotsSnapshot, FfiOrbitError> {
+        let host_id = harmony_parity::normalize_required_id(&host_id, "host_id")?;
+        Ok(self
+            .rpc_raw(self.inner.list_account_slots_on_host(&host_id))?
+            .into())
+    }
+
     pub fn list_account_slots_json(&self, host_id: String) -> Result<String, FfiOrbitError> {
         let host_id = harmony_parity::normalize_required_id(&host_id, "host_id")?;
         ffi_to_json!(self.rpc_raw(self.inner.list_account_slots_on_host(&host_id))?)

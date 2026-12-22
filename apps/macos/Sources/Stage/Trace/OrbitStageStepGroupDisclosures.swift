@@ -275,7 +275,6 @@ struct OrbitMacTurnWorkedDisclosure: View, Equatable {
                 .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: isHeaderHovered)
             }
             .buttonStyle(OrbitMacTactilePlainButtonStyle())
-            .orbitPointingHandCursor()
             .onHover { hovering in
                 if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
                     return
@@ -748,7 +747,6 @@ struct OrbitMacStepGroupDisclosure: View, Equatable {
                         .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: isHeaderHovered)
                     }
                     .buttonStyle(OrbitMacTactilePlainButtonStyle())
-                    .orbitPointingHandCursor()
                     .onHover { hovering in
                         if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
                             return

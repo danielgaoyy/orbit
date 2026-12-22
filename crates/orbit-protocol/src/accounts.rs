@@ -7,6 +7,8 @@
 //! - Slot IDs (`slot_1`, `slot_2`, `slot_3`, ...) are opaque and strictly monotonic per provider;
 //!   deleted IDs are NEVER reused.
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -252,14 +254,57 @@ pub enum AccountSwitchMigrationScope {
 }
 
 /// Strategy for choosing an account slot when starting a new conversation/subagent without an explicit slot pin.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AccountSelectionStrategy {
-    /// Always start on the provider's configured default account slot.
+    /// Prefer the provider's configured default account slot, automatically skipping it for a
+    /// healthy spare when its active model pool is exhausted, cooling down, or unauthenticated.
     #[default]
     DefaultSlot,
     /// Start on the ready account slot with the highest remaining weekly quota for the active model pool.
     LeastUsedWeekly,
+    /// Burn-before-reset ("Save Quota"): prefer ready slots meeting a safe headroom floor whose
+    /// quota window is ticking and resets soonest, preserving untouched cold accounts.
+    SoonestReset,
+}
+
+impl<'de> Deserialize<'de> for AccountSelectionStrategy {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Ok(match raw.trim().to_ascii_lowercase().as_str() {
+            "least_used_weekly" => Self::LeastUsedWeekly,
+            "soonest_reset" => Self::SoonestReset,
+            _ => Self::DefaultSlot,
+        })
+    }
+}
+
+/// Per-slot automatic scheduling role configured on [`AccountFailoverPolicy::slot_roles`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountSlotSchedulingRole {
+    /// Participates normally in automatic new-session selection and failover.
+    #[default]
+    Auto,
+    /// Overflow-only backup: selected automatically only when all `Auto` slots are unavailable/exhausted.
+    Standby,
+    /// Manual-only: excluded from automatic new-session selection and automatic failover; still
+    /// selectable explicitly per conversation or project.
+    Paused,
+}
+
+/// Canonical map key for [`AccountFailoverPolicy::slot_roles`]: `"<provider_slug>::<slot_id>"`.
+pub fn account_slot_role_key(provider: ProviderKind, slot_id: &str) -> String {
+    let trimmed = slot_id.trim();
+    let normalized_slot = if trimmed.is_empty() {
+        DEFAULT_ACCOUNT_SLOT_ID
+    } else {
+        trimmed
+    };
+    format!("{}::{normalized_slot}", provider.slug())
 }
 
 fn accounts_default_burst_retries() -> u8 {
@@ -283,6 +328,10 @@ pub struct AccountFailoverPolicy {
     pub spare_probe_interval_secs: u64,
     #[serde(default)]
     pub new_session_strategy: AccountSelectionStrategy,
+    /// Optional per-slot scheduling roles keyed by [`account_slot_role_key`].
+    /// Slots omitted from this map default to [`AccountSlotSchedulingRole::Auto`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub slot_roles: BTreeMap<String, AccountSlotSchedulingRole>,
 }
 
 impl Default for AccountFailoverPolicy {
@@ -293,7 +342,29 @@ impl Default for AccountFailoverPolicy {
             max_burst_retries: accounts_default_burst_retries(),
             spare_probe_interval_secs: accounts_default_spare_probe_secs(),
             new_session_strategy: AccountSelectionStrategy::DefaultSlot,
+            slot_roles: BTreeMap::new(),
         }
+    }
+}
+
+impl AccountFailoverPolicy {
+    /// Resolve the scheduling role for `(provider, slot_id)`, defaulting to `Auto`.
+    pub fn role_for(&self, provider: ProviderKind, slot_id: &str) -> AccountSlotSchedulingRole {
+        let key = account_slot_role_key(provider, slot_id);
+        self.slot_roles
+            .get(&key)
+            .copied()
+            .unwrap_or(AccountSlotSchedulingRole::Auto)
+    }
+
+    /// Prune default (`Auto`) or malformed entries from `slot_roles` so persisted JSON stays compact.
+    pub fn normalize_slot_roles(&mut self) {
+        self.slot_roles.retain(|key, role| {
+            *role != AccountSlotSchedulingRole::Auto
+                && key
+                    .split_once("::")
+                    .is_some_and(|(prov, sid)| !prov.trim().is_empty() && !sid.trim().is_empty())
+        });
     }
 }
 
@@ -634,6 +705,360 @@ pub fn quota_snapshot_pool_reset_at(
         .filter_map(|w| w.resets_at)
         .min();
     exhausted_reset.or_else(|| relevant.iter().filter_map(|w| w.resets_at).min())
+}
+
+/// Minimum short-window / effective remaining percentage required for `SoonestReset` to prefer
+/// burning an expiring window over a fresher account (prevents mid-turn cache-breaking failovers).
+pub const SOONEST_RESET_SHORT_HEADROOM_FLOOR: f32 = 15.0;
+
+/// Minimum weekly remaining percentage required for `SoonestReset` healthy-headroom tier.
+pub const SOONEST_RESET_WEEKLY_HEADROOM_FLOOR: f32 = 10.0;
+
+/// Per-concurrency-slot bias (in percentage points) applied under `LeastUsedWeekly` so parallel
+/// subagents spread naturally across similarly healthy accounts without overriding large quota gaps.
+pub const CONCURRENCY_LOAD_BIAS_PERCENT: f32 = 8.0;
+
+/// Pool-scoped quota breakdown for a single account slot used by multi-account scheduling.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SlotPoolQuotaMetrics {
+    pub short_remaining: Option<f32>,
+    pub short_resets_at: Option<DateTime<Utc>>,
+    pub weekly_remaining: Option<f32>,
+    pub weekly_resets_at: Option<DateTime<Utc>>,
+    pub effective_remaining: Option<f32>,
+    pub earliest_reset_at: Option<DateTime<Utc>>,
+    pub is_exhausted: bool,
+}
+
+impl SlotPoolQuotaMetrics {
+    /// Returns `true` when known remaining quota clears the safe headroom floor for starting
+    /// a multi-turn session without immediate mid-turn failover risk (`>= 15%` short, `>= 10%` weekly).
+    pub fn meets_safe_headroom(self) -> bool {
+        if self.is_exhausted {
+            return false;
+        }
+        let short_ok = self
+            .short_remaining
+            .is_none_or(|rem| rem >= SOONEST_RESET_SHORT_HEADROOM_FLOOR);
+        let weekly_ok = self
+            .weekly_remaining
+            .is_none_or(|rem| rem >= SOONEST_RESET_WEEKLY_HEADROOM_FLOOR);
+        short_ok && weekly_ok
+    }
+
+    /// Best future reset timestamp representing when this slot's currently-burning quota expires.
+    /// Prefers an actively burning short-term (5h) window if present, otherwise weekly/earliest future reset.
+    pub fn primary_future_reset_at(self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        let short_future = self.short_resets_at.filter(|&t| t > now);
+        let weekly_future = self.weekly_resets_at.filter(|&t| t > now);
+        let short_used = self.short_remaining.is_some_and(|r| r < 99.5);
+        if let Some(st) = short_future
+            && (short_used || weekly_future.is_none())
+        {
+            return Some(st);
+        }
+        weekly_future
+            .or(short_future)
+            .or_else(|| self.earliest_reset_at.filter(|&t| t > now))
+    }
+}
+
+/// Extract pool-scoped short-window, weekly-window, and reset metrics for `(snapshot, model)`.
+pub fn quota_snapshot_pool_metrics(
+    snapshot: &ProviderQuotaSnapshot,
+    model: Option<&str>,
+) -> SlotPoolQuotaMetrics {
+    let matched_pool = model.and_then(|m| model_quota_pool_key(snapshot.provider, m));
+    let windows: Vec<&crate::QuotaWindow> = if matched_pool.is_some() {
+        filter_relevant_quota_windows(snapshot.provider, &snapshot.windows, model)
+    } else if snapshot.provider == ProviderKind::Antigravity {
+        // When model is unspecified on Antigravity, inspect the healthiest pool's windows so
+        // an exhausted sibling pool never masks healthy reset/remaining data.
+        let mut gemini = Vec::new();
+        let mut claude_gpt = Vec::new();
+        let mut shared = Vec::new();
+        for w in &snapshot.windows {
+            match quota_window_pool_key(snapshot.provider, &w.label) {
+                "gemini" => gemini.push(w),
+                "claude_gpt" => claude_gpt.push(w),
+                _ => shared.push(w),
+            }
+        }
+        if !gemini.is_empty() || !claude_gpt.is_empty() {
+            let mut best_windows: Option<(f32, Vec<&crate::QuotaWindow>)> = None;
+            for mut pool in [gemini, claude_gpt] {
+                if pool.is_empty() {
+                    continue;
+                }
+                pool.extend(shared.iter().copied());
+                let rem = min_remaining_over_windows(&pool, false).unwrap_or(-1.0);
+                if best_windows.as_ref().is_none_or(|(b, _)| rem > *b) {
+                    best_windows = Some((rem, pool));
+                }
+            }
+            best_windows
+                .map(|(_, w)| w)
+                .unwrap_or_else(|| snapshot.windows.iter().collect())
+        } else {
+            snapshot.windows.iter().collect()
+        }
+    } else if snapshot.provider == ProviderKind::ClaudeCode {
+        let general: Vec<&crate::QuotaWindow> = snapshot
+            .windows
+            .iter()
+            .filter(|w| quota_window_pool_key(snapshot.provider, &w.label) != "opus")
+            .collect();
+        if !general.is_empty() {
+            general
+        } else {
+            snapshot.windows.iter().collect()
+        }
+    } else {
+        snapshot.windows.iter().collect()
+    };
+
+    let mut short_remaining: Option<f32> = None;
+    let mut short_resets_at: Option<DateTime<Utc>> = None;
+    let mut weekly_remaining: Option<f32> = None;
+    let mut weekly_resets_at: Option<DateTime<Utc>> = None;
+    let mut effective_remaining: Option<f32> = None;
+    let mut earliest_reset_at: Option<DateTime<Utc>> = None;
+
+    for w in &windows {
+        if let Some(reset) = w.resets_at {
+            earliest_reset_at = Some(match earliest_reset_at {
+                Some(prev) => prev.min(reset),
+                None => reset,
+            });
+        }
+        let is_weekly = is_weekly_quota_window_label(&w.label);
+        if is_weekly {
+            if let Some(reset) = w.resets_at {
+                weekly_resets_at = Some(match weekly_resets_at {
+                    Some(prev) => prev.min(reset),
+                    None => reset,
+                });
+            }
+        } else if let Some(reset) = w.resets_at {
+            short_resets_at = Some(match short_resets_at {
+                Some(prev) => prev.min(reset),
+                None => reset,
+            });
+        }
+        if !w.unknown && w.used_percent.is_finite() {
+            let rem = (100.0 - w.used_percent).clamp(0.0, 100.0);
+            effective_remaining = Some(match effective_remaining {
+                Some(prev) => prev.min(rem),
+                None => rem,
+            });
+            if is_weekly {
+                weekly_remaining = Some(match weekly_remaining {
+                    Some(prev) => prev.min(rem),
+                    None => rem,
+                });
+            } else {
+                short_remaining = Some(match short_remaining {
+                    Some(prev) => prev.min(rem),
+                    None => rem,
+                });
+            }
+        }
+    }
+
+    SlotPoolQuotaMetrics {
+        short_remaining,
+        short_resets_at,
+        weekly_remaining,
+        weekly_resets_at,
+        effective_remaining,
+        earliest_reset_at,
+        is_exhausted: effective_remaining.is_some_and(|rem| rem <= 0.01),
+    }
+}
+
+/// Candidate descriptor consumed by [`rank_account_slot_candidates`].
+#[derive(Debug, Clone)]
+pub struct AccountSlotSelectionCandidate {
+    pub slot_id: String,
+    pub is_default: bool,
+    pub role: AccountSlotSchedulingRole,
+    pub is_available: bool,
+    pub metrics: SlotPoolQuotaMetrics,
+    pub active_running_count: usize,
+}
+
+/// Pure SSOT ranking engine for new-session account selection and failover candidate ordering.
+///
+/// Guarantees:
+/// 1. Excludes unavailable (`!is_available`, exhausted/cooldown/auth-required) and `Paused` slots.
+/// 2. Always ranks healthy `Auto` slots ahead of `Standby` slots (overflow-only backups).
+/// 3. Applies the chosen [`AccountSelectionStrategy`]:
+///    - `DefaultSlot`: prefers `is_default` when healthy, automatically falling back to the
+///      healthiest ready spare when the default is unavailable or exhausted.
+///    - `LeastUsedWeekly`: prefers highest concurrency-adjusted weekly remaining %.
+///    - `SoonestReset`: prefers slots meeting safe headroom (`>= 15%` short, `>= 10%` weekly)
+///      whose active quota window resets soonest, spilling concurrent load (`>= 2` running) to
+///      prevent RPM/short-window collisions, then cold untouched slots, then highest-remaining
+///      low-headroom fallback.
+pub fn rank_account_slot_candidates(
+    candidates: &[AccountSlotSelectionCandidate],
+    strategy: AccountSelectionStrategy,
+    now: DateTime<Utc>,
+) -> Vec<String> {
+    let mut eligible: Vec<&AccountSlotSelectionCandidate> = candidates
+        .iter()
+        .filter(|c| {
+            c.is_available && !c.metrics.is_exhausted && c.role != AccountSlotSchedulingRole::Paused
+        })
+        .collect();
+
+    eligible.sort_by(|a, b| {
+        // Role tier: Auto (0) strictly ahead of Standby (1).
+        let role_rank = |r: AccountSlotSchedulingRole| match r {
+            AccountSlotSchedulingRole::Auto => 0u8,
+            AccountSlotSchedulingRole::Standby => 1u8,
+            AccountSlotSchedulingRole::Paused => 2u8,
+        };
+        let by_role = role_rank(a.role).cmp(&role_rank(b.role));
+        if by_role != std::cmp::Ordering::Equal {
+            return by_role;
+        }
+
+        match strategy {
+            AccountSelectionStrategy::DefaultSlot => {
+                // Default slot first when healthy; when falling back to spares, prefer spares that
+                // clear safe headroom (>= 15% short, >= 10% weekly), then spread load & pick highest remaining.
+                b.is_default
+                    .cmp(&a.is_default)
+                    .then_with(|| {
+                        b.metrics
+                            .meets_safe_headroom()
+                            .cmp(&a.metrics.meets_safe_headroom())
+                    })
+                    .then_with(|| a.active_running_count.cmp(&b.active_running_count))
+                    .then_with(|| {
+                        let a_rem = a
+                            .metrics
+                            .weekly_remaining
+                            .or(a.metrics.effective_remaining)
+                            .unwrap_or(-1.0);
+                        let b_rem = b
+                            .metrics
+                            .weekly_remaining
+                            .or(b.metrics.effective_remaining)
+                            .unwrap_or(-1.0);
+                        b_rem.total_cmp(&a_rem)
+                    })
+                    .then_with(|| {
+                        b.metrics
+                            .effective_remaining
+                            .unwrap_or(-1.0)
+                            .total_cmp(&a.metrics.effective_remaining.unwrap_or(-1.0))
+                    })
+                    .then_with(|| a.slot_id.cmp(&b.slot_id))
+            }
+            AccountSelectionStrategy::LeastUsedWeekly => {
+                let a_weekly = a.metrics.weekly_remaining.or(a.metrics.effective_remaining);
+                let b_weekly = b.metrics.weekly_remaining.or(b.metrics.effective_remaining);
+                let a_known = a_weekly.is_some();
+                let b_known = b_weekly.is_some();
+                let a_adj = a_weekly.unwrap_or(-1.0)
+                    - (a.active_running_count as f32 * CONCURRENCY_LOAD_BIAS_PERCENT);
+                let b_adj = b_weekly.unwrap_or(-1.0)
+                    - (b.active_running_count as f32 * CONCURRENCY_LOAD_BIAS_PERCENT);
+                b_known
+                    .cmp(&a_known)
+                    .then_with(|| b_adj.total_cmp(&a_adj))
+                    .then_with(|| {
+                        b.metrics
+                            .effective_remaining
+                            .unwrap_or(-1.0)
+                            .total_cmp(&a.metrics.effective_remaining.unwrap_or(-1.0))
+                    })
+                    .then_with(|| b.is_default.cmp(&a.is_default))
+                    .then_with(|| a.slot_id.cmp(&b.slot_id))
+            }
+            AccountSelectionStrategy::SoonestReset => {
+                let bucket = |c: &AccountSlotSelectionCandidate| -> u8 {
+                    if c.metrics.meets_safe_headroom() {
+                        if c.metrics.primary_future_reset_at(now).is_some() {
+                            0 // Healthy + known future reset: burn before reset
+                        } else {
+                            1 // Healthy cold/untouched slot (unknown/unstarted reset)
+                        }
+                    } else {
+                        2 // Low-headroom fallback (< 15% short or < 10% weekly)
+                    }
+                };
+                let ba = bucket(a);
+                let bb = bucket(b);
+                if ba != bb {
+                    return ba.cmp(&bb);
+                }
+                match ba {
+                    0 => {
+                        // Avoid overloading one slot when spawning parallel subagents (>= 2 running),
+                        // while keeping single/sequential turns glued to the soonest-resetting slot.
+                        let a_busy = a.active_running_count >= 2;
+                        let b_busy = b.active_running_count >= 2;
+                        a_busy
+                            .cmp(&b_busy)
+                            .then_with(|| {
+                                a.metrics
+                                    .primary_future_reset_at(now)
+                                    .cmp(&b.metrics.primary_future_reset_at(now))
+                            })
+                            .then_with(|| a.active_running_count.cmp(&b.active_running_count))
+                            .then_with(|| {
+                                b.metrics
+                                    .effective_remaining
+                                    .unwrap_or(-1.0)
+                                    .total_cmp(&a.metrics.effective_remaining.unwrap_or(-1.0))
+                            })
+                            .then_with(|| b.is_default.cmp(&a.is_default))
+                            .then_with(|| a.slot_id.cmp(&b.slot_id))
+                    }
+                    1 => a
+                        .active_running_count
+                        .cmp(&b.active_running_count)
+                        .then_with(|| {
+                            b.metrics
+                                .weekly_remaining
+                                .or(b.metrics.effective_remaining)
+                                .unwrap_or(-1.0)
+                                .total_cmp(
+                                    &a.metrics
+                                        .weekly_remaining
+                                        .or(a.metrics.effective_remaining)
+                                        .unwrap_or(-1.0),
+                                )
+                        })
+                        .then_with(|| b.is_default.cmp(&a.is_default))
+                        .then_with(|| a.slot_id.cmp(&b.slot_id)),
+                    _ => b
+                        .metrics
+                        .effective_remaining
+                        .unwrap_or(-1.0)
+                        .total_cmp(&a.metrics.effective_remaining.unwrap_or(-1.0))
+                        .then_with(|| {
+                            b.metrics
+                                .weekly_remaining
+                                .unwrap_or(-1.0)
+                                .total_cmp(&a.metrics.weekly_remaining.unwrap_or(-1.0))
+                        })
+                        .then_with(|| {
+                            a.metrics
+                                .primary_future_reset_at(now)
+                                .cmp(&b.metrics.primary_future_reset_at(now))
+                        })
+                        .then_with(|| b.is_default.cmp(&a.is_default))
+                        .then_with(|| a.slot_id.cmp(&b.slot_id)),
+                }
+            }
+        }
+    });
+
+    eligible.into_iter().map(|c| c.slot_id.clone()).collect()
 }
 
 /// State-machine status governing per-conversation quota exhaustion recovery.
@@ -1180,5 +1605,273 @@ mod tests {
             decoded.new_session_strategy,
             AccountSelectionStrategy::DefaultSlot
         );
+        assert!(decoded.slot_roles.is_empty());
+    }
+
+    #[test]
+    fn soonest_reset_and_role_ranking_skips_exhausted_preserves_headroom_and_respects_roles() {
+        let now = Utc::now();
+        let make_cand = |id: &str,
+                         is_default: bool,
+                         role: AccountSlotSchedulingRole,
+                         avail: bool,
+                         short_rem: Option<f32>,
+                         short_reset_mins: Option<i64>,
+                         weekly_rem: Option<f32>,
+                         weekly_reset_hours: Option<i64>,
+                         running: usize| {
+            let short_resets_at = short_reset_mins.map(|m| now + chrono::Duration::minutes(m));
+            let weekly_resets_at = weekly_reset_hours.map(|h| now + chrono::Duration::hours(h));
+            let eff = match (short_rem, weekly_rem) {
+                (Some(s), Some(w)) => Some(s.min(w)),
+                (Some(s), None) => Some(s),
+                (None, Some(w)) => Some(w),
+                (None, None) => None,
+            };
+            let earliest = match (short_resets_at, weekly_resets_at) {
+                (Some(s), Some(w)) => Some(s.min(w)),
+                (Some(s), None) => Some(s),
+                (None, Some(w)) => Some(w),
+                (None, None) => None,
+            };
+            AccountSlotSelectionCandidate {
+                slot_id: id.into(),
+                is_default,
+                role,
+                is_available: avail,
+                metrics: SlotPoolQuotaMetrics {
+                    short_remaining: short_rem,
+                    short_resets_at,
+                    weekly_remaining: weekly_rem,
+                    weekly_resets_at,
+                    effective_remaining: eff,
+                    earliest_reset_at: earliest,
+                    is_exhausted: eff.is_some_and(|r| r <= 0.01),
+                },
+                active_running_count: running,
+            }
+        };
+
+        // 1. DefaultSlot automatically skips an exhausted default slot and picks healthy spare.
+        let default_exhausted = vec![
+            make_cand(
+                "default",
+                true,
+                AccountSlotSchedulingRole::Auto,
+                true,
+                Some(0.0),
+                Some(30),
+                Some(0.0),
+                Some(24),
+                0,
+            ),
+            make_cand(
+                "slot_1",
+                false,
+                AccountSlotSchedulingRole::Auto,
+                true,
+                Some(75.0),
+                Some(180),
+                Some(80.0),
+                Some(96),
+                0,
+            ),
+            make_cand(
+                "slot_2",
+                false,
+                AccountSlotSchedulingRole::Paused,
+                true,
+                Some(100.0),
+                None,
+                Some(100.0),
+                None,
+                0,
+            ),
+        ];
+        let ranked_def = rank_account_slot_candidates(
+            &default_exhausted,
+            AccountSelectionStrategy::DefaultSlot,
+            now,
+        );
+        assert_eq!(ranked_def, vec!["slot_1"]);
+
+        // 2. SoonestReset prefers healthy ticking slot resetting soonest (slot_soon: 40%, 60m)
+        //    over cold 100% slot (slot_cold) and over later reset (slot_later: 85%, 240m),
+        //    while avoiding tiny 5% slot (slot_tiny: 5%, 15m) until healthy slots run out!
+        let soonest_pool = vec![
+            make_cand(
+                "slot_tiny",
+                false,
+                AccountSlotSchedulingRole::Auto,
+                true,
+                Some(5.0),
+                Some(15),
+                Some(50.0),
+                Some(72),
+                0,
+            ),
+            make_cand(
+                "slot_cold",
+                false,
+                AccountSlotSchedulingRole::Auto,
+                true,
+                Some(100.0),
+                None,
+                Some(100.0),
+                None,
+                0,
+            ),
+            make_cand(
+                "slot_later",
+                true,
+                AccountSlotSchedulingRole::Auto,
+                true,
+                Some(85.0),
+                Some(240),
+                Some(90.0),
+                Some(120),
+                0,
+            ),
+            make_cand(
+                "slot_soon",
+                false,
+                AccountSlotSchedulingRole::Auto,
+                true,
+                Some(40.0),
+                Some(60),
+                Some(60.0),
+                Some(48),
+                0,
+            ),
+            make_cand(
+                "slot_standby",
+                false,
+                AccountSlotSchedulingRole::Standby,
+                true,
+                Some(90.0),
+                Some(30),
+                Some(90.0),
+                Some(24),
+                0,
+            ),
+            make_cand(
+                "slot_paused",
+                false,
+                AccountSlotSchedulingRole::Paused,
+                true,
+                Some(95.0),
+                Some(10),
+                Some(95.0),
+                Some(12),
+                0,
+            ),
+        ];
+        let ranked_soon = rank_account_slot_candidates(
+            &soonest_pool,
+            AccountSelectionStrategy::SoonestReset,
+            now,
+        );
+        assert_eq!(
+            ranked_soon,
+            vec![
+                "slot_soon",
+                "slot_later",
+                "slot_cold",
+                "slot_tiny",
+                "slot_standby"
+            ]
+        );
+
+        // 3. Concurrency spill under SoonestReset: once slot_soon already has 2 running sessions,
+        //    spill next concurrent spawn to slot_later instead of overloading slot_soon.
+        let busy_pool = vec![
+            make_cand(
+                "slot_soon",
+                false,
+                AccountSlotSchedulingRole::Auto,
+                true,
+                Some(40.0),
+                Some(60),
+                Some(60.0),
+                Some(48),
+                2,
+            ),
+            make_cand(
+                "slot_later",
+                true,
+                AccountSlotSchedulingRole::Auto,
+                true,
+                Some(85.0),
+                Some(240),
+                Some(90.0),
+                Some(120),
+                0,
+            ),
+        ];
+        let ranked_busy =
+            rank_account_slot_candidates(&busy_pool, AccountSelectionStrategy::SoonestReset, now);
+        assert_eq!(ranked_busy, vec!["slot_later", "slot_soon"]);
+
+        // 4. Standby slots take over cleanly once all Auto slots are exhausted.
+        let standby_only = vec![
+            make_cand(
+                "default",
+                true,
+                AccountSlotSchedulingRole::Auto,
+                true,
+                Some(0.0),
+                Some(45),
+                Some(0.0),
+                Some(24),
+                0,
+            ),
+            make_cand(
+                "slot_standby",
+                false,
+                AccountSlotSchedulingRole::Standby,
+                true,
+                Some(80.0),
+                Some(180),
+                Some(80.0),
+                Some(96),
+                0,
+            ),
+            make_cand(
+                "slot_paused",
+                false,
+                AccountSlotSchedulingRole::Paused,
+                true,
+                Some(100.0),
+                None,
+                Some(100.0),
+                None,
+                0,
+            ),
+        ];
+        let ranked_standby = rank_account_slot_candidates(
+            &standby_only,
+            AccountSelectionStrategy::SoonestReset,
+            now,
+        );
+        assert_eq!(ranked_standby, vec!["slot_standby"]);
+
+        // 5. Verify short (15%) and weekly (10%) headroom floors are evaluated independently,
+        //    and unknown future strategy strings fall back cleanly to DefaultSlot.
+        let weekly_12_short_80 = SlotPoolQuotaMetrics {
+            short_remaining: Some(80.0),
+            short_resets_at: Some(now + chrono::Duration::hours(2)),
+            weekly_remaining: Some(12.0),
+            weekly_resets_at: Some(now + chrono::Duration::days(2)),
+            effective_remaining: Some(12.0),
+            earliest_reset_at: Some(now + chrono::Duration::hours(2)),
+            is_exhausted: false,
+        };
+        assert!(
+            weekly_12_short_80.meets_safe_headroom(),
+            "80% short + 12% weekly must clear 15% short / 10% weekly headroom floors independently"
+        );
+        let future_strategy: AccountSelectionStrategy =
+            serde_json::from_str("\"future_unknown_strategy\"").expect("lenient strategy decode");
+        assert_eq!(future_strategy, AccountSelectionStrategy::DefaultSlot);
     }
 }

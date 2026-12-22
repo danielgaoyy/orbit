@@ -116,7 +116,8 @@ extension OrbitMacModelEffortPopoverView {
                     OrbitMacModelEffortMenuController.commitAcpSelection(
                         store: store,
                         acpAgentId: targetAcpId,
-                        modelId: trimmedQuery
+                        modelId: trimmedQuery,
+                        explicitScope: explicitScope
                     )
                     acpModelQuery = ""
                     onDismiss()
@@ -171,7 +172,8 @@ extension OrbitMacModelEffortPopoverView {
                             OrbitMacModelEffortMenuController.commitAcpSelection(
                                 store: store,
                                 acpAgentId: targetAcpId,
-                                modelId: spec.id
+                                modelId: spec.id,
+                                explicitScope: explicitScope
                             )
                             acpModelQuery = ""
                             onDismiss()
@@ -209,7 +211,8 @@ extension OrbitMacModelEffortPopoverView {
                         OrbitMacModelEffortMenuController.commitAcpSelection(
                             store: store,
                             acpAgentId: targetAcpId,
-                            modelId: trimmedQuery
+                            modelId: trimmedQuery,
+                            explicitScope: explicitScope
                         )
                         acpModelQuery = ""
                         onDismiss()
@@ -240,7 +243,7 @@ extension OrbitMacModelEffortPopoverView {
 
             // 5. Credentials / Agent Harnesses Settings Shortcut
             OrbitModelPickerHoverRow(isSelected: false, cornerRadius: 8) {
-                store.ui.settingsHostId = store.activeComposerHostId
+                store.ui.settingsHostId = effectiveHostId
                 onDismiss()
                 store.onOpenSettingsRequested?(isHermes ? .quotas : .providers)
             } content: { _ in
@@ -343,7 +346,6 @@ struct OrbitModelPickerProviderTab: View {
             .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
         }
         .buttonStyle(.plain)
-        .orbitPointingHandCursor()
         .onHover { isHovered = $0 }
     }
 }
@@ -442,7 +444,6 @@ private struct OrbitModelPickerEffortSegment: View {
                 .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
         .buttonStyle(.plain)
-        .orbitPointingHandCursor()
         .onHover { isHovered = $0 }
         .help(tooltip)
     }
@@ -475,7 +476,6 @@ struct OrbitModelPickerHoverRow<Content: View>: View {
         }
         .buttonStyle(.plain)
         .disabled(disabled)
-        .orbitPointingHandCursor(!disabled)
         .onHover { isHovered = $0 }
 
         if let tooltip, !tooltip.isEmpty {
@@ -519,7 +519,6 @@ struct OrbitModelPickerHoverCapsule<Content: View>: View {
                 .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .orbitPointingHandCursor()
         .onHover { isHovered = $0 }
 
         if let tooltip, !tooltip.isEmpty {

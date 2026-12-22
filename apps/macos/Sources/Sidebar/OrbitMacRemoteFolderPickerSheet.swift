@@ -200,7 +200,6 @@ struct OrbitMacRemoteFolderPickerSheet: View {
                             .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                     }
                     .buttonStyle(.plain)
-                    .orbitPointingHandCursor(!isLoading)
                     .disabled(isLoading)
                     .help(OrbitL10n.tr("Home (~)"))
 
@@ -216,7 +215,6 @@ struct OrbitMacRemoteFolderPickerSheet: View {
                             .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                     }
                     .buttonStyle(.plain)
-                    .orbitPointingHandCursor(listing?.parentPath != nil && !isLoading)
                     .disabled(listing?.parentPath == nil || isLoading)
                     .help(OrbitL10n.tr("Parent Folder"))
 
@@ -638,7 +636,6 @@ private struct OrbitMacRemoteFolderEntryRow: View {
                     onQuickAdd()
                 }
                 .buttonStyle(OrbitMacTactilePlainButtonStyle())
-                .orbitPointingHandCursor()
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(palette.accentSky)
                 .padding(.horizontal, 6)
@@ -654,7 +651,6 @@ private struct OrbitMacRemoteFolderEntryRow: View {
                     .frame(width: 20, height: 20)
             }
             .buttonStyle(OrbitMacTactilePlainButtonStyle())
-            .orbitPointingHandCursor()
             .help(OrbitL10n.tr("Open folder"))
         }
         .padding(.horizontal, sizing.horizontalInnerPadding)
@@ -668,7 +664,6 @@ private struct OrbitMacRemoteFolderEntryRow: View {
                         : (isHovered ? Color(nsColor: .tertiarySystemFill) : Color.clear)
                 )
         )
-        .orbitPointingHandCursor()
         .onHover { hovering in
             isHovered = hovering
         }

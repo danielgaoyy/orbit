@@ -257,7 +257,7 @@ public final class OrbitTerminalHostNSView: NSView, NSTextViewDelegate {
         textView.isRichText = true
         textView.delegate = self
         textView.autoresizingMask = [.width]
-        textView.textContainerInset = NSSize(width: 10, height: 10)
+        textView.textContainerInset = NSSize(width: 12, height: 12)
         textView.linkTextAttributes = [
             .foregroundColor: NSColor(palette.accentSky),
             .underlineStyle: NSUnderlineStyle.single.rawValue,

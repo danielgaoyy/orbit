@@ -678,8 +678,13 @@ impl AgentOrchestrator {
             let effective_slot = match explicit_slot {
                 Some(explicit) => Some(explicit),
                 None => {
-                    mgr.select_slot_for_new_session(summary.provider, summary.model.as_deref())
-                        .await
+                    let running_load = self.live_running_counts_by_provider_slot().await;
+                    mgr.select_slot_for_new_session_with_load(
+                        summary.provider,
+                        summary.model.as_deref(),
+                        &running_load,
+                    )
+                    .await
                 }
             };
             started_account_slot_id = effective_slot.clone();

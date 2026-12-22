@@ -332,6 +332,85 @@ final class OrbitOffscreenWebKitSnapshotter: NSObject, WKNavigationDelegate {
         super.init()
     }
 
+    /// Returns `true` when sanitized SVG uses pure geometric/gradient primitives safely supported
+    /// by macOS CoreSVG (`NSImage(data:)`) without CSS stylesheets, markers, filters, or rich text layout.
+    nonisolated static func canRenderSimpleSVGNatively(_ sanitizedSVG: String) -> Bool {
+        let lower = sanitizedSVG.lowercased()
+        let disallowedSubstrings = [
+            "<style", "class=", "currentcolor", "<filter", "<mask",
+            "<marker", "<pattern", "<use", "<text", "<tspan", "<image",
+            "<foreignobject", "<switch",
+        ]
+        for needle in disallowedSubstrings {
+            if lower.contains(needle) {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Zero-WebKit native CoreSVG rasterizer for simple geometric SVGs (icons, sparklines, badges,
+    /// vector shapes), avoiding the 80–150MB offscreen WebKit multiprocess cold-start.
+    nonisolated static func tryRenderSimpleSVGNatively(
+        _ sanitizedSVG: String,
+        maxWidth: CGFloat,
+        maxHeight: CGFloat,
+        scaleBoost: CGFloat = 1.0
+    ) -> SnapshotResult? {
+        guard canRenderSimpleSVGNatively(sanitizedSVG),
+              let data = sanitizedSVG.data(using: .utf8),
+              let vectorImage = NSImage(data: data) else {
+            return nil
+        }
+        let natural = vectorImage.size
+        guard natural.width.isFinite, natural.height.isFinite,
+              natural.width >= 4, natural.height >= 4 else {
+            return nil
+        }
+        let clampedMaxW = min(Self.fixedBackingWidth, max(160, maxWidth))
+        let clampedMaxH = min(Self.fixedBackingHeight, max(120, maxHeight))
+        let fitScale = min(1.0, min(clampedMaxW / natural.width, clampedMaxH / natural.height))
+        let logicalW = max(8, ceil(natural.width * fitScale))
+        let logicalH = max(8, ceil(natural.height * fitScale))
+        let backingScale = min(4.0, max(2.0, 2.0 * max(1.0, scaleBoost)))
+        let pixelW = min(3200, max(1, Int((logicalW * backingScale).rounded())))
+        let pixelH = min(3200, max(1, Int((logicalH * backingScale).rounded())))
+
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: pixelW,
+            pixelsHigh: pixelH,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else {
+            return nil
+        }
+        rep.size = NSSize(width: logicalW, height: logicalH)
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        guard let ctx = NSGraphicsContext(bitmapImageRep: rep) else {
+            return nil
+        }
+        NSGraphicsContext.current = ctx
+        ctx.imageInterpolation = .high
+        vectorImage.draw(
+            in: NSRect(x: 0, y: 0, width: logicalW, height: logicalH),
+            from: .zero,
+            operation: .copy,
+            fraction: 1.0
+        )
+        ctx.flushGraphics()
+
+        let out = NSImage(size: NSSize(width: logicalW, height: logicalH))
+        out.addRepresentation(rep)
+        return SnapshotResult(image: out, logicalSize: CGSize(width: logicalW, height: logicalH))
+    }
+
     func snapshotSVG(
         _ rawSVG: String,
         maxWidth: CGFloat = 1200,
@@ -344,6 +423,20 @@ final class OrbitOffscreenWebKitSnapshotter: NSObject, WKNavigationDelegate {
         }.value
         guard !Task.isCancelled, let safeSVG else {
             return nil
+        }
+        // Native CoreSVG fast path for pure geometric SVGs (zero WebKit process cold-start).
+        if Self.canRenderSimpleSVGNatively(safeSVG) {
+            let nativeSnap: SnapshotResult? = await Task.detached(priority: .userInitiated) {
+                Self.tryRenderSimpleSVGNatively(
+                    safeSVG,
+                    maxWidth: maxWidth,
+                    maxHeight: maxHeight,
+                    scaleBoost: scaleBoost
+                )
+            }.value
+            if !Task.isCancelled, let nativeSnap {
+                return nativeSnap
+            }
         }
         let fg = isDark ? "#F1F2F7" : "#14161D"
         let clampedW = min(Self.fixedBackingWidth, max(160, maxWidth))
@@ -570,6 +663,9 @@ final class OrbitOffscreenWebKitSnapshotter: NSObject, WKNavigationDelegate {
         wv.allowsBackForwardNavigationGestures = false
         wv.allowsMagnification = false
         wv.underPageBackgroundColor = .clear
+        // Disable macOS WKWebView's default opaque white backing fill so MathML / SVG / Mermaid
+        // snapshots preserve true alpha transparency (no white boxes under blue text selection or dark surfaces).
+        wv.setValue(false, forKey: "drawsBackground")
 
         let win = NSWindow(
             contentRect: NSRect(x: -16_000, y: -16_000, width: frame.width, height: frame.height),

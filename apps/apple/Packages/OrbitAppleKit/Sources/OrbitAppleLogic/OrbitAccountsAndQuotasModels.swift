@@ -356,6 +356,69 @@ public enum OrbitAccountSlotAuthState: String, CaseIterable, Codable, Equatable,
     case unknown
 }
 
+public enum OrbitAccountSlotSchedulingRole: String, CaseIterable, Codable, Equatable, Hashable, Sendable {
+    case auto
+    case standby
+    case paused
+}
+
+public struct OrbitSlotPoolQuotaMetrics: Equatable, Hashable, Sendable {
+    public let shortRemaining: Double?
+    public let shortResetsAtMs: Int64?
+    public let weeklyRemaining: Double?
+    public let weeklyResetsAtMs: Int64?
+    public let effectiveRemaining: Double?
+    public let earliestResetAtMs: Int64?
+    public let isExhausted: Bool
+
+    public init(
+        shortRemaining: Double? = nil,
+        shortResetsAtMs: Int64? = nil,
+        weeklyRemaining: Double? = nil,
+        weeklyResetsAtMs: Int64? = nil,
+        effectiveRemaining: Double? = nil,
+        earliestResetAtMs: Int64? = nil,
+        isExhausted: Bool = false
+    ) {
+        self.shortRemaining = shortRemaining
+        self.shortResetsAtMs = shortResetsAtMs
+        self.weeklyRemaining = weeklyRemaining
+        self.weeklyResetsAtMs = weeklyResetsAtMs
+        self.effectiveRemaining = effectiveRemaining
+        self.earliestResetAtMs = earliestResetAtMs
+        self.isExhausted = isExhausted
+    }
+
+    public var meetsSafeHeadroom: Bool {
+        guard !isExhausted else { return false }
+        let shortOk = shortRemaining.map { $0 >= OrbitAccountsQuotaLogic.soonestResetShortHeadroomFloor } ?? true
+        let weeklyOk = weeklyRemaining.map { $0 >= OrbitAccountsQuotaLogic.soonestResetWeeklyHeadroomFloor } ?? true
+        return shortOk && weeklyOk
+    }
+
+    public func primaryFutureResetAtMs(nowMs: Int64) -> Int64? {
+        let shortFuture = shortResetsAtMs.flatMap { $0 > nowMs ? $0 : nil }
+        let weeklyFuture = weeklyResetsAtMs.flatMap { $0 > nowMs ? $0 : nil }
+        let shortUsed = shortRemaining.map { $0 < 99.5 } ?? false
+        if let st = shortFuture, shortUsed || weeklyFuture == nil {
+            return st
+        }
+        return weeklyFuture ?? shortFuture ?? earliestResetAtMs.flatMap { $0 > nowMs ? $0 : nil }
+    }
+}
+
+public struct OrbitProviderAvailabilitySummary: Equatable, Hashable, Sendable {
+    public let readyCount: Int
+    public let totalSignedIn: Int
+    public let earliestExhaustedResetAtMs: Int64?
+
+    public init(readyCount: Int, totalSignedIn: Int, earliestExhaustedResetAtMs: Int64?) {
+        self.readyCount = readyCount
+        self.totalSignedIn = totalSignedIn
+        self.earliestExhaustedResetAtMs = earliestExhaustedResetAtMs
+    }
+}
+
 public struct OrbitAccountSlotRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
     public var id: String { "\(provider)::\(slotId)" }
     public let provider: String
@@ -482,6 +545,8 @@ public enum OrbitDraftAccountSource: String, Equatable, Hashable, Sendable {
     case draftOverride
     case projectPin
     case autoLeastUsed
+    case autoSoonestReset
+    case autoFallback
     case hostDefault
 }
 
@@ -490,21 +555,46 @@ public struct OrbitResolvedDraftAccount: Equatable, Hashable, Sendable {
     public let source: OrbitDraftAccountSource
     /// Concrete slot ID to pass in `CreateSessionRequest.accountSlotId` (`nil` when letting daemon apply host policy).
     public let explicitRequestSlotId: String?
+    /// `true` when an exhausted/unavailable default or project-pinned slot was automatically skipped.
+    public let skippedExhaustedPreferred: Bool
 
     public init(
         slot: OrbitAccountSlotRecord?,
         source: OrbitDraftAccountSource,
-        explicitRequestSlotId: String?
+        explicitRequestSlotId: String?,
+        skippedExhaustedPreferred: Bool = false
     ) {
         self.slot = slot
         self.source = source
         self.explicitRequestSlotId = explicitRequestSlotId
+        self.skippedExhaustedPreferred = skippedExhaustedPreferred
     }
 }
 
 public enum OrbitAccountsQuotaLogic {
     public static let defaultSlotId = "default"
     public static let multiAccountProviders: [String] = ["antigravity", "codex", "claude_code", "pi"]
+    public static let soonestResetShortHeadroomFloor: Double = 15.0
+    public static let soonestResetWeeklyHeadroomFloor: Double = 10.0
+
+    public static func accountSlotRoleKey(provider: String, slotId: String) -> String {
+        let trimmed = slotId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normSlot = trimmed.isEmpty ? defaultSlotId : trimmed
+        return "\(canonicalProvider(provider))::\(normSlot)"
+    }
+
+    public static func schedulingRole(
+        for slot: OrbitAccountSlotRecord,
+        in slotRoles: [String: String]
+    ) -> OrbitAccountSlotSchedulingRole {
+        let key = accountSlotRoleKey(provider: slot.provider, slotId: slot.slotId)
+        guard let raw = slotRoles[key]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              let parsed = OrbitAccountSlotSchedulingRole(rawValue: raw)
+        else {
+            return .auto
+        }
+        return parsed
+    }
 
     private static let autoGeneratedLabelRegex = try? NSRegularExpression(
         pattern: #"^(?:(?:antigravity|codex|claude\s+code|claude|pi|acp)\s+(?:\(default\)|#\d+)|account\s+\d+|slot_\d+)$"#,
@@ -1066,15 +1156,173 @@ public enum OrbitAccountsQuotaLogic {
         return bestSlot
     }
 
-    /// Mirrors `crates/orbit-daemon/src/account_slots.rs::select_slot_for_new_session`
-    /// (pool-aware weekly remaining %, broken by pool-aware 5h/effective headroom %, then default).
-    public static func predictLeastUsedWeeklySlot(
-        slots: [OrbitAccountSlotRecord],
+    /// Extract pool-scoped short-window, weekly-window, and reset metrics matching Rust
+    /// `orbit_protocol::quota_snapshot_pool_metrics`.
+    public static func getSlotPoolQuotaMetrics(
+        slot: OrbitAccountSlotRecord,
+        quotas: [OrbitQuotaSnapshotRecord],
+        model: String? = nil
+    ) -> OrbitSlotPoolQuotaMetrics {
+        guard let snap = findQuotaSnapshot(for: slot, in: quotas),
+              snap.error == nil,
+              !snap.windows.isEmpty
+        else {
+            return OrbitSlotPoolQuotaMetrics(earliestResetAtMs: slot.cooldownUntilMs)
+        }
+
+        let normProvider = canonicalProvider(snap.provider)
+        let normModel = (model ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let hasModelPool: Bool = {
+            guard !normModel.isEmpty else { return false }
+            if normProvider == "antigravity" {
+                return normModel.contains("gemini") || normModel.contains("claude")
+                    || normModel.contains("opus") || normModel.contains("sonnet")
+                    || normModel.contains("haiku") || normModel.contains("gpt")
+            }
+            if normProvider == "claude_code" {
+                return normModel.contains("opus") || normModel.contains("sonnet") || normModel.contains("haiku")
+            }
+            return false
+        }()
+
+        let targetWindows: [OrbitQuotaWindowRecord]
+        if hasModelPool {
+            targetWindows = filterRelevantQuotaWindows(snap.windows, provider: normProvider, model: normModel)
+        } else if normProvider == "antigravity" {
+            var gemini: [OrbitQuotaWindowRecord] = []
+            var claudeGpt: [OrbitQuotaWindowRecord] = []
+            var shared: [OrbitQuotaWindowRecord] = []
+            for w in snap.windows {
+                let lower = w.label.lowercased()
+                if lower.contains("gemini") {
+                    gemini.append(w)
+                } else if lower.contains("claude") || lower.contains("gpt") || lower.contains("opus") || lower.contains("sonnet") {
+                    claudeGpt.append(w)
+                } else {
+                    shared.append(w)
+                }
+            }
+            if !gemini.isEmpty || !claudeGpt.isEmpty {
+                var bestPool: (rem: Double, windows: [OrbitQuotaWindowRecord])?
+                for pool in [gemini, claudeGpt] where !pool.isEmpty {
+                    let combined = pool + shared
+                    let rem = minRemainingOverKnownWindows(combined, preferWeekly: false).remainingPercent.map(Double.init) ?? -1.0
+                    if bestPool == nil || rem > (bestPool?.rem ?? -2.0) {
+                        bestPool = (rem, combined)
+                    }
+                }
+                targetWindows = bestPool?.windows ?? snap.windows
+            } else {
+                targetWindows = snap.windows
+            }
+        } else if normProvider == "claude_code" {
+            let general = snap.windows.filter { !$0.label.lowercased().contains("opus") }
+            targetWindows = general.isEmpty ? snap.windows : general
+        } else {
+            targetWindows = snap.windows
+        }
+
+        var shortRemaining: Double?
+        var shortResetsAtMs: Int64?
+        var weeklyRemaining: Double?
+        var weeklyResetsAtMs: Int64?
+        var effectiveRemaining: Double?
+        var earliestResetAtMs: Int64? = slot.cooldownUntilMs
+
+        for w in targetWindows {
+            if let r = w.resetsAtMs {
+                earliestResetAtMs = earliestResetAtMs.map { min($0, r) } ?? r
+            }
+            let weekly = isWeeklyQuotaWindow(w)
+            if weekly {
+                if let r = w.resetsAtMs {
+                    weeklyResetsAtMs = weeklyResetsAtMs.map { min($0, r) } ?? r
+                }
+            } else if let r = w.resetsAtMs {
+                shortResetsAtMs = shortResetsAtMs.map { min($0, r) } ?? r
+            }
+            if !w.unknown, w.usedPercent.isFinite {
+                let rem = max(0.0, min(100.0, 100.0 - w.usedPercent))
+                effectiveRemaining = effectiveRemaining.map { min($0, rem) } ?? rem
+                if weekly {
+                    weeklyRemaining = weeklyRemaining.map { min($0, rem) } ?? rem
+                } else {
+                    shortRemaining = shortRemaining.map { min($0, rem) } ?? rem
+                }
+            }
+        }
+
+        return OrbitSlotPoolQuotaMetrics(
+            shortRemaining: shortRemaining,
+            shortResetsAtMs: shortResetsAtMs,
+            weeklyRemaining: weeklyRemaining,
+            weeklyResetsAtMs: weeklyResetsAtMs,
+            effectiveRemaining: effectiveRemaining,
+            earliestResetAtMs: earliestResetAtMs,
+            isExhausted: effectiveRemaining.map { $0 <= 0.01 } ?? false
+        )
+    }
+
+    public static func getSlotPrimaryResetAtMs(
+        slot: OrbitAccountSlotRecord,
         quotas: [OrbitQuotaSnapshotRecord],
         model: String? = nil,
         nowMs: Int64
+    ) -> Int64? {
+        let metrics = getSlotPoolQuotaMetrics(slot: slot, quotas: quotas, model: model)
+        return metrics.primaryFutureResetAtMs(nowMs: nowMs)
+            ?? slot.cooldownUntilMs.flatMap { $0 > nowMs ? $0 : nil }
+    }
+
+    public static func summarizeProviderAvailability(
+        slots: [OrbitAccountSlotRecord],
+        quotas: [OrbitQuotaSnapshotRecord],
+        slotRoles: [String: String] = [:],
+        model: String? = nil,
+        nowMs: Int64
+    ) -> OrbitProviderAvailabilitySummary {
+        var readyCount = 0
+        var totalSignedIn = 0
+        var earliestExhaustedReset: Int64?
+        for slot in slots {
+            guard slot.authState != .unauthenticated else { continue }
+            totalSignedIn += 1
+            let role = schedulingRole(for: slot, in: slotRoles)
+            let exhausted = isSlotExhausted(slot: slot, quotas: quotas, nowMs: nowMs, model: model)
+            if slot.authState != .authRequired && !exhausted && role != .paused {
+                readyCount += 1
+            } else if exhausted {
+                if let resetMs = getSlotPrimaryResetAtMs(slot: slot, quotas: quotas, model: model, nowMs: nowMs) {
+                    earliestExhaustedReset = earliestExhaustedReset.map { min($0, resetMs) } ?? resetMs
+                }
+            }
+        }
+        return OrbitProviderAvailabilitySummary(
+            readyCount: readyCount,
+            totalSignedIn: totalSignedIn,
+            earliestExhaustedResetAtMs: earliestExhaustedReset
+        )
+    }
+
+    /// Mirrors Rust `orbit_protocol::rank_account_slot_candidates` across all 3 strategies
+    /// (`default_slot`, `least_used_weekly`, `soonest_reset`) and per-slot roles (`auto` > `standby`,
+    /// excluding `paused`).
+    public static func predictAutoSelectedSlot(
+        slots: [OrbitAccountSlotRecord],
+        quotas: [OrbitQuotaSnapshotRecord],
+        strategy: String,
+        slotRoles: [String: String] = [:],
+        model: String? = nil,
+        nowMs: Int64
     ) -> OrbitAccountSlotRecord? {
-        var best: (slot: OrbitAccountSlotRecord, known: Bool, weeklyRem: Int, effRem: Int, isDefault: Bool)?
+        struct Candidate {
+            let slot: OrbitAccountSlotRecord
+            let roleRank: Int
+            let metrics: OrbitSlotPoolQuotaMetrics
+            let primaryReset: Int64?
+        }
+
+        var eligible: [Candidate] = []
         for slot in slots {
             if slot.authState == .unauthenticated || slot.authState == .authRequired || slot.authState == .exhausted {
                 continue
@@ -1082,47 +1330,132 @@ public enum OrbitAccountsQuotaLogic {
             if let cooldownUntil = slot.cooldownUntilMs, cooldownUntil > nowMs {
                 continue
             }
+            let role = schedulingRole(for: slot, in: slotRoles)
+            if role == .paused {
+                continue
+            }
             if isSlotExhausted(slot: slot, quotas: quotas, nowMs: nowMs, model: model) {
                 continue
             }
-            let weeklyRem = getSlotRemainingPercent(slot: slot, quotas: quotas, model: model, preferWeekly: true)
-            let effRem = getSlotRemainingPercent(slot: slot, quotas: quotas, model: model, preferWeekly: false)
-            let cand = (
-                slot: slot,
-                known: weeklyRem != nil,
-                weeklyRem: weeklyRem ?? -1,
-                effRem: effRem ?? -1,
-                isDefault: slot.isDefault
-            )
-            let isBetter: Bool
-            if let prev = best {
-                if cand.known != prev.known {
-                    isBetter = cand.known
-                } else if cand.weeklyRem != prev.weeklyRem {
-                    isBetter = cand.weeklyRem > prev.weeklyRem
-                } else if cand.effRem != prev.effRem {
-                    isBetter = cand.effRem > prev.effRem
-                } else {
-                    isBetter = cand.isDefault && !prev.isDefault
-                }
-            } else {
-                isBetter = true
+            let metrics = getSlotPoolQuotaMetrics(slot: slot, quotas: quotas, model: model)
+            if metrics.isExhausted {
+                continue
             }
-            if isBetter {
-                best = cand
+            eligible.append(
+                Candidate(
+                    slot: slot,
+                    roleRank: role == .auto ? 0 : 1,
+                    metrics: metrics,
+                    primaryReset: metrics.primaryFutureResetAtMs(nowMs: nowMs)
+                )
+            )
+        }
+
+        guard !eligible.isEmpty else { return nil }
+
+        eligible.sort { a, b in
+            if a.roleRank != b.roleRank { return a.roleRank < b.roleRank }
+            switch strategy {
+            case "least_used_weekly":
+                let aW = a.metrics.weeklyRemaining ?? a.metrics.effectiveRemaining
+                let bW = b.metrics.weeklyRemaining ?? b.metrics.effectiveRemaining
+                let aKnown = aW != nil
+                let bKnown = bW != nil
+                if aKnown != bKnown { return aKnown }
+                let aVal = aW ?? -1.0
+                let bVal = bW ?? -1.0
+                if abs(aVal - bVal) > 0.001 { return aVal > bVal }
+                let aEff = a.metrics.effectiveRemaining ?? -1.0
+                let bEff = b.metrics.effectiveRemaining ?? -1.0
+                if abs(aEff - bEff) > 0.001 { return aEff > bEff }
+                if a.slot.isDefault != b.slot.isDefault { return a.slot.isDefault }
+                return a.slot.slotId < b.slot.slotId
+
+            case "soonest_reset":
+                func bucket(_ c: Candidate) -> Int {
+                    if c.metrics.meetsSafeHeadroom {
+                        return c.primaryReset != nil ? 0 : 1
+                    }
+                    return 2
+                }
+                let ba = bucket(a)
+                let bb = bucket(b)
+                if ba != bb { return ba < bb }
+                switch ba {
+                case 0:
+                    let ra = a.primaryReset ?? Int64.max
+                    let rb = b.primaryReset ?? Int64.max
+                    if ra != rb { return ra < rb }
+                    let aEff = a.metrics.effectiveRemaining ?? -1.0
+                    let bEff = b.metrics.effectiveRemaining ?? -1.0
+                    if abs(aEff - bEff) > 0.001 { return aEff > bEff }
+                    if a.slot.isDefault != b.slot.isDefault { return a.slot.isDefault }
+                    return a.slot.slotId < b.slot.slotId
+                case 1:
+                    let aVal = a.metrics.weeklyRemaining ?? a.metrics.effectiveRemaining ?? -1.0
+                    let bVal = b.metrics.weeklyRemaining ?? b.metrics.effectiveRemaining ?? -1.0
+                    if abs(aVal - bVal) > 0.001 { return aVal > bVal }
+                    if a.slot.isDefault != b.slot.isDefault { return a.slot.isDefault }
+                    return a.slot.slotId < b.slot.slotId
+                default:
+                    let aEff = a.metrics.effectiveRemaining ?? -1.0
+                    let bEff = b.metrics.effectiveRemaining ?? -1.0
+                    if abs(aEff - bEff) > 0.001 { return aEff > bEff }
+                    let aW = a.metrics.weeklyRemaining ?? -1.0
+                    let bW = b.metrics.weeklyRemaining ?? -1.0
+                    if abs(aW - bW) > 0.001 { return aW > bW }
+                    let ra = a.primaryReset ?? Int64.max
+                    let rb = b.primaryReset ?? Int64.max
+                    if ra != rb { return ra < rb }
+                    if a.slot.isDefault != b.slot.isDefault { return a.slot.isDefault }
+                    return a.slot.slotId < b.slot.slotId
+                }
+
+            default: // "default_slot"
+                if a.slot.isDefault != b.slot.isDefault { return a.slot.isDefault }
+                if a.metrics.meetsSafeHeadroom != b.metrics.meetsSafeHeadroom {
+                    return a.metrics.meetsSafeHeadroom
+                }
+                let aRem = a.metrics.weeklyRemaining ?? a.metrics.effectiveRemaining ?? -1.0
+                let bRem = b.metrics.weeklyRemaining ?? b.metrics.effectiveRemaining ?? -1.0
+                if abs(aRem - bRem) > 0.001 { return aRem > bRem }
+                let aEff = a.metrics.effectiveRemaining ?? -1.0
+                let bEff = b.metrics.effectiveRemaining ?? -1.0
+                if abs(aEff - bEff) > 0.001 { return aEff > bEff }
+                return a.slot.slotId < b.slot.slotId
             }
         }
-        return best?.slot
+
+        return eligible.first?.slot
+    }
+
+    /// Mirrors `crates/orbit-daemon/src/account_slots.rs::select_slot_for_new_session` for `least_used_weekly`.
+    public static func predictLeastUsedWeeklySlot(
+        slots: [OrbitAccountSlotRecord],
+        quotas: [OrbitQuotaSnapshotRecord],
+        model: String? = nil,
+        nowMs: Int64
+    ) -> OrbitAccountSlotRecord? {
+        predictAutoSelectedSlot(
+            slots: slots,
+            quotas: quotas,
+            strategy: "least_used_weekly",
+            slotRoles: [:],
+            model: model,
+            nowMs: nowMs
+        )
     }
 
     /// Resolves effective new-session account with strict precedence:
-    /// `draftOverride > projectPin > hostPolicy (least_used_weekly / default_slot)`.
+    /// `draftOverride > healthy projectPin > hostPolicy (soonest_reset / least_used_weekly / default_slot)`
+    /// automatically skipping exhausted project-pinned or default slots when a healthy spare exists.
     public static func resolveEffectiveDraftAccount(
         draftOverrideSlotId: String?,
         projectPinnedSlotId: String?,
         slotsForProvider: [OrbitAccountSlotRecord],
         quotas: [OrbitQuotaSnapshotRecord],
         newSessionStrategy: String,
+        slotRoles: [String: String] = [:],
         model: String? = nil,
         nowMs: Int64
     ) -> OrbitResolvedDraftAccount {
@@ -1139,6 +1472,7 @@ public enum OrbitAccountsQuotaLogic {
             return matched
         }
 
+        // 1. Explicit per-chat manual override is always honored.
         if let draftSlot = findAuthenticated(draftOverrideSlotId) {
             return OrbitResolvedDraftAccount(
                 slot: draftSlot,
@@ -1146,27 +1480,79 @@ public enum OrbitAccountsQuotaLogic {
                 explicitRequestSlotId: draftSlot.slotId
             )
         }
+
+        let autoPredicted = slotsForProvider.count > 1
+            ? predictAutoSelectedSlot(
+                slots: slotsForProvider,
+                quotas: quotas,
+                strategy: newSessionStrategy,
+                slotRoles: slotRoles,
+                model: model,
+                nowMs: nowMs
+            )
+            : nil
+
+        // 2. Project pin is honored while healthy; if its active pool is exhausted and a healthy
+        // spare exists, gracefully fall back to the auto-selected healthy spare.
         if let projectSlot = findAuthenticated(projectPinnedSlotId) {
+            let projectExhausted = isSlotExhausted(
+                slot: projectSlot,
+                quotas: quotas,
+                nowMs: nowMs,
+                model: model
+            )
+            if projectExhausted, let spare = autoPredicted, spare.slotId != projectSlot.slotId {
+                return OrbitResolvedDraftAccount(
+                    slot: spare,
+                    source: .autoFallback,
+                    explicitRequestSlotId: nil,
+                    skippedExhaustedPreferred: true
+                )
+            }
             return OrbitResolvedDraftAccount(
                 slot: projectSlot,
                 source: .projectPin,
                 explicitRequestSlotId: projectSlot.slotId
             )
         }
-        if newSessionStrategy == "least_used_weekly", slotsForProvider.count > 1,
-           let predicted = predictLeastUsedWeeklySlot(
-               slots: slotsForProvider,
-               quotas: quotas,
-               model: model,
-               nowMs: nowMs
-           )
-        {
+
+        // 3. Host scheduling strategy (`soonest_reset` / `least_used_weekly` / `default_slot` with exhausted-default skip).
+        if let predicted = autoPredicted {
+            if newSessionStrategy == "soonest_reset" {
+                return OrbitResolvedDraftAccount(
+                    slot: predicted,
+                    source: .autoSoonestReset,
+                    explicitRequestSlotId: nil
+                )
+            }
+            if newSessionStrategy == "least_used_weekly" {
+                return OrbitResolvedDraftAccount(
+                    slot: predicted,
+                    source: .autoLeastUsed,
+                    explicitRequestSlotId: nil
+                )
+            }
+            let defaultSlot = resolveActiveSlotForAgent(
+                pinnedSlotId: nil,
+                failoverStatus: nil,
+                failoverCurrentSlotId: nil,
+                slotsForProvider: slotsForProvider
+            )
+            if let def = defaultSlot, def.slotId != predicted.slotId {
+                return OrbitResolvedDraftAccount(
+                    slot: predicted,
+                    source: .autoFallback,
+                    explicitRequestSlotId: nil,
+                    skippedExhaustedPreferred: true
+                )
+            }
             return OrbitResolvedDraftAccount(
                 slot: predicted,
-                source: .autoLeastUsed,
+                source: .hostDefault,
                 explicitRequestSlotId: nil
             )
         }
+
         let fallback = resolveActiveSlotForAgent(
             pinnedSlotId: nil,
             failoverStatus: nil,

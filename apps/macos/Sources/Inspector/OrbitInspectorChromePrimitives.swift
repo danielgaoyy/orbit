@@ -5,18 +5,20 @@ import SwiftUI
 
 // MARK: - Orbital Quiet Precision Shared Inspector Chrome Primitives (`docs/design/side-panel.md`)
 
-/// Canonical 36pt single quiet pane header for all Right Inspector workbench surfaces.
+/// Canonical 32pt lightweight secondary utility ribbon for Right Inspector workbench panes.
+/// Blends seamlessly into `palette.canvas` beneath the unified 52pt Liquid Glass `NSToolbar`
+/// tab strip (zero heavy gray slab stacking).
 struct OrbitInspectorPaneHeader<Content: View>: View {
     let palette: OrbitPalette
-    var height: CGFloat = 36
-    var horizontalPadding: CGFloat = 10
+    var height: CGFloat = 32
+    var horizontalPadding: CGFloat = 12
     var showBottomHairline: Bool = true
     @ViewBuilder let content: () -> Content
 
     init(
         palette: OrbitPalette,
-        height: CGFloat = 36,
-        horizontalPadding: CGFloat = 10,
+        height: CGFloat = 32,
+        horizontalPadding: CGFloat = 12,
         showBottomHairline: Bool = true,
         @ViewBuilder content: @escaping () -> Content
     ) {
@@ -29,8 +31,8 @@ struct OrbitInspectorPaneHeader<Content: View>: View {
 
     init<Leading: View, Trailing: View>(
         palette: OrbitPalette,
-        height: CGFloat = 36,
-        horizontalPadding: CGFloat = 10,
+        height: CGFloat = 32,
+        horizontalPadding: CGFloat = 12,
         showBottomHairline: Bool = true,
         @ViewBuilder leading: @escaping () -> Leading,
         @ViewBuilder trailing: @escaping () -> Trailing
@@ -55,7 +57,7 @@ struct OrbitInspectorPaneHeader<Content: View>: View {
             }
             .padding(.horizontal, horizontalPadding)
             .frame(height: height)
-            .background(palette.drawer)
+            .background(palette.canvas)
 
             if showBottomHairline {
                 OrbitMacHairline()
@@ -72,6 +74,7 @@ struct OrbitInspectorIconButton: View {
     var isDisabled: Bool = false
     var activeColor: Color? = nil
     var restingTint: Color? = nil
+    var hoverTint: Color? = nil
     var size: CGFloat = 24
     var iconSize: CGFloat = 11
     var tooltip: String? = nil
@@ -84,6 +87,7 @@ struct OrbitInspectorIconButton: View {
         palette: OrbitPalette,
         isActive: Bool = false,
         activeColor: Color? = nil,
+        hoverTint: Color? = nil,
         size: CGFloat = 24,
         iconSize: CGFloat = 11,
         isDisabled: Bool = false,
@@ -95,6 +99,7 @@ struct OrbitInspectorIconButton: View {
         self.isActive = isActive
         self.activeColor = activeColor
         self.restingTint = nil
+        self.hoverTint = hoverTint
         self.size = size
         self.iconSize = iconSize
         self.isDisabled = isDisabled
@@ -108,6 +113,7 @@ struct OrbitInspectorIconButton: View {
         isActive: Bool = false,
         isDisabled: Bool = false,
         tint: Color? = nil,
+        hoverTint: Color? = nil,
         size: CGFloat = 24,
         iconSize: CGFloat = 11,
         palette: OrbitPalette,
@@ -119,6 +125,7 @@ struct OrbitInspectorIconButton: View {
         self.isDisabled = isDisabled
         self.activeColor = tint
         self.restingTint = tint
+        self.hoverTint = hoverTint
         self.size = size
         self.iconSize = iconSize
         self.tooltip = help
@@ -129,13 +136,19 @@ struct OrbitInspectorIconButton: View {
         let fg: Color = {
             if isDisabled { return palette.fgFaint.opacity(0.6) }
             if isActive { return activeColor ?? palette.fgPrimary }
+            if isHovered, let hoverTint { return hoverTint }
             if let restingTint { return restingTint }
             if isHovered { return palette.fgPrimary }
             return palette.fgMuted
         }()
         let bg: Color = {
             if isActive { return palette.activeRowFill }
-            if isHovered && !isDisabled { return palette.subtleFill }
+            if isHovered && !isDisabled {
+                if let hoverTint {
+                    return hoverTint.opacity(0.11)
+                }
+                return palette.subtleFill
+            }
             return .clear
         }()
 
@@ -144,8 +157,8 @@ struct OrbitInspectorIconButton: View {
                 .font(.system(size: iconSize, weight: isActive ? .semibold : .medium))
                 .foregroundStyle(fg)
                 .frame(width: size, height: size)
-                .background(bg, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                .contentShape(Rectangle())
+                .background(bg, in: Circle())
+                .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .disabled(isDisabled)
@@ -218,14 +231,14 @@ struct OrbitInspectorSegmentedControl<Option: Hashable>: View {
                         }
                     }
                     .foregroundStyle(isSelected ? palette.fgPrimary : palette.fgMuted)
-                    .padding(.horizontal, 8)
-                    .frame(height: 22)
+                    .padding(.horizontal, 9)
+                    .frame(height: 20)
                     .background(
                         isSelected ? palette.elevated : Color.clear,
-                        in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        in: Capsule()
                     )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        Capsule()
                             .strokeBorder(isSelected ? palette.hairline : Color.clear, lineWidth: 0.5)
                     )
                 }
@@ -233,7 +246,7 @@ struct OrbitInspectorSegmentedControl<Option: Hashable>: View {
             }
         }
         .padding(2)
-        .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .background(palette.subtleFill, in: Capsule())
     }
 }
 
@@ -290,11 +303,11 @@ struct OrbitInspectorFilterBar: View {
                 .help(OrbitL10n.tr("Clear Filter"))
             }
         }
-        .padding(.horizontal, 8)
-        .frame(height: 26)
-        .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .padding(.horizontal, 10)
+        .frame(height: 24)
+        .background(palette.subtleFill, in: Capsule())
         .overlay(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
+            Capsule()
                 .strokeBorder(palette.hairline, lineWidth: 0.5)
         )
     }
@@ -345,7 +358,6 @@ struct OrbitInspectorInlineConfirmBar: View {
 
             Button(confirmTitle, action: onConfirm)
                 .buttonStyle(OrbitMacProminentCapsuleButtonStyle(tint: isDestructive ? palette.danger : palette.primary))
-                .orbitPointingHandCursor()
         }
         .fixedSize()
     }
@@ -468,6 +480,7 @@ struct OrbitInspectorAsyncMarkdownView: View {
     var cacheKey: String = ""
     var scope: OrbitInspectorTabScopeContext? = nil
     var streaming: Bool = false
+    var externalRouter: OrbitMacStageActionRouter? = nil
 
     @State private var parsedBlocks: [FfiRichBlock] = []
     @State private var lastParsedKey: String = ""
@@ -480,7 +493,8 @@ struct OrbitInspectorAsyncMarkdownView: View {
         store: OrbitMacAppStore,
         cacheKey: String = "",
         scope: OrbitInspectorTabScopeContext? = nil,
-        streaming: Bool = false
+        streaming: Bool = false,
+        externalRouter: OrbitMacStageActionRouter? = nil
     ) {
         self.markdown = markdown
         self.density = density
@@ -489,7 +503,8 @@ struct OrbitInspectorAsyncMarkdownView: View {
         self.cacheKey = cacheKey
         self.scope = scope
         self.streaming = streaming
-        self._router = State(initialValue: Self.makeRouter(store: store, scope: scope))
+        self.externalRouter = externalRouter
+        self._router = State(initialValue: externalRouter ?? Self.makeRouter(store: store, scope: scope))
     }
 
     var body: some View {
@@ -501,10 +516,12 @@ struct OrbitInspectorAsyncMarkdownView: View {
             density: density,
             compact: compact,
             highlightQuery: "",
-            router: router
+            router: externalRouter ?? router
         )
         .onChange(of: scope) { _, nextScope in
-            router = Self.makeRouter(store: store, scope: nextScope)
+            if externalRouter == nil {
+                router = Self.makeRouter(store: store, scope: nextScope)
+            }
         }
         .task(id: taskKey) {
             guard taskKey != lastParsedKey else { return }
@@ -533,7 +550,7 @@ struct OrbitInspectorAsyncMarkdownView: View {
     }
 
     @MainActor
-    private static func makeRouter(
+    static func makeRouter(
         store: OrbitMacAppStore,
         scope: OrbitInspectorTabScopeContext?
     ) -> OrbitMacStageActionRouter {

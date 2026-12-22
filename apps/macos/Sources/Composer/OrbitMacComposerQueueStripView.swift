@@ -132,6 +132,7 @@ public struct OrbitMacComposerQueueStripView: View {
     public let agentId: String
     public let queuedPrompts: [FfiQueuedPrompt]
     public var animateEntrance: Bool = false
+    public var onEditQueuedPrompt: ((FfiQueuedPrompt) -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -151,7 +152,8 @@ public struct OrbitMacComposerQueueStripView: View {
         hostId: String,
         agentId: String,
         queuedPrompts: [FfiQueuedPrompt],
-        animateEntrance: Bool = false
+        animateEntrance: Bool = false,
+        onEditQueuedPrompt: ((FfiQueuedPrompt) -> Void)? = nil
     ) {
         self.store = store
         self.preferences = preferences
@@ -159,6 +161,7 @@ public struct OrbitMacComposerQueueStripView: View {
         self.agentId = agentId
         self.queuedPrompts = queuedPrompts
         self.animateEntrance = animateEntrance
+        self.onEditQueuedPrompt = onEditQueuedPrompt
     }
 
     private var displayItems: [FfiQueuedPrompt] {
@@ -229,7 +232,11 @@ public struct OrbitMacComposerQueueStripView: View {
                                 store.steerQueuedPrompt(hostId: hostId, agentId: agentId, queueId: item.queueId)
                             },
                             onEdit: {
-                                store.editQueuedPrompt(hostId: hostId, agentId: agentId, item: item)
+                                if let onEditQueuedPrompt {
+                                    onEditQueuedPrompt(item)
+                                } else {
+                                    store.editQueuedPrompt(hostId: hostId, agentId: agentId, item: item)
+                                }
                             },
                             onRemove: {
                                 store.removeQueuedPrompt(hostId: hostId, agentId: agentId, queueId: item.queueId)

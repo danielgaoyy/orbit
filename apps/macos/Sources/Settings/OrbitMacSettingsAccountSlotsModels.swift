@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import OrbitCoreFFI
 import SwiftUI
 
 // MARK: - Shared Account Slots & Hermes Bridge Wire DTOs
@@ -36,6 +37,7 @@ struct OrbitWireProviderAccountSlot: Decodable, Equatable, Identifiable, Sendabl
     let is_default: Bool?
     let auth_state: String?
     let cooldown_until: String?
+    let cooldown_until_ms: Int64?
     let created_at: String?
     let last_used_at: String?
     let updated_at: String?
@@ -63,7 +65,7 @@ struct OrbitWireProviderAccountSlot: Decodable, Equatable, Identifiable, Sendabl
 
     var toDomainSlotRecord: OrbitAccountSlotRecord {
         let state = OrbitAccountSlotAuthState(rawValue: auth_state ?? "unknown") ?? .unknown
-        let cooldownMs = OrbitSettingsFormatters.parseIso8601Date(cooldown_until).map {
+        let cooldownMs = cooldown_until_ms ?? OrbitSettingsFormatters.parseIso8601Date(cooldown_until).map {
             Int64($0.timeIntervalSince1970 * 1000.0)
         }
         return OrbitAccountSlotRecord(
@@ -99,19 +101,22 @@ struct OrbitWireAccountFailoverPolicy: Codable, Equatable, Sendable {
     var max_burst_retries: Int
     var spare_probe_interval_secs: UInt64
     var new_session_strategy: String
+    var slot_roles: [String: String]
 
     init(
         mode: String = "manual",
         opt_in_confirmed: Bool = false,
         max_burst_retries: Int = 3,
         spare_probe_interval_secs: UInt64 = 900,
-        new_session_strategy: String = "default_slot"
+        new_session_strategy: String = "default_slot",
+        slot_roles: [String: String] = [:]
     ) {
         self.mode = mode
         self.opt_in_confirmed = opt_in_confirmed
         self.max_burst_retries = max_burst_retries
         self.spare_probe_interval_secs = spare_probe_interval_secs
         self.new_session_strategy = new_session_strategy
+        self.slot_roles = slot_roles
     }
 
     init(from decoder: Decoder) throws {
@@ -121,6 +126,7 @@ struct OrbitWireAccountFailoverPolicy: Codable, Equatable, Sendable {
         max_burst_retries = try c.decodeIfPresent(Int.self, forKey: .max_burst_retries) ?? 3
         spare_probe_interval_secs = try c.decodeIfPresent(UInt64.self, forKey: .spare_probe_interval_secs) ?? 900
         new_session_strategy = try c.decodeIfPresent(String.self, forKey: .new_session_strategy) ?? "default_slot"
+        slot_roles = try c.decodeIfPresent([String: String].self, forKey: .slot_roles) ?? [:]
     }
 }
 
@@ -131,6 +137,59 @@ struct OrbitWireAccountSlotsSnapshotView: Decodable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case slots, capabilities, policy
+    }
+
+    init(ffi: FfiAccountSlotsSnapshot) {
+        self.slots = ffi.slots.map { s in
+            OrbitWireProviderAccountSlot(
+                slot_id: s.slotId,
+                provider: OrbitStageFailoverLogic.wireProviderSlug(for: s.provider),
+                label: s.label,
+                isolation_kind: OrbitStageFailoverLogic.wireIsolationKind(for: s.isolationKind),
+                account_email: s.accountEmail,
+                principal_hash: s.principalHash,
+                is_system_default: s.isSystemDefault,
+                is_default: s.isDefault,
+                auth_state: OrbitStageFailoverLogic.wireAuthState(for: s.authState),
+                cooldown_until: nil,
+                cooldown_until_ms: s.cooldownUntilMs,
+                created_at: nil,
+                last_used_at: nil,
+                updated_at: nil,
+                updated_at_ms: s.lastUsedAtMs ?? s.createdAtMs,
+                last_verified_at_ms: nil,
+                token_expires_at_ms: nil
+            )
+        }
+        self.capabilities = ffi.capabilities.map { c in
+            OrbitWireProviderMultiAccountCapability(
+                provider: OrbitStageFailoverLogic.wireProviderSlug(for: c.provider),
+                supported: c.supported,
+                max_slots: Int(c.maxSlots),
+                isolation_kind: OrbitStageFailoverLogic.wireIsolationKind(for: c.isolationKind),
+                supported_isolation_kinds: c.supportedIsolationKinds.map { OrbitStageFailoverLogic.wireIsolationKind(for: $0) },
+                reason: c.reason,
+                alternatives: c.alternatives,
+                login_methods: c.loginMethods.map { m in
+                    OrbitWireProviderLoginMethodOption(
+                        id: m.id,
+                        label: m.label,
+                        isolation_kind: OrbitStageFailoverLogic.wireIsolationKind(for: m.isolationKind),
+                        accepts_code_input: m.acceptsCodeInput,
+                        requires_plugin: m.requiresPlugin,
+                        is_custom: m.isCustom
+                    )
+                }
+            )
+        }
+        self.policy = OrbitWireAccountFailoverPolicy(
+            mode: OrbitStageFailoverLogic.wireFailoverMode(for: ffi.policy.mode),
+            opt_in_confirmed: ffi.policy.optInConfirmed,
+            max_burst_retries: Int(ffi.policy.maxBurstRetries),
+            spare_probe_interval_secs: ffi.policy.spareProbeIntervalSecs,
+            new_session_strategy: OrbitStageFailoverLogic.wireSelectionStrategy(for: ffi.policy.newSessionStrategy),
+            slot_roles: ffi.policy.slotRoles.mapValues { OrbitStageFailoverLogic.wireSchedulingRole(for: $0) }
+        )
     }
 
     init(from decoder: Decoder) throws {

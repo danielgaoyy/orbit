@@ -1,4 +1,5 @@
 import Foundation
+import OrbitCoreFFI
 
 // MARK: - Stage Failover Models & Logic (6-State Quota / Rate-Limit / Delivery Reconciliation)
 
@@ -175,6 +176,7 @@ public struct OrbitAccountSlotsSnapshot: Equatable, Sendable {
     public let capabilities: [OrbitAccountProviderCapability]
     public let failoverMode: String
     public let newSessionStrategy: String
+    public let slotRoles: [String: String]
     public let activeFailovers: [OrbitStageFailoverState]
 
     public init(
@@ -182,12 +184,14 @@ public struct OrbitAccountSlotsSnapshot: Equatable, Sendable {
         capabilities: [OrbitAccountProviderCapability] = [],
         failoverMode: String = "manual",
         newSessionStrategy: String = "default_slot",
+        slotRoles: [String: String] = [:],
         activeFailovers: [OrbitStageFailoverState] = []
     ) {
         self.slots = slots
         self.capabilities = capabilities
         self.failoverMode = failoverMode
         self.newSessionStrategy = newSessionStrategy
+        self.slotRoles = slotRoles
         self.activeFailovers = activeFailovers
     }
 }
@@ -216,6 +220,7 @@ public enum OrbitStageFailoverLogic {
     private struct WireFailoverPolicy: Decodable {
         let mode: String?
         let new_session_strategy: String?
+        let slot_roles: [String: String]?
     }
 
     private struct WireAccountSlotsSnapshot: Decodable {
@@ -228,6 +233,131 @@ public enum OrbitStageFailoverLogic {
     private struct WireSwitchResult: Decodable {
         let transfer_tier: String?
         let to_slot_id: String?
+    }
+
+    public static func fromFfi(_ snapshot: FfiAccountSlotsSnapshot) -> OrbitAccountSlotsSnapshot {
+        let slots: [OrbitAccountSlotRecord] = snapshot.slots.map { raw in
+            OrbitAccountSlotRecord(
+                provider: wireProviderSlug(for: raw.provider),
+                slotId: raw.slotId,
+                label: raw.label.isEmpty ? raw.slotId : raw.label,
+                accountEmail: raw.accountEmail,
+                isDefault: raw.isDefault,
+                isSystemDefault: raw.isSystemDefault || (raw.slotId == OrbitAccountsQuotaLogic.defaultSlotId),
+                authState: domainAuthState(for: raw.authState),
+                cooldownUntilMs: raw.cooldownUntilMs
+            )
+        }
+        let capabilities: [OrbitAccountProviderCapability] = snapshot.capabilities.map { cap in
+            OrbitAccountProviderCapability(
+                provider: wireProviderSlug(for: cap.provider),
+                supported: cap.supported,
+                maxSlots: max(1, Int(cap.maxSlots)),
+                isolationKind: wireIsolationKind(for: cap.isolationKind),
+                reason: cap.reason
+            )
+        }
+        let activeFailovers: [OrbitStageFailoverState] = snapshot.activeFailovers.map { f in
+            OrbitStageFailoverState(
+                agentId: f.agentId,
+                provider: wireProviderSlug(for: f.provider),
+                currentSlotId: f.currentSlotId,
+                status: domainFailoverStatus(for: f.status),
+                epoch: f.epoch,
+                generation: f.generation,
+                burstRetries: Int(f.burstRetries),
+                pendingMsgId: f.pendingMsgId,
+                candidates: f.candidates.map { c in
+                    OrbitStageFailoverCandidate(
+                        slotId: c.slotId,
+                        label: c.label,
+                        remainingPercent: c.remainingPercent.map(Double.init),
+                        resetsAtRfc3339: c.resetsAtRfc3339
+                    )
+                },
+                earliestResetAtRfc3339: f.earliestResetAtRfc3339,
+                partialTurnSummary: f.partialTurnSummary,
+                detail: f.detail,
+                defaultCredentialChanged: f.defaultCredentialChanged,
+                detectedDefaultAccount: f.detectedDefaultAccount,
+                updatedAtRfc3339: f.updatedAtRfc3339
+            )
+        }
+        return OrbitAccountSlotsSnapshot(
+            slots: slots,
+            capabilities: capabilities,
+            failoverMode: wireFailoverMode(for: snapshot.policy.mode),
+            newSessionStrategy: wireSelectionStrategy(for: snapshot.policy.newSessionStrategy),
+            slotRoles: snapshot.policy.slotRoles.mapValues { wireSchedulingRole(for: $0) },
+            activeFailovers: activeFailovers
+        )
+    }
+
+    public static func wireIsolationKind(for kind: FfiAccountIsolationKind) -> String {
+        switch kind {
+        case .envDir: return "env_dir"
+        case .gcpAdc: return "gcp_adc"
+        case .apiKey: return "api_key"
+        case .singleHostUnsupported: return "single_host_unsupported"
+        case .wrapperPinnedUnsupported: return "wrapper_pinned_unsupported"
+        }
+    }
+
+    public static func wireAuthState(for state: FfiAccountSlotAuthState) -> String {
+        switch state {
+        case .ready: return "ready"
+        case .unauthenticated: return "unauthenticated"
+        case .authRequired: return "auth_required"
+        case .cooldown: return "cooldown"
+        case .exhausted: return "exhausted"
+        case .unknown: return "unknown"
+        }
+    }
+
+    public static func domainAuthState(for state: FfiAccountSlotAuthState) -> OrbitAccountSlotAuthState {
+        switch state {
+        case .ready: return .ready
+        case .unauthenticated: return .unauthenticated
+        case .authRequired: return .authRequired
+        case .cooldown: return .cooldown
+        case .exhausted: return .exhausted
+        case .unknown: return .unknown
+        }
+    }
+
+    public static func wireFailoverMode(for mode: FfiAccountFailoverMode) -> String {
+        switch mode {
+        case .manual: return "manual"
+        case .autoAfterOptIn: return "auto_after_opt_in"
+        }
+    }
+
+    public static func wireSelectionStrategy(for strategy: FfiAccountSelectionStrategy) -> String {
+        switch strategy {
+        case .defaultSlot: return "default_slot"
+        case .leastUsedWeekly: return "least_used_weekly"
+        case .soonestReset: return "soonest_reset"
+        }
+    }
+
+    public static func wireSchedulingRole(for role: FfiAccountSlotSchedulingRole) -> String {
+        switch role {
+        case .auto: return "auto"
+        case .standby: return "standby"
+        case .paused: return "paused"
+        }
+    }
+
+    public static func domainFailoverStatus(for status: FfiConversationFailoverStatus) -> OrbitStageFailoverStatus {
+        switch status {
+        case .idle: return .idle
+        case .burstBackoff: return .burstBackoff
+        case .offerAvailable: return .offerAvailable
+        case .switching: return .switching
+        case .pausedPartialTurn: return .pausedPartialTurn
+        case .deliveryUncertain: return .deliveryUncertain
+        case .allExhausted: return .allExhausted
+        }
     }
 
     public static func decodeSnapshot(fromJson json: String) -> OrbitAccountSlotsSnapshot? {
@@ -263,6 +393,7 @@ public enum OrbitStageFailoverLogic {
             capabilities: capabilities,
             failoverMode: wire.policy?.mode ?? "manual",
             newSessionStrategy: wire.policy?.new_session_strategy ?? "default_slot",
+            slotRoles: wire.policy?.slot_roles ?? [:],
             activeFailovers: wire.active_failovers ?? []
         )
     }

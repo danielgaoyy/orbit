@@ -272,7 +272,6 @@ private struct OrbitBrowserPopoutContentView: View {
                         .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
                 .buttonStyle(OrbitMacTactilePlainButtonStyle())
-                .orbitPointingHandCursor(model.canGoBack)
                 .disabled(!model.canGoBack)
 
                 Button(action: model.goForward) {
@@ -283,7 +282,6 @@ private struct OrbitBrowserPopoutContentView: View {
                         .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
                 .buttonStyle(OrbitMacTactilePlainButtonStyle())
-                .orbitPointingHandCursor(model.canGoForward)
                 .disabled(!model.canGoForward)
 
                 Button(action: model.reloadOrStop) {
@@ -294,7 +292,6 @@ private struct OrbitBrowserPopoutContentView: View {
                         .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
                 .buttonStyle(OrbitMacTactilePlainButtonStyle())
-                .orbitPointingHandCursor()
 
                 HStack(spacing: 6) {
                     if model.isLoading {
@@ -329,7 +326,6 @@ private struct OrbitBrowserPopoutContentView: View {
                         .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
                 .buttonStyle(OrbitMacTactilePlainButtonStyle())
-                .orbitPointingHandCursor()
                 .help(OrbitL10n.tr("Open in Default Browser"))
 
                 OrbitMacPillButton(

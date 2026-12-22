@@ -90,7 +90,6 @@ public struct OrbitMacOnboardingSheet: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .orbitPointingHandCursor()
                         .help(stepLabel(for: idx))
                     }
                 }
@@ -166,7 +165,6 @@ public struct OrbitMacOnboardingSheet: View {
                 .buttonStyle(.plain)
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(palette.fgMuted)
-                .orbitPointingHandCursor()
 
                 Spacer()
 
@@ -254,7 +252,6 @@ public struct OrbitMacOnboardingSheet: View {
             )
         }
         .buttonStyle(OrbitMacTactilePlainButtonStyle())
-        .orbitPointingHandCursor()
     }
 
     private func onboardingHeroHeader(
@@ -386,7 +383,6 @@ public struct OrbitMacOnboardingSheet: View {
                         .background(palette.primary, in: Capsule())
                     }
                     .buttonStyle(OrbitMacTactilePlainButtonStyle())
-                    .orbitPointingHandCursor()
                 }
             }
             .frame(maxWidth: .infinity)
@@ -410,7 +406,6 @@ public struct OrbitMacOnboardingSheet: View {
                                 .contentShape(Circle())
                         }
                         .buttonStyle(.plain)
-                        .orbitPointingHandCursor()
                         .help(OrbitL10n.tr("Re-check"))
                     }
                 }
@@ -513,7 +508,6 @@ public struct OrbitMacOnboardingSheet: View {
                     .background(palette.subtleFill, in: Capsule())
                 }
                 .buttonStyle(OrbitMacTactilePlainButtonStyle())
-                .orbitPointingHandCursor()
             }
 
             HStack(spacing: 5) {
@@ -665,7 +659,6 @@ public struct OrbitMacOnboardingSheet: View {
                                     .background(alreadyAdded ? palette.direct.opacity(0.12) : palette.subtleFill, in: Capsule())
                                 }
                                 .buttonStyle(OrbitMacTactilePlainButtonStyle())
-                                .orbitPointingHandCursor(!alreadyAdded)
                             }
                             .padding(.horizontal, 14)
                             .frame(height: 40)

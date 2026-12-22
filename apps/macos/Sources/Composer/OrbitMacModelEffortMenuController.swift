@@ -82,11 +82,20 @@ final class OrbitMacModelEffortMenuController: NSObject {
     private var activeProfileSelectionHandler: ((OrbitMacAgentProfileOption) -> Void)?
     private var activeOpenAcpPopoverHandler: (() -> Void)?
 
-    /// Resolves host Custom Agent / Hermes availability by reading `store.activeHostAcpAgents` and merging
-    /// live `composerParity.acpAgentsByHost[hostId]` entries so refreshed model lists are never dropped.
-    static func resolvedHostAcpAgents(for store: OrbitMacAppStore) -> [FfiAcpAgentAvailability] {
-        let base = store.activeHostAcpAgents
-        guard let hostId = store.activeComposerHostId,
+    /// Resolves host Custom Agent / Hermes availability by reading the target host's ACP agents and
+    /// merging live `composerParity.acpAgentsByHost[hostId]` entries so refreshed model lists are never dropped.
+    static func resolvedHostAcpAgents(
+        for store: OrbitMacAppStore,
+        hostId explicitHostId: String? = nil
+    ) -> [FfiAcpAgentAvailability] {
+        let resolvedHostId = explicitHostId ?? store.activeComposerHostId
+        let base: [FfiAcpAgentAvailability] = {
+            if let explicitHostId {
+                return store.fleet.hostDetailsById[explicitHostId]?.acpAgents ?? []
+            }
+            return store.activeHostAcpAgents
+        }()
+        guard let hostId = resolvedHostId,
               let parity = store.composerParity.acpAgentsByHost[hostId],
               !parity.isEmpty else {
             return base
@@ -601,10 +610,23 @@ final class OrbitMacModelEffortMenuController: NSObject {
     static func commitAcpSelection(
         store: OrbitMacAppStore,
         acpAgentId: String,
-        modelId: String?
+        modelId: String?,
+        explicitScope: OrbitSessionScopeKey? = nil
     ) {
         let cleanModel = modelId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedModel = (cleanModel?.isEmpty == false) ? cleanModel : nil
+        if let explicitScope {
+            if let normalizedModel {
+                store.selectComposerModelAndEffort(
+                    provider: .acp,
+                    modelId: normalizedModel,
+                    effort: nil,
+                    fastMode: false,
+                    targetScope: explicitScope
+                )
+            }
+            return
+        }
         if store.activeAgent == nil {
             let providerChanged = store.draftProvider != .acp || store.draftAcpAgentId != acpAgentId
             store.draftProvider = .acp

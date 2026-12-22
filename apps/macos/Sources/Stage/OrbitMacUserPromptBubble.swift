@@ -131,10 +131,6 @@ struct OrbitMacUserPromptBubble: View, Equatable {
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 5) {
-            if let sourceTitle = presentation.sourceTitle {
-                sourceProvenanceRow(sourceTitle: sourceTitle)
-            }
-
             if !presentation.imageBadges.isEmpty {
                 HStack(spacing: 6) {
                     ForEach(presentation.imageBadges.indices, id: \.self) { idx in
@@ -178,44 +174,6 @@ struct OrbitMacUserPromptBubble: View, Equatable {
                 hoverState.isHovered = hovering
             }
         }
-    }
-
-    @ViewBuilder
-    private func sourceProvenanceRow(sourceTitle: String) -> some View {
-        HStack(spacing: 5) {
-            if let onSelectSourceSession = router.onSelectSourceSession,
-               let hostId = presentation.sourceHostId,
-               let agentId = presentation.sourceAgentId {
-                Button {
-                    onSelectSourceSession(hostId, agentId)
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.turn.down.right")
-                            .font(.system(size: 10, weight: .medium))
-                        Text(OrbitL10n.fmt("From %@", sourceTitle))
-                            .font(.system(size: 11, weight: .medium))
-                        Image(systemName: "arrow.up.right")
-                            .font(.system(size: 10, weight: .medium))
-                    }
-                    .foregroundStyle(palette.fgMuted)
-                }
-                .buttonStyle(OrbitMacTactilePlainButtonStyle())
-                .orbitPointingHandCursor()
-            } else {
-                Text(OrbitL10n.fmt("From %@", sourceTitle))
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(palette.fgFaint)
-            }
-
-            if let delivery = presentation.deliveryStatus, delivery == .queued || delivery == .dropped {
-                Text(delivery == .dropped ? OrbitL10n.tr("Dropped") : OrbitL10n.tr("Queued"))
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(
-                        delivery == .dropped ? palette.danger : palette.warning
-                    )
-            }
-        }
-        .padding(.trailing, 8)
     }
 
     private var bubbleBody: some View {
@@ -354,7 +312,6 @@ struct OrbitMacUserPromptPillView<BadgeView: View>: View {
                         .foregroundStyle(isExpandToggleHovered ? palette.fgPrimary : palette.fgMuted)
                 }
                 .buttonStyle(OrbitMacTactilePlainButtonStyle())
-                .orbitPointingHandCursor()
                 .onHover { hovering in
                     if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
                         return

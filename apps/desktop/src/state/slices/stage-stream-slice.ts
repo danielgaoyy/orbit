@@ -37,6 +37,7 @@ import {
 } from "@/lib/model-catalog";
 import {
   projectAccountSlotKey,
+  resolveEffectiveDraftAccount,
   resolveProjectAccountSlotId,
 } from "@/lib/accounts";
 import {
@@ -2916,8 +2917,29 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
           const validProjectAccountSlot = isValidSlotId(rawProjectAccountSlot)
             ? rawProjectAccountSlot
             : null;
+          const providerSlotsForCreate = knownHostSlots.filter(
+            (s) => s.provider === effectiveProvider,
+          );
+          const resolvedDraftSelection =
+            effectiveProvider === "acp"
+              ? null
+              : providerSlotsForCreate.length > 0
+                ? resolveEffectiveDraftAccount({
+                    draftOverrideSlotId: explicitDraftAccountSlot,
+                    projectPinnedSlotId: validProjectAccountSlot,
+                    slotsForProvider: providerSlotsForCreate,
+                    quotas: hostDetailForCreate?.quotas ?? [],
+                    newSessionStrategy:
+                      hostDetailForCreate?.account_failover_policy?.new_session_strategy ??
+                      "default_slot",
+                    slotRoles: hostDetailForCreate?.account_failover_policy?.slot_roles,
+                    model: resolvedModel,
+                  })
+                : null;
           const resolvedCreateAccountSlot =
-            explicitDraftAccountSlot ?? validProjectAccountSlot;
+            resolvedDraftSelection !== null
+              ? resolvedDraftSelection.explicitRequestSlotId
+              : (explicitDraftAccountSlot ?? validProjectAccountSlot);
           if (rawDraftAccountSlot && !explicitDraftAccountSlot) {
             setState((s) => {
               if ((s.draftAccountSlots[draftAccountKey] ?? null) !== rawDraftAccountSlot) {

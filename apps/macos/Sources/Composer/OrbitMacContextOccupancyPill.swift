@@ -82,7 +82,6 @@ struct OrbitMacContextOccupancyRingButton: View {
                     .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                 }
                 .buttonStyle(.plain)
-                .orbitPointingHandCursor()
                 .onHover { isHovered = $0 }
                 .help(
                     OrbitL10n.fmt(

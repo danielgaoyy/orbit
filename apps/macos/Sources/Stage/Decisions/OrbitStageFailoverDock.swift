@@ -453,7 +453,6 @@ public struct OrbitMacStageFailoverDock: View {
                     }
                 }
                 .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
-                .orbitPointingHandCursor(!isBusy)
                 .disabled(isBusy)
             } else if failover.status == .deliveryUncertain {
                 let targetCand = effectiveCandidates.first
@@ -484,7 +483,6 @@ public struct OrbitMacStageFailoverDock: View {
                     }
                 }
                 .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
-                .orbitPointingHandCursor(!isBusy)
                 .disabled(isBusy)
 
                 Button {
@@ -548,7 +546,6 @@ public struct OrbitMacStageFailoverDock: View {
                                 )
                             }
                             .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
-                            .orbitPointingHandCursor(!isBusy)
                             .disabled(isBusy)
                         } else {
                             Button {
@@ -578,7 +575,6 @@ public struct OrbitMacStageFailoverDock: View {
                                 Label(OrbitL10n.tr("Sign in another & continue"), systemImage: "plus")
                             }
                             .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
-                            .orbitPointingHandCursor(!isBusy)
                             .disabled(isBusy)
                         }
 

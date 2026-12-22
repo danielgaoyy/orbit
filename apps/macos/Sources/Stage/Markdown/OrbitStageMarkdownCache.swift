@@ -966,6 +966,7 @@ enum OrbitStageMarkdownCache {
         isDark: Bool,
         highlightQuery: String,
         subagentKeyTag: Int,
+        mathSnapshotVersion: UInt64 = 0,
         skipCacheWrite: Bool = false,
         builder: () -> NSAttributedString
     ) -> NSAttributedString {
@@ -978,10 +979,11 @@ enum OrbitStageMarkdownCache {
             hasher.combine(span.strikethrough)
             hasher.combine(span.inlineCode)
             hasher.combine(span.linkUrl)
+            hasher.combine(span.mathMl)
             hasher.combine(span.mathUnicode)
         }
         let h = hasher.finalize()
-        let keyStr = "ns|\(h)|\(spans.count)|\(Int((baseSize * 10).rounded()))|\(weightTag)|\(Int((codeSize * 10).rounded()))|\(Int((lineSpacing * 10).rounded()))|\(alignmentTag)|\(inkTag)|\(isDark ? 1 : 0)|\(highlightQuery)|\(subagentKeyTag)"
+        let keyStr = "ns|\(h)|\(spans.count)|\(Int((baseSize * 10).rounded()))|\(weightTag)|\(Int((codeSize * 10).rounded()))|\(Int((lineSpacing * 10).rounded()))|\(alignmentTag)|\(inkTag)|\(isDark ? 1 : 0)|\(highlightQuery)|\(subagentKeyTag)|m\(mathSnapshotVersion)"
         if skipCacheWrite,
            let slot = tailInteractiveSpansSlot,
            slot.key == keyStr,

@@ -377,6 +377,7 @@ extension OrbitMacStageMarkdownView {
         highlightQuery: String,
         subagentMatcher: OrbitSubagentNameMatcher? = nil,
         subagentKeyTag: Int = 0,
+        mathSnapshotVersion: UInt64 = 0,
         skipCacheWrite: Bool = false
     ) -> NSAttributedString {
         let weightTag = (baseWeight == .semibold || baseWeight == .bold) ? 1 : (baseWeight == .medium ? 2 : 0)
@@ -396,6 +397,7 @@ extension OrbitMacStageMarkdownView {
             isDark: isDark,
             highlightQuery: highlightQuery,
             subagentKeyTag: subagentKeyTag,
+            mathSnapshotVersion: mathSnapshotVersion,
             skipCacheWrite: skipCacheWrite
         ) {
             let nsBaseWeight: NSFont.Weight = switch baseWeight {
@@ -474,12 +476,108 @@ extension OrbitMacStageMarkdownView {
 
             let mutable = NSMutableAttributedString()
             mutable.beginEditing()
+
+            @MainActor
+            func appendInlineMath(
+                latex: String,
+                unicodeFallback: String?,
+                span: FfiInlineSpan
+            ) {
+                let mathInk = span.bold ? primaryBoldColor : baseInkNSColor
+                if let nativeAttr = OrbitMathLatexRenderer.renderNativeInlineAttributedString(
+                    latex: latex,
+                    baseSize: baseSize,
+                    baseBaselineOffset: lineMetrics.baselineOffset,
+                    textColor: mathInk,
+                    paragraphStyle: paragraph
+                ) {
+                    mutable.append(nativeAttr)
+                    return
+                }
+                let fallbackText: String = {
+                    if let unicodeFallback, !unicodeFallback.isEmpty {
+                        return unicodeFallback
+                    }
+                    let converted = OrbitMathLatexRenderer.latexToUnicodeFallback(latex)
+                    return converted.isEmpty ? latex : converted
+                }()
+                if let cached = OrbitMathLatexRenderer.shared.peekCached(
+                    latex: latex,
+                    isDisplay: false,
+                    isDark: isDark,
+                    fontSize: baseSize
+                ) {
+                    let attachment = NSTextAttachment()
+                    attachment.image = cached.image
+                    let verticalShift = -max(1.5, (cached.logicalSize.height - baseSize) * 0.35)
+                    attachment.bounds = CGRect(
+                        x: 0,
+                        y: verticalShift,
+                        width: cached.logicalSize.width,
+                        height: cached.logicalSize.height
+                    )
+                    let attached = NSMutableAttributedString(attachment: attachment)
+                    var attachAttrs: [NSAttributedString.Key: Any] = [
+                        .paragraphStyle: paragraph,
+                        .orbitCopyText: fallbackText,
+                    ]
+                    if lineMetrics.baselineOffset > 0.01 {
+                        attachAttrs[.baselineOffset] = lineMetrics.baselineOffset
+                    }
+                    attached.addAttributes(attachAttrs, range: NSRange(location: 0, length: attached.length))
+                    mutable.append(attached)
+                    return
+                }
+                let descriptor = NSFont.systemFont(ofSize: baseSize, weight: span.bold ? .semibold : nsBaseWeight)
+                    .fontDescriptor
+                    .withDesign(.serif)?
+                    .withSymbolicTraits(.italic)
+                let fallbackFont = descriptor.flatMap { NSFont(descriptor: $0, size: baseSize) }
+                    ?? NSFont.systemFont(ofSize: baseSize, weight: nsBaseWeight)
+                var attrs: [NSAttributedString.Key: Any] = [
+                    .font: fallbackFont,
+                    .foregroundColor: mathInk,
+                    .paragraphStyle: paragraph,
+                ]
+                if lineMetrics.baselineOffset > 0.01 {
+                    attrs[.baselineOffset] = lineMetrics.baselineOffset
+                }
+                mutable.append(NSAttributedString(string: fallbackText, attributes: attrs))
+            }
+
             let pieces = OrbitInlineSpanTokenizer.tokenize(spans: spans, subagentMatcher: subagentMatcher)
 
             for piece in pieces {
                 switch piece {
                 case let .plain(text, span):
-                    mutable.append(NSAttributedString(string: text, attributes: makeAttributes(for: span)))
+                    if span.mathMl?.isEmpty == false {
+                        let latexSource = span.text.isEmpty ? text : span.text
+                        appendInlineMath(
+                            latex: latexSource,
+                            unicodeFallback: span.mathUnicode,
+                            span: span
+                        )
+                    } else if !span.inlineCode && span.linkUrl == nil && text.contains("$") {
+                        let parts = OrbitMacRichInlineTextView.splitInlineDollarMath(text)
+                        if parts.contains(where: \.isMath) {
+                            let plainAttrs = makeAttributes(for: span)
+                            for part in parts {
+                                if part.isMath {
+                                    appendInlineMath(
+                                        latex: part.text,
+                                        unicodeFallback: nil,
+                                        span: span
+                                    )
+                                } else if !part.text.isEmpty {
+                                    mutable.append(NSAttributedString(string: part.text, attributes: plainAttrs))
+                                }
+                            }
+                        } else {
+                            mutable.append(NSAttributedString(string: text, attributes: makeAttributes(for: span)))
+                        }
+                    } else {
+                        mutable.append(NSAttributedString(string: text, attributes: makeAttributes(for: span)))
+                    }
 
                 case let .orbitLink(text, rawLink, span):
                     var attrs = makeAttributes(for: span)

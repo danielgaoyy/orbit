@@ -201,8 +201,14 @@ extension OrbitMacStepItemRow {
         let resolvedChips: [(id: String, seed: String, title: String, status: OrbitSubagentAvatarStatus, asset: OrbitSubagentAvatarAsset?)] = {
             if !agentIds.isEmpty {
                 return agentIds.map { cid in
-                    if let match = liveSubagents.first(where: { $0.childAgentId == cid || $0.rawEntryId == cid || $0.id.hasSuffix("::\(cid)") }) {
-                        return (cid, match.avatarSeed, match.title, match.avatarStatus, avatarsById[match.id])
+                    if let matched = OrbitMacStageOverviewLogic.resolveSubagentMatch(
+                        childAgentId: cid,
+                        callId: cid,
+                        roleOrTitle: nil,
+                        liveSubagents: liveSubagents,
+                        subagentEntries: subagentEntries
+                    ) {
+                        return (matched.openTargetId ?? cid, matched.seed, matched.title, matched.status, matched.asset)
                     }
                     let short = cid.count > 14 ? String(cid.prefix(12)) + "…" : cid
                     return (cid, cid, short, isRunning ? .running : .completed, fallbackChipAvatars[cid])
@@ -210,7 +216,7 @@ extension OrbitMacStepItemRow {
             }
             let active = liveSubagents.prefix(max(1, effectiveCount))
             return active.map { item in
-                (item.childAgentId ?? item.id, item.avatarSeed, item.title, item.avatarStatus, avatarsById[item.id])
+                (item.childAgentId ?? item.providerSubagentId ?? item.id, item.avatarSeed, item.title, item.avatarStatus, avatarsById[item.id])
             }
         }()
 
@@ -643,7 +649,10 @@ struct OrbitMacInlineDiffPreview: View, Equatable {
                     }
                 }
                 .padding(.horizontal, 10)
-                .padding(.vertical, 5)
+                .padding(.vertical, 6)
+                .frame(minHeight: 26)
+                .fixedSize(horizontal: false, vertical: true)
+                .layoutPriority(1)
             }
         }
         .background(

@@ -237,7 +237,12 @@ public struct OrbitSidePanelScopeModel: Codable, Equatable, Sendable {
         scopes[scope] = state
     }
 
-    public mutating func closeTab(id tabId: String, in scope: OrbitSessionScopeKey, nowMs: Int64) {
+    public mutating func closeTab(
+        id tabId: String,
+        in scope: OrbitSessionScopeKey,
+        nowMs: Int64,
+        keepOpenWhenEmpty: Bool = false
+    ) {
         guard scope.isValid, var state = scopes[scope] else { return }
         guard let idx = state.tabs.firstIndex(where: { $0.id == tabId }) else { return }
         let removed = state.tabs.remove(at: idx)
@@ -251,8 +256,10 @@ public struct OrbitSidePanelScopeModel: Codable, Equatable, Sendable {
         if state.activeTabId == tabId {
             if state.tabs.isEmpty {
                 state.activeTabId = nil
-                state.isOpen = false
-                state.userDismissed = true
+                if !keepOpenWhenEmpty {
+                    state.isOpen = false
+                    state.userDismissed = true
+                }
             } else if let mruCandidate = state.mruTabIds.first(where: { id in state.tabs.contains(where: { $0.id == id }) }) {
                 state.activeTabId = mruCandidate
             } else {

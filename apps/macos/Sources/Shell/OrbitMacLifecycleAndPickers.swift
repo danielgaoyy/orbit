@@ -205,6 +205,9 @@ enum OrbitProjectFolderPicker {
         let directoryURL: URL? = await Task.detached(priority: .userInitiated) {
             guard !rawCwd.isEmpty, rawCwd != "~" else { return nil }
             let expanded = (rawCwd as NSString).expandingTildeInPath
+            guard !OrbitInspectorTabScopeContext.isUnsafeLocalFilesystemProbePath(expanded) else {
+                return nil
+            }
             let url = URL(fileURLWithPath: expanded, isDirectory: true)
             var isDir: ObjCBool = false
             return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue

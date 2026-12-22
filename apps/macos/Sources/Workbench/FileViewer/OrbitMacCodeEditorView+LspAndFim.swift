@@ -367,7 +367,8 @@ extension OrbitMacCodeEditorView {
         if OrbitInspectorTabScopeContext.pathsMatchWorkspaceFile(
             requestedPath: path,
             candidatePath: loc.path,
-            cwd: sc.effectiveCwd
+            cwd: sc.effectiveCwd,
+            allowLocalSymlinkResolution: sc.isLocalHost
         ) {
             applyFocusTarget(line: loc.line, endLine: loc.endLine, col: loc.col)
         } else {
@@ -377,7 +378,11 @@ extension OrbitMacCodeEditorView {
 
     func openWorkspaceFileAtLine(path targetPath: String, line: Int, endLine: Int?, col: Int) {
         let sc = scope
-        let relPath = OrbitInspectorTabScopeContext.normalizeWorkspaceRelativePath(targetPath, cwd: sc.effectiveCwd)
+        let relPath = OrbitInspectorTabScopeContext.normalizeWorkspaceRelativePath(
+            targetPath,
+            cwd: sc.effectiveCwd,
+            allowLocalSymlinkResolution: sc.isLocalHost
+        )
         let resolvedPath = relPath.isEmpty ? targetPath : relPath
         sc.openInspectorTab(
             .fileViewer,

@@ -372,6 +372,20 @@ struct OrbitMacModelEffortPopoverView: View {
                     }
                 )
             }
+
+            if let composerHostId = store.activeComposerHostId, !composerHostId.isEmpty {
+                OrbitMacModelPickerAccountSection(
+                    store: store,
+                    hostId: composerHostId,
+                    agentId: activeAgent?.agentId,
+                    agentLabels: activeAgent?.labels ?? [:],
+                    cwd: activeAgent?.cwd ?? (store.draftCwd.isEmpty ? "~" : store.draftCwd),
+                    provider: provider,
+                    model: effortTargetRow?.id ?? activePresentation.modelId ?? store.draftModel,
+                    palette: palette,
+                    onDismiss: onDismiss
+                )
+            }
         }
     }
 

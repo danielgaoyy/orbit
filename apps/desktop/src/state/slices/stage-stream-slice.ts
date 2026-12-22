@@ -36,6 +36,10 @@ import {
   resolveSupportedEffortForModel,
 } from "@/lib/model-catalog";
 import {
+  projectAccountSlotKey,
+  resolveProjectAccountSlotId,
+} from "@/lib/accounts";
+import {
   matchesProjectDirectory,
 } from "@/lib/projects";
 import { isPersonalAgentCard } from "../selectors/personal-agent-selectors";
@@ -901,6 +905,39 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
         },
         true,
       );
+    },
+
+    setProjectAccountSlot(
+      hostId: string,
+      cwd: string,
+      provider: ProviderKind,
+      slotId: string | null,
+    ): void {
+      const key = projectAccountSlotKey(hostId, cwd, provider);
+      if (!key) return;
+      const normalizedSlot = slotId?.trim() || null;
+      let changed = false;
+      setState(
+        (s) => {
+          if ((s.projectAccountSlots[key] ?? null) === normalizedSlot) {
+            return s;
+          }
+          changed = true;
+          const next = { ...s.projectAccountSlots };
+          if (normalizedSlot) {
+            next[key] = normalizedSlot;
+          } else {
+            delete next[key];
+          }
+          return { ...s, projectAccountSlots: next };
+        },
+        true,
+      );
+      if (changed) {
+        void orbitIpc.updateUiPreferences({
+          project_account_slots: { [key]: normalizedSlot },
+        });
+      }
     },
 
 
@@ -1948,6 +1985,7 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
         draftAcpAgentId: getState().draftAcpAgentId,
         draftModels: { ...getState().draftModels },
         draftAccountSlots: { ...getState().draftAccountSlots },
+        projectAccountSlots: { ...getState().projectAccountSlots },
         draftEffort: getState().draftEffort,
         draftFastMode: getState().draftFastMode,
         draftMode: getState().draftMode,
@@ -2851,18 +2889,35 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
               ? null
               : (submitTarget.draftAccountSlots[draftAccountKey] ?? null);
           const knownHostSlots = hostDetailForCreate?.account_slots ?? [];
-          const explicitDraftAccountSlot =
-            rawDraftAccountSlot &&
-            (knownHostSlots.length === 0 ||
-              knownHostSlots.some(
-                (s) =>
-                  s.provider === effectiveProvider &&
-                  s.slot_id === rawDraftAccountSlot &&
-                  s.auth_state !== "unauthenticated" &&
-                  s.auth_state !== "auth_required",
-              ))
-              ? rawDraftAccountSlot
-              : null;
+          const isValidSlotId = (slotId: string | null): slotId is string =>
+            Boolean(
+              slotId &&
+                (knownHostSlots.length === 0 ||
+                  knownHostSlots.some(
+                    (s) =>
+                      s.provider === effectiveProvider &&
+                      s.slot_id === slotId &&
+                      s.auth_state !== "unauthenticated" &&
+                      s.auth_state !== "auth_required",
+                  )),
+            );
+          const explicitDraftAccountSlot = isValidSlotId(rawDraftAccountSlot)
+            ? rawDraftAccountSlot
+            : null;
+          const rawProjectAccountSlot =
+            effectiveProvider === "acp"
+              ? null
+              : resolveProjectAccountSlotId(
+                  submitTarget.projectAccountSlots,
+                  submitTarget.hostId,
+                  effectiveCwd,
+                  effectiveProvider,
+                );
+          const validProjectAccountSlot = isValidSlotId(rawProjectAccountSlot)
+            ? rawProjectAccountSlot
+            : null;
+          const resolvedCreateAccountSlot =
+            explicitDraftAccountSlot ?? validProjectAccountSlot;
           if (rawDraftAccountSlot && !explicitDraftAccountSlot) {
             setState((s) => {
               if ((s.draftAccountSlots[draftAccountKey] ?? null) !== rawDraftAccountSlot) {
@@ -2891,7 +2946,7 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
               worktreeBranch,
               profileId: submitTarget.draftProfileId,
               workspaceId: submitTarget.draftWorkspaceId,
-              accountSlotId: explicitDraftAccountSlot,
+              accountSlotId: resolvedCreateAccountSlot,
             });
           } catch (err) {
             if (localPendingRef && ctx.getPendingDraftCreate() === localPendingRef) {

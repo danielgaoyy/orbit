@@ -15913,6 +15913,8 @@ data class FfiHostDetail (
     var `archivedWorkspaces`: List<FfiWorkspaceSummary> = listOf() 
     , 
     var `workspaceScripts`: Map<kotlin.String, List<FfiWorkspaceScriptInfo>>? = null 
+    , 
+    var `accountSlotsSnapshotJson`: kotlin.String? = null 
     
 ){
     
@@ -15957,6 +15959,7 @@ public object FfiConverterTypeFfiHostDetail: FfiConverterRustBuffer<FfiHostDetai
             FfiConverterSequenceTypeFfiWorkflowRunRecord.read(buf),
             FfiConverterSequenceTypeFfiWorkspaceSummary.read(buf),
             FfiConverterOptionalMapStringSequenceTypeFfiWorkspaceScriptInfo.read(buf),
+            FfiConverterOptionalString.read(buf),
         )
     }
 
@@ -15988,7 +15991,8 @@ public object FfiConverterTypeFfiHostDetail: FfiConverterRustBuffer<FfiHostDetai
             FfiConverterSequenceTypeFfiMonitorWatchRecord.allocationSize(value.`monitorWatches`) +
             FfiConverterSequenceTypeFfiWorkflowRunRecord.allocationSize(value.`workflowRuns`) +
             FfiConverterSequenceTypeFfiWorkspaceSummary.allocationSize(value.`archivedWorkspaces`) +
-            FfiConverterOptionalMapStringSequenceTypeFfiWorkspaceScriptInfo.allocationSize(value.`workspaceScripts`)
+            FfiConverterOptionalMapStringSequenceTypeFfiWorkspaceScriptInfo.allocationSize(value.`workspaceScripts`) +
+            FfiConverterOptionalString.allocationSize(value.`accountSlotsSnapshotJson`)
     )
 
     override fun write(value: FfiHostDetail, buf: ByteBuffer) {
@@ -16020,6 +16024,7 @@ public object FfiConverterTypeFfiHostDetail: FfiConverterRustBuffer<FfiHostDetai
             FfiConverterSequenceTypeFfiWorkflowRunRecord.write(value.`workflowRuns`, buf)
             FfiConverterSequenceTypeFfiWorkspaceSummary.write(value.`archivedWorkspaces`, buf)
             FfiConverterOptionalMapStringSequenceTypeFfiWorkspaceScriptInfo.write(value.`workspaceScripts`, buf)
+            FfiConverterOptionalString.write(value.`accountSlotsSnapshotJson`, buf)
     }
 }
 

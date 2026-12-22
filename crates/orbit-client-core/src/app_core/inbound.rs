@@ -383,6 +383,11 @@ impl OrbitAppCore {
                                 guard.apply_overlay(&mut a);
                             }
                         }
+                        if let Some(guard) = state.pending_read_guards.get(&ag_id)
+                            && guard.apply_or_should_retire(&mut a)
+                        {
+                            state.pending_read_guards.remove(&ag_id);
+                        }
                         let prev = prev_agents.get(&ag_id).copied();
                         if let Some((_, prev_human_ts)) = prev {
                             a.last_human_prompt_at =
@@ -597,6 +602,11 @@ impl OrbitAppCore {
                         } else {
                             guard.apply_overlay(&mut agent);
                         }
+                    }
+                    if let Some(guard) = state.pending_read_guards.get(&ag_id)
+                        && guard.apply_or_should_retire(&mut agent)
+                    {
+                        state.pending_read_guards.remove(&ag_id);
                     }
                     if state.cancelled_optimistic_agents.contains(&ag_id) {
                         if !agent.status.is_foreground_busy() {
@@ -2303,6 +2313,9 @@ impl OrbitAppCore {
                             true
                         }
                     });
+                    state
+                        .pending_read_guards
+                        .retain(|_, g| g.req_id != request_id);
                     if let Some(aid) = cleared_guard_agent.or(acked_agent)
                         && clear_local_config_error_notices(state, &aid)
                     {

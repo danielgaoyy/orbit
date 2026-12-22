@@ -57,6 +57,12 @@ struct OrbitMacStageScrollObserverBridge: View {
                     controller.visibleTurnWindow = nextWindow
                 }
             },
+            onRegisterWidthTransitionPrep: { handler in
+                controller.onPrepareForWidthTransition = handler
+            },
+            onRegisterWidthTransitionEnd: { handler in
+                controller.onDidEndWidthTransition = handler
+            },
             onFallbackScrollToTurn: onFallbackScrollToTurn,
             onReachedTop: { observedViewportWidth in
                 guard let stageStore,
@@ -157,6 +163,8 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
     let onNearBottomChanged: (Bool) -> Void
     let onActiveTurnChanged: (String?) -> Void
     let onVisibleTurnWindowChanged: (OrbitVisibleTurnWindow?) -> Void
+    var onRegisterWidthTransitionPrep: ((@escaping @MainActor () -> Void) -> Void)? = nil
+    var onRegisterWidthTransitionEnd: ((@escaping @MainActor () -> Void) -> Void)? = nil
     let onFallbackScrollToTurn: (String) -> Void
     let onReachedTop: (CGFloat?) -> Void
 
@@ -261,6 +269,12 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
             onVisibleTurnWindowChanged = rep.onVisibleTurnWindowChanged
             onFallbackScrollToTurn = rep.onFallbackScrollToTurn
             onTop = rep.onReachedTop
+            rep.onRegisterWidthTransitionPrep? { [weak self] in
+                self?.armWidthTransitionAnchorIfNeeded()
+            }
+            rep.onRegisterWidthTransitionEnd? { [weak self] in
+                self?.finishWidthTransitionSync()
+            }
             if anchorRegistry !== rep.anchorRegistry {
                 anchorRegistry?.onFrameUpdated = nil
                 anchorRegistry = rep.anchorRegistry
@@ -501,11 +515,7 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
 
         private func publishNearBottom(_ nearBottom: Bool) {
             guard nearBottom != lastReportedNearBottom else { return }
-            let detachedFromBottom = lastReportedNearBottom && !nearBottom
             lastReportedNearBottom = nearBottom
-            if detachedFromBottom {
-                armWindowMaterializeAnchorIfNeeded()
-            }
             DispatchQueue.main.async { [weak self] in
                 self?.onNearBottom?(nearBottom)
             }
@@ -546,10 +556,9 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
                let next = range,
                lastReportedVisibleWindow != nil,
                lastReportedVisibleTurnCount == orderedTurnKeys.count {
-                // With 10 above / 10 below overscan, a 4-turn hysteresis during live 120Hz flicks
-                // cuts windowed `OrbitMacStageConversationView.body` churn while always keeping a
-                // 6-turn safety margin ahead of the viewport (tightens back to 3 at rest).
-                let hysteresis = isLiveScrolling ? 4 : 3
+                // Slide windowed turns in small 2-turn increments during live 120Hz scrolling so
+                // upward flicks trickle turns smoothly with >= 4 buffered turns always ahead.
+                let hysteresis = 2
                 if abs(prev.lowerBound - next.lowerBound) < hysteresis
                     && abs(prev.upperBound - next.upperBound) < hysteresis {
                     return
@@ -614,6 +623,39 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
             guard anchor.anchorTurnKey != nil else { return }
             windowMaterializeAnchor = anchor
             scheduleWindowMaterializeSettleCheck(token: token)
+        }
+
+        /// Captures the currently visible top turn immediately before a split-pane width transition
+        /// changes the reading column width so scrolled-up readers stay anchored to the exact turn
+        /// they were viewing across re-wrapping (applies to conversations of any turn count).
+        func armWidthTransitionAnchorIfNeeded() {
+            guard !isPinnedToBottom,
+                  pendingPrepend == nil,
+                  !orderedTurnKeys.isEmpty,
+                  let scrollView = observedScrollView,
+                  let docView = scrollView.documentView else {
+                return
+            }
+            windowMaterializeToken &+= 1
+            let token = windowMaterializeToken
+            let anchor = captureLivePrependAnchor(
+                scrollView: scrollView,
+                docView: docView,
+                turnKeys: orderedTurnKeys,
+                token: token
+            )
+            guard anchor.anchorTurnKey != nil else { return }
+            windowMaterializeAnchor = anchor
+            scheduleWindowMaterializeSettleCheck(token: token)
+        }
+
+        func finishWidthTransitionSync() {
+            guard !isLiveScrolling, !isRestoringPrepend else { return }
+            if isPinnedToBottom {
+                followBottomForwardIfPinned()
+            } else {
+                updateActiveTurnFromCurrentBounds()
+            }
         }
 
         private func scheduleWindowMaterializeSettleCheck(token: UInt64) {
@@ -781,7 +823,7 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
                 followBottomForwardIfPinned()
                 // SwiftUI may finalize wrapped text/document height at the end of the layout tick;
                 // schedule one coalesced follow-up check so shrinking never leaves a trailing gap.
-                if visibleChanged || scrollView.window?.inLiveResize == true {
+                if visibleChanged || OrbitMacResizePerformanceState.shared.isSplitOrLiveResizeActive(for: scrollView.window) {
                     scheduleCoalescedResizeBottomFollow()
                 }
                 return
@@ -1108,7 +1150,7 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
             }
             if isPinnedToBottom && !isLiveScrolling && !isRestoringPrepend && !isProgrammaticScroll {
                 followBottomForwardIfPinned()
-                if scrollView.window?.inLiveResize == true {
+                if OrbitMacResizePerformanceState.shared.isSplitOrLiveResizeActive(for: scrollView.window) {
                     scheduleCoalescedResizeBottomFollow()
                 }
                 return
@@ -1165,17 +1207,12 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
                 return
             }
 
-            if var materialize = windowMaterializeAnchor {
-                materialize.recordUserScroll(currentTopY: geometry.distanceFromTop)
-                windowMaterializeAnchor = materialize
-            }
-
             let heightDelta = currentDocHeight - lastKnownContentHeight
             let visibleHeightDelta = geometry.visibleHeight - lastKnownVisibleHeight
             let deltaFromLast = geometry.isFlipped
                 ? (geometry.contentOriginY - lastKnownOriginY)
                 : (lastKnownOriginY - geometry.contentOriginY)
-            let isLiveResize = (scrollView.window?.inLiveResize == true)
+            let isLiveResize = OrbitMacResizePerformanceState.shared.isSplitOrLiveResizeActive(for: scrollView.window)
                 || (!isLiveScrolling && RunLoop.main.currentMode == .eventTracking)
             let hasUpwardWheelIntent: Bool = {
                 guard geometry.scrollableHeight > 16,
@@ -1186,6 +1223,13 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
                 }
                 return ev.scrollingDeltaY > 0.5
             }()
+            // Only fold genuine user scroll gestures into `windowMaterializeAnchor`; never let
+            // AppKit's resize/width-transition bounds clamping corrupt `anchorIntraOffsetY`!
+            if var materialize = windowMaterializeAnchor,
+               (isLiveScrolling || hasUpwardWheelIntent || !isLiveResize) {
+                materialize.recordUserScroll(currentTopY: geometry.distanceFromTop)
+                windowMaterializeAnchor = materialize
+            }
             // Distinguish AppKit `NSClipView` bounds clamping on content shrink (e.g. `OrbitMacStepGroupDisclosure`
             // auto-collapsing 300ms after tool finish, or `DecisionDock` shrinking after approval) from genuine
             // user upward scroll so `isPinnedToBottom` is NEVER detached by shrinking content!
@@ -1277,6 +1321,9 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
         }
 
         private func updateActiveTurn(using geometry: OrbitMacStageScrollGeometry) {
+            // Avoid publishing outline/windowing `@Observable` updates mid-split-animation so long
+            // windowed conversations never mount/unmount turns during a 220ms fluid width glide.
+            guard !OrbitMacResizePerformanceState.shared.isAnimatingSplitTransition else { return }
             guard let anchorRegistry, !orderedTurnKeys.isEmpty else { return }
             let anchorY = geometry.distanceFromTop + min(160, geometry.visibleHeight * 0.25)
             let resolved = OrbitMacStageLogic.resolveActiveVisibleTurnKey(

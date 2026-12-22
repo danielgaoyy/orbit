@@ -14766,6 +14766,463 @@ final class OrbitMacTests: XCTestCase {
             "Code editor text to the right of OrbitCodeEditorGutterRulerView must be visibly rendered (never blanketed by unclipped NSRulerView rect.fill())"
         )
     }
+
+    @MainActor
+    func testSidebarImmediateReadSyncDeferredFinishedPreservationAndJumpToBottomSmoothness() {
+        // 1. Deferred `finished` attention (even when seenSeq >= latestSeq) MUST still show blue dot
+        //    until explicitly read (cleared by `PendingAgentReadGuard` + immediate `markAgentRead`).
+        let deferredFinishedAgent = FfiAgentCard(
+            agentId: "ag_deferred_finished",
+            workspaceId: "",
+            cwd: "/repo",
+            title: "Done",
+            provider: .antigravity,
+            providerLabel: "Antigravity",
+            model: nil,
+            effort: nil,
+            fastMode: false,
+            mode: .acceptEdits,
+            statusLabel: "Idle",
+            isRunning: false,
+            hasBackgroundTasks: false,
+            hasArmedTimers: false,
+            hasRunningSubagents: false,
+            hasPendingAsyncWork: false,
+            isAwaitingPermission: false,
+            parentAgentId: nil,
+            parentHostId: nil,
+            archivedAtRfc3339: nil,
+            handle: nil,
+            clusterSuggestion: nil,
+            worktreeBranch: nil,
+            taskSummary: nil,
+            forkedFromAgentId: nil,
+            forkedAtSeq: nil,
+            acpAgentId: nil,
+            attentionLabel: "finished",
+            latestSeq: 42,
+            createdAtRfc3339: nil,
+            lastHumanPromptAtRfc3339: nil,
+            updatedAtRfc3339: "2026-12-21T00:00:00Z",
+            isPinned: false,
+            seenSeq: 42,
+            isUnread: true,
+            queuedPrompts: [],
+            labels: [:],
+            isPersonalRouter: false,
+            isForegroundRunning: false
+        )
+        let deferredFinishedConv = FfiSidebarConversation(
+            hostId: "h1",
+            agent: deferredFinishedAgent,
+            isWorktree: false,
+            isPinned: false,
+            isUnread: true,
+            seenSeq: 42
+        )
+        XCTAssertTrue(
+            OrbitMacSidebarPresentation.isEffectiveUnread(
+                conversation: deferredFinishedConv,
+                selectedHostId: "h1",
+                selectedAgentId: "other_ag",
+                isConversationMode: true,
+                isDraftNewSession: false
+            ),
+            "Deferred finished attention must keep blue dot until user actually reads/clears it"
+        )
+        XCTAssertFalse(
+            OrbitMacSidebarPresentation.isEffectiveUnread(
+                conversation: deferredFinishedConv,
+                selectedHostId: "h1",
+                selectedAgentId: "ag_deferred_finished",
+                isConversationMode: true,
+                isDraftNewSession: false
+            )
+        )
+
+        // 2. Manual unread suppresses auto-read-on-exit until user re-selects or newer seq arrives.
+        let store = OrbitMacAppStore()
+        let scope = OrbitSessionScopeKey(hostId: "h1", agentId: "ag_manual_unread")
+        store.manualUnreadSuppressedAutoReadScopes[scope] = 42
+        store.markActiveScopeReadOnExitIfEligible(scope)
+        XCTAssertEqual(store.manualUnreadSuppressedAutoReadScopes[scope], 42)
+        XCTAssertNil(store.lastMarkedSeenSeqByScope[scope])
+
+        // 3. Steady overscan stays compact (6/6) and decoupled from `isNearBottom` so fast
+        //    conversation switching stays within budget AND crossing 96pt (Jump-to-Bottom appearing)
+        //    triggers zero sudden turn-mount bursts mid-flick.
+        XCTAssertEqual(OrbitMacStageConversationView.restingBottomOverscanAbove, 6)
+        XCTAssertEqual(OrbitMacStageConversationView.restingBottomOverscanBelow, 6)
+        XCTAssertEqual(OrbitMacStageConversationView.scrollingOverscanAbove, 10)
+        XCTAssertEqual(OrbitMacStageConversationView.scrollingOverscanBelow, 10)
+    }
+
+    @MainActor
+    func testMultiAccountSnapshotDecodingDraftPrecedenceAndProjectPinning() throws {
+        let json = """
+        {
+          "slots": [
+            {
+              "slot_id": "default",
+              "provider": "antigravity",
+              "label": "Antigravity (Default)",
+              "account_email": "main@example.com",
+              "is_system_default": true,
+              "is_default": true,
+              "auth_state": "ready"
+            },
+            {
+              "slot_id": "slot_1",
+              "provider": "antigravity",
+              "label": "Work",
+              "account_email": "work@example.com",
+              "is_system_default": false,
+              "is_default": false,
+              "auth_state": "ready"
+            },
+            {
+              "slot_id": "slot_2",
+              "provider": "antigravity",
+              "label": "Personal",
+              "account_email": "personal@example.com",
+              "is_system_default": false,
+              "is_default": false,
+              "auth_state": "ready"
+            }
+          ],
+          "capabilities": [
+            {
+              "provider": "antigravity",
+              "supported": true,
+              "max_slots": 3,
+              "isolation_kind": "env_dir"
+            }
+          ],
+          "policy": {
+            "mode": "auto_after_opt_in",
+            "new_session_strategy": "least_used_weekly"
+          },
+          "active_failovers": []
+        }
+        """
+
+        let decoded = try XCTUnwrap(OrbitStageFailoverLogic.decodeSnapshot(fromJson: json))
+        XCTAssertEqual(decoded.slots.count, 3)
+        XCTAssertEqual(decoded.capabilities.first?.maxSlots, 3)
+        XCTAssertEqual(decoded.failoverMode, "auto_after_opt_in")
+        XCTAssertEqual(decoded.newSessionStrategy, "least_used_weekly")
+
+        let store = OrbitMacAppStore()
+        store.composerParity.fallbackAccountSlotsByHost["host_1"] = decoded
+        XCTAssertEqual(store.multiAccountProvidersWithMultipleSlots(hostId: "host_1"), [.antigravity])
+
+        // 1. Project pin resolves for exact path and nested subdirectories.
+        store.setProjectAccountSlot(
+            hostId: "host_1",
+            cwd: "/Users/dev/work",
+            provider: .antigravity,
+            slotId: "slot_1"
+        )
+        XCTAssertEqual(
+            store.projectAccountSlotId(hostId: "host_1", cwd: "/Users/dev/work/apps/macos", provider: .antigravity),
+            "slot_1"
+        )
+
+        let fromProject = store.resolvedDraftAccount(
+            hostId: "host_1",
+            cwd: "/Users/dev/work/apps/macos",
+            provider: .antigravity,
+            model: "gemini-4-neon"
+        )
+        XCTAssertEqual(fromProject.source, .projectPin)
+        XCTAssertEqual(fromProject.explicitRequestSlotId, "slot_1")
+
+        // 2. Explicit draft override takes precedence over project pin.
+        store.setDraftAccountSlot(hostId: "host_1", provider: .antigravity, slotId: "slot_2")
+        let fromDraft = store.resolvedDraftAccount(
+            hostId: "host_1",
+            cwd: "/Users/dev/work/apps/macos",
+            provider: .antigravity,
+            model: "gemini-4-neon"
+        )
+        XCTAssertEqual(fromDraft.source, .draftOverride)
+        XCTAssertEqual(fromDraft.explicitRequestSlotId, "slot_2")
+
+        // 3. Clearing draft override falls back to project pin; clearing project pin falls back to host policy.
+        store.setDraftAccountSlot(hostId: "host_1", provider: .antigravity, slotId: nil)
+        store.setProjectAccountSlot(hostId: "host_1", cwd: "/Users/dev/work", provider: .antigravity, slotId: nil)
+        XCTAssertNil(store.projectAccountSlotId(hostId: "host_1", cwd: "/Users/dev/work", provider: .antigravity))
+    }
+
+    @MainActor
+    func testSplitTransitionZeroIntermediateReflowOverviewChoreographyAndInspectorSlideLock() throws {
+        // 1. Pure transition planner: wide viewport with unchanged reading width (1320 -> 840, Overview 320 -> 0)
+        //    selects `.lockedGlide` (120fps pure-origin glide, 0 reflows).
+        let widePlan = OrbitMacStageOverviewLogic.planSplitTransition(
+            currentStageWidth: 1320,
+            targetStageWidth: 840,
+            stageHeight: 800,
+            topInset: 50,
+            wasDocked: true,
+            currentOverviewReserve: OrbitMacStageOverviewLogic.dockReserveWidth,
+            isDesktopOpenPref: true,
+            isPopoverOpen: false,
+            hasActiveConversation: true,
+            maxReadingWidth: 740
+        )
+        XCTAssertEqual(widePlan.mode, .lockedGlide)
+        XCTAssertFalse(widePlan.readingColumnWidthChanges)
+        XCTAssertFalse(widePlan.targetOverviewLayout.isVisible)
+        XCTAssertEqual(widePlan.lockedLaneWidth, 808, accuracy: 0.5)
+        XCTAssertEqual(widePlan.startMinX, 96, accuracy: 0.5)
+        XCTAssertEqual(widePlan.targetMinX, 16, accuracy: 0.5)
+        XCTAssertEqual(widePlan.interpolatedMinX(forStageWidth: 1320), 96, accuracy: 0.5)
+        XCTAssertEqual(widePlan.interpolatedMinX(forStageWidth: 1080), 56, accuracy: 0.5)
+        XCTAssertEqual(widePlan.interpolatedMinX(forStageWidth: 840), 16, accuracy: 0.5)
+
+        // 2. Pure transition planner: 1440pt MacBook open Inspector (1160 -> 680, Overview 320 -> 0)
+        //    selects `.fluidWidth` with strictly monotonic reserve interpolation (`320 -> 0`) so
+        //    effective lane width smoothly compresses `840 -> 800 -> 760 -> 720 -> 680` with 0 initial snap.
+        let openPlan = OrbitMacStageOverviewLogic.planSplitTransition(
+            currentStageWidth: 1160,
+            targetStageWidth: 680,
+            stageHeight: 800,
+            topInset: 50,
+            wasDocked: true,
+            currentOverviewReserve: OrbitMacStageOverviewLogic.dockReserveWidth,
+            isDesktopOpenPref: true,
+            isPopoverOpen: false,
+            hasActiveConversation: true,
+            maxReadingWidth: 740
+        )
+        XCTAssertEqual(openPlan.mode, .fluidWidth)
+        XCTAssertTrue(openPlan.readingColumnWidthChanges)
+        XCTAssertFalse(openPlan.targetOverviewLayout.isVisible)
+        XCTAssertEqual(openPlan.interpolatedOverviewReserve(forStageWidth: 1160), 320, accuracy: 0.5)
+        XCTAssertEqual(openPlan.interpolatedOverviewReserve(forStageWidth: 920), 160, accuracy: 0.5)
+        XCTAssertEqual(openPlan.interpolatedOverviewReserve(forStageWidth: 680), 0, accuracy: 0.5)
+
+        // 3. Pure transition planner: 1440pt MacBook close Inspector (680 -> 1160, Overview 0 -> 320)
+        //    selects `.fluidWidth` with strictly monotonic reserve interpolation (`0 -> 320`) so
+        //    effective lane width smoothly expands `680 -> 720 -> 760 -> 800 -> 840` with 0 initial snap.
+        let closePlan = OrbitMacStageOverviewLogic.planSplitTransition(
+            currentStageWidth: 680,
+            targetStageWidth: 1160,
+            stageHeight: 800,
+            topInset: 50,
+            wasDocked: false,
+            currentOverviewReserve: 0,
+            isDesktopOpenPref: true,
+            isPopoverOpen: false,
+            hasActiveConversation: true,
+            maxReadingWidth: 740
+        )
+        XCTAssertEqual(closePlan.mode, .fluidWidth)
+        XCTAssertTrue(closePlan.readingColumnWidthChanges)
+        XCTAssertTrue(closePlan.targetOverviewLayout.isDocked)
+        XCTAssertEqual(closePlan.interpolatedOverviewReserve(forStageWidth: 680), 0, accuracy: 0.5)
+        XCTAssertEqual(closePlan.interpolatedOverviewReserve(forStageWidth: 920), 160, accuracy: 0.5)
+        XCTAssertEqual(closePlan.interpolatedOverviewReserve(forStageWidth: 1160), 320, accuracy: 0.5)
+        XCTAssertGreaterThanOrEqual(closePlan.overviewRevealStageWidth, OrbitMacStageOverviewLogic.dockMinStageWidth)
+
+        // 4A. Live AppKit `.lockedGlide` (1320 -> 840): zero intermediate width changes across split frames.
+        let store = OrbitMacAppStore()
+        let prefs = OrbitMacWindowPreferences()
+        prefs.isOverviewPanelOpen = true
+        store.workspacePanel = .conversation
+        store.selectSession(hostId: "h1", agentId: "ag_split_perf", revealInSidebar: false)
+
+        let stageVC = OrbitStageContainerViewController(store: store, preferences: prefs)
+        stageVC.loadViewIfNeeded()
+        let hostWin = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1320, height: 800),
+            styleMask: [.titled, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        hostWin.contentViewController = stageVC
+        hostWin.setContentSize(NSSize(width: 1320, height: 800))
+        stageVC.syncOverviewLayout(deferStoreMutations: false)
+        stageVC.view.layoutSubtreeIfNeeded()
+
+        let wideGen = stageVC.beginSplitTransition(targetStageWidth: 840, duration: 0.22)
+        let activeWidePlan = try XCTUnwrap(stageVC.currentSplitTransitionPlanForTest)
+        XCTAssertEqual(activeWidePlan.mode, .lockedGlide)
+        var prevWideMinX = stageVC.conversationHostingFrameForTest.minX
+        for intermediateWidth: CGFloat in [1200, 1080, 960, 840] {
+            hostWin.setContentSize(NSSize(width: intermediateWidth, height: 800))
+            stageVC.view.layoutSubtreeIfNeeded()
+            XCTAssertEqual(
+                stageVC.conversationHostingFrameForTest.width,
+                activeWidePlan.lockedLaneWidth,
+                accuracy: 0.5,
+                "Wide unchanged-column transition must stay width-locked at \(activeWidePlan.lockedLaneWidth)"
+            )
+            XCTAssertLessThanOrEqual(stageVC.conversationHostingFrameForTest.minX, prevWideMinX + 0.5)
+            prevWideMinX = stageVC.conversationHostingFrameForTest.minX
+            XCTAssertEqual(stageVC.outlineRailHostingView?.frame.minX ?? -1, 0, accuracy: 0.5)
+        }
+        stageVC.endSplitTransition(generation: wideGen)
+        XCTAssertFalse(stageVC.isSplitTransitionActive)
+        XCTAssertEqual(stageVC.conversationHostingFrameForTest.width, 840, accuracy: 0.5)
+
+        // 4B. Live AppKit `.fluidWidth` (1160 -> 680 open & 680 -> 1160 close): real monotonic
+        //     compression/expansion with 0pt initial jump, 0pt Overview whiplash, exact 1pt TextKit,
+        //     and 0pt settle jump!
+        hostWin.setContentSize(NSSize(width: 1160, height: 800))
+        stageVC.syncOverviewLayout(deferStoreMutations: false)
+        stageVC.view.layoutSubtreeIfNeeded()
+        XCTAssertEqual(
+            stageVC.conversationController.overviewReserveWidth,
+            OrbitMacStageOverviewLogic.dockReserveWidth,
+            accuracy: 0.5
+        )
+        XCTAssertEqual(stageVC.conversationLaneView.frame.width, 840, accuracy: 0.5)
+
+        var widthTransitionPrepCount = 0
+        var widthTransitionEndCount = 0
+        stageVC.conversationController.onPrepareForWidthTransition = {
+            widthTransitionPrepCount += 1
+        }
+        stageVC.conversationController.onDidEndWidthTransition = {
+            widthTransitionEndCount += 1
+        }
+
+        let openGen = stageVC.beginSplitTransition(targetStageWidth: 680, duration: 0.22)
+        XCTAssertTrue(stageVC.isSplitTransitionActive)
+        XCTAssertTrue(OrbitMacResizePerformanceState.shared.isAnimatingSplitTransition)
+        XCTAssertTrue(OrbitMacResizePerformanceState.shared.isSplitOrLiveResizeActive(for: hostWin))
+        XCTAssertFalse(
+            OrbitMacResizePerformanceState.shared.isCoarseTextMeasurementActive(for: hostWin),
+            "Programmatic split transition must keep exact 1pt TextKit measurement so text never re-wraps vertically on settle"
+        )
+        XCTAssertEqual(widthTransitionPrepCount, 1)
+        XCTAssertFalse(
+            store.stageCanDockOverview,
+            "Overview dock capability must update immediately at Frame 0 to prevent mid-flight whiplash"
+        )
+        let activeOpenPlan = try XCTUnwrap(stageVC.currentSplitTransitionPlanForTest)
+        XCTAssertEqual(activeOpenPlan.mode, .fluidWidth)
+        // Frame 0: zero initial snap! Lane starts smoothly at 840pt with reserve 320pt.
+        XCTAssertEqual(stageVC.conversationController.syncReserveBox.trailingReserve, 320, accuracy: 0.5)
+        XCTAssertEqual(stageVC.conversationLaneView.frame.width, 840, accuracy: 0.5)
+
+        var previousLaneWidth = stageVC.conversationLaneView.frame.width
+        for intermediateWidth: CGFloat in [1040, 920, 800, 680] {
+            hostWin.setContentSize(NSSize(width: intermediateWidth, height: 800))
+            stageVC.view.layoutSubtreeIfNeeded()
+            let expectedReserve = activeOpenPlan.interpolatedOverviewReserve(forStageWidth: intermediateWidth)
+            let expectedLaneWidth = intermediateWidth - expectedReserve
+            XCTAssertEqual(
+                stageVC.conversationController.syncReserveBox.trailingReserve,
+                expectedReserve,
+                accuracy: 0.5
+            )
+            XCTAssertEqual(
+                stageVC.conversationLaneView.frame.width,
+                expectedLaneWidth,
+                accuracy: 1.0,
+                "Fluid open must compress lane monotonically without Overview whiplash"
+            )
+            XCTAssertLessThan(
+                stageVC.conversationLaneView.frame.width,
+                previousLaneWidth,
+                "Lane width must narrow strictly monotonically on open (no jump wider at 996pt)"
+            )
+            previousLaneWidth = stageVC.conversationLaneView.frame.width
+            XCTAssertEqual(stageVC.outlineRailHostingView?.frame.minX ?? -1, 0, accuracy: 0.5)
+        }
+
+        stageVC.endSplitTransition(generation: openGen)
+        XCTAssertFalse(stageVC.isSplitTransitionActive)
+        XCTAssertFalse(OrbitMacResizePerformanceState.shared.isAnimatingSplitTransition)
+        XCTAssertEqual(widthTransitionEndCount, 1)
+        XCTAssertEqual(stageVC.conversationHostingFrameForTest.width, 680, accuracy: 0.5)
+        XCTAssertEqual(stageVC.conversationLaneView.frame.width, 680, accuracy: 0.5)
+        XCTAssertEqual(stageVC.conversationController.syncReserveBox.trailingReserve, 0, accuracy: 0.5)
+
+        // Reverse CLOSE transition (680 -> 1160): lane expands strictly monotonically 680 -> 840,
+        // Overview stays hidden until Stage clears `overviewRevealStageWidth`, and settle delta is 0pt.
+        let closeGen = stageVC.beginSplitTransition(targetStageWidth: 1160, duration: 0.22)
+        let activeClosePlan = try XCTUnwrap(stageVC.currentSplitTransitionPlanForTest)
+        XCTAssertEqual(activeClosePlan.mode, .fluidWidth)
+        XCTAssertTrue(stageVC.overviewPanelHostingView?.isHidden ?? false)
+        XCTAssertEqual(stageVC.conversationLaneView.frame.width, 680, accuracy: 0.5)
+        previousLaneWidth = stageVC.conversationLaneView.frame.width
+        for intermediateWidth: CGFloat in [800, 920, 1040, 1160] {
+            hostWin.setContentSize(NSSize(width: intermediateWidth, height: 800))
+            stageVC.view.layoutSubtreeIfNeeded()
+            let expectedReserve = activeClosePlan.interpolatedOverviewReserve(forStageWidth: intermediateWidth)
+            let expectedLaneWidth = intermediateWidth - expectedReserve
+            XCTAssertEqual(stageVC.conversationLaneView.frame.width, expectedLaneWidth, accuracy: 1.0)
+            XCTAssertGreaterThan(
+                stageVC.conversationLaneView.frame.width,
+                previousLaneWidth,
+                "Lane width must expand strictly monotonically on close"
+            )
+            previousLaneWidth = stageVC.conversationLaneView.frame.width
+            if intermediateWidth >= activeClosePlan.overviewRevealStageWidth {
+                XCTAssertFalse(
+                    stageVC.overviewPanelHostingView?.isHidden ?? true,
+                    "Overview must reveal once Stage expands past \(activeClosePlan.overviewRevealStageWidth)"
+                )
+            }
+        }
+        stageVC.endSplitTransition(generation: closeGen)
+        XCTAssertEqual(widthTransitionEndCount, 2)
+        XCTAssertEqual(stageVC.conversationHostingFrameForTest.width, 1160, accuracy: 0.5)
+        XCTAssertEqual(
+            stageVC.conversationController.overviewReserveWidth,
+            OrbitMacStageOverviewLogic.dockReserveWidth,
+            accuracy: 0.5
+        )
+        XCTAssertEqual(
+            stageVC.conversationController.syncReserveBox.trailingReserve,
+            OrbitMacStageOverviewLogic.dockReserveWidth,
+            accuracy: 0.5
+        )
+        XCTAssertEqual(
+            stageVC.conversationLaneView.frame.width,
+            1160 - OrbitMacStageOverviewLogic.dockReserveWidth,
+            accuracy: 0.5
+        )
+        OrbitMacResizePerformanceState.shared.isDraggingSplitDivider = true
+        XCTAssertTrue(OrbitMacResizePerformanceState.shared.isCoarseTextMeasurementActive(for: hostWin))
+        OrbitMacResizePerformanceState.shared.isDraggingSplitDivider = false
+        XCTAssertFalse(OrbitMacResizePerformanceState.shared.isCoarseTextMeasurementActive(for: hostWin))
+
+        // 5. OrbitInspectorSlideContainerViewController locks inner hosting width across 0->480pt slide.
+        let hostState = OrbitMacInspectorHostState()
+        hostState.isVisible = false
+        let inspHost = NSHostingController(
+            rootView: OrbitMacInspectorView(
+                store: store,
+                preferences: prefs,
+                hostState: hostState,
+                onClose: {}
+            )
+        )
+        let slideContainer = OrbitInspectorSlideContainerViewController(hostingController: inspHost)
+        slideContainer.loadViewIfNeeded()
+        slideContainer.view.frame = NSRect(x: 0, y: 0, width: 480, height: 700)
+        slideContainer.lockWidthForSlide(480)
+        XCTAssertTrue(slideContainer.isWidthLockedForSlide)
+        for animatedWidth: CGFloat in [16, 120, 260, 390, 480] {
+            slideContainer.view.frame = NSRect(x: 0, y: 0, width: animatedWidth, height: 700)
+            slideContainer.view.layoutSubtreeIfNeeded()
+            XCTAssertEqual(
+                inspHost.view.frame.width,
+                480,
+                accuracy: 0.5,
+                "Inspector inner SwiftUI host must never squish during \(animatedWidth)pt slide frame"
+            )
+        }
+        slideContainer.unlockWidthAfterSlide()
+        XCTAssertFalse(slideContainer.isWidthLockedForSlide)
+        slideContainer.view.frame = NSRect(x: 0, y: 0, width: 540, height: 700)
+        slideContainer.view.layoutSubtreeIfNeeded()
+        XCTAssertEqual(inspHost.view.frame.width, 540, accuracy: 0.5)
+    }
 }
 
 private final class OrbitMockLinkURLProtocol: URLProtocol {

@@ -5,6 +5,7 @@ import Foundation
 extension OrbitMacAppStore {
     private struct DecodedExtraUiPrefs: Decodable {
         let custom_keybindings: [String: String]?
+        let project_account_slots: [String: String]?
     }
 
     @discardableResult
@@ -137,9 +138,14 @@ extension OrbitMacAppStore {
         }
 
         if let data = rawJson.data(using: .utf8),
-           let extra = try? JSONDecoder().decode(DecodedExtraUiPrefs.self, from: data),
-           let rawBindings = extra.custom_keybindings {
-            shortcuts.applySyncedBindings(rawBindings)
+           let extra = try? JSONDecoder().decode(DecodedExtraUiPrefs.self, from: data) {
+            if let rawBindings = extra.custom_keybindings {
+                shortcuts.applySyncedBindings(rawBindings)
+            }
+            if let rawProjectSlots = extra.project_account_slots,
+               sidebarPrefs.projectAccountSlotsByKey != rawProjectSlots {
+                sidebarPrefs.projectAccountSlotsByKey = rawProjectSlots
+            }
         }
     }
 
@@ -616,6 +622,20 @@ extension OrbitMacAppStore {
 
     public func setConversationUnread(hostId: String, agentId: String, unread: Bool) {
         guard let core = session?.core else { return }
+        let scope = resolvedCanonicalScope(for: OrbitSessionScopeKey(hostId: hostId, agentId: agentId))
+        let knownSeq = max(
+            resolvedFleetAgentCard(hostId: scope.hostId, agentId: scope.agentId)?.latestSeq ?? 0,
+            stagePool.existingStore(for: scope)?.latestSeq ?? 0
+        )
+        if unread {
+            manualUnreadSuppressedAutoReadScopes[scope] = knownSeq
+            lastMarkedSeenSeqByScope.removeValue(forKey: scope)
+        } else {
+            manualUnreadSuppressedAutoReadScopes.removeValue(forKey: scope)
+            if knownSeq > 0 {
+                lastMarkedSeenSeqByScope[scope] = max(lastMarkedSeenSeqByScope[scope] ?? 0, knownSeq)
+            }
+        }
         Task { @MainActor [weak self] in
             await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
                 if unread {

@@ -581,6 +581,8 @@ export interface OrbitUiState {
   draftModels: Partial<Record<ProviderKind, string | null>>;
   /** Per-draft account slot override keyed by `${hostId}::${provider}`. */
   draftAccountSlots: Record<string, string | null>;
+  /** Synced per-project default account slots keyed by `${hostId}::${normalizedCwd}::${provider}`. */
+  projectAccountSlots: Record<string, string>;
   draftEffort: ReasoningEffort;
   draftFastMode: boolean;
   draftMode: SessionMode;

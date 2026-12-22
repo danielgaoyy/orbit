@@ -23,6 +23,7 @@
   "notify_quiet_start_hour": 22,
   "notify_sound_enabled": false,
   "pa_last_visit_ms": {},
+  "project_account_slots": {},
   "revision": 1,
   "sidebar_filter_mode": "all",
   "sidebar_sort_mode": "recent",

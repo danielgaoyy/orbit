@@ -786,6 +786,7 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
                   : s.draftModeUpdatedAtMs,
               draftProvider: effectiveProvider,
               draftModels: nextDraftModels,
+              projectAccountSlots: ui.project_account_slots ? { ...ui.project_account_slots } : {},
               draftEffort: syncedEffort ?? s.draftEffort,
               draftFastMode: syncedFast ?? s.draftFastMode,
               customKeybindings: sanitizeCustomKeybindings(ui.custom_keybindings),

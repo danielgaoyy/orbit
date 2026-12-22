@@ -525,6 +525,9 @@ public final class OrbitMacSidebarExtraPrefs {
 
     public var hiddenProjectKeys: Set<String> = []
     public var threadManualOrder: [String: [String]] = [:]
+    /// Per-project default account slots synced via `ClientUiPreferences.project_account_slots`
+    /// (`"<hostId>::<normalizedCwd>::<providerSlug>" -> slotId`).
+    public var projectAccountSlotsByKey: [String: String] = [:]
     /// Curated workspaces default to COLLAPSED unless explicitly expanded in this set,
     /// persisted locally in `UserDefaults` so expansion survives app restarts.
     public var expandedWorkspaceIds: Set<String> {

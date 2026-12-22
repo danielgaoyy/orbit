@@ -2214,6 +2214,7 @@ impl OrbitAppCore {
         }
         let needs_wire =
             authoritative_read_all || effective_seq > host_read_seq || has_clearable_attention;
+        let read_req_id = needs_wire.then(Uuid::new_v4);
         let mut cleared_attention = false;
         if let Ok(mut guard) = self.hosts.write()
             && let Some(h) = guard.get_mut(host_id)
@@ -2226,8 +2227,24 @@ impl OrbitAppCore {
                 ag.attention = AttentionState::None;
                 cleared_attention = true;
             }
+            if let Some(req_id) = read_req_id {
+                let guarded_seq = ag.latest_seq.max(effective_seq);
+                let prev_guarded = h
+                    .pending_read_guards
+                    .get(agent_id)
+                    .map(|g| g.seen_seq)
+                    .unwrap_or(0);
+                h.pending_read_guards.insert(
+                    agent_id.to_string(),
+                    PendingAgentReadGuard {
+                        req_id,
+                        seen_seq: guarded_seq.max(prev_guarded),
+                        set_at: std::time::Instant::now(),
+                    },
+                );
+            }
         }
-        if needs_wire {
+        if let Some(req_id) = read_req_id {
             // When `authoritative_read_all` (explicit `mark_agent_read` / thread open with seq == 0),
             // pass `seen_seq: None` so the daemon authoritatively advances `read_seq` to its true
             // `latest_seq` and clears `attention_state` even if our cached `host_latest` was behind.
@@ -2239,7 +2256,7 @@ impl OrbitAppCore {
             self.dispatch_wire_or_queue(
                 host_id,
                 WireMessage::MarkAgentRead {
-                    request_id: Uuid::new_v4(),
+                    request_id: req_id,
                     agent_id: agent_id.to_string(),
                     seen_seq: wire_seen_seq,
                 },
@@ -2279,10 +2296,13 @@ impl OrbitAppCore {
         }
         if let Ok(mut guard) = self.hosts.write()
             && let Some(h) = guard.get_mut(host_id)
-            && let Some(ag) = h.agents.get_mut(agent_id)
-            && ag.attention != AttentionState::Permission
         {
-            ag.attention = AttentionState::ManualUnread;
+            h.pending_read_guards.remove(agent_id);
+            if let Some(ag) = h.agents.get_mut(agent_id)
+                && ag.attention != AttentionState::Permission
+            {
+                ag.attention = AttentionState::ManualUnread;
+            }
         }
         self.dispatch_wire_or_queue(
             host_id,

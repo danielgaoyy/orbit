@@ -241,6 +241,45 @@ public struct DraftSubmissionSnapshot: Equatable, Sendable {
     public let worktreeBranchPrefix: String
     public let isDirectGit: Bool
     public let draftKey: String
+    public let accountSlotId: String?
+
+    public init(
+        hostId: String?,
+        cwd: String,
+        workspaceId: String?,
+        provider: FfiProviderKind,
+        acpAgentId: String?,
+        model: String?,
+        effort: FfiReasoningEffort?,
+        fastMode: Bool?,
+        mode: FfiSessionMode,
+        profileId: String?,
+        useWorktree: Bool,
+        worktreeBranch: String,
+        worktreeRepoPath: String?,
+        worktreeBranchPrefix: String,
+        isDirectGit: Bool,
+        draftKey: String,
+        accountSlotId: String? = nil
+    ) {
+        self.hostId = hostId
+        self.cwd = cwd
+        self.workspaceId = workspaceId
+        self.provider = provider
+        self.acpAgentId = acpAgentId
+        self.model = model
+        self.effort = effort
+        self.fastMode = fastMode
+        self.mode = mode
+        self.profileId = profileId
+        self.useWorktree = useWorktree
+        self.worktreeBranch = worktreeBranch
+        self.worktreeRepoPath = worktreeRepoPath
+        self.worktreeBranchPrefix = worktreeBranchPrefix
+        self.isDirectGit = isDirectGit
+        self.draftKey = draftKey
+        self.accountSlotId = accountSlotId
+    }
 }
 
 public enum SubmissionTarget: Equatable, Sendable {
@@ -442,6 +481,11 @@ public final class OrbitMacComposerParityState {
     public var draftUseWorktreeOverride: Bool? = nil
     public var draftWorktreeBranch: String = ""
     public var draftWorktreeRepoPath: String? = nil
+    /// Ephemeral per-draft account overrides (`"<hostId>::<providerSlug>" -> slotId`) that do not
+    /// mutate host defaults or project pins.
+    public var draftAccountSlotsByKey: [String: String] = [:]
+    /// Passive fallback account-slots snapshots fetched before `FfiHostDetail` delivers one.
+    public var fallbackAccountSlotsByHost: [String: OrbitAccountSlotsSnapshot] = [:]
     public var gitReposCache: [String: FfiGitReposInspection] = [:]
     public var pendingReplaceGoalRequest: OrbitMacReplaceGoalRequest? = nil
     public var managedSkillsByScopeKey: [String: [FfiManagedSkillRecord]] = [:]
@@ -463,6 +507,10 @@ public final class OrbitMacComposerParityState {
     var failedUploadSourceURLById: [String: URL] = [:]
     @ObservationIgnored
     var dirtyRichAttachmentDraftKeys: Set<String> = []
+    @ObservationIgnored
+    var decodedAccountSlotsCacheByHost: [String: (json: String, snapshot: OrbitAccountSlotsSnapshot)] = [:]
+    @ObservationIgnored
+    var inFlightAccountSlotsFetchHosts: Set<String> = []
 
     public init() {}
 
@@ -531,6 +579,16 @@ public final class OrbitMacComposerParityState {
         if acpAgentsByHost.keys.contains(where: { !liveHostIds.contains($0) }) {
             acpAgentsByHost = acpAgentsByHost.filter { liveHostIds.contains($0.key) }
         }
+        if draftAccountSlotsByKey.keys.contains(where: { !belongsToLiveHostScoped($0) }) {
+            draftAccountSlotsByKey = draftAccountSlotsByKey.filter { belongsToLiveHostScoped($0.key) }
+        }
+        if fallbackAccountSlotsByHost.keys.contains(where: { !liveHostIds.contains($0) }) {
+            fallbackAccountSlotsByHost = fallbackAccountSlotsByHost.filter { liveHostIds.contains($0.key) }
+        }
+        if decodedAccountSlotsCacheByHost.keys.contains(where: { !liveHostIds.contains($0) }) {
+            decodedAccountSlotsCacheByHost = decodedAccountSlotsCacheByHost.filter { liveHostIds.contains($0.key) }
+        }
+        inFlightAccountSlotsFetchHosts = inFlightAccountSlotsFetchHosts.filter { liveHostIds.contains($0) }
         if profilesByHost.keys.contains(where: { !liveHostIds.contains($0) }) {
             profilesByHost = profilesByHost.filter { liveHostIds.contains($0.key) }
         }
@@ -580,6 +638,10 @@ public final class OrbitMacComposerParityState {
         draftUseWorktreeOverride = nil
         draftWorktreeBranch = ""
         draftWorktreeRepoPath = nil
+        draftAccountSlotsByKey.removeAll()
+        fallbackAccountSlotsByHost.removeAll()
+        decodedAccountSlotsCacheByHost.removeAll()
+        inFlightAccountSlotsFetchHosts.removeAll()
         gitReposCache.removeAll()
         pendingReplaceGoalRequest = nil
         managedSkillsByScopeKey.removeAll()

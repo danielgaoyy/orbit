@@ -428,6 +428,7 @@ struct OrbitOverviewSubagentRow: View {
     let avatarAsset: OrbitSubagentAvatarAsset?
     let isSelected: Bool
     let palette: OrbitPalette
+    var accountShortLabel: String? = nil
     let onSelect: () -> Void
     var onOpenLog: (() -> Void)? = nil
 
@@ -491,6 +492,10 @@ struct OrbitOverviewSubagentRow: View {
                             }
                             if let model = item.model, !model.isEmpty {
                                 Text(model)
+                                    .lineLimit(1)
+                            }
+                            if let accountShortLabel, !accountShortLabel.isEmpty {
+                                Text("· \(accountShortLabel)")
                                     .lineLimit(1)
                             }
                             if let hostName = item.hostName, !hostName.isEmpty {

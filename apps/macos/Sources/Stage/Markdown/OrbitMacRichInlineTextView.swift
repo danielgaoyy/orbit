@@ -431,8 +431,8 @@ final class OrbitInlineLinkTextView: NSTextView {
            targetWidth >= natural.size.width {
             return CGSize(width: natural.size.width, height: max(minHeight, natural.size.height))
         }
-        let isLiveResize = window?.inLiveResize == true
-        let bucketStep: CGFloat = isLiveResize ? 4.0 : 1.0
+        let isLiveResize = OrbitMacResizePerformanceState.shared.isCoarseTextMeasurementActive(for: window)
+        let bucketStep: CGFloat = isLiveResize ? 8.0 : 1.0
         let bucketedWidth = max(1, (targetWidth / bucketStep).rounded(.up) * bucketStep)
         let widthBucket = Int(bucketedWidth) | (isLiveResize ? 0x4000_0000 : 0)
         if let cached = measuredSizeCache.first(where: {
@@ -459,9 +459,14 @@ final class OrbitInlineLinkTextView: NSTextView {
         guard let lm = layoutManager, let tc = textContainer else {
             return CGSize(width: max(1, targetWidth), height: minHeight)
         }
+        let keepMeasuredContainerWidth = isLiveResize
+            || OrbitMacResizePerformanceState.shared.isSplitOrLiveResizeActive(for: window)
         isMeasuringLayout = true
         defer {
-            if !isLiveResize && bounds.width > 1.0 && abs(tc.containerSize.width - bounds.width) > 0.5 {
+            // During active split transitions or live resizes, `setFrameSize` immediately adopts
+            // `targetContainerWidth` on the same frame — resetting `containerSize` back to stale
+            // `bounds.width` here would discard the glyph layout we just computed and double work!
+            if !keepMeasuredContainerWidth && bounds.width > 1.0 && abs(tc.containerSize.width - bounds.width) > 0.5 {
                 tc.containerSize = NSSize(width: bounds.width, height: CGFloat.greatestFiniteMagnitude)
             }
             isMeasuringLayout = false

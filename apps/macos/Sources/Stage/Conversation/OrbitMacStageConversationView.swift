@@ -258,10 +258,12 @@ struct OrbitMacStageConversationView: View {
             }
             return nil
         }()
-        // Only observe `controller.isNearBottom` while windowing or progressive tail mounting still
-        // needs it; once all turns (<=20) are mounted, crossing 96pt from bottom costs 0 body evals!
-        let needsNearBottomObservation = shouldWindowLongTranscript
-            || (needsProgressiveTailMount && (activeProgressiveStart ?? 1) > 0)
+        // CRITICAL 120Hz SCROLL ISOLATION:
+        // Never observe `controller.isNearBottom` when `shouldWindowLongTranscript` is active so
+        // crossing the 96pt Jump-to-Bottom threshold triggers 0 body evals and 0 turn-mount bursts!
+        let needsNearBottomObservation = needsProgressiveTailMount
+            && !shouldWindowLongTranscript
+            && (activeProgressiveStart ?? 1) > 0
         let isRestingAtBottom = needsNearBottomObservation ? controller.isNearBottom : true
         let shouldComputePlaceholders = shouldWindowLongTranscript
             || (needsProgressiveTailMount && (activeProgressiveStart ?? 1) > 0)
@@ -338,13 +340,13 @@ struct OrbitMacStageConversationView: View {
                 }
                 return nil
             }()
-            let overscanAbove = isRestingAtBottom ? Self.restingBottomOverscanAbove : Self.scrollingOverscanAbove
-            let overscanBelow = isRestingAtBottom ? Self.restingBottomOverscanBelow : Self.scrollingOverscanBelow
+            // Keep steady overscan decoupled from `isNearBottom` so crossing 96pt (Jump-to-Bottom
+            // appearing) never bursts extra historical turns mid-flick.
             return Self.resolveMountedWindowRange(
                 visibleTurnWindow: effectiveWindow,
                 turnCount: currentTurns.count,
-                overscanAbove: overscanAbove,
-                overscanBelow: overscanBelow,
+                overscanAbove: Self.restingBottomOverscanAbove,
+                overscanBelow: Self.restingBottomOverscanBelow,
                 indexOfKey: { key in
                     stageStore?.turnIndex(forKey: key)
                         ?? currentTurns.firstIndex(where: { $0.key == key })
@@ -558,10 +560,10 @@ struct OrbitMacStageConversationView: View {
                             .id(scopeKey)
                             .frame(maxWidth: maxColumnWidth, alignment: .leading)
                             .frame(maxWidth: .infinity)
-                            .padding(.leading, horizontalInset)
                             .modifier(
                                 OrbitMacStageTrailingReservePadding(
                                     controller: controller,
+                                    baseLeading: horizontalInset,
                                     baseTrailing: horizontalInset,
                                     compactMode: compactMode
                                 )
@@ -900,7 +902,7 @@ struct OrbitMacStageConversationView: View {
     static let progressiveBackfillInitialDelayNs: UInt64 = 45_000_000
     static let progressiveBackfillStepDelayNs: UInt64 = 16_000_000
     static let progressiveBackfillBatchSize: Int = 6
-    static let restingBottomOverscanAbove: Int = 4
+    static let restingBottomOverscanAbove: Int = 6
     static let restingBottomOverscanBelow: Int = 6
     static let scrollingOverscanAbove: Int = 10
     static let scrollingOverscanBelow: Int = 10
@@ -1178,17 +1180,68 @@ struct OrbitMacStageConversationView: View {
     }
 }
 
+/// Synchronous lane-reserve `Layout` that reads `syncReserveBox.trailingReserve` directly at
+/// layout time so simultaneous AppKit width-constraint updates and Overview reserve switches
+/// never suffer a 1-frame `(newWidth, staleReserve)` crush or vertical jump.
+private struct OrbitStageLaneReserveLayout: Layout {
+    let baseLeading: CGFloat
+    let baseTrailing: CGFloat
+    let observedReserve: CGFloat
+    let syncReserveBox: OrbitStageSyncReserveBox?
+
+    private var effectiveTrailingReserve: CGFloat {
+        syncReserveBox?.trailingReserve ?? observedReserve
+    }
+
+    func sizeThatFits(
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) -> CGSize {
+        guard let child = subviews.first else { return .zero }
+        let reserve = effectiveTrailingReserve
+        let availableWidth = proposal.width.map { max(1, $0 - baseLeading - baseTrailing - reserve) }
+        let childSize = child.sizeThatFits(ProposedViewSize(width: availableWidth, height: proposal.height))
+        let totalWidth = proposal.width ?? (childSize.width + baseLeading + baseTrailing + reserve)
+        return CGSize(width: totalWidth, height: childSize.height)
+    }
+
+    func placeSubviews(
+        in bounds: CGRect,
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) {
+        guard let child = subviews.first else { return }
+        let reserve = effectiveTrailingReserve
+        let laneWidth = max(1, bounds.width - baseLeading - baseTrailing - reserve)
+        child.place(
+            at: CGPoint(x: bounds.minX + baseLeading, y: bounds.minY),
+            anchor: .topLeading,
+            proposal: ProposedViewSize(width: laneWidth, height: bounds.height)
+        )
+    }
+}
+
 /// Isolates `controller.overviewReserveWidth` reads off `OrbitMacStageConversationView.body` so
 /// docking/undocking or animating the Overview panel never re-evaluates `placeholderHeights`,
 /// `turnTopGaps`, `stableSubagentIdentities`, or the mounted turn list.
 private struct OrbitMacStageTrailingReservePadding: ViewModifier {
     @Bindable var controller: OrbitMacStageConversationController
+    let baseLeading: CGFloat
     let baseTrailing: CGFloat
     let compactMode: Bool
 
     func body(content: Content) -> some View {
         let reserve = compactMode ? 0.0 : controller.overviewReserveWidth
-        content.padding(.trailing, baseTrailing + reserve)
+        OrbitStageLaneReserveLayout(
+            baseLeading: baseLeading,
+            baseTrailing: baseTrailing,
+            observedReserve: reserve,
+            syncReserveBox: compactMode ? nil : controller.syncReserveBox
+        ) {
+            content
+        }
     }
 }
 

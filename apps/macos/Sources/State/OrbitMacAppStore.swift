@@ -247,6 +247,14 @@ public final class OrbitMacAppStore {
     var notifiedApprovalRequestIds: Set<String> = []
     @ObservationIgnored
     var notifiedApprovalOrder: [String] = []
+    /// Tracks highest seq marked read/seen per session so active visible sessions auto-clear
+    /// finished blue dots without spamming duplicate FFI RPCs.
+    @ObservationIgnored
+    var lastMarkedSeenSeqByScope: [OrbitSessionScopeKey: UInt64] = [:]
+    /// Stores `latestSeq` when a user explicitly clicks "Mark as Unread", suppressing automatic
+    /// read-clearing when leaving the thread until the user re-selects it or a newer seq arrives.
+    @ObservationIgnored
+    var manualUnreadSuppressedAutoReadScopes: [OrbitSessionScopeKey: UInt64] = [:]
     @ObservationIgnored
     var lastCheckedApprovalSeqByScope: [String: UInt64] = [:]
     @ObservationIgnored

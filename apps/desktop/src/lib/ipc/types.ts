@@ -3533,6 +3533,7 @@ export interface ClientUiPreferencesView {
   default_model_by_provider: Record<string, string>;
   default_effort_by_provider: Record<string, ReasoningEffort>;
   default_fast_mode_by_provider: Record<string, boolean>;
+  project_account_slots?: Record<string, string>;
   default_use_worktree: boolean;
   worktree_branch_prefix: string;
   theme_mode: "system" | "light" | "dark";
@@ -3566,6 +3567,7 @@ export interface ClientUiPreferencesPatch {
   default_model_by_provider?: Record<string, string | null>;
   default_effort_by_provider?: Record<string, string | null>;
   default_fast_mode_by_provider?: Record<string, boolean>;
+  project_account_slots?: Record<string, string | null>;
   default_use_worktree?: boolean;
   worktree_branch_prefix?: string;
   theme_mode?: string;

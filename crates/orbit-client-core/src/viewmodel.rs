@@ -2835,6 +2835,10 @@ pub fn project_agent_card(
         a.attention,
         AttentionState::ManualUnread | AttentionState::Error | AttentionState::Permission
     );
+    // Preserve `AttentionState::Finished` even when `latest_seq == effective_seen_seq` so
+    // deferred completions (e.g. background subagent/timer finishing after the user read the
+    // foreground reply) still surface the blue dot. Stale in-flight `Finished` snapshots after
+    // clicking a row are blocked by `PendingAgentReadGuard` until daemon `Ack`.
     let is_auto_unread = a.attention != AttentionState::None
         || (a.latest_seq > 0 && a.latest_seq > effective_seen_seq);
     card.is_unread = !a.agent_id.starts_with("opt_")
@@ -3446,6 +3450,15 @@ mod tests {
         );
         assert!(!settled_card.has_pending_async_work);
         assert!(settled_card.is_unread);
+
+        // 6. Genuine deferred `Finished` attention (even when `read_seq == latest_seq`) still lights unread dot.
+        let mut deferred_finished = make_agent(AgentStatus::Idle);
+        deferred_finished.latest_seq = 12;
+        deferred_finished.read_seq = 12;
+        deferred_finished.attention = AttentionState::Finished;
+        let deferred_finished_card =
+            project_agent_card(&deferred_finished, 12, false, false, false, false);
+        assert!(deferred_finished_card.is_unread);
     }
 
     #[test]

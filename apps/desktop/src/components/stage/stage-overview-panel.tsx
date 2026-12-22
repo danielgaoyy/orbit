@@ -606,7 +606,6 @@ const StageOverviewBody = memo(function StageOverviewBody({
               footer={subagentsPage.footer}
             >
               <SubagentCrewList
-                hostId={hostId}
                 agentId={agentId}
                 subagents={subagentsPage.visible}
               />

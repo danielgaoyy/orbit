@@ -34,6 +34,7 @@ public final class OrbitFleetStore {
     /// `hostDetailsById` (which mutates whenever any sibling agent on the host changes).
     public private(set) var quotasByHostId: [String: [FfiProviderQuota]] = [:]
     public private(set) var connectionStateByHostId: [String: FfiConnectionState] = [:]
+    public private(set) var accountSlotsJsonByHostId: [String: String] = [:]
     public private(set) var totalPendingApprovals: UInt32 = 0
     public private(set) var isRefreshingFleet: Bool = false
     public private(set) var lastFleetRevision: UInt64 = 0
@@ -341,6 +342,10 @@ public final class OrbitFleetStore {
            connectionStateByHostId.keys.contains(where: { !liveIds.contains($0) }) {
             connectionStateByHostId = connectionStateByHostId.filter { liveIds.contains($0.key) }
         }
+        if !accountSlotsJsonByHostId.isEmpty,
+           accountSlotsJsonByHostId.keys.contains(where: { !liveIds.contains($0) }) {
+            accountSlotsJsonByHostId = accountSlotsJsonByHostId.filter { liveIds.contains($0.key) }
+        }
         if !latestActivityByScope.isEmpty,
            latestActivityByScope.keys.contains(where: { !liveIds.contains($0.hostId) }) {
             latestActivityByScope = latestActivityByScope.filter { liveIds.contains($0.key.hostId) }
@@ -366,6 +371,13 @@ public final class OrbitFleetStore {
         }
         if connectionStateByHostId[hostId] != detail.host.connectionState {
             connectionStateByHostId[hostId] = detail.host.connectionState
+        }
+        if let slotsJson = detail.accountSlotsSnapshotJson, !slotsJson.isEmpty {
+            if accountSlotsJsonByHostId[hostId] != slotsJson {
+                accountSlotsJsonByHostId[hostId] = slotsJson
+            }
+        } else if accountSlotsJsonByHostId[hostId] != nil {
+            accountSlotsJsonByHostId.removeValue(forKey: hostId)
         }
         if !Self.hostDetailEqualsIgnoringRevision(hostDetailsById[hostId], detail) {
             hostDetailsById[hostId] = detail
@@ -586,6 +598,9 @@ public final class OrbitFleetStore {
                         }
                         if self.connectionStateByHostId[hostId] != nil {
                             self.connectionStateByHostId.removeValue(forKey: hostId)
+                        }
+                        if self.accountSlotsJsonByHostId[hostId] != nil {
+                            self.accountSlotsJsonByHostId.removeValue(forKey: hostId)
                         }
                     }
                 }

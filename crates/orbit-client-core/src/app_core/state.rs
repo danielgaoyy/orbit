@@ -106,6 +106,53 @@ pub(super) struct AgentConfigFieldsSnapshot {
 }
 
 #[derive(Debug, Clone)]
+pub(super) struct PendingAgentReadGuard {
+    pub(super) req_id: Uuid,
+    pub(super) seen_seq: u64,
+    pub(super) set_at: std::time::Instant,
+}
+
+impl PendingAgentReadGuard {
+    /// Applies optimistic read/attention protection against stale in-flight `AgentUpdated` or
+    /// `ListAgentsResult` snapshots. Returns `true` if the guard should be retired.
+    pub(super) fn apply_or_should_retire(&self, ag: &mut AgentSummary) -> bool {
+        if self.set_at.elapsed() >= PENDING_CONFIG_GUARD_TTL {
+            return true;
+        }
+        // An explicit manual unread or new permission gate always wins.
+        if matches!(
+            ag.attention,
+            AttentionState::ManualUnread | AttentionState::Permission
+        ) {
+            return true;
+        }
+        // Server caught up and cleared attention.
+        if ag.read_seq >= self.seen_seq && ag.attention == AttentionState::None {
+            return true;
+        }
+        // A genuinely newer turn finished or errored after our read cursor.
+        if ag.latest_seq > self.seen_seq
+            && matches!(
+                ag.attention,
+                AttentionState::Finished | AttentionState::Error
+            )
+        {
+            return true;
+        }
+        if ag.read_seq < self.seen_seq {
+            ag.read_seq = self.seen_seq;
+        }
+        if matches!(
+            ag.attention,
+            AttentionState::Finished | AttentionState::Error
+        ) {
+            ag.attention = AttentionState::None;
+        }
+        false
+    }
+}
+
+#[derive(Debug, Clone)]
 pub(super) struct PendingAgentConfigGuard {
     pub(super) req_id: Uuid,
     pub(super) set_at: std::time::Instant,
@@ -802,6 +849,7 @@ pub(super) struct HostMemoryState {
     pub(super) last_sent_composer_draft:
         HashMap<String, (String, Option<orbit_protocol::ComposerDraftConfig>)>,
     pub(super) pending_config_guards: HashMap<String, PendingAgentConfigGuard>,
+    pub(super) pending_read_guards: HashMap<String, PendingAgentReadGuard>,
     pub(super) os_arch: Option<String>,
     pub(super) reconnect_attempt: u32,
     pub(super) ssh_heal_attempted: bool,
@@ -1178,6 +1226,7 @@ impl HostMemoryState {
             composer_draft_client_seq: HashMap::new(),
             last_sent_composer_draft: HashMap::new(),
             pending_config_guards: HashMap::new(),
+            pending_read_guards: HashMap::new(),
             os_arch: None,
             reconnect_attempt: 0,
             ssh_heal_attempted: false,
@@ -2571,6 +2620,19 @@ pub(super) fn fail_pending_host_requests(h: &mut HostMemoryState, reason: &str) 
         .collect();
     h.pending_config_guards.retain(|_, guard| {
         (queued_config_req_ids.contains(&guard.req_id)
+            || h.agent_req_by_req_id.contains_key(&guard.req_id))
+            && guard.set_at.elapsed() < PENDING_CONFIG_GUARD_TTL
+    });
+    let queued_read_req_ids: HashSet<Uuid> = h
+        .transient_requests
+        .iter()
+        .filter_map(|m| match m {
+            WireMessage::MarkAgentRead { request_id, .. } => Some(*request_id),
+            _ => None,
+        })
+        .collect();
+    h.pending_read_guards.retain(|_, guard| {
+        (queued_read_req_ids.contains(&guard.req_id)
             || h.agent_req_by_req_id.contains_key(&guard.req_id))
             && guard.set_at.elapsed() < PENDING_CONFIG_GUARD_TTL
     });

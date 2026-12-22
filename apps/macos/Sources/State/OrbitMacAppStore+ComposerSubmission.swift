@@ -28,8 +28,8 @@ extension OrbitMacAppStore {
             }
             let isDirectGit = inspection?.isGitRepo ?? sidebarProject?.isGitRepo ?? false
             let provider = draftProvider
-            let resolvedDraftAccount = hostId.map { hid in
-                resolvedDraftAccount(
+            let draftAccount = hostId.map { hid in
+                self.resolvedDraftAccount(
                     hostId: hid,
                     cwd: baseCwd,
                     provider: provider,
@@ -53,7 +53,7 @@ extension OrbitMacAppStore {
                 worktreeBranchPrefix: windowPreferences?.worktreeBranchPrefix ?? "auto",
                 isDirectGit: isDirectGit,
                 draftKey: resolvedDraftKey,
-                accountSlotId: resolvedDraftAccount?.explicitRequestSlotId
+                accountSlotId: draftAccount?.explicitRequestSlotId
             )
             return .newDraft(snapshot)
         }

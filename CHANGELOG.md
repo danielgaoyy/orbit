@@ -10,6 +10,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.16.7] - 2026-12-22
+
+### Added
+- **Multi-Account Smart Scheduling, Targeted Reset Wake-Up & Cross-Client Transparency (`orbit-protocol`, `orbit-daemon`, `orbit-ffi-uniffi`, `OrbitAppleKit`, `apps/macos`, `apps/desktop`)**: end-to-end multi-account usability and quota-saving scheduling across daemon, FFI, macOS, and Tauri Desktop ([#359](https://github.com/danielgaoyy/orbit/pull/359), [#360](https://github.com/danielgaoyy/orbit/pull/360)):
+  - **Exhausted-Slot Skipping & `SoonestReset` Strategy**: added `AccountSelectionStrategy::SoonestReset` ("Save Quota / 即将重置优先") with an SSOT 3-bucket burn-before-reset ranker (`orbit-protocol::rank_account_slot_candidates`, independent `>= 15%` short and `>= 10%` weekly headroom floors, mirrored in Swift and TypeScript); all strategies (`DefaultSlot`, `LeastUsedWeekly`, `SoonestReset`) skip exhausted, cooling-down, auth-required, and `Paused` slots across new sessions, subagents, failover candidates, and `TaskRouter`, including exhausted project-pinned draft fallback while preserving explicit per-chat manual picks.
+  - **Per-Slot Roles & Concurrency Load Balancing**: added `AccountSlotSchedulingRole` (`Auto`, `Standby` overflow-only, `Paused` manual-only) persisted in `AccountFailoverPolicy::slot_roles` plus `live_running_counts_by_provider_slot` concurrency awareness so parallel subagents distribute across healthy accounts.
+  - **Targeted `resets_at + 15s` Auto-Recovery Wake-Up**: added `schedule_next_account_reset_wakeup` in `orbit-daemon` to re-probe newly reset exhausted slots immediately, clear self-recovered `AllExhausted`/`OfferAvailable` failovers, and safely auto-resume or auto-switch non-archived, non-running quota-blocked sessions & `/goal` runs under confirmed `AutoAfterOptIn` (with duplicate-replay, archive-resurrection, and anti-spin guards).
+  - **Multi-Account Composer, Sidebar & Settings UX**: added compact Composer account switcher pill with project-level account pinning, inline reset countdowns, role badges & selectors, `< 10%` low-quota soft warnings, 3-way strategy picker, live next-conversation account prediction, ready/total availability indicators, and synchronized UniFFI Swift/Kotlin/HarmonyOS DTO contracts.
+- **Native macOS Unified Conversation Surface, Native AppKit Diff Table & Tahoe Workbench Overhaul (`apps/macos`, `OrbitAppleKit`)**:
+  - **Unified Conversation & Composer Shell**: consolidated Main Stage, Subagent, Peer Split, and `/btw` Side Question views onto shared `OrbitMacConversationSurface` and `OrbitMacUnifiedComposerShell`, preserving full Composer controls, Tahoe Liquid Glass surfaces, and scoped queued-prompt restore.
+  - **Pure AppKit `OrbitMacNativeUnifiedDiffTableView`**: rebuilt Review Workbench unified diff on recycled `NSTableView` + synchronous `OrbitNativeDiffSyncClipView` for zero-jitter sticky line-number gutters, viewport-pinned hunk/hover bars, dynamic hosted-card sizing and in-place live updates for comments & patrol findings, and `[` / `]` hunk keyboard navigation.
+  - **Tahoe Inspector, Launchpad, Terminal & Stage Polish**: upgraded right-panel tabs into a native Liquid Glass toolbar strip with Launchpad back/close navigation, streamlined Terminal headers with persisted custom tab titles, aligned live GPU subagent avatar animations across Overview & Stage, unified blue text selection, and refined deliverable cards & relative timestamps ([#359](https://github.com/danielgaoyy/orbit/pull/359), [#360](https://github.com/danielgaoyy/orbit/pull/360)).
+
+### Fixed
+- **Sidebar Unread Dot Accuracy, Split Transition Smoothness & Dual-Review Hardening (`orbit-daemon`, `orbit-client-core`, `apps/macos`, `apps/desktop`)**: fixed persistent completed unread dots after viewing conversations, eliminated jump-to-bottom button mount jank and split-pane resize stutter, throttled streaming `MarkAgentRead` acknowledgements, fixed macOS Settings typed-FFI cooldown mapping, guarded ordinary account switcher clicks from silently setting `resumePartialTurn: true`, fixed Review inline comment input refresh & clipping, and fixed headless 1x display alignment in macOS sticky-gutter tests ([#359](https://github.com/danielgaoyy/orbit/pull/359), [#360](https://github.com/danielgaoyy/orbit/pull/360)).
+
+---
+
 ## [0.16.6] - 2026-12-21
 
 ### Changed

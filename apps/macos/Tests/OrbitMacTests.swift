@@ -16629,17 +16629,21 @@ final class OrbitMacTests: XCTestCase {
 
         clipView.setBoundsOrigin(NSPoint(x: 180.5, y: 0))
         scrollView.reflectScrolledClipView(clipView)
-        // Assert IMMEDIATELY without pumping RunLoop.main — proves 0-frame same-CATransaction pinning!
-        XCTAssertEqual(codeCell.stickyGutterOriginXForTest, 180.5, accuracy: 0.01, "Left gutter must pin synchronously at exact subpixel scrollX with zero 1-frame lag")
-        XCTAssertGreaterThanOrEqual(codeCell.hoverBarFrameForTest.minX, 180.5)
-        XCTAssertLessThanOrEqual(codeCell.hoverBarFrameForTest.maxX, 180.5 + 480 + 1, "Row hover actions must stay inside visible viewport")
+        // AppKit pixel-aligns `setBoundsOrigin` to the window's backingScaleFactor (180.5 on 2x Retina,
+        // 181.0 on 1x headless CI displays). Assert IMMEDIATELY without pumping RunLoop.main against
+        // the clipView's actual bounds origin — proves 0-frame same-CATransaction pinning!
+        let actualScrollX = clipView.bounds.origin.x
+        XCTAssertEqual(actualScrollX, 180.5, accuracy: 0.51, "Clip view must scroll to pixel-aligned target X")
+        XCTAssertEqual(codeCell.stickyGutterOriginXForTest, actualScrollX, accuracy: 0.01, "Left gutter must pin synchronously at exact clipView scrollX with zero 1-frame lag")
+        XCTAssertGreaterThanOrEqual(codeCell.hoverBarFrameForTest.minX, actualScrollX)
+        XCTAssertLessThanOrEqual(codeCell.hoverBarFrameForTest.maxX, actualScrollX + 480 + 1, "Row hover actions must stay inside visible viewport")
 
-        XCTAssertEqual(hunkCell.viewportBarFrameForTest.minX, 180.5, accuracy: 0.01, "Hunk header bar must pin synchronously at exact scrollX")
+        XCTAssertEqual(hunkCell.viewportBarFrameForTest.minX, actualScrollX, accuracy: 0.01, "Hunk header bar must pin synchronously at exact clipView scrollX")
         XCTAssertEqual(hunkCell.viewportBarFrameForTest.width, 480, accuracy: 2.0, "Hunk header bar must match viewport width")
         XCTAssertGreaterThan(hunkCell.primaryActionButtonFrameInCellForTest.width, 20)
         XCTAssertLessThanOrEqual(
             hunkCell.primaryActionButtonFrameInCellForTest.maxX,
-            180.5 + 480,
+            actualScrollX + 480,
             "Hunk Stage/Discard buttons must NEVER get pushed off-screen past the viewport right edge"
         )
 

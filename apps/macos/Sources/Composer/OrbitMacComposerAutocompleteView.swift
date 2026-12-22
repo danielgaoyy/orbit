@@ -916,7 +916,6 @@ private struct OrbitAutocompleteRowView: View, Equatable {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .orbitPointingHandCursor()
         .onHover { isHovered = $0 }
         .help(item.symbolSignature ?? (item.subtitle.isEmpty ? item.title : "\(item.title) — \(item.subtitle)"))
     }

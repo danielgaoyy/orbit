@@ -1779,7 +1779,9 @@ export type AccountFailoverMode = "manual" | "auto_after_opt_in";
 
 export type AccountSwitchMigrationScope = "new_only" | "blocked_and_idle" | "all";
 
-export type AccountSelectionStrategy = "default_slot" | "least_used_weekly";
+export type AccountSelectionStrategy = "default_slot" | "least_used_weekly" | "soonest_reset";
+
+export type AccountSlotSchedulingRole = "auto" | "standby" | "paused";
 
 export interface AccountFailoverPolicy {
   mode: AccountFailoverMode;
@@ -1787,6 +1789,7 @@ export interface AccountFailoverPolicy {
   max_burst_retries: number;
   spare_probe_interval_secs: number;
   new_session_strategy?: AccountSelectionStrategy;
+  slot_roles?: Record<string, AccountSlotSchedulingRole>;
 }
 
 export type ConversationFailoverStatus =

@@ -238,7 +238,6 @@ private struct OrbitMacQuickPromptContentView: View {
                     onOpenWorkspace()
                 }
                 .buttonStyle(OrbitMacTactilePlainButtonStyle())
-                .orbitPointingHandCursor()
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(palette.fgMuted)
             }
@@ -271,7 +270,6 @@ private struct OrbitMacQuickPromptContentView: View {
                     dispatchNow()
                 }
                 .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
-                .orbitPointingHandCursor(!promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 .disabled(promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }

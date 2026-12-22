@@ -350,7 +350,6 @@ struct OrbitMacCommandPaletteContentView: View {
                             .foregroundStyle(palette.fgFaint)
                     }
                     .buttonStyle(OrbitMacTactilePlainButtonStyle())
-                    .orbitPointingHandCursor()
                     .help(OrbitL10n.tr("Clear search"))
                 } else {
                     OrbitMacKbdBadge("Esc", compact: true)
@@ -434,7 +433,6 @@ struct OrbitMacCommandPaletteContentView: View {
                             )
                     }
                     .buttonStyle(OrbitMacTactilePlainButtonStyle())
-                    .orbitPointingHandCursor()
                 }
 
                 Spacer(minLength: 8)

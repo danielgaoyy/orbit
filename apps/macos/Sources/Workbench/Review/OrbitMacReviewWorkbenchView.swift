@@ -91,8 +91,10 @@ struct OrbitMacReviewWorkbenchView: View {
     // Inline Patrol expanded cards
     @State var expandedPatrolFindingIds: Set<String> = []
 
-    // Keyboard `[` / `]` hunk/file cursor
+    // Keyboard `[` / `]` hunk/file cursor & native AppKit table scroll bridge
     @State var activeJumpTargetIndex: Int? = nil
+    @State var nativeDiffScrollTarget: OrbitNativeDiffScrollTarget? = nil
+    @State var nativeDiffScrollNonce: UInt64 = 0
 
     // Bounded LRU diff render cache
     @State var renderCache = OrbitReviewDiffRenderCache()

@@ -14,14 +14,17 @@ import {
   formatAccountDisplayName,
   formatAccountShortLabel,
   formatResetRemaining,
+  getSlotPrimaryResetAt,
   getSlotRemainingPercent,
   getSlotResetAt,
+  getSlotSchedulingRole,
   hasCustomAccountAlias,
   isMultiAccountProvider,
   isSlotExhausted,
-  predictLeastUsedWeeklySlot,
   resolveActiveSlotForAgent,
+  resolveEffectiveDraftAccount,
   resolveProjectAccountSlotId,
+  summarizeProviderAvailability,
 } from "@/lib/accounts";
 import { shouldRunWithTtl, useAutoRevalidate } from "@/lib/auto-revalidate";
 import {
@@ -242,19 +245,31 @@ export const ComposerQuotaPill = memo(function ComposerQuotaPill({
     [t],
   );
 
-  const isLeastUsedDraftAuto =
+  const newSessionStrategy = failoverPolicy?.new_session_strategy ?? "default_slot";
+  const slotRoles = failoverPolicy?.slot_roles;
+  const isSmartAutoDraft =
     !agentId &&
     !effectiveDraftOverrideSlotId &&
     !projectPinnedSlotId &&
-    failoverPolicy?.new_session_strategy === "least_used_weekly";
+    (newSessionStrategy === "least_used_weekly" || newSessionStrategy === "soonest_reset");
 
-  const { providerSlots, signedInCount, activeSlot, snapshot, presentation, resetAtIso } =
+  const {
+    providerSlots,
+    signedInCount,
+    activeSlot,
+    resolvedDraft,
+    snapshot,
+    presentation,
+    resetAtIso,
+    hasHealthySpare,
+  } =
     useMemo(() => {
       if (!provider) {
         return {
           providerSlots: EMPTY_SLOTS,
           signedInCount: 0,
           activeSlot: null,
+          resolvedDraft: null,
           snapshot: null,
           presentation: resolveQuotaPillPresentation({
             summary: null,
@@ -262,19 +277,29 @@ export const ComposerQuotaPill = memo(function ComposerQuotaPill({
             hasFailoverForSlot: false,
           }),
           resetAtIso: null,
+          hasHealthySpare: false,
         };
       }
       const pSlots = allSlots.filter((sl) => sl.provider === provider);
       const signedIn = countSignedInAccounts(pSlots, provider);
+      const nowMs = Date.now();
+      const draftResolution = !agentId
+        ? resolveEffectiveDraftAccount({
+            draftOverrideSlotId: effectiveDraftOverrideSlotId,
+            projectPinnedSlotId,
+            slotsForProvider: pSlots,
+            quotas,
+            newSessionStrategy,
+            slotRoles,
+            model,
+            nowMs,
+          })
+        : null;
       const slotHint = pinnedSlotId
         ? { provider, labels: { "orbit.account_slot_id": pinnedSlotId } }
         : { provider, labels: undefined };
-      const predictedAutoSlot =
-        isLeastUsedDraftAuto && pSlots.length > 1
-          ? predictLeastUsedWeeklySlot(pSlots, quotas, model)
-          : null;
       const slot =
-        predictedAutoSlot ?? resolveActiveSlotForAgent(slotHint, pSlots, activeFailover);
+        draftResolution?.slot ?? resolveActiveSlotForAgent(slotHint, pSlots, activeFailover);
       const snap = slot
         ? findQuotaSnapshotForSlot(slot, quotas)
         : ((pinnedSlotId
@@ -297,7 +322,7 @@ export const ComposerQuotaPill = memo(function ComposerQuotaPill({
       const status = snap ? resolveQuotaStatus(snap) : null;
       const resolvedSummary =
         snap && status === "ready" ? resolveQuotaSummary(snap, { provider, model }) : null;
-      const slotPoolExhausted = slot ? isSlotExhausted(slot, quotas, Date.now(), { model }) : false;
+      const slotPoolExhausted = slot ? isSlotExhausted(slot, quotas, nowMs, { model }) : false;
       const hasFailoverForSlot = Boolean(
         activeFailover &&
           activeFailover.status !== "idle" &&
@@ -310,16 +335,34 @@ export const ComposerQuotaPill = memo(function ComposerQuotaPill({
         isSlotExhausted: slotPoolExhausted,
         hasFailoverForSlot,
       });
-      const resetIso = slot ? getSlotResetAt(slot, quotas) : null;
+      const resetIso = slot
+        ? (getSlotPrimaryResetAt(slot, quotas, model, nowMs) ?? getSlotResetAt(slot, quotas))
+        : null;
+      const avail = summarizeProviderAvailability(pSlots, quotas, slotRoles, model, nowMs);
+      const spareReady = avail.readyCount > (slotPoolExhausted ? 0 : 1);
       return {
         providerSlots: pSlots,
         signedInCount: signedIn,
         activeSlot: slot,
+        resolvedDraft: draftResolution,
         snapshot: snap,
         presentation: resolvedPresentation,
         resetAtIso: resetIso,
+        hasHealthySpare: spareReady,
       };
-    }, [provider, model, allSlots, pinnedSlotId, quotas, activeFailover, isLeastUsedDraftAuto]);
+    }, [
+      provider,
+      model,
+      allSlots,
+      agentId,
+      effectiveDraftOverrideSlotId,
+      projectPinnedSlotId,
+      pinnedSlotId,
+      quotas,
+      activeFailover,
+      newSessionStrategy,
+      slotRoles,
+    ]);
 
   const windowGroups = useMemo(
     () => (open && snapshot ? groupQuotaWindows(snapshot.provider, snapshot.windows) : []),
@@ -382,7 +425,8 @@ export const ComposerQuotaPill = memo(function ComposerQuotaPill({
       }
       const displayName = formatAccountDisplayName(slot, t("accounts.defaultLabel"));
       if (!agentId) {
-        if (projectPinnedSlotId && projectPinnedSlotId === slot.slot_id) {
+        const isTargetExhausted = isSlotExhausted(slot, quotas, Date.now(), { model });
+        if (projectPinnedSlotId && projectPinnedSlotId === slot.slot_id && !isTargetExhausted) {
           orbitActions.setDraftAccountSlot(hostId, provider, null);
         } else {
           orbitActions.setDraftAccountSlot(hostId, provider, slot.slot_id);
@@ -428,6 +472,8 @@ export const ComposerQuotaPill = memo(function ComposerQuotaPill({
       busySlotId,
       agentId,
       projectPinnedSlotId,
+      quotas,
+      model,
       scopeKey,
       presentation.isZeroExhausted,
       activeSlot?.slot_id,
@@ -449,7 +495,7 @@ export const ComposerQuotaPill = memo(function ComposerQuotaPill({
         if (
           !agentId &&
           effectiveDraftOverrideSlotId === slot.slot_id &&
-          failoverPolicy?.new_session_strategy !== "least_used_weekly"
+          newSessionStrategy === "default_slot"
         ) {
           orbitActions.setDraftAccountSlot(hostId, provider, null);
         }
@@ -768,11 +814,30 @@ export const ComposerQuotaPill = memo(function ComposerQuotaPill({
                   </span>
                 </div>
 
-                {isLeastUsedDraftAuto && signedInCount >= 2 && (
+                {isSmartAutoDraft && signedInCount >= 2 && (
                   <div className="text-ink-faint text-[10.5px] leading-snug">
-                    {t("accounts.autoPickWeeklyHint")}
+                    {t(
+                      newSessionStrategy === "soonest_reset"
+                        ? "accounts.autoPickSoonestResetHint"
+                        : "accounts.autoPickWeeklyHint",
+                    )}
                   </div>
                 )}
+
+                {resolvedDraft?.skippedExhaustedPreferred && (
+                  <div className="text-signal-warning text-[10.5px] leading-snug">
+                    {t("accounts.skippedExhaustedPreferredHint")}
+                  </div>
+                )}
+
+                {!isZeroExhausted &&
+                  effectiveRemaining !== null &&
+                  effectiveRemaining <= 10 &&
+                  hasHealthySpare && (
+                    <div className="text-signal-warning text-[10.5px] leading-snug">
+                      {t("accounts.lowQuotaSpareAvailableHint")}
+                    </div>
+                  )}
 
                 {providerSlots.length > 0 && (
                   <div className="flex flex-col gap-0.5">
@@ -785,7 +850,15 @@ export const ComposerQuotaPill = memo(function ComposerQuotaPill({
                         model,
                         preferWeekly: true,
                       });
-                      const poolExhausted = isSlotExhausted(slot, quotas, Date.now(), { model });
+                      const nowMs = Date.now();
+                      const poolExhausted = isSlotExhausted(slot, quotas, nowMs, { model });
+                      const rowResetIso =
+                        getSlotPrimaryResetAt(slot, quotas, model, nowMs) ??
+                        getSlotResetAt(slot, quotas);
+                      const rowResetLabel = rowResetIso
+                        ? formatResetRemaining(rowResetIso, resetFormatters, nowMs)
+                        : null;
+                      const slotRole = getSlotSchedulingRole(slot, slotRoles);
                       const rowDanger = weeklyRem !== null && weeklyRem <= 10;
                       const rowWarn = weeklyRem !== null && !rowDanger && weeklyRem <= 25;
                       const slotName = formatAccountDisplayName(slot, t("accounts.defaultLabel"));
@@ -820,7 +893,9 @@ export const ComposerQuotaPill = memo(function ComposerQuotaPill({
                                       "truncate text-[12px] leading-[16px]",
                                       isActive
                                         ? "text-ink-primary font-medium"
-                                        : "text-ink-secondary",
+                                        : slotRole === "paused"
+                                          ? "text-ink-muted"
+                                          : "text-ink-secondary",
                                     )}
                                   >
                                     {slotName}
@@ -828,6 +903,16 @@ export const ComposerQuotaPill = memo(function ComposerQuotaPill({
                                   {slot.is_default && (
                                     <span className="border-border-subtle text-ink-faint shrink-0 rounded-[4px] border px-1 py-0.5 text-[9.5px] leading-none">
                                       {t("usage.defaultSlotBadge")}
+                                    </span>
+                                  )}
+                                  {slotRole === "standby" && (
+                                    <span className="border-border-subtle text-ink-faint shrink-0 rounded-[4px] border px-1 py-0.5 text-[9.5px] leading-none">
+                                      {t("accounts.roleStandby")}
+                                    </span>
+                                  )}
+                                  {slotRole === "paused" && (
+                                    <span className="border-border-subtle text-ink-faint shrink-0 rounded-[4px] border px-1 py-0.5 text-[9.5px] leading-none">
+                                      {t("accounts.rolePausedShort")}
                                     </span>
                                   )}
                                 </div>
@@ -846,7 +931,7 @@ export const ComposerQuotaPill = memo(function ComposerQuotaPill({
                                   {t("accounts.signInAction")}
                                 </span>
                               ) : weeklyRem !== null ? (
-                                <span className="inline-flex items-center gap-1.5">
+                                <span className="inline-flex items-center gap-1">
                                   {poolExhausted && weeklyRem > 0 && (
                                     <span className="text-signal-warning text-[10px] font-medium">
                                       {t("accounts.statusExhausted")}
@@ -862,12 +947,24 @@ export const ComposerQuotaPill = memo(function ComposerQuotaPill({
                                           : "text-ink-secondary",
                                     )}
                                   >
-                                    {t("accounts.remainingPct", { pct: weeklyRem })}
+                                    {weeklyRem}%
                                   </span>
+                                  {rowResetLabel && (
+                                    <span className="text-ink-faint font-mono text-[10px] tabular-nums">
+                                      · {rowResetLabel}
+                                    </span>
+                                  )}
                                 </span>
                               ) : poolExhausted ? (
-                                <span className="text-signal-warning text-[10.5px] font-medium">
-                                  {t("accounts.statusExhausted")}
+                                <span className="inline-flex items-center gap-1">
+                                  <span className="text-signal-warning text-[10.5px] font-medium">
+                                    {t("accounts.statusExhausted")}
+                                  </span>
+                                  {rowResetLabel && (
+                                    <span className="text-ink-faint font-mono text-[10px] tabular-nums">
+                                      · {rowResetLabel}
+                                    </span>
+                                  )}
                                 </span>
                               ) : (
                                 <span className="text-ink-faint text-[10.5px]">

@@ -435,31 +435,29 @@ public struct OrbitAccountLoginSheet: View {
         let remoteMode = !isLocalHost
 
         do {
-            let rawBefore = try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
-                try core.listAccountSlotsJson(hostId: hostId)
+            let ffiBefore = try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
+                try core.listAccountSlots(hostId: hostId)
             }
-            if let dataBefore = rawBefore.data(using: .utf8) {
-                let decodedBefore = try JSONDecoder().decode(OrbitWireAccountSlotsSnapshotView.self, from: dataBefore)
-                let matchingSlots = decodedBefore.slots.filter { $0.provider == providerSlug }
-                initialReadySlotIds = Set(
-                    matchingSlots
-                        .filter { ($0.auth_state ?? "") == "ready" }
-                        .map(\.slot_id)
-                )
-                var updatedMap: [String: Int64] = [:]
-                var identityMap: [String: String] = [:]
-                var principalMap: [String: String] = [:]
-                for slot in matchingSlots {
-                    updatedMap[slot.slot_id] = slot.freshnessTimestampMs
-                    identityMap[slot.slot_id] = slot.identityFingerprint
-                    if let ph = slot.principal_hash, !ph.isEmpty {
-                        principalMap[slot.slot_id] = ph
-                    }
+            let decodedBefore = OrbitWireAccountSlotsSnapshotView(ffi: ffiBefore)
+            let matchingSlots = decodedBefore.slots.filter { $0.provider == providerSlug }
+            initialReadySlotIds = Set(
+                matchingSlots
+                    .filter { ($0.auth_state ?? "") == "ready" }
+                    .map(\.slot_id)
+            )
+            var updatedMap: [String: Int64] = [:]
+            var identityMap: [String: String] = [:]
+            var principalMap: [String: String] = [:]
+            for slot in matchingSlots {
+                updatedMap[slot.slot_id] = slot.freshnessTimestampMs
+                identityMap[slot.slot_id] = slot.identityFingerprint
+                if let ph = slot.principal_hash, !ph.isEmpty {
+                    principalMap[slot.slot_id] = ph
                 }
-                initialUpdatedAtBySlotId = updatedMap
-                initialIdentityBySlotId = identityMap
-                initialPrincipalHashesBySlotId = principalMap
             }
+            initialUpdatedAtBySlotId = updatedMap
+            initialIdentityBySlotId = identityMap
+            initialPrincipalHashesBySlotId = principalMap
         } catch {
             initialReadySlotIds = []
             initialUpdatedAtBySlotId = [:]
@@ -614,11 +612,11 @@ public struct OrbitAccountLoginSheet: View {
             guard isSettingsVisible || NSApp?.isActive == true else { continue }
 
             do {
-                let raw = try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
-                    try core.listAccountSlotsJson(hostId: hostId)
+                let ffiSnap = try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
+                    try core.listAccountSlots(hostId: hostId)
                 }
-                guard !Task.isCancelled, isWaiting, let data = raw.data(using: .utf8) else { continue }
-                let snap = try JSONDecoder().decode(OrbitWireAccountSlotsSnapshotView.self, from: data)
+                guard !Task.isCancelled, isWaiting else { continue }
+                let snap = OrbitWireAccountSlotsSnapshotView(ffi: ffiSnap)
 
                 let matched = snap.slots.first(where: { slot in
                     guard slot.provider == targetProvider && (slot.auth_state ?? "") == "ready" else { return false }

@@ -195,6 +195,7 @@ struct OrbitMacTerminalWorkbenchView: View {
     @State var terminalFocusNonce: UInt64 = 1
     @State var lastHandledTabFocusNonce: UInt64 = 0
     @State var isAttachPopoverOpen: Bool = false
+    @State var confirmKillAllDetached: Bool = false
     @State var pendingCloseTab: OrbitMacTerminalTabItem? = nil
     @State var isStartingSlot: Bool = false
 
@@ -207,7 +208,7 @@ struct OrbitMacTerminalWorkbenchView: View {
     // Inline tab rename state
     @State var renamingTabId: String? = nil
     @State var renameDraftTitle: String = ""
-    @State var customRenamedTabIds: Set<String> = []
+    @State var renameInitialDisplayTitle: String = ""
     @FocusState var renameFieldFocused: Bool
 
     // In-terminal search state (`⌘F`)
@@ -297,8 +298,9 @@ struct OrbitMacTerminalWorkbenchView: View {
             terminalPaneHeader(palette: palette, hostId: hostId)
 
             if let closingTab = pendingCloseTab {
+                let closingName = resolvedDisplayTitle(for: closingTab)
                 OrbitInspectorInlineConfirmBar(
-                    message: OrbitL10n.fmt("Close \"%@\"? Detach keeps the shell running in its shim.", closingTab.title),
+                    message: OrbitL10n.fmt("Close \"%@\"? Detach keeps the shell running in its shim.", closingName),
                     confirmTitle: OrbitL10n.tr("Kill Shell"),
                     secondaryActionTitle: OrbitL10n.tr("Detach Only"),
                     cancelTitle: OrbitL10n.tr("Cancel"),
@@ -379,7 +381,7 @@ struct OrbitMacTerminalWorkbenchView: View {
         }
     }
 
-    // MARK: - Single 36pt Quiet Header
+    // MARK: - Single 34pt Quiet Header (Aligned with Review & Files Chrome)
 
     @ViewBuilder
     private func terminalPaneHeader(palette: OrbitPalette, hostId: String) -> some View {
@@ -388,8 +390,25 @@ struct OrbitMacTerminalWorkbenchView: View {
         let focusedIsDetached = focusedTab.map {
             $0.isDetached || OrbitTerminalSurfaceRegistry.shared.isDetached(hostId: hostId, terminalId: $0.terminalId)
         } ?? false
+        let liveTitlesByTabId: [String: String] = Dictionary(
+            uniqueKeysWithValues: hostTabs.compactMap { shellTab in
+                guard let title = OrbitTerminalSurfaceRegistry.shared
+                    .existingSurface(hostId: hostId, terminalId: shellTab.terminalId)?
+                    .surfaceState.windowTitle,
+                      !title.isEmpty else {
+                    return nil
+                }
+                return (shellTab.id, title)
+            }
+        )
+        let customRenamedIds = Set(hostTabs.filter(\.isCustomTitle).map(\.id))
+        let duplicateIndices = OrbitTerminalTabDisplayLogic.duplicateIndicesByTabId(
+            tabs: hostTabs,
+            liveTitlesByTabId: liveTitlesByTabId,
+            customRenamedIds: customRenamedIds
+        )
 
-        OrbitInspectorPaneHeader(palette: palette) {
+        OrbitInspectorPaneHeader(palette: palette, height: 34) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 4) {
                     ForEach(hostTabs) { shellTab in
@@ -397,73 +416,23 @@ struct OrbitMacTerminalWorkbenchView: View {
                         let isPopped = shellTab.isDetached || OrbitTerminalSurfaceRegistry.shared.isDetached(hostId: hostId, terminalId: shellTab.terminalId)
                         let isRenaming = renamingTabId == shellTab.id
 
-                        HStack(spacing: 6) {
-                            Image(systemName: isPopped ? "macwindow" : "terminal")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(isSelected ? palette.fgPrimary : palette.fgMuted)
-
-                            if isRenaming {
-                                TextField("", text: $renameDraftTitle)
-                                    .textFieldStyle(.plain)
-                                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                    .foregroundStyle(palette.fgPrimary)
-                                    .frame(minWidth: 56, maxWidth: 130)
-                                    .focused($renameFieldFocused)
-                                    .onSubmit {
-                                        commitTabRename(tabId: shellTab.id, hostId: hostId)
-                                    }
-                                    .onExitCommand {
-                                        cancelTabRename()
-                                    }
-                                    .onChange(of: renameFieldFocused) { _, focused in
-                                        if !focused && renamingTabId == shellTab.id {
-                                            commitTabRename(tabId: shellTab.id, hostId: hostId)
-                                        }
-                                    }
-                            } else {
-                                Button {
-                                    selectTab(shellTab)
-                                } label: {
-                                    OrbitTerminalTabTitleLabel(
-                                        hostId: hostId,
-                                        shellTab: shellTab,
-                                        isCustomRenamed: customRenamedTabIds.contains(shellTab.id),
-                                        isSelected: isSelected,
-                                        palette: palette
-                                    )
-                                }
-                                .buttonStyle(.plain)
-                                .simultaneousGesture(
-                                    TapGesture(count: 2).onEnded {
-                                        beginRenamingTab(shellTab)
-                                    }
-                                )
-                            }
-
-                            Button {
-                                pendingCloseTab = shellTab
-                            } label: {
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundStyle(palette.fgFaint)
-                                    .frame(width: 14, height: 14)
-                            }
-                            .buttonStyle(.plain)
-                            .help(OrbitL10n.tr("Detach or Kill Shell"))
-                        }
-                        .padding(.leading, 8)
-                        .padding(.trailing, 6)
-                        .frame(height: 24)
-                        .background(
-                            isSelected ? palette.activeRowFill : Color.clear,
-                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .strokeBorder(
-                                    isRenaming ? palette.borderStrong : (isSelected ? palette.borderDefault : Color.clear),
-                                    lineWidth: 0.5
-                                )
+                        OrbitTerminalTabPill(
+                            hostId: hostId,
+                            shellTab: shellTab,
+                            totalTabCount: hostTabs.count,
+                            duplicateIndex: duplicateIndices[shellTab.id],
+                            isSelected: isSelected,
+                            isPopped: isPopped,
+                            isRenaming: isRenaming,
+                            isCustomRenamed: shellTab.isCustomTitle,
+                            renameDraftTitle: $renameDraftTitle,
+                            renameFieldFocused: $renameFieldFocused,
+                            palette: palette,
+                            onSelect: { selectTab(shellTab) },
+                            onBeginRename: { beginRenamingTab(shellTab) },
+                            onCommitRename: { commitTabRename(tabId: shellTab.id, hostId: hostId) },
+                            onCancelRename: { cancelTabRename() },
+                            onRequestClose: { pendingCloseTab = shellTab }
                         )
                         .contextMenu {
                             Button {
@@ -477,7 +446,7 @@ struct OrbitMacTerminalWorkbenchView: View {
                             } label: {
                                 Label(
                                     isPopped ? OrbitL10n.tr("Dock Back to Side Panel") : OrbitL10n.tr("Pop Out to Floating Window"),
-                                    systemImage: isPopped ? "rectangle.inset.bottomright.filled" : "macwindow.badge.plus"
+                                    systemImage: isPopped ? "pip.exit" : "pip.enter"
                                 )
                             }
 
@@ -497,45 +466,34 @@ struct OrbitMacTerminalWorkbenchView: View {
                         }
                     }
 
-                    Button {
-                        Task { @MainActor in
-                            await spawnNewSlotTab(hostId: hostId, addAsSplit: false)
-                        }
-                    } label: {
-                        if isStartingSlot {
-                            OrbitMacActivitySpinner(.inline)
-                                .frame(width: 24, height: 24)
-                        } else {
-                            Image(systemName: "plus")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(palette.fgMuted)
-                                .frame(width: 24, height: 24)
+                    if isStartingSlot {
+                        OrbitMacActivitySpinner(.inline)
+                            .frame(width: 24, height: 24)
+                    } else {
+                        OrbitInspectorIconButton(
+                            systemName: "plus",
+                            help: OrbitL10n.tr("New Terminal Shell"),
+                            isDisabled: hostId.isEmpty || isStartingSlot || hostTabs.count >= Self.maxSlots,
+                            iconSize: 11,
+                            palette: palette
+                        ) {
+                            Task { @MainActor in
+                                await spawnNewSlotTab(hostId: hostId, addAsSplit: false)
+                            }
                         }
                     }
-                    .buttonStyle(.plain)
-                    .disabled(hostId.isEmpty || isStartingSlot || hostTabs.count >= Self.maxSlots)
-                    .help(OrbitL10n.tr("New Terminal Shell"))
                 }
             }
         } trailing: {
             if !attachable.isEmpty {
-                Button {
+                OrbitTerminalBackgroundShellsButton(
+                    count: attachable.count,
+                    isOpen: isAttachPopoverOpen,
+                    palette: palette
+                ) {
+                    confirmKillAllDetached = false
                     isAttachPopoverOpen.toggle()
-                } label: {
-                    HStack(spacing: 4) {
-                        Circle()
-                            .fill(palette.direct)
-                            .frame(width: 5, height: 5)
-                        Text(OrbitL10n.fmt("Attach (%d)", attachable.count))
-                            .font(.system(size: 11, weight: .medium))
-                            .monospacedDigit()
-                            .foregroundStyle(palette.fgSecondary)
-                    }
-                    .padding(.horizontal, 8)
-                    .frame(height: 24)
-                    .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                 }
-                .buttonStyle(.plain)
                 .popover(isPresented: $isAttachPopoverOpen, arrowEdge: .bottom) {
                     attachTerminalsPopover(palette: palette, hostId: hostId, terminals: attachable)
                 }
@@ -543,7 +501,7 @@ struct OrbitMacTerminalWorkbenchView: View {
 
             if let focusedTab, !hostId.isEmpty {
                 OrbitInspectorIconButton(
-                    systemName: focusedIsDetached ? "rectangle.inset.bottomright.filled" : "macwindow.badge.plus",
+                    systemName: focusedIsDetached ? "pip.exit" : "pip.enter",
                     help: focusedIsDetached ? OrbitL10n.tr("Dock Back to Side Panel") : OrbitL10n.tr("Pop Out to Floating Window"),
                     isActive: focusedIsDetached,
                     palette: palette
@@ -616,6 +574,7 @@ struct OrbitMacTerminalWorkbenchView: View {
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(palette.fgMuted)
                         .frame(width: 24, height: 24)
+                        .contentShape(Circle())
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
@@ -625,7 +584,7 @@ struct OrbitMacTerminalWorkbenchView: View {
         }
     }
 
-    // MARK: - Attach Surviving Shims Popover (`<= 280pt`)
+    // MARK: - Background Shells Popover (Reconnect or Sweep Surviving Shim Sessions)
 
     @ViewBuilder
     private func attachTerminalsPopover(
@@ -634,61 +593,116 @@ struct OrbitMacTerminalWorkbenchView: View {
         terminals: [FfiTerminalSummary]
     ) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text(OrbitL10n.tr("Detached Shells"))
-                    .font(.system(size: 13, weight: .semibold))
+            HStack(spacing: 6) {
+                Text(OrbitL10n.tr("Background Shells"))
+                    .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(palette.fgPrimary)
-                Spacer()
                 Text("\(terminals.count)")
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .font(.system(size: 11, weight: .medium, design: .monospaced).monospacedDigit())
                     .foregroundStyle(palette.fgMuted)
+                Spacer(minLength: 4)
+                if terminals.count > 1 {
+                    Button {
+                        if confirmKillAllDetached {
+                            let targets = terminals.map(\.terminalId)
+                            confirmKillAllDetached = false
+                            isAttachPopoverOpen = false
+                            Task { @MainActor in
+                                for termId in targets {
+                                    await store.killTerminalSession(hostId: hostId, terminalId: termId)
+                                }
+                            }
+                        } else {
+                            confirmKillAllDetached = true
+                        }
+                    } label: {
+                        Text(confirmKillAllDetached ? OrbitL10n.tr("Confirm Close All") : OrbitL10n.tr("Close All"))
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(confirmKillAllDetached ? palette.danger : palette.fgMuted)
+                            .padding(.horizontal, 7)
+                            .frame(height: 20)
+                            .background(
+                                confirmKillAllDetached ? palette.danger.opacity(0.11) : palette.subtleFill,
+                                in: Capsule()
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                }
             }
+
+            Text(OrbitL10n.tr("Shells kept running in the background. Reconnect or close anytime."))
+                .font(.system(size: 11))
+                .foregroundStyle(palette.fgMuted)
+                .fixedSize(horizontal: false, vertical: true)
 
             OrbitMacHairline()
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(terminals, id: \.terminalId) { summary in
+                VStack(alignment: .leading, spacing: 5) {
+                    ForEach(Array(terminals.enumerated()), id: \.element.terminalId) { idx, summary in
+                        let displayName = OrbitTerminalTabDisplayLogic.displayTitle(
+                            tabTitle: summary.title,
+                            liveWindowTitle: nil,
+                            cwd: summary.cwd,
+                            slot: UInt8(min(idx + 1, 250)),
+                            isCustomRenamed: false
+                        )
                         HStack(spacing: 8) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(summary.title.isEmpty ? summary.terminalId : summary.title)
-                                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            Circle()
+                                .fill(palette.direct)
+                                .frame(width: 5.5, height: 5.5)
+
+                            VStack(alignment: .leading, spacing: 1.5) {
+                                Text(displayName)
+                                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                                     .foregroundStyle(palette.fgPrimary)
                                     .lineLimit(1)
                                 Text(OrbitPathLogic.shortPath(summary.cwd))
-                                    .font(.system(size: 11, design: .monospaced))
+                                    .font(.system(size: 10.5, design: .monospaced))
                                     .foregroundStyle(palette.fgMuted)
                                     .lineLimit(1)
+                                    .truncationMode(.middle)
                             }
+
                             Spacer(minLength: 6)
-                            Button(OrbitL10n.tr("Attach")) {
+
+                            OrbitReviewHeaderCapsuleButton(
+                                title: OrbitL10n.tr("Reconnect"),
+                                palette: palette
+                            ) {
                                 attachExistingTerminal(hostId: hostId, summary: summary)
                                 isAttachPopoverOpen = false
                             }
-                            .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
 
-                            Button {
+                            OrbitInspectorIconButton(
+                                systemName: "trash",
+                                help: OrbitL10n.tr("Kill Shell"),
+                                hoverTint: palette.danger,
+                                size: 22,
+                                iconSize: 10.5,
+                                palette: palette
+                            ) {
                                 Task { @MainActor in
                                     await store.killTerminalSession(hostId: hostId, terminalId: summary.terminalId)
                                 }
-                            } label: {
-                                Image(systemName: "trash")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(palette.danger)
                             }
-                            .buttonStyle(.plain)
-                            .help(OrbitL10n.tr("Kill Shell"))
                         }
-                        .padding(8)
-                        .background(palette.elevated, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .background(palette.elevated, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                     }
                 }
             }
-            .frame(maxHeight: 220)
+            .frame(maxHeight: 230)
         }
         .padding(12)
-        .frame(width: 280)
+        .frame(width: 304)
         .background(palette.drawer)
+        .environment(\.orbitPalette, palette)
+        .onDisappear {
+            confirmKillAllDetached = false
+        }
     }
 
     // MARK: - In-Terminal Search Overlay Bar (320pt Narrow-Safe Regex Error Row)
@@ -806,5 +820,178 @@ struct OrbitMacTerminalWorkbenchView: View {
             }
         }
         .background(palette.elevated)
+    }
+}
+
+// MARK: - Quiet Hover-Aware Terminal Tab Pill & Background Shells Pill
+
+private struct OrbitTerminalTabPill: View {
+    let hostId: String
+    let shellTab: OrbitMacTerminalTabItem
+    let totalTabCount: Int
+    let duplicateIndex: Int?
+    let isSelected: Bool
+    let isPopped: Bool
+    let isRenaming: Bool
+    let isCustomRenamed: Bool
+    @Binding var renameDraftTitle: String
+    var renameFieldFocused: FocusState<Bool>.Binding
+    let palette: OrbitPalette
+    let onSelect: () -> Void
+    let onBeginRename: () -> Void
+    let onCommitRename: () -> Void
+    let onCancelRename: () -> Void
+    let onRequestClose: () -> Void
+
+    @State private var isHovered: Bool = false
+    @State private var isCloseHovered: Bool = false
+
+    private var dotColor: Color {
+        if let surface = OrbitTerminalSurfaceRegistry.shared.existingSurface(
+            hostId: hostId,
+            terminalId: shellTab.terminalId
+        ), case .disconnected = surface.surfaceState.streamStatus {
+            return palette.warning
+        }
+        return isSelected ? palette.direct : palette.fgFaint.opacity(0.7)
+    }
+
+    private var showsCloseButton: Bool {
+        guard !isRenaming else { return false }
+        return isHovered || (totalTabCount > 1 && isSelected)
+    }
+
+    var body: some View {
+        HStack(spacing: 5) {
+            if isPopped {
+                Image(systemName: "macwindow")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(isSelected ? palette.fgPrimary : palette.fgMuted)
+            } else {
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 5.5, height: 5.5)
+            }
+
+            if isRenaming {
+                TextField("", text: $renameDraftTitle)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(palette.fgPrimary)
+                    .frame(minWidth: 56, maxWidth: 136)
+                    .focused(renameFieldFocused)
+                    .onSubmit { onCommitRename() }
+                    .onExitCommand { onCancelRename() }
+                    .onChange(of: renameFieldFocused.wrappedValue) { _, focused in
+                        if !focused && isRenaming {
+                            onCommitRename()
+                        }
+                    }
+            } else {
+                Button(action: onSelect) {
+                    OrbitTerminalTabTitleLabel(
+                        hostId: hostId,
+                        shellTab: shellTab,
+                        duplicateIndex: duplicateIndex,
+                        isCustomRenamed: isCustomRenamed,
+                        isSelected: isSelected,
+                        palette: palette
+                    )
+                }
+                .buttonStyle(.plain)
+                .simultaneousGesture(
+                    TapGesture(count: 2).onEnded {
+                        onBeginRename()
+                    }
+                )
+            }
+
+            if showsCloseButton {
+                Button(action: onRequestClose) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundStyle(isCloseHovered ? palette.fgPrimary : palette.fgMuted)
+                        .frame(width: 14, height: 14)
+                        .background(
+                            isCloseHovered ? palette.hairline : Color.clear,
+                            in: Circle()
+                        )
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help(OrbitL10n.tr("Detach or Kill Shell"))
+                .onHover { hovering in
+                    if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling { return }
+                    if isCloseHovered != hovering { isCloseHovered = hovering }
+                }
+            }
+        }
+        .padding(.leading, 8)
+        .padding(.trailing, showsCloseButton ? 5 : 9)
+        .frame(height: 22)
+        .background(
+            isSelected
+                ? palette.activeRowFill
+                : (isHovered ? palette.subtleFill.opacity(0.75) : Color.clear),
+            in: Capsule()
+        )
+        .overlay(
+            Capsule()
+                .strokeBorder(
+                    isRenaming
+                        ? palette.borderStrong
+                        : (isSelected ? palette.hairline : Color.clear),
+                    lineWidth: 0.5
+                )
+        )
+        .contentShape(Capsule())
+        .onHover { hovering in
+            if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling { return }
+            if isHovered != hovering { isHovered = hovering }
+        }
+    }
+}
+
+private struct OrbitTerminalBackgroundShellsButton: View {
+    let count: Int
+    let isOpen: Bool
+    let palette: OrbitPalette
+    let action: () -> Void
+
+    @State private var isHovered: Bool = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(palette.direct)
+                    .frame(width: 5, height: 5)
+                Text(OrbitL10n.fmt("Background %d", count))
+                    .font(.system(size: 11, weight: isOpen ? .semibold : .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(isOpen || isHovered ? palette.fgPrimary : palette.fgSecondary)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 8)
+            .frame(height: 22)
+            .background(
+                isOpen
+                    ? palette.activeRowFill
+                    : (isHovered ? palette.activeRowFill.opacity(0.8) : palette.subtleFill.opacity(0.75)),
+                in: Capsule()
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(palette.hairline.opacity(0.75), lineWidth: 0.5)
+            )
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .help(OrbitL10n.tr("Reconnect or manage terminals running in the background"))
+        .onHover { hovering in
+            if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling { return }
+            if isHovered != hovering { isHovered = hovering }
+        }
     }
 }

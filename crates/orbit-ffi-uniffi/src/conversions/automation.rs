@@ -1,11 +1,15 @@
 use orbit_client_core::app_core::{HostDetailView, LocalPushRegistration};
-use orbit_client_core::contract::UpsertArtifactRequest;
+use orbit_client_core::contract::{AccountSlotsSnapshotView, UpsertArtifactRequest};
 use orbit_protocol::{
-    ArtifactDetail, ArtifactKind, ArtifactRevisionMeta, ArtifactSummary, ConditionalTimerRecord,
-    ConditionalTimerState, GoalControlAction, GoalCriterion, GoalRunRecord, GoalStatus,
-    MonitorKind, MonitorStatus, MonitorWatchRecord, TimerCondition, WorkflowKind,
-    WorkflowRunRecord, WorkflowRunStatus, WorkflowStepRecord, WorkflowStepStatus,
-    WorkspaceScriptInfo, WorkspaceScriptKind, WorkspaceScriptStatus,
+    AccountFailoverMode, AccountFailoverPolicy, AccountIsolationKind, AccountSelectionStrategy,
+    AccountSlotAuthState, AccountSlotSchedulingRole, ArtifactDetail, ArtifactKind,
+    ArtifactRevisionMeta, ArtifactSummary, ConditionalTimerRecord, ConditionalTimerState,
+    ConversationFailoverState, ConversationFailoverStatus, FailoverCandidateSummary,
+    GoalControlAction, GoalCriterion, GoalRunRecord, GoalStatus, MonitorKind, MonitorStatus,
+    MonitorWatchRecord, ProviderAccountSlot, ProviderLoginMethodOption,
+    ProviderMultiAccountCapability, TimerCondition, WorkflowKind, WorkflowRunRecord,
+    WorkflowRunStatus, WorkflowStepRecord, WorkflowStepStatus, WorkspaceScriptInfo,
+    WorkspaceScriptKind, WorkspaceScriptStatus,
 };
 
 use super::{ffi_map_vals, ffi_map_vecs, ffi_vec};
@@ -74,6 +78,61 @@ ffi_from_struct!(WorkspaceScriptInfo => FfiWorkspaceScriptInfo {
     workspace_id, name, command, kind, status, terminal_id, port, proxy_url, last_error
 });
 
+ffi_from_enum!(AccountIsolationKind => FfiAccountIsolationKind {
+    EnvDir, GcpAdc, ApiKey, SingleHostUnsupported, WrapperPinnedUnsupported
+});
+ffi_from_enum!(AccountSlotAuthState => FfiAccountSlotAuthState {
+    Ready, Unauthenticated, AuthRequired, Cooldown, Exhausted, Unknown
+});
+ffi_from_enum!(AccountFailoverMode => FfiAccountFailoverMode {
+    Manual, AutoAfterOptIn
+});
+ffi_from_enum!(AccountSelectionStrategy => FfiAccountSelectionStrategy {
+    DefaultSlot, LeastUsedWeekly, SoonestReset
+});
+ffi_from_enum!(AccountSlotSchedulingRole => FfiAccountSlotSchedulingRole {
+    Auto, Standby, Paused
+});
+ffi_from_enum!(ConversationFailoverStatus => FfiConversationFailoverStatus {
+    Idle, BurstBackoff, OfferAvailable, Switching, PausedPartialTurn, DeliveryUncertain, AllExhausted
+});
+ffi_from_struct!(ProviderLoginMethodOption => FfiProviderLoginMethodOption {
+    id, label, isolation_kind, accepts_code_input, requires_plugin, is_custom
+});
+ffi_from_struct!(ProviderMultiAccountCapability => FfiProviderMultiAccountCapability {
+    provider, supported, max_slots, isolation_kind, vec supported_isolation_kinds,
+    reason, alternatives, vec login_methods
+});
+ffi_from_struct!(ProviderAccountSlot => FfiProviderAccountSlot |v| {
+    slot_id, provider, label, isolation_kind, account_email, is_system_default,
+    principal_hash, is_default, auth_state,
+    cooldown_until_ms: v.cooldown_until.map(|dt| dt.timestamp_millis()),
+    created_at_ms: v.created_at.timestamp_millis(),
+    last_used_at_ms: v.last_used_at.map(|dt| dt.timestamp_millis()),
+});
+ffi_from_struct!(FailoverCandidateSummary => FfiFailoverCandidateSummary |v| {
+    slot_id, label, remaining_percent,
+    resets_at_rfc3339: v.resets_at.map(|dt| dt.to_rfc3339()),
+});
+ffi_from_struct!(ConversationFailoverState => FfiConversationFailoverState |v| {
+    agent_id, provider, current_slot_id, status, epoch, generation, burst_retries,
+    pending_msg_id, vec candidates,
+    earliest_reset_at_rfc3339: v.earliest_reset_at.map(|dt| dt.to_rfc3339()),
+    partial_turn_summary, detail, default_credential_changed, detected_default_account,
+    updated_at_rfc3339: v.updated_at.to_rfc3339(),
+});
+ffi_from_struct!(AccountFailoverPolicy => FfiAccountFailoverPolicy |v| {
+    mode, opt_in_confirmed, max_burst_retries, spare_probe_interval_secs, new_session_strategy,
+    slot_roles: v
+        .slot_roles
+        .into_iter()
+        .map(|(k, role)| (k, role.into()))
+        .collect(),
+});
+ffi_from_struct!(AccountSlotsSnapshotView => FfiAccountSlotsSnapshot {
+    vec slots, vec capabilities, policy, vec active_failovers
+});
+
 impl From<HostDetailView> for FfiHostDetail {
     fn from(v: HostDetailView) -> Self {
         let (mut agents, mut archived_agents) = (Vec::new(), Vec::new());
@@ -121,15 +180,18 @@ impl From<HostDetailView> for FfiHostDetail {
             workflow_runs: ffi_vec(v.workflow_runs),
             archived_workspaces,
             workspace_scripts: Some(ffi_map_vecs(v.workspace_scripts)),
-            account_slots_snapshot_json: serde_json::to_string(
-                &orbit_client_core::contract::AccountSlotsSnapshotView {
+            // Hot-path account slots travel in the strongly-typed `account_slots_snapshot`
+            // UniFFI record with zero JSON serialization overhead.
+            account_slots_snapshot_json: None,
+            account_slots_snapshot: Some(
+                AccountSlotsSnapshotView {
                     slots: v.account_slots,
                     capabilities: v.account_capabilities,
                     policy: v.account_failover_policy,
                     active_failovers: v.active_failovers,
-                },
-            )
-            .ok(),
+                }
+                .into(),
+            ),
         }
     }
 }

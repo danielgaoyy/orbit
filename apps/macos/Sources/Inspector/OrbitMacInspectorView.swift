@@ -33,6 +33,7 @@ struct OrbitMacInspectorView: View {
     @Bindable var store: OrbitMacAppStore
     @Bindable var preferences: OrbitMacWindowPreferences
     var hostState: OrbitMacInspectorHostState? = nil
+    var toolbarBridge: OrbitMacInspectorToolbarBridge? = nil
     let onClose: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -83,16 +84,21 @@ struct OrbitMacInspectorView: View {
 
         OrbitInspectorFocusTrackingView(store: store, slot: nil) {
             VStack(spacing: 0) {
-                tabBarHeader(
-                    palette: palette,
-                    scopeKey: scopeKey,
-                    openTabs: openTabs,
-                    activeTab: activeTab,
-                    secondaryTab: secondaryTab,
-                    isLaunchpadVisible: isLaunchpadVisible
-                )
+                // Tabs live natively in the unified 52pt macOS Liquid Glass `NSToolbar` when
+                // mounted in `MainWorkspaceWindowController`; keep the compact fallback header
+                // strictly for standalone test/preview containers without a toolbar bridge.
+                if toolbarBridge == nil {
+                    tabBarHeader(
+                        palette: palette,
+                        scopeKey: scopeKey,
+                        openTabs: openTabs,
+                        activeTab: activeTab,
+                        secondaryTab: secondaryTab,
+                        isLaunchpadVisible: isLaunchpadVisible
+                    )
 
-                OrbitMacHairline()
+                    OrbitMacHairline()
+                }
 
                 if let pendingClose = pendingUnsavedCloseQueue.first {
                     dirtyCloseConfirmBanner(pendingClose, totalCount: pendingUnsavedCloseQueue.count, palette: palette)
@@ -151,7 +157,7 @@ struct OrbitMacInspectorView: View {
                                     OrbitMacHairline()
                                     tabContent(for: secondaryTab, slot: 1, scopeKey: scopeKey, palette: palette)
                                 }
-                                .background(palette.drawer)
+                                .background(palette.canvas)
                             }
                             .frame(width: secondaryWidth, height: geometry.size.height)
                         }
@@ -174,12 +180,13 @@ struct OrbitMacInspectorView: View {
                 .background(palette.canvas)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(palette.canvas)
+            .background(palette.canvas.ignoresSafeArea(.container, edges: .top))
             .background(
                 GeometryReader { geo in
                     Color.clear
                         .onAppear {
                             syncWidthThresholds(geo.size.width)
+                            bindToolbarBridge()
                         }
                         .onChange(of: geo.size.width) { _, nextWidth in
                             syncWidthThresholds(nextWidth)
@@ -220,6 +227,29 @@ struct OrbitMacInspectorView: View {
             if !activeTabScope.hostId.isEmpty {
                 await store.refreshInstalledPluginsForActiveHost(hostId: activeTabScope.hostId)
             }
+        }
+    }
+
+    private func bindToolbarBridge() {
+        guard let toolbarBridge else { return }
+        toolbarBridge.onRequestCloseTab = { tab, unpin, unsplit in
+            requestCloseWorkbenchTab(tab, unpinOnConfirm: unpin, unsplitOnConfirm: unsplit)
+        }
+        toolbarBridge.onCloseOtherTabs = { tabId in
+            closeOtherTabsSafely(keepingId: tabId)
+        }
+        toolbarBridge.onCloseTabsToRight = { tabId in
+            closeTabsToRightSafely(ofId: tabId)
+        }
+        toolbarBridge.onCloseAllUnpinned = {
+            closeAllUnpinnedTabsSafely()
+        }
+        toolbarBridge.onToggleSplitPane = {
+            toggleSplitPane(
+                openTabs: store.sidePanel.tabs,
+                activeTab: store.sidePanel.activeTab,
+                secondaryTab: store.sidePanel.splitSecondaryTab
+            )
         }
     }
 
@@ -531,7 +561,6 @@ struct OrbitMacInspectorView: View {
                     .foregroundStyle(isSelected || isHovered ? palette.fgPrimary : palette.fgMuted)
                 }
                 .buttonStyle(OrbitMacTactilePlainButtonStyle())
-                .orbitPointingHandCursor()
                 .help(tab.title)
 
                 if !tab.isPinned {
@@ -546,7 +575,6 @@ struct OrbitMacInspectorView: View {
                             .contentShape(Circle())
                     }
                     .buttonStyle(OrbitMacTactilePlainButtonStyle())
-                    .orbitPointingHandCursor()
                     .opacity(showClose ? 1 : 0)
                     .allowsHitTesting(showClose)
                     .accessibilityHidden(!showClose)
@@ -636,7 +664,11 @@ struct OrbitMacInspectorView: View {
                 Divider()
                 Button(OrbitL10n.tr("Copy Relative Path")) {
                     let scope = OrbitInspectorTabScopeContext.resolve(tab: tab, store: store)
-                    let rel = OrbitInspectorTabScopeContext.normalizeWorkspaceRelativePath(path, cwd: scope.validCwd)
+                    let rel = OrbitInspectorTabScopeContext.normalizeWorkspaceRelativePath(
+                        path,
+                        cwd: scope.validCwd,
+                        allowLocalSymlinkResolution: scope.isLocalHost
+                    )
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(rel.isEmpty ? path : rel, forType: .string)
                     store.showToast(OrbitL10n.tr("Copied relative path"), style: .info)
@@ -676,14 +708,18 @@ struct OrbitMacInspectorView: View {
     private func secondarySplitHeader(tab: OrbitSidePanelTab, palette: OrbitPalette) -> some View {
         let isFocusedSlot = store.workbench.focusedInspectorSlot == 1
         HStack(spacing: 6) {
-            Circle()
-                .fill(isFocusedSlot ? palette.fgSecondary : palette.fgFaint.opacity(0.45))
-                .frame(width: 5, height: 5)
-            Image(systemName: Self.iconName(for: tab))
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(palette.fgMuted)
+            Capsule()
+                .fill(isFocusedSlot ? palette.accentSky : palette.fgFaint.opacity(0.35))
+                .frame(width: isFocusedSlot ? 10 : 5, height: 4)
+            if tab.kind == .subagent || tab.kind == .peerSplit {
+                OrbitInspectorTabAvatarView(store: store, tab: tab)
+            } else {
+                Image(systemName: Self.iconName(for: tab))
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(isFocusedSlot ? palette.fgSecondary : palette.fgMuted)
+            }
             Text(tab.title)
-                .font(.system(size: 11, weight: isFocusedSlot ? .semibold : .medium))
+                .font(.system(size: 11.5, weight: isFocusedSlot ? .semibold : .medium))
                 .foregroundStyle(isFocusedSlot ? palette.fgPrimary : palette.fgSecondary)
                 .lineLimit(1)
             Spacer()
@@ -691,7 +727,7 @@ struct OrbitMacInspectorView: View {
                 systemName: "arrow.left.arrow.right",
                 palette: palette,
                 size: 20,
-                iconSize: 11,
+                iconSize: 10.5,
                 tooltip: OrbitL10n.tr("Swap Primary & Secondary Panes")
             ) {
                 let previousPrimary = store.sidePanel.activeTab?.id
@@ -705,16 +741,16 @@ struct OrbitMacInspectorView: View {
                 systemName: "xmark",
                 palette: palette,
                 size: 20,
-                iconSize: 11,
+                iconSize: 10.5,
                 tooltip: OrbitL10n.tr("Close Split Pane")
             ) {
                 store.sidePanel.setSplitSecondaryTab(id: nil)
                 store.workbench.focusedInspectorSlot = 0
             }
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 12)
         .frame(height: 28)
-        .background(palette.drawer)
+        .background(palette.canvas)
     }
 
     // MARK: - Strict Per-Tab & Per-Slot Workbench Content Router (`P1-INSP-02`)
@@ -848,22 +884,26 @@ struct OrbitMacInspectorView: View {
         }
     }
 
+    static func iconName(for kind: OrbitSidePanelTabKind) -> String {
+        switch kind {
+        case .overview: return "list.bullet"
+        case .review: return "plus.forwardslash.minus"
+        case .files: return "folder"
+        case .fileViewer: return "doc.text"
+        case .terminal: return "terminal"
+        case .subagent, .peerSplit: return "person.2"
+        case .sideQuestion: return "text.bubble"
+        case .board: return "note.text"
+        case .scripts: return "play.circle"
+        case .artifacts: return "square.stack"
+        case .browser: return "globe"
+        }
+    }
+
     static func iconName(for tab: OrbitSidePanelTab) -> String {
         if tab.kind == .fileViewer, let path = tab.targetId, !path.isEmpty {
             return OrbitFileTreeModel.sfSymbolName(forFilename: OrbitPathLogic.basename(path))
         }
-        switch tab.kind {
-        case .overview: return "list.bullet"
-        case .review: return "arrow.left.arrow.right"
-        case .files: return "folder"
-        case .fileViewer: return "doc.text"
-        case .terminal: return "terminal"
-        case .subagent, .peerSplit: return "person.2.wave.2"
-        case .sideQuestion: return "bubble.left.and.text.bubble.right"
-        case .board: return "rectangle.3.group"
-        case .scripts: return "play.square.stack"
-        case .artifacts: return "sparkles.rectangle.stack"
-        case .browser: return "globe"
-        }
+        return iconName(for: tab.kind)
     }
 }

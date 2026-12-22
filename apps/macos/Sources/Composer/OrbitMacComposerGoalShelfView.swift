@@ -162,7 +162,6 @@ public struct OrbitMacComposerGoalShelfView: View {
                         }
                         .buttonStyle(.plain)
                         .disabled(hasPendingDecisions)
-                        .orbitPointingHandCursor(!hasPendingDecisions)
 
                         // Inline Control Buttons
                         HStack(spacing: 2) {
@@ -665,7 +664,6 @@ struct OrbitShelfIconButton: View {
         }
         .buttonStyle(.plain)
         .disabled(disabled)
-        .orbitPointingHandCursor(!disabled)
         .help(tooltip)
         .onHover { isHovered = $0 }
     }

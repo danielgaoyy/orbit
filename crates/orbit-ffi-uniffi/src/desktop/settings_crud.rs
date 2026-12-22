@@ -742,6 +742,31 @@ impl OrbitDesktopCore {
         )
     }
 
+    pub fn get_session_telemetry(
+        &self,
+        host_id: String,
+        agent_id: String,
+    ) -> Result<crate::FfiSessionTelemetrySnapshot, FfiOrbitError> {
+        let snap = self
+            .inner
+            .run_mobile_rpc(
+                self.inner
+                    .get_session_telemetry_on_host(host_id.trim(), agent_id.trim()),
+            )
+            .map_err(ffi_err)?;
+        Ok(snap.into())
+    }
+
+    pub fn get_cached_session_telemetry(
+        &self,
+        host_id: String,
+        agent_id: String,
+    ) -> Option<crate::FfiSessionTelemetrySnapshot> {
+        self.inner
+            .cached_session_telemetry(host_id.trim(), agent_id.trim())
+            .map(Into::into)
+    }
+
     pub fn get_session_telemetry_json(
         &self,
         host_id: String,

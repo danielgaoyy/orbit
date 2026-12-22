@@ -9,6 +9,7 @@ extension MainWorkspaceWindowController {
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         Self.defaultToolbarItemIdentifiers + [
             ToolbarID.conversationActions,
+            ToolbarID.inspectorTabStrip,
         ]
     }
 
@@ -84,6 +85,35 @@ extension MainWorkspaceWindowController {
                 splitView: splitViewController.splitView,
                 dividerIndex: 1
             )
+
+        case ToolbarID.inspectorTabStrip:
+            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
+            let hosting = NSHostingView(
+                rootView: OrbitMacInspectorToolbarTabStripView(
+                    store: store,
+                    preferences: preferences,
+                    bridge: inspectorToolbarBridge,
+                    onRequestTitlebarZoom: { [weak self] in
+                        self?.performTitlebarMaximizeToggle()
+                    }
+                )
+            )
+            hosting.sizingOptions = [.intrinsicContentSize]
+            hosting.translatesAutoresizingMaskIntoConstraints = false
+            hosting.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+            hosting.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            let maxWidthConstraint = hosting.widthAnchor.constraint(
+                lessThanOrEqualToConstant: resolvedInspectorTabStripMaxWidth()
+            )
+            NSLayoutConstraint.activate([
+                hosting.heightAnchor.constraint(equalToConstant: 28),
+                maxWidthConstraint,
+            ])
+            inspectorTabStripMaxWidthConstraint = maxWidthConstraint
+            item.visibilityPriority = .high
+            item.view = hosting
+            inspectorTabStripToolbarItem = item
+            return item
 
         case ToolbarID.toggleInspector:
             let item = NSToolbarItem(itemIdentifier: itemIdentifier)
@@ -308,16 +338,20 @@ extension MainWorkspaceWindowController {
 
     func windowDidResize(_ notification: Notification) {
         updateResponsiveSidebarCollapseIfNeeded()
+        updateInspectorTabStripMaxWidth()
     }
 
     func windowDidEndLiveResize(_ notification: Notification) {
         flushBufferedInspectorWidthIfNeeded(persistImmediately: true)
         updateResponsiveSidebarCollapseIfNeeded()
+        updateInspectorTabStripMaxWidth()
     }
 
     func windowWillClose(_ notification: Notification) {
         pendingInspectorRefreshTask?.cancel()
         pendingInspectorRefreshTask = nil
+        pendingInspectorTeardownTask?.cancel()
+        pendingInspectorTeardownTask = nil
         stageController.endSplitTransition()
         inspectorContainerController.unlockWidthAfterSlide()
         OrbitMacResizePerformanceState.shared.isDraggingSplitDivider = false

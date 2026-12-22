@@ -144,9 +144,13 @@ public final class OrbitSidePanelScopeStore {
         scheduleDebouncedPersist(delayNs: Self.statePersistDebounceNs)
     }
 
-    public func closeTab(id tabId: String, in scope: OrbitSessionScopeKey? = nil) {
+    public func closeTab(
+        id tabId: String,
+        in scope: OrbitSessionScopeKey? = nil,
+        keepOpenWhenEmpty: Bool = false
+    ) {
         guard let target = resolvedScope(scope) else { return }
-        model.closeTab(id: tabId, in: target, nowMs: clockMs())
+        model.closeTab(id: tabId, in: target, nowMs: clockMs(), keepOpenWhenEmpty: keepOpenWhenEmpty)
         syncActiveOpenFlag(fromScopeSwitch: false)
         scheduleDebouncedPersist(delayNs: Self.statePersistDebounceNs)
     }

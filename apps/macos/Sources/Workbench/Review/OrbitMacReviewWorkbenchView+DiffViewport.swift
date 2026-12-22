@@ -143,7 +143,16 @@ extension OrbitMacReviewWorkbenchView {
                             findMatchesByFileLine: findMatchesByFileLine,
                             activeFindMatchId: activeFindMatch?.id,
                             inspectorWidth: inspectorWidth,
-                            palette: palette
+                            palette: palette,
+                            onStepHunk: { delta in
+                                stepHunkOrFile(
+                                    delta: delta,
+                                    files: filteredFiles,
+                                    activeDiffFile: activeDiffFile,
+                                    review: review,
+                                    scrollProxy: scrollProxy
+                                )
+                            }
                         )
                     } else {
                         OrbitInspectorStateView(
@@ -256,7 +265,13 @@ extension OrbitMacReviewWorkbenchView {
         }
         let anchorId = match.rowAnchorId
         let scrollNow = {
-            if reduceMotion {
+            if !showAllFiles && preferences.diffLayoutMode != .split {
+                nativeDiffScrollNonce &+= 1
+                nativeDiffScrollTarget = OrbitNativeDiffScrollTarget(
+                    anchorId: anchorId,
+                    nonce: nativeDiffScrollNonce
+                )
+            } else if reduceMotion {
                 scrollProxy.scrollTo(anchorId, anchor: .center)
             } else {
                 withAnimation(.easeOut(duration: 0.16)) {
@@ -368,7 +383,13 @@ extension OrbitMacReviewWorkbenchView {
             ) else { return }
             activeJumpTargetIndex = nextIdx
             let target = targets[nextIdx]
-            if reduceMotion {
+            if !isSplit {
+                nativeDiffScrollNonce &+= 1
+                nativeDiffScrollTarget = OrbitNativeDiffScrollTarget(
+                    anchorId: target.anchorId,
+                    nonce: nativeDiffScrollNonce
+                )
+            } else if reduceMotion {
                 scrollProxy.scrollTo(target.anchorId, anchor: .top)
             } else {
                 withAnimation(.easeOut(duration: 0.16)) {
@@ -401,7 +422,8 @@ extension OrbitMacReviewWorkbenchView {
         findMatchesByFileLine: [String: [OrbitDiffFindMatch]],
         activeFindMatchId: String?,
         inspectorWidth: CGFloat,
-        palette: OrbitPalette
+        palette: OrbitPalette,
+        onStepHunk: ((Int) -> Void)? = nil
     ) -> some View {
         let cacheKey = fileCacheKey(for: file, review: review)
         let isSplit = preferences.diffLayoutMode == .split
@@ -416,33 +438,43 @@ extension OrbitMacReviewWorkbenchView {
             return inspectorWidth < (columnWidth * 2 + 1)
         }()
 
-        OrbitReviewSideBySideScrollContainer(
-            resetKey: "\(scopeKey)::\(file.path)::\(wrapLines ? 1 : 0)",
-            isSplit: isSplit,
-            wrapLines: wrapLines,
-            needsOuterHorizontalScroll: needsOuterHorizontalScroll,
-            maxOverflow: maxOverflow,
-            columnWidth: columnWidth,
-            palette: palette
-        ) { clampedOffset in
-            if file.lines.isEmpty && Self.isUntrackedPath(file.path, in: review) {
+        if file.lines.isEmpty && Self.isUntrackedPath(file.path, in: review) {
+            OrbitReviewSideBySideScrollContainer(
+                resetKey: "\(scopeKey)::\(file.path)::\(wrapLines ? 1 : 0)",
+                isSplit: isSplit,
+                wrapLines: wrapLines,
+                needsOuterHorizontalScroll: needsOuterHorizontalScroll,
+                maxOverflow: maxOverflow,
+                columnWidth: columnWidth,
+                palette: palette
+            ) { _ in
                 untrackedPlaceholderRow(scope: scope, wsKey: wsKey, file: file, palette: palette)
-            } else if !isSplit {
-                unifiedDiffBody(
-                    scope: scope,
-                    file: file,
-                    review: review,
-                    wsKey: wsKey,
-                    cacheKey: cacheKey,
-                    identityKey: cacheKey,
-                    scopeKey: scopeKey,
-                    commentsByLineKey: commentsByLineKey,
-                    patrolFindings: patrolFindings,
-                    findMatchesByFileLine: findMatchesByFileLine,
-                    activeFindMatchId: activeFindMatchId,
-                    palette: palette
-                )
-            } else {
+            }
+        } else if !isSplit {
+            nativeUnifiedDiffTableBody(
+                scope: scope,
+                file: file,
+                review: review,
+                wsKey: wsKey,
+                cacheKey: cacheKey,
+                scopeKey: scopeKey,
+                commentsByLineKey: commentsByLineKey,
+                patrolFindings: patrolFindings,
+                findMatchesByFileLine: findMatchesByFileLine,
+                activeFindMatchId: activeFindMatchId,
+                palette: palette,
+                onStepHunk: onStepHunk
+            )
+        } else {
+            OrbitReviewSideBySideScrollContainer(
+                resetKey: "\(scopeKey)::\(file.path)::\(wrapLines ? 1 : 0)",
+                isSplit: isSplit,
+                wrapLines: wrapLines,
+                needsOuterHorizontalScroll: needsOuterHorizontalScroll,
+                maxOverflow: maxOverflow,
+                columnWidth: columnWidth,
+                palette: palette
+            ) { clampedOffset in
                 sideBySideDiffBody(
                     scope: scope,
                     file: file,
@@ -610,8 +642,8 @@ extension OrbitMacReviewWorkbenchView {
             Spacer(minLength: 4)
 
             OrbitInspectorIconButton(
-                systemName: isViewed ? "checkmark.circle.fill" : "circle",
-                help: OrbitL10n.tr("Mark file as viewed"),
+                systemName: isViewed ? "checkmark.circle.fill" : "checkmark.circle",
+                help: isViewed ? OrbitL10n.tr("Marked as viewed") : OrbitL10n.tr("Mark file as viewed"),
                 isActive: isViewed,
                 tint: isViewed ? palette.direct : nil,
                 palette: palette
@@ -628,26 +660,31 @@ extension OrbitMacReviewWorkbenchView {
 
             if reviewScope == .workingTree {
                 if showStaged {
-                    Button(OrbitL10n.tr("Unstage")) {
+                    OrbitReviewHeaderCapsuleButton(
+                        title: OrbitL10n.tr("Unstage"),
+                        isDisabled: isMutating,
+                        palette: palette
+                    ) {
                         unstagePaths(scope: scope, paths: [file.path])
                     }
-                    .controlSize(.mini)
-                    .disabled(isMutating)
                 } else {
-                    Button(OrbitL10n.tr("Stage")) {
+                    OrbitReviewHeaderCapsuleButton(
+                        title: OrbitL10n.tr("Stage"),
+                        isDisabled: isMutating,
+                        palette: palette
+                    ) {
                         stagePaths(scope: scope, paths: [file.path])
                     }
-                    .controlSize(.mini)
-                    .disabled(isMutating)
 
                     OrbitInspectorIconButton(
                         systemName: "arrow.uturn.backward",
                         help: OrbitL10n.tr("Discard file changes"),
+                        isDisabled: isMutating,
+                        hoverTint: palette.danger,
                         palette: palette
                     ) {
                         pendingDiscardFile = (path: file.path, isUntracked: isUntracked)
                     }
-                    .disabled(isMutating)
                 }
             }
         }
@@ -734,7 +771,7 @@ private struct OrbitReviewSideBySideScrollContainer<Content: View>: View {
             ScrollView(needsOuterHorizontalScroll ? [.vertical, .horizontal] : [.vertical]) {
                 content(clampedOffset)
             }
-            .background(palette.code)
+            .background(palette.canvas)
 
             if isSplit && !wrapLines && maxOverflow > 0 {
                 OrbitMacHairline()

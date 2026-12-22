@@ -1916,6 +1916,34 @@ impl AgentOrchestrator {
         .unwrap_or_default()
     }
 
+    /// Count actively running / initializing non-archived sessions per `(ProviderKind, slot_id)`
+    /// so parallel subagents and new conversations spread naturally across healthy accounts.
+    pub async fn live_running_counts_by_provider_slot(
+        &self,
+    ) -> HashMap<(ProviderKind, String), usize> {
+        let live_map = self.live_account_slot_map().await;
+        self.try_store(move |s| {
+            let mut counts: HashMap<(ProviderKind, String), usize> = HashMap::new();
+            for ag in s.list_agents_filtered(None, false, true, None)? {
+                if !matches!(
+                    ag.status,
+                    AgentStatus::Running { .. } | AgentStatus::Initializing
+                ) {
+                    continue;
+                }
+                let slot_id = live_map
+                    .get(&ag.agent_id)
+                    .cloned()
+                    .or_else(|| ag.account_slot_id().map(ToOwned::to_owned))
+                    .unwrap_or_else(|| orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID.to_string());
+                *counts.entry((ag.provider, slot_id)).or_insert(0) += 1;
+            }
+            Ok::<_, anyhow::Error>(counts)
+        })
+        .await
+        .unwrap_or_default()
+    }
+
     /// Release an idle resumable provider runtime without archiving or altering `last_activity_at`/`attention`.
     /// Preserves settled terminal task outcomes (`Idle` -> Finished, `Error` -> Failed) so hibernating an
     /// idle process to save memory NEVER degrades a finished subagent into `Closed` (`Stopped`).

@@ -180,10 +180,25 @@ extension OrbitMacTerminalWorkbenchView {
         markPaneFocused(pane: targetPane, paneIndex: nextIdx, tab: targetTab, focusResponder: true)
     }
 
+    func resolvedDisplayTitle(for shellTab: OrbitMacTerminalTabItem) -> String {
+        let liveTitle = OrbitTerminalSurfaceRegistry.shared
+            .existingSurface(hostId: shellTab.hostId, terminalId: shellTab.terminalId)?
+            .surfaceState.windowTitle
+        return OrbitTerminalTabDisplayLogic.displayTitle(
+            tabTitle: shellTab.title,
+            liveWindowTitle: liveTitle,
+            cwd: shellTab.cwd,
+            slot: shellTab.slot,
+            isCustomRenamed: shellTab.isCustomTitle
+        )
+    }
+
     func beginRenamingTab(_ shellTab: OrbitMacTerminalTabItem) {
         selectTab(shellTab)
         renamingTabId = shellTab.id
-        renameDraftTitle = shellTab.title
+        let initial = resolvedDisplayTitle(for: shellTab)
+        renameInitialDisplayTitle = initial
+        renameDraftTitle = initial
         DispatchQueue.main.async {
             renameFieldFocused = true
         }
@@ -192,30 +207,32 @@ extension OrbitMacTerminalWorkbenchView {
     func commitTabRename(tabId: String, hostId: String) {
         guard renamingTabId == tabId else { return }
         let trimmed = renameDraftTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let initial = renameInitialDisplayTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         renamingTabId = nil
         renameDraftTitle = ""
+        renameInitialDisplayTitle = ""
         guard !trimmed.isEmpty,
+              trimmed != initial,
               var tabs = store.ui.terminalTabsByHost[hostId],
               let idx = tabs.firstIndex(where: { $0.id == tabId }) else {
             requestFocusForActiveSurface(hostId: hostId)
             return
         }
-        if tabs[idx].title != trimmed {
-            tabs[idx].title = trimmed
-            customRenamedTabIds.insert(tabId)
-            store.ui.terminalTabsByHost[hostId] = tabs
-            OrbitTerminalSurfaceRegistry.shared.updateDetachedWindowTitle(
-                hostId: hostId,
-                terminalId: tabs[idx].terminalId,
-                title: "Orbit Terminal — \(trimmed)"
-            )
-        }
+        tabs[idx].title = trimmed
+        tabs[idx].isCustomTitle = true
+        store.ui.terminalTabsByHost[hostId] = tabs
+        OrbitTerminalSurfaceRegistry.shared.updateDetachedWindowTitle(
+            hostId: hostId,
+            terminalId: tabs[idx].terminalId,
+            title: "Orbit Terminal — \(trimmed)"
+        )
         requestFocusForActiveSurface(hostId: hostId)
     }
 
     func cancelTabRename() {
         renamingTabId = nil
         renameDraftTitle = ""
+        renameInitialDisplayTitle = ""
         requestFocusForActiveSurface(hostId: effectiveHostId)
     }
 
@@ -486,9 +503,10 @@ extension OrbitMacTerminalWorkbenchView {
     }
 
     func detachTabOnly(_ shellTab: OrbitMacTerminalTabItem) {
+        let label = resolvedDisplayTitle(for: shellTab)
         OrbitTerminalSurfaceRegistry.shared.closeSurface(hostId: shellTab.hostId, terminalId: shellTab.terminalId)
         removeTabFromLists(shellTab)
-        store.showToast(OrbitL10n.fmt("Detached %@ (still running in shim)", shellTab.title), style: .info)
+        store.showToast(OrbitL10n.fmt("Detached %@ (still running in shim)", label), style: .info)
     }
 
     func killAndRemoveTab(_ shellTab: OrbitMacTerminalTabItem) async {
@@ -547,7 +565,7 @@ extension OrbitMacTerminalWorkbenchView {
             OrbitTerminalSurfaceRegistry.shared.detachToFloatingWindow(
                 hostId: hostId,
                 terminalId: shellTab.terminalId,
-                title: "Orbit Terminal — \(shellTab.title)",
+                title: "Orbit Terminal — \(resolvedDisplayTitle(for: shellTab))",
                 slotFallback: shellTab.slot,
                 desktop: store.desktopBridge,
                 isDark: palette.isDark,

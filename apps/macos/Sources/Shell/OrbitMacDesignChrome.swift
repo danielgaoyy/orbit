@@ -54,7 +54,6 @@ struct OrbitMacPillButton: View {
             .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: isHovered)
         }
         .buttonStyle(OrbitMacTactilePlainButtonStyle())
-        .orbitPointingHandCursor()
         .onHover { hovering in
             if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
                 return
@@ -487,7 +486,6 @@ private struct OrbitMacGlassRowButtonBody: View {
                     }
             }
         }
-        .orbitPointingHandCursor(isEnabled)
     }
 }
 
@@ -957,7 +955,6 @@ struct OrbitMacGhostActionButton<Label: View>: View {
                 .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: isHovered)
         }
         .buttonStyle(OrbitMacTactilePlainButtonStyle())
-        .orbitPointingHandCursor()
         .onHover { hovering in
             if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
                 return

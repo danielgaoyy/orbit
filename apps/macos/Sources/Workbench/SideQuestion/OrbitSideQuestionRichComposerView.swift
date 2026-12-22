@@ -5,10 +5,11 @@ import OrbitAppleLogic
 import SwiftUI
 import UniformTypeIdentifiers
 
-// MARK: - Rich Side Question Composer (Persisted Drafts + Clipboard Image Paste + Remote-Staged Attachments)
+// MARK: - Unified `/btw` Side Question Composer (Reuses Canonical `OrbitMacComposerPillShell` + `OrbitMacComposerTextViewBridge`)
 
 struct OrbitSideQuestionRichComposerView: View {
     @Bindable var store: OrbitMacAppStore
+    @Bindable var preferences: OrbitMacWindowPreferences
     let palette: OrbitPalette
     let hostId: String
     let scopeMatchesActiveHost: Bool
@@ -16,30 +17,31 @@ struct OrbitSideQuestionRichComposerView: View {
     let storageKey: String
     let recentSessionFiles: [FfiSessionTouchedFile]
     let isBusy: Bool
-    let sendOnEnter: Bool
-    let fontSize: CGFloat
     let focusNonce: Int
+    var behindEvents: UInt64 = 0
+    var hasMessages: Bool = false
+    var isRefreshingSnapshot: Bool = false
     let onSubmit: (String) -> Void
     let onStop: () -> Void
+    var onSyncContext: (() -> Void)? = nil
+    var onPromote: ((Bool) -> Void)? = nil
+    var onNewThread: (() -> Void)? = nil
+    var onResetThread: (() -> Void)? = nil
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var draftText: String
+    @State private var draftStore: OrbitMacScopedComposerDraftStore
     @State private var hydratedStorageKey: String
     @State private var draftPersistTask: Task<Void, Never>? = nil
-    @State private var hasMarkedText: Bool = false
-    @State private var measuredHeight: CGFloat = 28
+    @State private var isEditorFocused: Bool = false
     @State private var isDropTargeted: Bool = false
     @State private var isWorkspacePickerOpen: Bool = false
     @State private var workspaceSearchQuery: String = ""
-    @State private var promptHistory: [String] = []
-    @State private var historyCursor: Int? = nil
-    @State private var savedDraftBeforeHistory: String? = nil
-
-    private let minHeight: CGFloat = 28
-    private let maxHeight: CGFloat = 132
+    @State private var localFocusNonce: Int = 0
+    @State private var cursorRequest: OrbitComposerCursorRequest? = nil
+    @State private var autocompleteState = OrbitMacComposerAutocompleteState()
 
     init(
         store: OrbitMacAppStore,
+        preferences: OrbitMacWindowPreferences,
         palette: OrbitPalette,
         hostId: String,
         scopeMatchesActiveHost: Bool,
@@ -47,13 +49,19 @@ struct OrbitSideQuestionRichComposerView: View {
         storageKey: String,
         recentSessionFiles: [FfiSessionTouchedFile],
         isBusy: Bool,
-        sendOnEnter: Bool,
-        fontSize: CGFloat,
         focusNonce: Int,
+        behindEvents: UInt64 = 0,
+        hasMessages: Bool = false,
+        isRefreshingSnapshot: Bool = false,
         onSubmit: @escaping (String) -> Void,
-        onStop: @escaping () -> Void
+        onStop: @escaping () -> Void,
+        onSyncContext: (() -> Void)? = nil,
+        onPromote: ((Bool) -> Void)? = nil,
+        onNewThread: (() -> Void)? = nil,
+        onResetThread: (() -> Void)? = nil
     ) {
         self.store = store
+        self.preferences = preferences
         self.palette = palette
         self.hostId = hostId
         self.scopeMatchesActiveHost = scopeMatchesActiveHost
@@ -61,13 +69,20 @@ struct OrbitSideQuestionRichComposerView: View {
         self.storageKey = storageKey
         self.recentSessionFiles = recentSessionFiles
         self.isBusy = isBusy
-        self.sendOnEnter = sendOnEnter
-        self.fontSize = fontSize
         self.focusNonce = focusNonce
+        self.behindEvents = behindEvents
+        self.hasMessages = hasMessages
+        self.isRefreshingSnapshot = isRefreshingSnapshot
         self.onSubmit = onSubmit
         self.onStop = onStop
+        self.onSyncContext = onSyncContext
+        self.onPromote = onPromote
+        self.onNewThread = onNewThread
+        self.onResetThread = onResetThread
         let initialDraft = store.workbench.sideQuestionDraftByThreadKey[storageKey] ?? ""
-        self._draftText = State(initialValue: initialDraft)
+        self._draftStore = State(
+            initialValue: OrbitMacScopedComposerDraftStore(scopeKey: storageKey, initialText: initialDraft)
+        )
         self._hydratedStorageKey = State(initialValue: storageKey)
     }
 
@@ -115,6 +130,15 @@ struct OrbitSideQuestionRichComposerView: View {
         return standard.map { fallbackProviderCatalog(provider: $0) }
     }
 
+    private var overrideProviderKind: FfiProviderKind? {
+        guard let override = activeOverride, !override.isInherit,
+              let slug = override.provider?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !slug.isEmpty else {
+            return nil
+        }
+        return OrbitStageFailoverLogic.parseProviderKind(from: slug)
+    }
+
     private var overridePillLabel: String {
         guard let override = activeOverride, !override.isInherit else {
             return OrbitL10n.tr("Inherit session")
@@ -129,19 +153,36 @@ struct OrbitSideQuestionRichComposerView: View {
     var body: some View {
         let quotes = combinedQuotes
         let attachments = pendingAttachments
-        let canSend = !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
-        let showStop = isBusy && draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.isEmpty
-        let clampedHeight = clampHeight(draftText.isEmpty && !hasMarkedText ? minHeight : measuredHeight)
-        let sendHint = sendOnEnter
-            ? "↵ \(OrbitL10n.tr("Send")) · ⇧↵ \(OrbitL10n.tr("Newline"))"
-            : "⌘↵ \(OrbitL10n.tr("Send"))"
+        let hasPayload = draftStore.hasNonWhitespaceText || !attachments.isEmpty
+        let actionState = OrbitMacComposerLogic.resolveActionButtonState(
+            hasPayload: hasPayload,
+            isForegroundRunning: isBusy,
+            isAwaitingPermission: false,
+            isPersonalAgentSession: false,
+            isSubmitting: false,
+            activeTurnSendBehavior: .queue,
+            sendOnEnter: preferences.sendOnEnter,
+            voiceEnabled: false,
+            voiceRecording: false,
+            voiceTranscribing: false
+        )
 
-        VStack(alignment: .leading, spacing: 6) {
+        OrbitMacComposerPillShell(
+            isEditorFocused: isEditorFocused,
+            isPlanTint: false,
+            isDropTargeted: $isDropTargeted,
+            dropTypes: [.fileURL, .png, .tiff, .image],
+            onDropProviders: { providers in
+                handleDropProviders(providers)
+            }
+        ) {
+            EmptyView()
+        } contextTray: {
             if !quotes.isEmpty || !attachments.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 5) {
+                    HStack(spacing: 6) {
                         ForEach(Array(quotes.enumerated()), id: \.offset) { _, snippet in
-                            HStack(spacing: 4) {
+                            HStack(spacing: 5) {
                                 Image(systemName: "text.quote")
                                     .font(.system(size: 11, weight: .semibold))
                                     .foregroundStyle(palette.fgMuted)
@@ -154,109 +195,125 @@ struct OrbitSideQuestionRichComposerView: View {
                                     removeQuote(snippet)
                                 } label: {
                                     Image(systemName: "xmark")
-                                        .font(.system(size: 11))
+                                        .font(.system(size: 10, weight: .semibold))
                                         .foregroundStyle(palette.fgMuted)
                                 }
                                 .buttonStyle(.plain)
                             }
-                            .padding(.horizontal, 7)
+                            .padding(.horizontal, 8)
                             .padding(.vertical, 4)
-                            .background(palette.elevated, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                             .overlay(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
                                     .strokeBorder(palette.hairline, lineWidth: 0.5)
                             )
                         }
 
                         ForEach(attachments) { item in
                             let isImg = (item.mimeType ?? "").lowercased().hasPrefix("image/")
-                            HStack(spacing: 4) {
+                            HStack(spacing: 5) {
                                 Image(systemName: item.isWorkspaceFile ? "doc.text" : (isImg ? "photo" : "paperclip"))
                                     .font(.system(size: 11, weight: .medium))
                                     .foregroundStyle(palette.fgMuted)
                                 Text(item.displayName)
-                                    .font(.system(size: 11, weight: .medium))
+                                    .font(.system(size: 11.5, weight: .medium))
                                     .foregroundStyle(palette.fgPrimary)
                                     .lineLimit(1)
-                                    .frame(maxWidth: 140, alignment: .leading)
+                                    .frame(maxWidth: 150, alignment: .leading)
                                 Button {
                                     removeAttachment(id: item.id)
                                 } label: {
                                     Image(systemName: "xmark")
-                                        .font(.system(size: 11))
+                                        .font(.system(size: 10, weight: .semibold))
                                         .foregroundStyle(palette.fgMuted)
                                 }
                                 .buttonStyle(.plain)
                             }
-                            .padding(.horizontal, 7)
+                            .padding(.horizontal, 8)
                             .padding(.vertical, 4)
-                            .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                             .overlay(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
                                     .strokeBorder(palette.hairline, lineWidth: 0.5)
                             )
                         }
                     }
-                    .padding(.horizontal, 9)
                 }
-                .padding(.top, 7)
+                .padding(.horizontal, 12)
+                .padding(.top, 10)
+                .padding(.bottom, 2)
             }
-
-            ZStack(alignment: .topLeading) {
-                if draftText.isEmpty && !hasMarkedText {
-                    Text(OrbitL10n.tr("Ask /btw without interrupting the active turn…"))
-                        .font(.system(size: fontSize, weight: .regular))
-                        .foregroundStyle(palette.fgFaint)
-                        .padding(.leading, OrbitMacComposerLogic.editorCaretClearancePadding)
-                        .padding(.top, 4)
-                        .lineLimit(1)
-                        .allowsHitTesting(false)
-                }
-
-                OrbitSideQuestionComposerTextViewBridge(
-                    text: $draftText,
-                    hasMarkedText: $hasMarkedText,
-                    measuredHeight: $measuredHeight,
-                    fontSize: fontSize,
-                    minHeight: minHeight,
-                    maxHeight: maxHeight,
-                    sendOnEnter: sendOnEnter,
-                    focusNonce: focusNonce,
-                    onTextEdited: {
-                        historyCursor = nil
-                        savedDraftBeforeHistory = nil
-                    },
-                    onSubmit: submitNow,
-                    onEscapeKey: returnFocusToMainStageComposer,
-                    onHistoryNavigate: handleHistoryNavigate,
-                    onDropFiles: attachLocalURLs,
-                    onPastePngImage: { pngData, filename in
-                        attachInlineImageBytes(pngData: pngData, filename: filename)
-                    },
-                    onPasteTiffImage: { tiffData, filename in
-                        if let rep = NSBitmapImageRep(data: tiffData),
-                           let pngData = rep.representation(using: .png, properties: [:])
-                        {
-                            attachInlineImageBytes(pngData: pngData, filename: filename)
-                        }
-                    },
-                    onDragTargetedChanged: { targeted in
-                        if isDropTargeted != targeted {
-                            isDropTargeted = targeted
-                        }
+        } editorRow: {
+            OrbitMacScopedComposerEditorHost(
+                draftStore: draftStore,
+                placeholderText: OrbitL10n.tr("Ask /btw without interrupting the active turn…"),
+                readingFontSize: preferences.density.readingFontSize,
+                contentFontFamily: preferences.fontFamilies.contentFontFamily,
+                sendOnEnter: preferences.sendOnEnter,
+                focusNonce: focusNonce &+ localFocusNonce,
+                cursorRequest: cursorRequest,
+                onTextEdited: {
+                    draftStore.clearHistoryNavigation()
+                    autocompleteState.clearDismissal()
+                    scheduleDraftPersist(draftStore.text, forKey: storageKey)
+                },
+                onClearDismissal: {
+                    autocompleteState.clearDismissal()
+                },
+                onActiveTokenChanged: { nextToken in
+                    handleActiveTokenChanged(nextToken)
+                },
+                onEnterAction: { flags in
+                    handleEnterKey(flags: flags)
+                },
+                onNavigationKey: handleAutocompleteNavigationKey,
+                onEscapeKey: {
+                    if autocompleteState.isVisible {
+                        autocompleteState.dismissCurrent()
+                        return true
                     }
-                )
-                .frame(height: clampedHeight)
-            }
-            .padding(.horizontal, 8)
-            .padding(.top, (quotes.isEmpty && attachments.isEmpty) ? 6 : 0)
-
-            HStack(spacing: 6) {
-                Menu {
+                    return returnFocusToMainStageComposer()
+                },
+                onHistoryNavigate: handleHistoryNavigate,
+                onDropFiles: attachLocalURLs,
+                onDragTargetedChanged: { targeted in
+                    if isDropTargeted != targeted {
+                        isDropTargeted = targeted
+                    }
+                },
+                onPasteImage: { pngData, filename in
+                    attachInlineImageBytes(pngData: pngData, filename: filename)
+                },
+                onPasteTiffImage: { tiffData, filename in
+                    if let rep = NSBitmapImageRep(data: tiffData),
+                       let pngData = rep.representation(using: .png, properties: [:])
+                    {
+                        attachInlineImageBytes(pngData: pngData, filename: filename)
+                    }
+                },
+                onFocusChanged: { focused in
+                    if isEditorFocused != focused {
+                        isEditorFocused = focused
+                    }
+                }
+            )
+        } recordingStrip: {
+            EmptyView()
+        } toolbarLeft: {
+            Menu {
+                Section {
                     Button {
                         presentLocalAttachmentPicker()
                     } label: {
                         Label(OrbitL10n.tr("Attach Local File or Image…"), systemImage: "paperclip")
+                    }
+
+                    if let validCwd, !validCwd.isEmpty {
+                        Button {
+                            insertAtTrigger()
+                        } label: {
+                            Label(OrbitL10n.tr("Mention File (@)"), systemImage: "at")
+                        }
                     }
 
                     Button {
@@ -274,175 +331,291 @@ struct OrbitSideQuestionRichComposerView: View {
                             Label(OrbitL10n.tr("Attach Workspace File…"), systemImage: "folder.badge.plus")
                         }
                     }
+                }
 
-                    if !recentSessionFiles.isEmpty {
-                        Divider()
-                        Section(OrbitL10n.tr("Recent Session Files")) {
-                            ForEach(recentSessionFiles, id: \.path) { touched in
+                if !recentSessionFiles.isEmpty {
+                    Section(OrbitL10n.tr("Recent Session Files")) {
+                        ForEach(recentSessionFiles, id: \.path) { touched in
+                            Button {
+                                attachWorkspaceFile(path: touched.path)
+                            } label: {
+                                Label(OrbitPathLogic.basename(touched.path), systemImage: "doc.text")
+                            }
+                        }
+                    }
+                }
+            } label: {
+                OrbitMacComposerAttachIconLabel()
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help(OrbitL10n.tr("Attach file, image, or workspace context"))
+            .popover(isPresented: $isWorkspacePickerOpen, arrowEdge: .top) {
+                workspaceFilePickerPopover
+            }
+
+            Menu {
+                Button {
+                    store.workbench.sideQuestionModelOverrideByThreadKey.removeValue(forKey: storageKey)
+                } label: {
+                    HStack {
+                        Text(OrbitL10n.tr("Inherit session"))
+                        if activeOverride == nil || activeOverride?.isInherit == true {
+                            Image(systemName: "checkmark")
+                        }
+                    }
+                }
+
+                Divider()
+
+                ForEach(availableCatalogs, id: \.provider) { catalog in
+                    let provSlug = OrbitStageFailoverLogic.wireProviderSlug(for: catalog.provider)
+                    let provTitle = OrbitMacComposerLogic.providerDisplayName(catalog.provider)
+                    Menu(provTitle) {
+                        Button {
+                            store.workbench.sideQuestionModelOverrideByThreadKey[storageKey] =
+                                OrbitSideQuestionModelOverride(provider: provSlug, model: nil)
+                        } label: {
+                            Text(OrbitL10n.tr("Provider Default"))
+                        }
+                        if !catalog.models.isEmpty {
+                            Divider()
+                            ForEach(catalog.models, id: \.id) { spec in
                                 Button {
-                                    attachWorkspaceFile(path: touched.path)
+                                    store.workbench.sideQuestionModelOverrideByThreadKey[storageKey] =
+                                        OrbitSideQuestionModelOverride(provider: provSlug, model: spec.id)
                                 } label: {
-                                    Label(OrbitPathLogic.basename(touched.path), systemImage: "doc.text")
+                                    Text(spec.label.isEmpty ? spec.id : spec.label)
                                 }
                             }
                         }
                     }
+                }
+            } label: {
+                OrbitMacComposerMenuPill {
+                    if let kind = overrideProviderKind {
+                        OrbitProviderIcon(provider: kind, size: 13)
+                    } else {
+                        Image(systemName: "cpu")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(palette.fgMuted)
+                    }
+                    Text(overridePillLabel)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(
+                            (activeOverride == nil || activeOverride?.isInherit == true)
+                                ? palette.fgSecondary
+                                : palette.fgPrimary
+                        )
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(palette.fgMuted)
+                }
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .frame(maxWidth: 210, alignment: .leading)
+            .help(OrbitL10n.tr("Override provider or model for this /btw thread"))
+
+            if onSyncContext != nil || onPromote != nil || onNewThread != nil || onResetThread != nil {
+                Menu {
+                    if let onSyncContext {
+                        Button {
+                            onSyncContext()
+                        } label: {
+                            let label = behindEvents > 0
+                                ? OrbitL10n.fmt("Sync Latest Main Context (%llu new)", behindEvents)
+                                : OrbitL10n.tr("Sync Latest Main Context")
+                            Label(label, systemImage: "arrow.triangle.2.circlepath")
+                        }
+                        .disabled(isRefreshingSnapshot || isBusy || hostId.isEmpty)
+                    }
+
+                    if let onPromote, hasMessages {
+                        Section(OrbitL10n.tr("Promote")) {
+                            Button {
+                                onPromote(false)
+                            } label: {
+                                Label(OrbitL10n.tr("Promote in Same Directory"), systemImage: "folder")
+                            }
+                            Button {
+                                onPromote(true)
+                            } label: {
+                                Label(OrbitL10n.tr("Promote to New Git Worktree"), systemImage: "arrow.triangle.branch")
+                            }
+                        }
+                    }
+
+                    if let onNewThread {
+                        Button {
+                            onNewThread()
+                        } label: {
+                            Label(OrbitL10n.tr("New /btw Tab"), systemImage: "plus.bubble")
+                        }
+                    }
+
+                    if let onResetThread {
+                        Divider()
+                        Button(role: .destructive) {
+                            onResetThread()
+                        } label: {
+                            Label(OrbitL10n.tr("Reset Thread"), systemImage: "trash")
+                        }
+                        .disabled(!hasMessages || isBusy)
+                    }
                 } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(palette.fgSecondary)
-                        .frame(width: 24, height: 24)
-                        .background(palette.subtleFill, in: Circle())
+                    ZStack(alignment: .topTrailing) {
+                        OrbitMacComposerMenuPill {
+                            Image(systemName: "ellipsis")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(palette.fgMuted)
+                        }
+                        if behindEvents > 0 {
+                            Circle()
+                                .fill(palette.warning)
+                                .frame(width: 5, height: 5)
+                                .offset(x: -3, y: 4)
+                        }
+                    }
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .fixedSize()
-                .help(OrbitL10n.tr("Attach file, image, or workspace context"))
-                .popover(isPresented: $isWorkspacePickerOpen, arrowEdge: .top) {
-                    workspaceFilePickerPopover
-                }
-
-                Menu {
-                    Button {
-                        store.workbench.sideQuestionModelOverrideByThreadKey.removeValue(forKey: storageKey)
-                    } label: {
-                        HStack {
-                            Text(OrbitL10n.tr("Inherit session"))
-                            if activeOverride == nil || activeOverride?.isInherit == true {
-                                Image(systemName: "checkmark")
-                            }
-                        }
-                    }
-
-                    Divider()
-
-                    ForEach(availableCatalogs, id: \.provider) { catalog in
-                        let provSlug = OrbitStageFailoverLogic.wireProviderSlug(for: catalog.provider)
-                        let provTitle = OrbitMacComposerLogic.providerDisplayName(catalog.provider)
-                        Menu(provTitle) {
-                            Button {
-                                store.workbench.sideQuestionModelOverrideByThreadKey[storageKey] =
-                                    OrbitSideQuestionModelOverride(provider: provSlug, model: nil)
-                            } label: {
-                                Text(OrbitL10n.tr("Provider Default"))
-                            }
-                            if !catalog.models.isEmpty {
-                                Divider()
-                                ForEach(catalog.models, id: \.id) { spec in
-                                    Button {
-                                        store.workbench.sideQuestionModelOverrideByThreadKey[storageKey] =
-                                            OrbitSideQuestionModelOverride(provider: provSlug, model: spec.id)
-                                    } label: {
-                                        Text(spec.label.isEmpty ? spec.id : spec.label)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "cpu")
-                            .font(.system(size: 11, weight: .medium))
-                        Text(overridePillLabel)
-                            .font(.system(size: 11, weight: .medium))
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                        Image(systemName: "chevron.up.chevron.down")
-                            .font(.system(size: 11, weight: .medium))
-                    }
-                    .foregroundStyle(
-                        (activeOverride == nil || activeOverride?.isInherit == true)
-                            ? palette.fgMuted
-                            : palette.fgPrimary
-                    )
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 4)
-                    .background(palette.subtleFill.opacity(0.75), in: Capsule())
-                }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .frame(maxWidth: 185, alignment: .leading)
-                .help(OrbitL10n.tr("Override provider or model for this /btw thread"))
-
-                Spacer(minLength: 4)
-
-                Group {
-                    if showStop {
-                        Button(action: onStop) {
-                            ZStack {
-                                Circle()
-                                    .fill(palette.danger)
-                                    .frame(width: 24, height: 24)
-                                Image(systemName: "stop.fill")
-                                    .font(.system(size: 8.5, weight: .bold))
-                                    .foregroundStyle(.white)
-                            }
-                            .contentShape(Circle())
-                        }
-                        .buttonStyle(OrbitMacTactilePlainButtonStyle())
-                        .orbitPointingHandCursor()
-                        .help(OrbitL10n.tr("Stop /btw"))
+                .help(OrbitL10n.tr("Side Question Options"))
+            }
+        } toolbarRight: {
+            OrbitMacComposerActionCircleButton(
+                state: actionState,
+                isVoiceRecording: false,
+                onAction: {
+                    if actionState.kind == .stop || actionState.kind == .paProcessing {
+                        onStop()
                     } else {
-                        Button(action: submitNow) {
-                            ZStack {
-                                Circle()
-                                    .fill(canSend ? palette.primary : palette.subtleFill)
-                                    .frame(width: 24, height: 24)
-                                Image(systemName: "arrow.up")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(canSend ? palette.onPrimary : palette.fgFaint)
-                            }
-                            .contentShape(Circle())
-                        }
-                        .buttonStyle(OrbitMacTactilePlainButtonStyle())
-                        .disabled(!canSend)
-                        .orbitPointingHandCursor(canSend)
-                        .help("\(OrbitL10n.tr("Send")) (\(sendHint))")
+                        submitNow()
                     }
                 }
-                .contentTransition(.symbolEffect(.replace))
-            }
-            .padding(.horizontal, 8)
-            .padding(.bottom, 7)
-        }
-        .orbitLiquidGlassSurface(cornerRadius: 14)
-        .overlay {
-            if isDropTargeted {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(palette.borderStrong, lineWidth: 1.5)
-                    .allowsHitTesting(false)
-            }
-        }
-        .onDrop(of: [.fileURL, .png, .tiff, .image], isTargeted: $isDropTargeted) { providers in
-            handleDropProviders(providers)
+            )
+        } autocompleteOverlay: {
+            OrbitMacComposerAutocompleteFloatingOverlay(
+                store: store,
+                state: autocompleteState,
+                preferences: preferences,
+                onSelect: { item, token in
+                    acceptCompletion(item, replacing: token)
+                }
+            )
         }
         .onAppear {
             hydrateDraftIfNeeded(for: storageKey)
         }
         .onChange(of: storageKey) { oldKey, nextKey in
-            flushDraftToStore(text: draftText, forKey: oldKey)
+            flushDraftToStore(text: draftStore.text, forKey: oldKey)
             hydratedStorageKey = nextKey
-            draftText = store.workbench.sideQuestionDraftByThreadKey[nextKey] ?? ""
-            historyCursor = nil
-            savedDraftBeforeHistory = nil
-        }
-        .onChange(of: draftText) { _, nextText in
-            scheduleDraftPersist(nextText, forKey: storageKey)
+            let persisted = store.workbench.sideQuestionDraftByThreadKey[nextKey] ?? ""
+            draftStore.switchScope(to: nextKey, persistedRestore: persisted)
+            autocompleteState.reset()
         }
         .onDisappear {
             draftPersistTask?.cancel()
             draftPersistTask = nil
-            flushDraftToStore(text: draftText, forKey: hydratedStorageKey)
+            flushDraftToStore(text: draftStore.text, forKey: hydratedStorageKey)
         }
-        .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: showStop)
-        .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: isDropTargeted)
     }
+
+    // MARK: - Autocomplete (`@` Workspace File Mentions)
+
+    private func requestCursorMove(to offset: Int) {
+        let nextNonce = (cursorRequest?.nonce ?? 0) &+ 1
+        cursorRequest = OrbitComposerCursorRequest(nonce: nextNonce, offset: offset)
+    }
+
+    private func insertAtTrigger() {
+        let current = draftStore.text
+        let prefix = (current.isEmpty || current.hasSuffix(" ") || current.hasSuffix("\n")) ? "@" : " @"
+        let updated = current + prefix
+        draftStore.text = updated
+        requestCursorMove(to: (updated as NSString).length)
+        scheduleDraftPersist(updated, forKey: storageKey)
+        localFocusNonce &+= 1
+    }
+
+    private func handleActiveTokenChanged(_ nextToken: OrbitComposerActiveToken?) {
+        let effectiveToken = (nextToken?.trigger == .at) ? nextToken : nil
+        let tokenChanged = autocompleteState.activeToken != effectiveToken
+        autocompleteState.setActiveToken(effectiveToken)
+        guard let effectiveToken else { return }
+        if !tokenChanged && !autocompleteState.items.isEmpty {
+            return
+        }
+        if let validCwd, !validCwd.isEmpty {
+            store.requestWorkspaceFiles(hostId: hostId, cwd: validCwd)
+        }
+        let scopedFiles = store.workspaceFiles(hostId: hostId, cwd: validCwd)
+        var hasher = Hasher()
+        hasher.combine(scopedFiles.count)
+        hasher.combine(scopedFiles.first)
+        hasher.combine(scopedFiles.last)
+        let filesVersion = UInt64(bitPattern: Int64(hasher.finalize()))
+        autocompleteState.recomputeItems(
+            for: effectiveToken,
+            slashCommands: [],
+            slashCommandsVersion: 0,
+            workspaceFiles: scopedFiles,
+            workspaceFilesVersion: filesVersion,
+            sidebarSnapshotVersion: store.fleet.sidebarSnapshotVersion,
+            agentHandlesProvider: { [] },
+            isDraftSession: false,
+            richContext: nil
+        )
+    }
+
+    private func handleAutocompleteNavigationKey(_ keyCode: UInt16) -> Bool {
+        guard let token = autocompleteState.activeToken, !autocompleteState.items.isEmpty else {
+            return false
+        }
+        switch keyCode {
+        case 126:
+            autocompleteState.moveSelection(delta: -1)
+            return true
+        case 125:
+            autocompleteState.moveSelection(delta: 1)
+            return true
+        case 48, 36, 76:
+            let idx = autocompleteState.clampedSelectedIndex
+            acceptCompletion(autocompleteState.items[idx], replacing: token)
+            return true
+        case 53:
+            autocompleteState.dismissCurrent()
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func acceptCompletion(_ item: OrbitComposerCompletionItem, replacing token: OrbitComposerActiveToken) {
+        let applied = OrbitComposerCompletionParser.apply(
+            item: item,
+            replacing: token,
+            in: draftStore.text
+        )
+        draftStore.text = applied.text
+        requestCursorMove(to: applied.cursorUtf16Offset)
+        scheduleDraftPersist(applied.text, forKey: storageKey)
+        if !item.keepsMenuOpenOnSelect {
+            autocompleteState.reset()
+        }
+    }
+
+    // MARK: - Draft Persistence
 
     private func hydrateDraftIfNeeded(for key: String) {
         hydratedStorageKey = key
         let persisted = store.workbench.sideQuestionDraftByThreadKey[key] ?? ""
-        if draftText != persisted {
-            draftText = persisted
+        if draftStore.text != persisted {
+            draftStore.text = persisted
         }
     }
 
@@ -469,6 +642,8 @@ struct OrbitSideQuestionRichComposerView: View {
             store.workbench.sideQuestionDraftByThreadKey[key] = text
         }
     }
+
+    // MARK: - Workspace File Picker Popover
 
     @ViewBuilder
     private var workspaceFilePickerPopover: some View {
@@ -540,32 +715,38 @@ struct OrbitSideQuestionRichComposerView: View {
         .background(palette.drawer)
     }
 
-    private func clampHeight(_ raw: CGFloat) -> CGFloat {
-        guard raw.isFinite, raw > 0 else { return minHeight }
-        return min(maxHeight, max(minHeight, ceil(raw)))
+    // MARK: - Keyboard & Submit Handlers
+
+    private func handleEnterKey(flags: NSEvent.ModifierFlags) -> Bool {
+        let action = OrbitMacComposerLogic.resolveEnterAction(
+            isReturnKey: true,
+            metaKey: flags.contains(.command),
+            ctrlKey: flags.contains(.control),
+            shiftKey: flags.contains(.shift),
+            altKey: flags.contains(.option),
+            sendOnEnter: preferences.sendOnEnter,
+            isTurnBusy: isBusy,
+            activeTurnSendBehavior: .queue,
+            isAwaitingPermission: false
+        )
+        guard action.submit else { return false }
+        submitNow()
+        return true
     }
 
     private func submitNow() {
-        let trimmed = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = draftStore.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !pendingAttachments.isEmpty else { return }
-        if !trimmed.isEmpty && promptHistory.last != trimmed {
-            promptHistory.append(trimmed)
-            if promptHistory.count > 32 {
-                promptHistory.removeFirst(promptHistory.count - 32)
-            }
-        }
-        historyCursor = nil
-        savedDraftBeforeHistory = nil
         draftPersistTask?.cancel()
         draftPersistTask = nil
-        draftText = ""
+        autocompleteState.reset()
+        draftStore.recordSubmittedPrompt(trimmed)
         flushDraftToStore(text: "", forKey: storageKey)
-        measuredHeight = minHeight
         onSubmit(trimmed)
     }
 
     private func returnFocusToMainStageComposer() -> Bool {
-        guard !isBusy, draftText.isEmpty, pendingAttachments.isEmpty else {
+        guard !isBusy, draftStore.text.isEmpty, pendingAttachments.isEmpty else {
             return false
         }
         if let controller = (NSApp.keyWindow?.windowController as? MainWorkspaceWindowController)
@@ -578,36 +759,14 @@ struct OrbitSideQuestionRichComposerView: View {
     }
 
     private func handleHistoryNavigate(_ delta: Int) -> Bool {
-        guard delta != 0, !promptHistory.isEmpty else { return false }
-        if delta < 0 {
-            guard draftText.isEmpty || historyCursor != nil else { return false }
-            if let current = historyCursor {
-                guard current > 0 else { return false }
-                let next = max(0, current + delta)
-                historyCursor = next
-                draftText = promptHistory[next]
-                return true
-            } else {
-                savedDraftBeforeHistory = draftText
-                let next = max(0, promptHistory.count + delta)
-                historyCursor = next
-                draftText = promptHistory[next]
-                return true
-            }
-        } else {
-            guard let current = historyCursor else { return false }
-            let next = current + delta
-            if next >= promptHistory.count {
-                historyCursor = nil
-                draftText = savedDraftBeforeHistory ?? ""
-                savedDraftBeforeHistory = nil
-                return true
-            }
-            historyCursor = next
-            draftText = promptHistory[next]
-            return true
-        }
+        guard !autocompleteState.isVisible else { return false }
+        guard let nextText = draftStore.navigateHistory(delta: delta) else { return false }
+        requestCursorMove(to: (nextText as NSString).length)
+        scheduleDraftPersist(nextText, forKey: storageKey)
+        return true
     }
+
+    // MARK: - Quotes & Attachments
 
     private func removeQuote(_ snippet: String) {
         if let legacy = store.workbench.pendingSideQuestionContextByThreadKey[storageKey]?
@@ -735,178 +894,5 @@ struct OrbitSideQuestionRichComposerView: View {
                 attachInlineImageBytes(pngData: pngBytes, filename: filename)
             }
         )
-    }
-}
-
-private struct OrbitSideQuestionComposerTextViewBridge: NSViewRepresentable {
-    @Binding var text: String
-    @Binding var hasMarkedText: Bool
-    @Binding var measuredHeight: CGFloat
-    let fontSize: CGFloat
-    let minHeight: CGFloat
-    let maxHeight: CGFloat
-    let sendOnEnter: Bool
-    let focusNonce: Int
-    let onTextEdited: () -> Void
-    let onSubmit: () -> Void
-    let onEscapeKey: () -> Bool
-    let onHistoryNavigate: (Int) -> Bool
-    let onDropFiles: ([URL]) -> Void
-    let onPastePngImage: (Data, String) -> Void
-    let onPasteTiffImage: (Data, String) -> Void
-    let onDragTargetedChanged: (Bool) -> Void
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(parent: self)
-    }
-
-    func makeNSView(context: Context) -> NSScrollView {
-        let scrollView = OrbitMacComposerScrollView()
-
-        let textView = OrbitMacComposerTextView()
-        let coordinator = context.coordinator
-        textView.delegate = coordinator
-        textView.isVerticallyResizable = true
-        textView.isHorizontallyResizable = false
-        textView.autoresizingMask = [.width]
-        textView.textContainer?.widthTracksTextView = true
-        textView.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
-        _ = textView.updateHeightBounds(minHeight: minHeight, maxHeight: maxHeight)
-        textView.sendOnEnter = sendOnEnter
-        _ = textView.applyFontIfNeeded(fontSize)
-
-        textView.onSubmitRequested = { [weak coordinator] in
-            coordinator?.parent.onSubmit()
-        }
-        textView.onEscapeKey = { [weak coordinator] in
-            coordinator?.parent.onEscapeKey() ?? false
-        }
-        textView.onHistoryNavigate = { [weak coordinator] delta in
-            coordinator?.parent.onHistoryNavigate(delta) ?? false
-        }
-        textView.onFilesDropped = { [weak coordinator] urls in
-            coordinator?.parent.onDropFiles(urls)
-        }
-        textView.onImagePasted = { [weak coordinator] data, filename in
-            coordinator?.parent.onPastePngImage(data, filename)
-        }
-        textView.onTiffImagePasted = { [weak coordinator] tiffData, filename in
-            coordinator?.parent.onPasteTiffImage(tiffData, filename)
-        }
-        textView.onDragTargetedChanged = { [weak coordinator] targeted in
-            coordinator?.parent.onDragTargetedChanged(targeted)
-        }
-        textView.onMarkedTextStateChanged = { [weak coordinator] marked in
-            coordinator?.handleMarkedTextChanged(marked)
-        }
-        textView.onMeasuredHeightChanged = { [weak coordinator] nextHeight in
-            guard let coordinator else { return }
-            if abs(coordinator.parent.measuredHeight - nextHeight) > 0.5 {
-                coordinator.parent.measuredHeight = nextHeight
-            }
-        }
-
-        coordinator.lastSyncedText = textView.string
-        scrollView.documentView = textView
-        coordinator.textView = textView
-        return scrollView
-    }
-
-    func updateNSView(_ scrollView: NSScrollView, context: Context) {
-        let coordinator = context.coordinator
-        coordinator.parent = self
-        guard let textView = scrollView.documentView as? OrbitMacComposerTextView else { return }
-
-        textView.sendOnEnter = sendOnEnter
-        let boundsChanged = textView.updateHeightBounds(minHeight: minHeight, maxHeight: maxHeight)
-        let fontChanged = textView.applyFontIfNeeded(fontSize)
-
-        let storageLength = textView.textStorage?.length ?? 0
-        let matchesLastSynced = (text == coordinator.lastSyncedText && storageLength == text.utf16.count)
-        let needsTextReplace = !matchesLastSynced && !textView.hasMarkedText() && (textView.string != text)
-
-        if needsTextReplace {
-            textView.resetForProgrammaticReplacement()
-            let newLength = (text as NSString).length
-            coordinator.isApplyingUpdate = true
-            textView.string = text
-            coordinator.lastSyncedText = text
-            textView.setSelectedRange(NSRange(location: newLength, length: 0))
-            coordinator.isApplyingUpdate = false
-            let measurement = textView.reportMeasuredHeightIfNeeded(
-                forAvailableWidth: scrollView.contentSize.width,
-                allowMaxHeightFastPath: false
-            )
-            if let composerScroll = scrollView as? OrbitMacComposerScrollView {
-                composerScroll.syncAfterTextChange(
-                    targetHeight: measurement.clampedHeight,
-                    rawContentHeight: measurement.rawHeight,
-                    isEmpty: text.isEmpty
-                )
-            } else if text.isEmpty {
-                scrollView.contentView.setBoundsOrigin(.zero)
-                scrollView.reflectScrolledClipView(scrollView.contentView)
-            } else {
-                textView.scrollRangeToVisible(textView.selectedRange())
-            }
-        } else if fontChanged || boundsChanged {
-            textView.reportMeasuredHeightIfNeeded(
-                forAvailableWidth: scrollView.contentSize.width,
-                allowMaxHeightFastPath: false
-            )
-        }
-
-        if coordinator.lastFocusNonce != focusNonce {
-            coordinator.lastFocusNonce = focusNonce
-            DispatchQueue.main.async {
-                textView.window?.makeFirstResponder(textView)
-            }
-        }
-    }
-
-    @MainActor
-    final class Coordinator: NSObject, NSTextViewDelegate {
-        var parent: OrbitSideQuestionComposerTextViewBridge
-        weak var textView: OrbitMacComposerTextView?
-        var lastFocusNonce: Int = 0
-        var lastSyncedText: String = ""
-        var wasMarkedTextActive: Bool = false
-        var isApplyingUpdate: Bool = false
-
-        init(parent: OrbitSideQuestionComposerTextViewBridge) {
-            self.parent = parent
-        }
-
-        func handleMarkedTextChanged(_ marked: Bool) {
-            guard marked != wasMarkedTextActive else { return }
-            wasMarkedTextActive = marked
-            if parent.hasMarkedText != marked {
-                parent.hasMarkedText = marked
-            }
-            if !marked, let tv = textView {
-                let current = tv.string
-                lastSyncedText = current
-                if parent.text != current {
-                    parent.text = current
-                    parent.onTextEdited()
-                }
-            }
-        }
-
-        func textDidChange(_ notification: Notification) {
-            guard !isApplyingUpdate, let tv = textView else { return }
-            let marked = tv.hasMarkedText()
-            wasMarkedTextActive = marked
-            if parent.hasMarkedText != marked {
-                parent.hasMarkedText = marked
-            }
-            guard !marked else { return }
-            let currentText = tv.string
-            lastSyncedText = currentText
-            if parent.text != currentText {
-                parent.text = currentText
-                parent.onTextEdited()
-            }
-        }
     }
 }

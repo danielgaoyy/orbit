@@ -562,8 +562,8 @@ public enum OrbitMacSidebarPresentation {
         let rawDiff = floor(nowEpochSec - epochSec)
         guard rawDiff.isFinite else { return "" }
         let diffSec = Int(min(max(0, rawDiff), Double(Int.max / 2)))
-        if diffSec < 45 { return "now" }
-        let mins = diffSec / 60
+        if diffSec < 60 { return "now" }
+        let mins = max(1, diffSec / 60)
         if mins < 60 { return "\(mins)m" }
         let hours = mins / 60
         if hours < 24 { return "\(hours)h" }

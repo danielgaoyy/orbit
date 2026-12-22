@@ -15,9 +15,11 @@ extension OrbitMacCodeEditorView {
         draftSyncTask?.cancel()
         draftSyncTask = nil
         guard isDirty, !activeHostId.isEmpty, !documentBox.activePath.isEmpty else { return }
+        let isLocal = activeHostId.isEmpty ? true : store.isHostLocal(activeHostId)
         let rel = OrbitInspectorTabScopeContext.normalizeWorkspaceRelativePath(
             documentBox.activePath,
-            cwd: activeCwd
+            cwd: activeCwd,
+            allowLocalSymlinkResolution: isLocal
         )
         let normalized = rel.isEmpty ? documentBox.activePath : rel
         let key = OrbitMacAppStore.filePreviewCacheKey(
@@ -100,9 +102,11 @@ extension OrbitMacCodeEditorView {
         cursorState.selectionLength = 0
 
         configureMarkdownRouter()
-        loadFimSettingsFromHost()
 
         let initialModality = OrbitCodeEditorLogic.classifyModality(path: normalizedRelPath, file: nil)
+        if initialModality != .ansiLog {
+            loadFimSettingsFromHost()
+        }
         if initialModality == .image || initialModality == .pdf || initialModality == .video || initialModality == .audio {
             isEditingMode = false
             await loadRichMediaAsset(for: initialModality)
@@ -135,7 +139,7 @@ extension OrbitMacCodeEditorView {
         if resolvedModality == .image || resolvedModality == .pdf || resolvedModality == .video || resolvedModality == .audio {
             isEditingMode = false
             await loadRichMediaAsset(for: resolvedModality)
-        } else if activeFile != nil && (resolvedModality == .code || resolvedModality == .markdown || resolvedModality == .ansiLog) {
+        } else if activeFile != nil && (resolvedModality == .code || resolvedModality == .markdown) {
             refreshDiagnostics()
         }
     }
@@ -150,7 +154,11 @@ extension OrbitMacCodeEditorView {
             openWorkspaceFileAtLine(path: target, line: startLine ?? 1, endLine: endLine, col: col ?? 1)
         }
         markdownRouter.onOpenDiff = { target in
-            let rel = OrbitInspectorTabScopeContext.normalizeWorkspaceRelativePath(target, cwd: sc.effectiveCwd)
+            let rel = OrbitInspectorTabScopeContext.normalizeWorkspaceRelativePath(
+                target,
+                cwd: sc.effectiveCwd,
+                allowLocalSymlinkResolution: sc.isLocalHost
+            )
             sc.openInspectorTab(
                 .review,
                 title: OrbitL10n.tr("sidePanel.actionReview", defaultValue: "Review"),
@@ -461,6 +469,9 @@ extension OrbitMacCodeEditorView {
             isEditingMode = editing
         }
         if editing {
+            if modality == .ansiLog {
+                loadFimSettingsFromHost()
+            }
             focusEditorNonce &+= 1
         } else {
             clearFimGhost()
@@ -680,7 +691,12 @@ extension OrbitMacCodeEditorView {
         let targetHost = activeHostId.isEmpty ? scope.hostId : activeHostId
         let targetCwd = activeCwd.isEmpty ? scope.effectiveCwd : activeCwd
         let targetDocPath = documentBox.activePath.isEmpty ? path : documentBox.activePath
-        let rel = OrbitInspectorTabScopeContext.normalizeWorkspaceRelativePath(targetDocPath, cwd: targetCwd)
+        let isLocal = targetHost.isEmpty ? true : store.isHostLocal(targetHost)
+        let rel = OrbitInspectorTabScopeContext.normalizeWorkspaceRelativePath(
+            targetDocPath,
+            cwd: targetCwd,
+            allowLocalSymlinkResolution: isLocal
+        )
         let key = OrbitMacAppStore.filePreviewCacheKey(
             hostId: targetHost,
             cwd: targetCwd,

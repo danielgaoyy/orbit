@@ -110,17 +110,17 @@ struct OrbitInspectorCatalogMenuView: View {
 
     private var catalogTabs: [(kind: OrbitSidePanelTabKind, title: String, icon: String)] {
         var list: [(kind: OrbitSidePanelTabKind, title: String, icon: String)] = [
-            (.review, "Review", "arrow.left.arrow.right"),
-            (.files, "Files", "folder"),
-            (.terminal, "Terminal", "terminal"),
-            (.sideQuestion, "Side Question", "bubble.left.and.text.bubble.right"),
-            (.board, "Board", "rectangle.3.group"),
-            (.artifacts, "Artifacts", "sparkles.rectangle.stack"),
-            (.browser, "Browser", "globe"),
-            (.overview, "Overview", "list.bullet"),
+            (.review, "Review", OrbitMacInspectorView.iconName(for: .review)),
+            (.files, "Files", OrbitMacInspectorView.iconName(for: .files)),
+            (.terminal, "Terminal", OrbitMacInspectorView.iconName(for: .terminal)),
+            (.sideQuestion, "Side Question", OrbitMacInspectorView.iconName(for: .sideQuestion)),
+            (.board, "Board", OrbitMacInspectorView.iconName(for: .board)),
+            (.artifacts, "Artifacts", OrbitMacInspectorView.iconName(for: .artifacts)),
+            (.browser, "Browser", OrbitMacInspectorView.iconName(for: .browser)),
+            (.overview, "Overview", OrbitMacInspectorView.iconName(for: .overview)),
         ]
         if hasWorkspaceScripts {
-            list.insert((.scripts, "Services", "play.square.stack"), at: 5)
+            list.insert((.scripts, "Services", OrbitMacInspectorView.iconName(for: .scripts)), at: 5)
         }
         return list
     }
@@ -187,7 +187,8 @@ struct OrbitInspectorTabAvatarView: View {
             seed: info.seed,
             size: 16,
             assetOverride: info.asset,
-            status: info.status
+            status: info.status,
+            showStatusBadge: tab.kind == .subagent && !info.status.isActive
         )
     }
 

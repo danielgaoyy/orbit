@@ -231,10 +231,14 @@ extension OrbitMacTerminalWorkbenchView {
                     Circle()
                         .fill(isFocused ? palette.direct : palette.fgFaint)
                         .frame(width: 6, height: 6)
-                    Text("\(shellTab.title) · #\(shellTab.slot)")
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(isFocused ? palette.fgPrimary : palette.fgMuted)
-                        .lineLimit(1)
+                    OrbitTerminalTabTitleLabel(
+                        hostId: hostId,
+                        shellTab: shellTab,
+                        duplicateIndex: nil,
+                        isCustomRenamed: shellTab.isCustomTitle,
+                        isSelected: isFocused,
+                        palette: palette
+                    )
                     Spacer()
                     Button {
                         closeSplitPane(pane.id)
@@ -419,37 +423,156 @@ extension OrbitMacTerminalWorkbenchView {
     }
 }
 
+// MARK: - Human-Readable Terminal Tab Naming Logic (Unit Tested)
+
+enum OrbitTerminalTabDisplayLogic {
+    /// Returns `true` for internal/default placeholders (`""`, `"Orbit PTY"`, `"Shell 1"`, etc.)
+    /// that should yield to a meaningful workspace folder name or live OSC shell title.
+    static func isGenericTitle(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return true }
+        let lower = trimmed.lowercased()
+        if lower == "orbit pty" || lower == "pty" || lower == "terminal" {
+            return true
+        }
+        if lower.hasPrefix("shell ") {
+            let suffix = lower.dropFirst("shell ".count)
+            if !suffix.isEmpty && suffix.allSatisfy(\.isNumber) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Cleans noisy shell OSC window titles (e.g. `"jess@Mac: ~/Code/orbit"` -> `"orbit"`,
+    /// `"~/Code/orbit"` -> `"orbit"`, `"cargo test"` -> `"cargo test"`).
+    static func sanitizeOscWindowTitle(_ raw: String) -> String? {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !isGenericTitle(text) else { return nil }
+
+        // Strip common `user@host: path` or `user@host:path` shell prefixes.
+        if let colonIdx = text.firstIndex(of: ":"),
+           text[..<colonIdx].contains("@") {
+            let afterColon = text[text.index(after: colonIdx)...].trimmingCharacters(in: .whitespaces)
+            if !afterColon.isEmpty {
+                text = afterColon
+            }
+        }
+
+        // If the cleaned title looks like a filesystem path, present its concise folder/file basename.
+        if text == "~" || text == "~/" {
+            return "~"
+        }
+        if text.hasPrefix("~/") || text.hasPrefix("/") {
+            let base = OrbitPathLogic.basename(text)
+            if !base.isEmpty && base != "/" {
+                return base
+            }
+        }
+        return isGenericTitle(text) ? nil : text
+    }
+
+    /// Resolves a clear, human-readable label for a terminal tab or detached shell entry.
+    static func displayTitle(
+        tabTitle: String,
+        liveWindowTitle: String?,
+        cwd: String,
+        slot: UInt8,
+        isCustomRenamed: Bool
+    ) -> String {
+        let trimmedTab = tabTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isCustomRenamed && !trimmedTab.isEmpty {
+            return trimmedTab
+        }
+        if let live = liveWindowTitle, let cleanLive = sanitizeOscWindowTitle(live) {
+            return cleanLive
+        }
+        if !isGenericTitle(trimmedTab) {
+            return trimmedTab
+        }
+        let trimmedCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedCwd.isEmpty {
+            let home = NSHomeDirectory()
+            if trimmedCwd == "~" || trimmedCwd == "~/" || trimmedCwd == home || trimmedCwd == "\(home)/" {
+                return "~"
+            }
+            let base = OrbitPathLogic.basename(trimmedCwd)
+            if !base.isEmpty && base != "/" {
+                return base
+            }
+        }
+        return "Shell \(slot)"
+    }
+
+    /// Computes 1-based duplicate indices (`2`, `3`, …) ONLY for tabs that share the same
+    /// base display label, keeping a single tab clean without numeric clutter.
+    static func duplicateIndicesByTabId(
+        tabs: [OrbitMacTerminalTabItem],
+        liveTitlesByTabId: [String: String],
+        customRenamedIds: Set<String>
+    ) -> [String: Int] {
+        var resolved: [(id: String, label: String)] = []
+        resolved.reserveCapacity(tabs.count)
+        var totals: [String: Int] = [:]
+        for tab in tabs {
+            let label = displayTitle(
+                tabTitle: tab.title,
+                liveWindowTitle: liveTitlesByTabId[tab.id],
+                cwd: tab.cwd,
+                slot: tab.slot,
+                isCustomRenamed: customRenamedIds.contains(tab.id)
+            )
+            resolved.append((tab.id, label))
+            totals[label, default: 0] += 1
+        }
+        var seen: [String: Int] = [:]
+        var duplicates: [String: Int] = [:]
+        for entry in resolved where (totals[entry.label] ?? 0) > 1 {
+            let next = (seen[entry.label] ?? 0) + 1
+            seen[entry.label] = next
+            if next > 1 {
+                duplicates[entry.id] = next
+            }
+        }
+        return duplicates
+    }
+}
+
 // MARK: - Live Tab Title & Isolated OSC 133 Command Blocks / Stream Disconnect Strip
 
 struct OrbitTerminalTabTitleLabel: View {
     let hostId: String
     let shellTab: OrbitMacTerminalTabItem
+    var duplicateIndex: Int? = nil
     let isCustomRenamed: Bool
     let isSelected: Bool
     let palette: OrbitPalette
 
     private var resolvedTitle: String {
-        let defaultTitle = "Shell \(shellTab.slot)"
-        if !isCustomRenamed && shellTab.title == defaultTitle,
-           let surface = OrbitTerminalSurfaceRegistry.shared.existingSurface(
-               hostId: hostId,
-               terminalId: shellTab.terminalId
-           ) {
-            let liveTitle = surface.surfaceState.windowTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !liveTitle.isEmpty {
-                return liveTitle
-            }
+        let surface = OrbitTerminalSurfaceRegistry.shared.existingSurface(
+            hostId: hostId,
+            terminalId: shellTab.terminalId
+        )
+        let base = OrbitTerminalTabDisplayLogic.displayTitle(
+            tabTitle: shellTab.title,
+            liveWindowTitle: surface?.surfaceState.windowTitle,
+            cwd: shellTab.cwd,
+            slot: shellTab.slot,
+            isCustomRenamed: isCustomRenamed
+        )
+        if let duplicateIndex, duplicateIndex > 1 {
+            return "\(base) · \(duplicateIndex)"
         }
-        return shellTab.title
+        return base
     }
 
     var body: some View {
         Text(resolvedTitle)
-            .font(.system(size: 11, weight: isSelected ? .semibold : .medium, design: .monospaced))
+            .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium, design: .monospaced))
             .foregroundStyle(isSelected ? palette.fgPrimary : palette.fgMuted)
             .lineLimit(1)
             .truncationMode(.middle)
-            .frame(maxWidth: 136)
+            .frame(maxWidth: 148)
     }
 }
 

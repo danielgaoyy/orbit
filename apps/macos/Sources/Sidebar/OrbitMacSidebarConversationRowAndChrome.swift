@@ -490,7 +490,6 @@ private struct OrbitMacSidebarIconButtonBody: View {
                 isPressed: configuration.isPressed,
                 cornerRadius: cornerRadius
             )
-            .orbitPointingHandCursor()
             .onHover { hovering in
                 if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
                     return
@@ -513,7 +512,6 @@ private struct OrbitMacNativeSidebarMenuIconModifier: ViewModifier {
                 isPressed: false,
                 cornerRadius: cornerRadius
             )
-            .orbitPointingHandCursor()
             .onHover { hovering in
                 if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
                     return

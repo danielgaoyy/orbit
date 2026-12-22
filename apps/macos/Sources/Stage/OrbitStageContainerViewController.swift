@@ -148,8 +148,10 @@ final class OrbitStageContainerViewController: NSViewController {
     private var pendingDockInsetHeight: CGFloat? = nil
     private var pendingOverviewLayout: OrbitOverviewDockLayout? = nil
     private var overviewTransitionGeneration: UInt64 = 0
+    private var overviewIdleTeardownTask: Task<Void, Never>? = nil
     private var isOverviewTargetVisible: Bool = false
     private var activeSplitTransitionPlan: OrbitStageSplitTransitionPlan? = nil
+    private var lastSplitSyncedStageWidth: CGFloat = -1
     private var splitTransitionGeneration: UInt64 = 0
     private var splitTransitionFallbackWorkItem: DispatchWorkItem? = nil
     private var splitTransitionNeedsDelayedOverviewReveal: Bool = false
@@ -180,6 +182,7 @@ final class OrbitStageContainerViewController: NSViewController {
 
     deinit {
         splitTransitionFallbackWorkItem?.cancel()
+        overviewIdleTeardownTask?.cancel()
         overviewPopoverMonitor.stop()
         bottomDockFrameObserver.invalidate()
         stageContextObserver.invalidate()
@@ -455,6 +458,8 @@ final class OrbitStageContainerViewController: NSViewController {
     override func viewDidDisappear() {
         super.viewDidDisappear()
         endSplitTransition()
+        overviewIdleTeardownTask?.cancel()
+        overviewIdleTeardownTask = nil
         isObserving = false
         observationGeneration &+= 1
         overviewPopoverMonitor.stop()
@@ -468,7 +473,11 @@ final class OrbitStageContainerViewController: NSViewController {
             let currentSize = view.bounds.size
             let heightChanged = abs(currentSize.height - lastLayoutStageSize.height) > 1.0
             if !heightChanged && (view.window?.inLiveResize != true) {
-                updateSplitTransitionProgress(forStageWidth: currentSize.width, fromWillLayout: true)
+                if abs(currentSize.width - lastSplitSyncedStageWidth) > 0.25 {
+                    lastSplitSyncedStageWidth = currentSize.width
+                    lastLayoutStageSize = currentSize
+                    updateSplitTransitionProgress(forStageWidth: currentSize.width, fromWillLayout: true)
+                }
             }
         }
     }
@@ -483,7 +492,8 @@ final class OrbitStageContainerViewController: NSViewController {
                 lastLayoutStageSize = currentSize
                 lastLayoutTopInset = currentTopInset
                 endSplitTransition()
-            } else if abs(currentSize.width - lastLayoutStageSize.width) > 0.25 {
+            } else if abs(currentSize.width - lastSplitSyncedStageWidth) > 0.25 {
+                lastSplitSyncedStageWidth = currentSize.width
                 lastLayoutStageSize = currentSize
                 lastLayoutTopInset = currentTopInset
                 updateSplitTransitionProgress(forStageWidth: currentSize.width, fromWillLayout: false)
@@ -627,6 +637,7 @@ final class OrbitStageContainerViewController: NSViewController {
         }
 
         activeSplitTransitionPlan = plan
+        lastSplitSyncedStageWidth = currentStageWidth
         stageContentClipView.syncCanvasColorImmediately()
 
         switch plan.mode {
@@ -759,6 +770,7 @@ final class OrbitStageContainerViewController: NSViewController {
 
         let hadTransition = (activeSplitTransitionPlan != nil) || (splitTransitionPerfToken != nil)
         activeSplitTransitionPlan = nil
+        lastSplitSyncedStageWidth = -1
         splitTransitionNeedsDelayedOverviewReveal = false
 
         let perfTokenToRelease = splitTransitionPerfToken
@@ -809,6 +821,11 @@ final class OrbitStageContainerViewController: NSViewController {
     }
 
     func syncBottomDockHeightIfNeeded(immediate: Bool = false) {
+        // Skip intermediate dock-height recomputations during animated split transitions;
+        // `endSplitTransition()` performs one exact immediate sync once Stage lands.
+        if !immediate && activeSplitTransitionPlan != nil {
+            return
+        }
         // Gate bottom dock inset reactions strictly on visible laid-out height changes
         // without calling synchronous `fittingSize` inside `viewDidLayout()`.
         guard !bottomDockHostState.isCenteredLaunchpad,
@@ -946,6 +963,8 @@ final class OrbitStageContainerViewController: NSViewController {
         overviewHost.isInteractiveForHitTest = wantsVisible
 
         if wantsVisible {
+            overviewIdleTeardownTask?.cancel()
+            overviewIdleTeardownTask = nil
             if !overviewHostState.isVisible {
                 overviewHostState.isVisible = true
             }
@@ -1004,9 +1023,7 @@ final class OrbitStageContainerViewController: NSViewController {
                             overviewHost.isHidden = true
                             overviewHost.layer?.transform = CATransform3DIdentity
                         }
-                        if self.overviewHostState.isVisible {
-                            self.overviewHostState.isVisible = false
-                        }
+                        self.scheduleOrApplyOverviewTeardownAfterHide(generation: gen)
                     }
                 }
                 let fade = CABasicAnimation(keyPath: "opacity")
@@ -1032,8 +1049,38 @@ final class OrbitStageContainerViewController: NSViewController {
                 overviewHost.layer?.transform = CATransform3DIdentity
                 overviewHost.isHidden = true
             }
+            scheduleOrApplyOverviewTeardownAfterHide(generation: gen)
+        }
+    }
+
+    /// Keeps `OrbitMacStageOverviewPanel` + its macOS 26 Tahoe `NSGlassEffectView` warm for 20s
+    /// when temporarily parked by an open Right Inspector (`isOverviewPanelOpen == true`), so
+    /// collapsing the Inspector reveals Overview via a `<0.3ms` pure-GPU fade instead of a 60ms
+    /// mid-animation SwiftUI + Liquid Glass mount stall. Explicitly closed Overviews tear down
+    /// immediately; parked Overviews still tear down cleanly after 20s idle.
+    private func scheduleOrApplyOverviewTeardownAfterHide(generation: UInt64) {
+        overviewIdleTeardownTask?.cancel()
+        overviewIdleTeardownTask = nil
+        let isTemporarilyParkedForSplit = preferences.isOverviewPanelOpen
+            && store.workspacePanel == .conversation
+            && !store.isDraftNewSession
+            && store.activeScope != nil
+        if !isTemporarilyParkedForSplit {
             if overviewHostState.isVisible {
                 overviewHostState.isVisible = false
+            }
+            return
+        }
+        overviewIdleTeardownTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 20_000_000_000)
+            guard !Task.isCancelled,
+                  let self,
+                  self.overviewTransitionGeneration == generation,
+                  !self.isOverviewTargetVisible else {
+                return
+            }
+            if self.overviewHostState.isVisible {
+                self.overviewHostState.isVisible = false
             }
         }
     }

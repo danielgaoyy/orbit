@@ -63,38 +63,21 @@ struct OrbitUnifiedDiffLineRow: View, Equatable {
     }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 6) {
+        let signGlyph: String = switch line.kind {
+        case .added: "+"
+        case .removed: "−"
+        default: " "
+        }
+        let signColor: Color = switch line.kind {
+        case .added: palette.added
+        case .removed: palette.removed
+        default: palette.fgFaint
+        }
+
+        HStack(alignment: .top, spacing: 0) {
             Rectangle()
                 .fill(isSelectedForComment ? palette.accentSky : Color.clear)
-                .frame(width: 2)
-
-            if line.kind != .meta && !isExpandedContext {
-                Button {
-                    let isShift = NSEvent.modifierFlags.contains(.shift)
-                    onAction(
-                        .comment(
-                            filePath: filePath,
-                            lineIndex: lineIndex,
-                            side: lineSide,
-                            lineNumber: primaryLineNumber,
-                            isShift: isShift
-                        )
-                    )
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle((isHovered || isSelectedForComment) ? palette.fgPrimary : Color.clear)
-                        .frame(width: 16, height: 16)
-                        .background(
-                            (isHovered || isSelectedForComment) ? palette.activeRowFill : Color.clear,
-                            in: RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        )
-                }
-                .buttonStyle(.plain)
-                .help(OrbitL10n.tr("Add Inline Review Comment (⇧Click for multi-line range)"))
-            } else {
-                Spacer().frame(width: 16)
-            }
+                .frame(width: 2.5)
 
             Button {
                 guard line.kind != .meta && !isExpandedContext else { return }
@@ -111,26 +94,69 @@ struct OrbitUnifiedDiffLineRow: View, Equatable {
             } label: {
                 HStack(spacing: 4) {
                     Text(line.oldLine.map(String.init) ?? "")
-                        .font(.system(size: 11, weight: isSelectedForComment ? .semibold : .regular, design: .monospaced).monospacedDigit())
+                        .font(.system(size: 10.5, weight: isSelectedForComment ? .semibold : .regular, design: .monospaced).monospacedDigit())
                         .foregroundStyle(isSelectedForComment ? palette.fgPrimary : palette.fgFaint)
-                        .frame(width: 32, alignment: .trailing)
+                        .frame(width: 30, alignment: .trailing)
 
                     Text(line.newLine.map(String.init) ?? "")
-                        .font(.system(size: 11, weight: isSelectedForComment ? .semibold : .regular, design: .monospaced).monospacedDigit())
+                        .font(.system(size: 10.5, weight: isSelectedForComment ? .semibold : .regular, design: .monospaced).monospacedDigit())
                         .foregroundStyle(isSelectedForComment ? palette.fgPrimary : palette.fgFaint)
-                        .frame(width: 32, alignment: .trailing)
+                        .frame(width: 30, alignment: .trailing)
                 }
+                .padding(.leading, 4)
+                .padding(.trailing, 6)
             }
             .buttonStyle(.plain)
+            .overlay(alignment: .leading) {
+                if line.kind != .meta && !isExpandedContext && (isHovered || isSelectedForComment) {
+                    Button {
+                        let isShift = NSEvent.modifierFlags.contains(.shift)
+                        onAction(
+                            .comment(
+                                filePath: filePath,
+                                lineIndex: lineIndex,
+                                side: lineSide,
+                                lineNumber: primaryLineNumber,
+                                isShift: isShift
+                            )
+                        )
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundStyle(isSelectedForComment ? palette.onPrimary : palette.fgPrimary)
+                            .frame(width: 16, height: 16)
+                            .background(
+                                isSelectedForComment ? palette.accentSky : palette.elevated,
+                                in: RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .strokeBorder(isSelectedForComment ? Color.clear : palette.borderStrong, lineWidth: 0.5)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.leading, 2)
+                    .help(OrbitL10n.tr("Add Inline Review Comment (⇧Click for multi-line range)"))
+                }
+            }
             .help(OrbitL10n.tr("Click line to comment, ⇧Click to extend range"))
+
+            Rectangle()
+                .fill(palette.hairline.opacity(0.65))
+                .frame(width: 0.5)
+
+            Text(signGlyph)
+                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                .foregroundStyle(signColor)
+                .frame(width: 16, alignment: .center)
 
             Text(attributedContent)
                 .lineLimit(wrapLines ? nil : 1)
                 .fixedSize(horizontal: !wrapLines, vertical: wrapLines)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.leading, 2)
                 .textSelection(.enabled)
         }
-        .padding(.leading, 4)
         .padding(.trailing, 8)
         .padding(.vertical, 2)
         .background(rowBackground)

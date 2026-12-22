@@ -155,6 +155,257 @@ extension OrbitMacReviewWorkbenchView {
         .background(palette.drawer.opacity(0.85))
     }
 
+    // MARK: - Native AppKit NSTableView Single-File Unified Diff Body (120Hz Recycled Cells)
+
+    @ViewBuilder
+    func nativeUnifiedDiffTableBody(
+        scope: OrbitInspectorTabScopeContext,
+        file: FfiDiffFile,
+        review: FfiGitReview?,
+        wsKey: String,
+        cacheKey: String,
+        scopeKey: String,
+        commentsByLineKey: [String: [OrbitReviewCommentDraft]],
+        patrolFindings: [OrbitPatrolFinding],
+        findMatchesByFileLine: [String: [OrbitDiffFindMatch]],
+        activeFindMatchId: String?,
+        palette: OrbitPalette,
+        onStepHunk: ((Int) -> Void)? = nil
+    ) -> some View {
+        let _ = renderCacheRevision
+        let hunksByHeaderIndex = renderCache.cachedHunks(forKey: cacheKey) ?? [:]
+        let gapsByHeaderIndex = renderCache.cachedGaps(forKey: cacheKey)
+        let intralineByLineIndex = renderCache.cachedIntralineSpans(forKey: cacheKey) ?? [:]
+        let patrolByLineIndex = renderCache.patrolByLineIndex(forFileKey: cacheKey, findings: patrolFindings, file: file)
+        let fileExt = (file.path as NSString).pathExtension
+        let isUntracked = Self.isUntrackedPath(file.path, in: review)
+        let textKey = fileTextCacheKey(for: file, wsKey: wsKey, review: review)
+        let fullFileLines = renderCache.cachedWorkspaceFileLines(forKey: textKey) ?? []
+        let codeSize = diffCodeFontSize
+        let maxChars = renderCache.cachedMaxLineChars(forKey: cacheKey) ?? 80
+
+        let builtRows: [OrbitNativeDiffTableRow] = {
+            var out: [OrbitNativeDiffTableRow] = []
+            out.reserveCapacity(file.lines.count + 16)
+            for idx in file.lines.indices {
+                let line = file.lines[idx]
+                if OrbitDiffMetaFilter.shouldHidePlumbingMetaLine(line) {
+                    continue
+                }
+                if line.kind == .hunkHeader {
+                    if !isUntracked, let gap = gapsByHeaderIndex[idx] {
+                        let gapId = "\(cacheKey)::gap::\(gap.hunkIndex)"
+                        let revealedCount = expandedGapLinesById[gapId] ?? 0
+                        let remaining = max(0, gap.totalHiddenLines - revealedCount)
+                        let revealedLines = OrbitDiffContextGapLogic.sliceRevealedLines(
+                            gap: gap,
+                            revealedCount: revealedCount,
+                            fullFileLines: fullFileLines
+                        )
+                        if gap.isLeadingGap && remaining > 0 {
+                            out.append(.contextGap(
+                                id: "gap-lead::\(gapId)::\(remaining)",
+                                gap: gap,
+                                gapId: gapId,
+                                remainingHidden: remaining,
+                                isLoading: loadingGapIds.contains(gapId)
+                            ))
+                        }
+                        for (rOffset, ctxLine) in revealedLines.enumerated() {
+                            let stableLineKey = Int(ctxLine.newLine ?? UInt32(rOffset))
+                            let syntheticIdx = -(gap.hunkIndex * 100_000 + stableLineKey + 1)
+                            let styled = renderCache.styledNSAttributedLine(
+                                fileCacheKey: "\(cacheKey)::ctx::\(gap.hunkIndex)",
+                                lineIndex: stableLineKey,
+                                line: ctxLine,
+                                fileExtension: fileExt,
+                                prefix: "",
+                                intralineSpans: [],
+                                findMatches: [],
+                                activeFindMatchId: nil,
+                                codeFontSize: codeSize,
+                                palette: palette
+                            )
+                            out.append(.codeLine(
+                                id: "ctx::\(gap.hunkIndex)::\(stableLineKey)",
+                                anchorId: "ctx::\(gap.hunkIndex)::\(stableLineKey)",
+                                lineIndex: syntheticIdx,
+                                line: ctxLine,
+                                prefix: " ",
+                                attributed: styled,
+                                isSelectedForComment: false,
+                                isActiveFindMatch: false,
+                                isExpandedContext: true
+                            ))
+                        }
+                        if !gap.isLeadingGap && remaining > 0 {
+                            out.append(.contextGap(
+                                id: "gap-trail::\(gapId)::\(remaining)",
+                                gap: gap,
+                                gapId: gapId,
+                                remainingHidden: remaining,
+                                isLoading: loadingGapIds.contains(gapId)
+                            ))
+                        }
+                    }
+
+                    let hunk = hunksByHeaderIndex[idx]
+                    let anchorId = OrbitDiffFindLogic.unifiedRowAnchorId(filePath: file.path, lineIndex: idx)
+                    out.append(.hunkHeader(
+                        id: anchorId,
+                        anchorId: anchorId,
+                        hunk: hunk,
+                        headerText: line.content,
+                        canMutate: reviewScope == .workingTree && hunk != nil && hunk?.truncated == false,
+                        isStaged: showStaged,
+                        isMutating: isMutating
+                    ))
+                } else {
+                    let lineSide: OrbitDiffSide = line.kind == .removed ? .old : .new
+                    let lineNum: Int? = (lineSide == .old ? line.oldLine : line.newLine).map(Int.init)
+                    let matchingComments: [OrbitReviewCommentDraft] = {
+                        guard let lineNum else { return [] }
+                        let key = OrbitDiffInlineIndexing.commentLineKey(
+                            path: file.path,
+                            side: lineSide,
+                            lineNumber: lineNum
+                        )
+                        return commentsByLineKey[key] ?? []
+                    }()
+                    let linePatrolFindings = patrolByLineIndex[idx] ?? []
+                    let isSelectedForComment = activeCommentAnchor?.contains(
+                        path: file.path,
+                        side: lineSide,
+                        lineIndex: idx
+                    ) == true
+                    let isCommentEditorOpen = activeCommentAnchor?.path == file.path
+                        && activeCommentAnchor?.side == lineSide
+                        && activeCommentAnchor?.maxLineIndex == idx
+
+                    let lineMatches = findMatchesByFileLine["\(file.path)::\(idx)"] ?? []
+                    let isActiveMatchRow = activeFindMatchId != nil
+                        && lineMatches.contains(where: { $0.id == activeFindMatchId })
+
+                    let styled = renderCache.styledNSAttributedLine(
+                        fileCacheKey: cacheKey,
+                        lineIndex: idx,
+                        line: line,
+                        fileExtension: fileExt,
+                        prefix: "",
+                        intralineSpans: intralineByLineIndex[idx] ?? [],
+                        findMatches: lineMatches,
+                        activeFindMatchId: activeFindMatchId,
+                        codeFontSize: codeSize,
+                        palette: palette
+                    )
+                    let anchorId = OrbitDiffFindLogic.unifiedRowAnchorId(filePath: file.path, lineIndex: idx)
+                    out.append(.codeLine(
+                        id: anchorId,
+                        anchorId: anchorId,
+                        lineIndex: idx,
+                        line: line,
+                        prefix: prefixChar(for: line.kind),
+                        attributed: styled,
+                        isSelectedForComment: isSelectedForComment,
+                        isActiveFindMatch: isActiveMatchRow,
+                        isExpandedContext: false
+                    ))
+
+                    for finding in linePatrolFindings {
+                        out.append(.hostedCard(
+                            id: "patrol::\(finding.id)",
+                            view: AnyView(inlinePatrolFindingRow(finding: finding, palette: palette)),
+                            estimatedHeight: expandedPatrolFindingIds.contains(finding.id) ? 148 : 54
+                        ))
+                    }
+                    for comment in matchingComments {
+                        out.append(.hostedCard(
+                            id: "comment::\(comment.id)",
+                            view: AnyView(inlineSavedCommentRow(comment: comment, scopeKey: scopeKey, palette: palette)),
+                            estimatedHeight: 74
+                        ))
+                    }
+                    if isCommentEditorOpen, let anchor = activeCommentAnchor {
+                        out.append(.hostedCard(
+                            id: "editor::\(anchor.path)::\(anchor.minLineIndex)::\(anchor.maxLineIndex)",
+                            view: AnyView(inlineCommentEditorRow(anchor: anchor, scopeKey: scopeKey, palette: palette)),
+                            estimatedHeight: 132
+                        ))
+                    }
+                }
+            }
+            return out
+        }()
+
+        let reloadToken: Int = {
+            var h = Hasher()
+            h.combine(cacheKey)
+            h.combine(renderCacheRevision)
+            h.combine(builtRows.count)
+            h.combine(activeCommentAnchor?.path)
+            h.combine(activeCommentAnchor?.minLineIndex)
+            h.combine(activeCommentAnchor?.maxLineIndex)
+            h.combine(activeFindMatchId)
+            h.combine(findQuery)
+            h.combine(findCaseSensitive)
+            h.combine(findMatchesByFileLine.count)
+            h.combine(expandedGapLinesById.values.reduce(0, +))
+            h.combine(loadingGapIds.count)
+            h.combine(expandedPatrolFindingIds.count)
+            h.combine(commentsByLineKey.values.reduce(0) { $0 + $1.count })
+            h.combine(isMutating)
+            h.combine(showStaged)
+            return h.finalize()
+        }()
+
+        OrbitMacNativeUnifiedDiffTableView(
+            filePath: file.path,
+            rows: builtRows,
+            reloadToken: reloadToken,
+            codeFontSize: codeSize,
+            wrapLines: wrapLines,
+            maxLineChars: maxChars,
+            palette: palette,
+            scrollTarget: nativeDiffScrollTarget,
+            onRowAction: { action in
+                handleRowAction(action, scope: scope, file: file)
+            },
+            onExpandGap: { gap, gapId, showAll in
+                expandContextGap(
+                    scope: scope,
+                    gap: gap,
+                    gapId: gapId,
+                    file: file,
+                    wsKey: wsKey,
+                    review: review,
+                    showAll: showAll
+                )
+            },
+            onHunkAction: { hunk, action in
+                switch action {
+                case .stage:
+                    applyHunk(scope: scope, filePath: file.path, hunk: hunk, reverse: false, cached: true)
+                case .unstage:
+                    applyHunk(scope: scope, filePath: file.path, hunk: hunk, reverse: true, cached: true)
+                case .discard:
+                    pendingDiscardHunk = (path: file.path, hunk: hunk)
+                case .askBtw:
+                    let snippet = OrbitReviewAdapters.hunkTextSnippet(filePath: file.path, hunk: hunk)
+                    scope.openSideQuestionWithContext(
+                        title: "/btw · \(OrbitPathLogic.basename(file.path))",
+                        contextSnippet: snippet,
+                        store: store
+                    )
+                }
+            },
+            onStepHunk: onStepHunk
+        )
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .task(id: "uni::\(cacheKey)") {
+            await ensureDiffArtifactsCached(for: file.lines, cacheKey: cacheKey, includeSideBySide: false)
+        }
+    }
+
     // MARK: - Unified & Side-by-Side Diff Bodies
 
     @ViewBuilder
@@ -187,7 +438,9 @@ extension OrbitMacReviewWorkbenchView {
             ForEach(file.lines.indices, id: \.self) { idx in
                 if file.lines.indices.contains(idx) {
                     let line = file.lines[idx]
-                    if line.kind == .hunkHeader {
+                    if OrbitDiffMetaFilter.shouldHidePlumbingMetaLine(line) {
+                        EmptyView()
+                    } else if line.kind == .hunkHeader {
                         if !isUntracked, let gap = gapsByHeaderIndex[idx] {
                             let gapId = "\(cacheKey)::gap::\(gap.hunkIndex)"
                             let revealedCount = expandedGapLinesById[gapId] ?? 0
@@ -219,7 +472,7 @@ extension OrbitMacReviewWorkbenchView {
                                     lineIndex: stableLineKey,
                                     line: ctxLine,
                                     fileExtension: fileExt,
-                                    prefix: " ",
+                                    prefix: "",
                                     intralineSpans: [],
                                     findMatches: [],
                                     activeFindMatchId: nil,
@@ -310,7 +563,7 @@ extension OrbitMacReviewWorkbenchView {
                             lineIndex: idx,
                             line: line,
                             fileExtension: fileExt,
-                            prefix: prefixChar(for: line.kind),
+                            prefix: "",
                             intralineSpans: intralineByLineIndex[idx] ?? [],
                             findMatches: lineMatches,
                             activeFindMatchId: activeFindMatchId,
@@ -403,7 +656,12 @@ extension OrbitMacReviewWorkbenchView {
             } else {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(cachedRows ?? []) { row in
-                        if row.isHunkHeader {
+                        if row.isHunkHeader,
+                           let header = row.headerText,
+                           OrbitDiffMetaFilter.shouldHidePlumbingHeaderText(header)
+                        {
+                            EmptyView()
+                        } else if row.isHunkHeader {
                             if !isUntracked, let gap = gapsByHeaderIndex[row.sourceLineIndex] {
                                 let gapId = "\(key)::gap::\(gap.hunkIndex)"
                                 let revealedCount = expandedGapLinesById[gapId] ?? 0

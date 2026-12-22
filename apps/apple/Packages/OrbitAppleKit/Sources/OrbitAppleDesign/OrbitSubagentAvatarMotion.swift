@@ -476,6 +476,8 @@ public final class OrbitAnimatedAvatarNSView: NSView {
     private let rig = OrbitAvatarRigLayerController(isTopDown: false)
     private var desiredMotionMode: OrbitSubagentAvatarMotionMode?
     private var configuredSize: CGFloat = 24
+    private var deferredSyncScheduled: Bool = false
+    private weak var observedClipView: NSClipView?
     nonisolated(unsafe) private var observerTokens: [NSObjectProtocol] = []
 
     /// Exposed for unit/integration tests verifying live GPU animation attach/pause/detach behavior.
@@ -486,9 +488,7 @@ public final class OrbitAnimatedAvatarNSView: NSView {
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        if let root = layer {
-            rig.attach(to: root)
-        }
+        ensureRigAttached()
     }
 
     @available(*, unavailable)
@@ -501,6 +501,12 @@ public final class OrbitAnimatedAvatarNSView: NSView {
         for token in observerTokens {
             center.removeObserver(token)
         }
+    }
+
+    public override func makeBackingLayer() -> CALayer {
+        let root = CALayer()
+        rig.attach(to: root)
+        return root
     }
 
     public override func hitTest(_ point: NSPoint) -> NSView? {
@@ -518,8 +524,44 @@ public final class OrbitAnimatedAvatarNSView: NSView {
 
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        ensureRigAttached()
         installObservers()
         syncAnimationVisibility()
+        scheduleDeferredVisibilitySyncIfNeeded()
+    }
+
+    public override func viewDidMoveToSuperview() {
+        super.viewDidMoveToSuperview()
+        if window != nil {
+            ensureRigAttached()
+            if observedClipView !== enclosingScrollView?.contentView {
+                installObservers()
+            }
+            syncAnimationVisibility()
+            scheduleDeferredVisibilitySyncIfNeeded()
+        }
+    }
+
+    public override func setFrameOrigin(_ newOrigin: NSPoint) {
+        super.setFrameOrigin(newOrigin)
+        if window != nil {
+            syncAnimationVisibility()
+        }
+    }
+
+    public override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        if window != nil {
+            ensureRigAttached()
+            syncAnimationVisibility()
+        }
+    }
+
+    public override func setBoundsSize(_ newSize: NSSize) {
+        super.setBoundsSize(newSize)
+        if window != nil {
+            syncAnimationVisibility()
+        }
     }
 
     public override func viewDidHide() {
@@ -529,15 +571,19 @@ public final class OrbitAnimatedAvatarNSView: NSView {
 
     public override func viewDidUnhide() {
         super.viewDidUnhide()
+        ensureRigAttached()
         syncAnimationVisibility()
+        scheduleDeferredVisibilitySyncIfNeeded()
     }
 
     public override func layout() {
         super.layout()
-        if let root = layer {
-            rig.attach(to: root)
+        ensureRigAttached()
+        if window != nil, observedClipView !== enclosingScrollView?.contentView {
+            installObservers()
         }
         syncAnimationVisibility()
+        scheduleDeferredVisibilitySyncIfNeeded()
     }
 
     func configure(
@@ -548,19 +594,45 @@ public final class OrbitAnimatedAvatarNSView: NSView {
         motionMode: OrbitSubagentAvatarMotionMode?
     ) {
         wantsLayer = true
-        if let root = layer {
-            rig.attach(to: root)
-        }
+        ensureRigAttached()
         configuredSize = max(size, 1.0)
         desiredMotionMode = motionMode
         rig.updateContent(asset: asset, size: configuredSize, displayScale: displayScale, isDark: isDark)
         syncAnimationVisibility()
+        scheduleDeferredVisibilitySyncIfNeeded()
     }
 
     public func teardown() {
         desiredMotionMode = nil
+        deferredSyncScheduled = false
         teardownObservers()
         rig.teardown()
+    }
+
+    private func ensureRigAttached() {
+        if let root = layer {
+            rig.attach(to: root)
+        }
+    }
+
+    private var isInVisibleViewport: Bool {
+        guard let window, bounds.width > 0, bounds.height > 0 else { return false }
+        if !visibleRect.isEmpty {
+            return true
+        }
+        // Inside SwiftUI `NSHostingView` / `ScrollView` / sliding `NSSplitView` transitions,
+        // AppKit's cached `visibleRect` can briefly report `.zero` even when our geometry
+        // already intersects the clip view or window content bounds. Check geometry directly
+        // so Overview / Inspector / Stage avatars animate immediately on mount.
+        if let clipView = enclosingScrollView?.contentView {
+            let rectInClip = convert(bounds, to: clipView)
+            return !rectInClip.isNull && !rectInClip.isEmpty && clipView.bounds.intersects(rectInClip)
+        }
+        if let contentView = window.contentView {
+            let rectInContent = convert(bounds, to: contentView)
+            return !rectInContent.isNull && !rectInContent.isEmpty && contentView.bounds.intersects(rectInContent)
+        }
+        return false
     }
 
     private var isEffectivelyVisible: Bool {
@@ -568,12 +640,33 @@ public final class OrbitAnimatedAvatarNSView: NSView {
         guard let window else { return false }
         guard window.isVisible, !window.isMiniaturized, !(NSApp?.isHidden ?? false) else { return false }
         guard window.occlusionState.contains(.visible) else { return false }
-        guard bounds.width > 0, bounds.height > 0 else { return false }
-        return !visibleRect.isEmpty
+        return isInVisibleViewport
     }
 
     private func syncAnimationVisibility() {
+        ensureRigAttached()
         rig.syncAnimations(mode: desiredMotionMode, size: configuredSize, isVisible: isEffectivelyVisible)
+    }
+
+    /// Coalesced next-runloop re-check when an active avatar mounted before SwiftUI/NSSplitView
+    /// finished laying out its ancestor frames (e.g., opening the Right Inspector Overview tab).
+    private func scheduleDeferredVisibilitySyncIfNeeded() {
+        guard !deferredSyncScheduled,
+              desiredMotionMode != nil,
+              window != nil,
+              !hasActiveRigAnimations else {
+            return
+        }
+        deferredSyncScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.deferredSyncScheduled = false
+            guard self.window != nil, self.desiredMotionMode != nil else { return }
+            if self.observedClipView !== self.enclosingScrollView?.contentView {
+                self.installObservers()
+            }
+            self.syncAnimationVisibility()
+        }
     }
 
     private func installObservers() {
@@ -591,6 +684,12 @@ public final class OrbitAnimatedAvatarNSView: NSView {
             center.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main, using: syncBlock)
         )
         observerTokens.append(
+            center.addObserver(forName: NSWindow.didResizeNotification, object: window, queue: .main, using: syncBlock)
+        )
+        observerTokens.append(
+            center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main, using: syncBlock)
+        )
+        observerTokens.append(
             center.addObserver(forName: NSWindow.didMiniaturizeNotification, object: window, queue: .main, using: syncBlock)
         )
         observerTokens.append(
@@ -606,16 +705,26 @@ public final class OrbitAnimatedAvatarNSView: NSView {
         }
 
         if let clipView = enclosingScrollView?.contentView {
+            observedClipView = clipView
             if !clipView.postsBoundsChangedNotifications {
                 clipView.postsBoundsChangedNotifications = true
+            }
+            if !clipView.postsFrameChangedNotifications {
+                clipView.postsFrameChangedNotifications = true
             }
             observerTokens.append(
                 center.addObserver(forName: NSView.boundsDidChangeNotification, object: clipView, queue: .main, using: syncBlock)
             )
+            observerTokens.append(
+                center.addObserver(forName: NSView.frameDidChangeNotification, object: clipView, queue: .main, using: syncBlock)
+            )
+        } else {
+            observedClipView = nil
         }
     }
 
     private func teardownObservers() {
+        observedClipView = nil
         guard !observerTokens.isEmpty else { return }
         let center = NotificationCenter.default
         for token in observerTokens {

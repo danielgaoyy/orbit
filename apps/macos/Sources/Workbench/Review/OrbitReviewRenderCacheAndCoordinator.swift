@@ -33,6 +33,8 @@ final class OrbitReviewDiffRenderCache {
 
     private var attributedLineByKey: [String: AttributedString] = [:]
     private var attributedLineOrder: [String] = []
+    private var nsAttributedLineByKey: [String: NSAttributedString] = [:]
+    private var nsAttributedLineOrder: [String] = []
 
     func cachedHunks(forKey key: String) -> [Int: OrbitDiffHunk]? {
         hunksByKey[key]
@@ -346,6 +348,201 @@ final class OrbitReviewDiffRenderCache {
             runStart = runEnd
         }
         return output
+    }
+
+    func styledNSAttributedLine(
+        fileCacheKey: String,
+        lineIndex: Int,
+        line: FfiDiffLine,
+        fileExtension: String,
+        prefix: String,
+        intralineSpans: [OrbitDiffIntralineSpan],
+        findMatches: [OrbitDiffFindMatch],
+        activeFindMatchId: String?,
+        codeFontSize: CGFloat,
+        palette: OrbitPalette
+    ) -> NSAttributedString {
+        if !findMatches.isEmpty {
+            return Self.buildStyledNSLine(
+                line: line,
+                fileExtension: fileExtension,
+                prefix: prefix,
+                intralineSpans: intralineSpans,
+                findMatches: findMatches,
+                activeFindMatchId: activeFindMatchId,
+                codeFontSize: codeFontSize,
+                palette: palette
+            )
+        }
+
+        let fontInt = Int((codeFontSize * 10).rounded())
+        let paletteHash = Self.paletteIdentityHash(for: palette)
+        let cacheKey = "\(fileCacheKey)::\(lineIndex)::\(paletteHash)::\(fontInt)::\(prefix.isEmpty ? 0 : 1)::\(intralineSpans.count)"
+        if let cached = nsAttributedLineByKey[cacheKey] {
+            return cached
+        }
+        let built = Self.buildStyledNSLine(
+            line: line,
+            fileExtension: fileExtension,
+            prefix: prefix,
+            intralineSpans: intralineSpans,
+            findMatches: [],
+            activeFindMatchId: nil,
+            codeFontSize: codeFontSize,
+            palette: palette
+        )
+        nsAttributedLineByKey[cacheKey] = built
+        touch(cacheKey, order: &nsAttributedLineOrder, limit: Self.maxStyledLineEntries * 2) { evicted in
+            self.nsAttributedLineByKey.removeValue(forKey: evicted)
+        }
+        return built
+    }
+
+    private static func buildStyledNSLine(
+        line: FfiDiffLine,
+        fileExtension: String,
+        prefix: String,
+        intralineSpans: [OrbitDiffIntralineSpan],
+        findMatches: [OrbitDiffFindMatch],
+        activeFindMatchId: String?,
+        codeFontSize: CGFloat,
+        palette: OrbitPalette
+    ) -> NSAttributedString {
+        let regularFont = NSFont.monospacedSystemFont(ofSize: codeFontSize, weight: .regular)
+        let boldFont = NSFont.monospacedSystemFont(ofSize: codeFontSize, weight: .semibold)
+        let italicFont: NSFont = {
+            let desc = regularFont.fontDescriptor.withSymbolicTraits(.italic)
+            return NSFont(descriptor: desc, size: codeFontSize) ?? regularFont
+        }()
+        let boldItalicFont: NSFont = {
+            let desc = boldFont.fontDescriptor.withSymbolicTraits(.italic)
+            return NSFont(descriptor: desc, size: codeFontSize) ?? boldFont
+        }()
+        let tabStyle = NSMutableParagraphStyle()
+        let spaceAdvance = (" " as NSString).size(withAttributes: [.font: regularFont]).width
+        tabStyle.defaultTabInterval = max(16, spaceAdvance * 4)
+        tabStyle.tabStops = []
+
+        let out = NSMutableAttributedString()
+        out.beginEditing()
+        if !prefix.isEmpty {
+            let prefixColor: NSColor = switch line.kind {
+            case .added: NSColor(palette.added)
+            case .removed: NSColor(palette.removed)
+            case .hunkHeader, .meta, .context: NSColor(palette.fgFaint)
+            }
+            out.append(NSAttributedString(string: prefix, attributes: [
+                .font: regularFont,
+                .foregroundColor: prefixColor,
+                .paragraphStyle: tabStyle,
+            ]))
+        }
+
+        let chars = Array(line.content)
+        let count = chars.count
+        guard count > 0 else {
+            out.endEditing()
+            return out
+        }
+
+        let baseFg = NSColor(defaultLineForeground(for: line.kind, palette: palette))
+        let mutedFg = NSColor(palette.fgMuted)
+        let primaryFg = NSColor(palette.fgPrimary)
+        var fgColors = Array(repeating: baseFg, count: count)
+        var isBold = Array(repeating: false, count: count)
+        var isItalic = Array(repeating: false, count: count)
+
+        if line.kind != .meta && line.kind != .hunkHeader {
+            let syntaxSpans = OrbitDiffLightweightSyntaxLexer.tokenize(line: line.content, fileExtension: fileExtension)
+            for span in syntaxSpans {
+                let lo = max(0, min(span.start, count))
+                let hi = max(lo, min(span.end, count))
+                guard hi > lo else { continue }
+                let color = span.kind == .comment ? mutedFg : baseFg
+                let bold = span.kind == .keyword
+                let italic = span.kind == .comment
+                for pos in lo..<hi {
+                    fgColors[pos] = color
+                    isBold[pos] = bold
+                    isItalic[pos] = italic
+                }
+            }
+        }
+
+        var bgColors = Array<NSColor?>(repeating: nil, count: count)
+        if !intralineSpans.isEmpty {
+            let pillBg: NSColor = {
+                switch line.kind {
+                case .added:
+                    return NSColor(palette.added.opacity(palette.isDark ? 0.28 : 0.20))
+                case .removed:
+                    return NSColor(palette.removed.opacity(palette.isDark ? 0.30 : 0.20))
+                default:
+                    return NSColor(palette.subtleFill)
+                }
+            }()
+            for span in intralineSpans {
+                let lo = max(0, min(span.start, count))
+                let hi = max(lo, min(span.end, count))
+                guard hi > lo else { continue }
+                for pos in lo..<hi {
+                    bgColors[pos] = pillBg
+                    isBold[pos] = true
+                }
+            }
+        }
+
+        for match in findMatches {
+            let lo = max(0, min(match.start, count))
+            let hi = max(lo, min(match.end, count))
+            guard hi > lo else { continue }
+            let isActive = match.id == activeFindMatchId
+            let matchBg = NSColor(palette.warning.opacity(isActive ? 0.56 : 0.28))
+            for pos in lo..<hi {
+                bgColors[pos] = matchBg
+                fgColors[pos] = primaryFg
+                if isActive { isBold[pos] = true }
+            }
+        }
+
+        var runStart = 0
+        while runStart < count {
+            var runEnd = runStart + 1
+            let refFg = fgColors[runStart]
+            let refBg = bgColors[runStart]
+            let refBold = isBold[runStart]
+            let refItalic = isItalic[runStart]
+            while runEnd < count
+                && fgColors[runEnd] === refFg
+                && bgColors[runEnd] == refBg
+                && isBold[runEnd] == refBold
+                && isItalic[runEnd] == refItalic
+            {
+                runEnd += 1
+            }
+
+            let font: NSFont = if refBold && refItalic {
+                boldItalicFont
+            } else if refBold {
+                boldFont
+            } else if refItalic {
+                italicFont
+            } else {
+                regularFont
+            }
+            var attrs: [NSAttributedString.Key: Any] = [
+                .font: font,
+                .foregroundColor: refFg,
+                .paragraphStyle: tabStyle,
+            ]
+            if let refBg {
+                attrs[.backgroundColor] = refBg
+            }
+            out.append(NSAttributedString(string: String(chars[runStart..<runEnd]), attributes: attrs))
+            runStart = runEnd
+        }
+        out.endEditing()
+        return out
     }
 
     private static func defaultLineForeground(for kind: FfiDiffLineKind, palette: OrbitPalette) -> Color {

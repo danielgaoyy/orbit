@@ -62,7 +62,6 @@ struct OrbitMacMenuBarHUDView: View {
                         .foregroundStyle(palette.fgSecondary)
                 }
                 .buttonStyle(OrbitMacTactilePlainButtonStyle())
-                .orbitPointingHandCursor()
                 .help(OrbitL10n.tr("New Conversation"))
 
                 Button(action: onOpenQuickPrompt) {
@@ -71,7 +70,6 @@ struct OrbitMacMenuBarHUDView: View {
                         .foregroundStyle(palette.accentSky)
                 }
                 .buttonStyle(OrbitMacTactilePlainButtonStyle())
-                .orbitPointingHandCursor()
                 .help(OrbitL10n.tr("Quick Dispatch"))
             }
             .padding(.horizontal, 14)
@@ -311,7 +309,6 @@ struct OrbitMacMenuBarHUDView: View {
                         )
                     }
                     .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
-                    .orbitPointingHandCursor(!isResolving)
                     .disabled(isResolving)
                 } else if approval == nil && isHydratingApprovals {
                     OrbitMacActivitySpinner(.inline)
@@ -394,7 +391,6 @@ private struct OrbitMacMenuBarRunningRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(OrbitMacTactilePlainButtonStyle())
-        .orbitPointingHandCursor()
         .onHover { isHovered = $0 }
     }
 }
@@ -435,7 +431,6 @@ private struct OrbitMacMenuBarFooterRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(OrbitMacTactilePlainButtonStyle())
-        .orbitPointingHandCursor(!disabled)
         .disabled(disabled)
         .onHover { isHovered = $0 }
     }

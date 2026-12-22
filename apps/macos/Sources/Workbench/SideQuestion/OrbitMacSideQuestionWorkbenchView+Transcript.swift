@@ -4,22 +4,11 @@ import OrbitAppleCore
 import OrbitAppleLogic
 import SwiftUI
 
-// MARK: - Sticky-Bottom Tracking Preference Key (macOS 14+ Safe)
-
-private struct OrbitSideQuestionBottomMaxYKey: PreferenceKey {
-    static let defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = nextValue()
-    }
-}
-
-// MARK: - Side Question Transcript, Empty Prompts, Bubbles & Trace Cards
+// MARK: - Unified `/btw` Side Question Conversation Surface (100% Main Stage Component Parity)
 
 extension OrbitMacSideQuestionWorkbenchView {
-    private static let scrollCoordinateSpaceName = "orbitSideQuestionScrollSpace"
-
     @ViewBuilder
-    func sideQuestionTranscriptScrollView(
+    func sideQuestionConversationSurface(
         palette: OrbitPalette,
         scope: OrbitInspectorTabScopeContext,
         scopedStageStore: OrbitStageStore?,
@@ -27,173 +16,150 @@ extension OrbitMacSideQuestionWorkbenchView {
         agentId: String,
         threadKey: String,
         storageKey: String,
-        messages: [OrbitSideQuestionMessage],
-        threadTraceSteps: [OrbitSideQuestionTraceStep],
+        turns: [OrbitProjectedSideQuestionTurn],
+        scopedRecentFiles: [FfiSessionTouchedFile],
         isStreaming: Bool,
-        writeBlockedReason: String?,
-        promotePromptText: String?,
-        latestAssistantId: String?,
-        hasAssistantBubbleForInFlightTurn: Bool
+        behindEvents: UInt64,
+        hasMessages: Bool,
+        promotePromptText: String?
     ) -> some View {
-        ScrollViewReader { scrollProxy in
-            ZStack(alignment: .bottom) {
-                GeometryReader { viewportGeo in
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 10) {
-                            if messages.isEmpty && !isStreaming {
-                                emptySideQuestionPrompts(
-                                    palette: palette,
-                                    scope: scope,
-                                    scopedStageStore: scopedStageStore,
-                                    hostId: hostId,
-                                    agentId: agentId,
-                                    threadKey: threadKey,
-                                    storageKey: storageKey
-                                )
-                            } else {
-                                ForEach(Array(messages.enumerated()), id: \.element.id) { idx, msg in
-                                    let isLatestAssistant = !msg.isUser && msg.id == latestAssistantId
-                                    let turnSteps = msg.isUser
-                                        ? []
-                                        : resolveTurnTraceSteps(
-                                            for: msg,
-                                            isLatestAssistant: isLatestAssistant,
-                                            isThreadStreaming: isStreaming,
-                                            threadStorageKey: storageKey
-                                        )
-                                    let precedingUserPrompt: String? = {
-                                        guard !msg.isUser, idx > 0 else { return promotePromptText }
-                                        return messages[..<idx].last(where: { $0.isUser })?.text ?? promotePromptText
-                                    }()
-                                    let turnBlockedReason: String? = {
-                                        guard !msg.isUser else { return nil }
-                                        if let direct = msg.writeBlockedReason, !direct.isEmpty { return direct }
-                                        if let eid = msg.entryId,
-                                           let byEntry = store.ui.sideQuestionWriteBlockedByEntryId[eid],
-                                           !byEntry.isEmpty
-                                        {
-                                            return byEntry
-                                        }
-                                        if let byId = store.ui.sideQuestionWriteBlockedByEntryId[msg.id], !byId.isEmpty {
-                                            return byId
-                                        }
-                                        if isLatestAssistant, let threadBlocked = writeBlockedReason, !threadBlocked.isEmpty {
-                                            return threadBlocked
-                                        }
-                                        return nil
-                                    }()
-                                    sideQuestionMessageBubble(
-                                        msg: msg,
-                                        turnSteps: turnSteps,
-                                        turnWriteBlockedReason: turnBlockedReason,
-                                        promoteInitialPrompt: precedingUserPrompt,
-                                        isTurnStreaming: isLatestAssistant && isStreaming,
-                                        scope: scope,
-                                        hostId: hostId,
-                                        agentId: agentId,
-                                        threadKey: threadKey,
-                                        palette: palette
-                                    )
-                                    .id(msg.id)
-                                }
+        let orderedTurnKeys = turns.map(\.id)
+        let contentRevision = OrbitSideQuestionTurnProjection.contentRevision(
+            turns: turns,
+            isStreaming: isStreaming
+        )
+        let effectiveCwd = scope.validCwd ?? scope.effectiveCwd
 
-                                if isStreaming && !hasAssistantBubbleForInFlightTurn {
-                                    VStack(alignment: .leading, spacing: 8) {
-                                        if !threadTraceSteps.isEmpty {
-                                            sideQuestionTraceCard(
-                                                steps: threadTraceSteps,
-                                                isStreaming: true,
-                                                scope: scope,
-                                                palette: palette,
-                                                entryTraceKey: "pending::\(storageKey)"
-                                            )
-                                        }
-                                        HStack(spacing: 6) {
-                                            OrbitMacActivitySpinner(.inline)
-                                            Text(OrbitL10n.tr("Thinking…"))
-                                                .font(.system(size: 13))
-                                                .foregroundStyle(palette.fgMuted)
-                                        }
-                                    }
-                                    .padding(10)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .background(palette.code, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                            .strokeBorder(palette.hairline, lineWidth: 0.5)
-                                    )
-                                    .id("inflight-\(storageKey)")
-                                }
-                            }
+        OrbitMacStreamConversationSurface(
+            preferences: preferences,
+            controller: conversationController,
+            scopeKey: "btw::\(storageKey)",
+            orderedTurnKeys: orderedTurnKeys,
+            contentRevision: contentRevision,
+            isRunning: isStreaming,
+            hasTurns: !turns.isEmpty,
+            centersEmptyOverlay: false,
+            anchorRegistry: turnAnchorRegistry
+        ) {
+            ForEach(Array(turns.enumerated()), id: \.element.id) { idx, turn in
+                let isLastTurn = idx == turns.count - 1
+                let topGap: CGFloat = idx == 0 ? 0 : 20
 
-                            Color.clear
-                                .frame(height: 1)
-                                .background(
-                                    GeometryReader { bottomGeo in
-                                        Color.clear.preference(
-                                            key: OrbitSideQuestionBottomMaxYKey.self,
-                                            value: bottomGeo.frame(in: .named(Self.scrollCoordinateSpaceName)).maxY
-                                        )
-                                    }
-                                )
-                                .id("bottom-\(storageKey)")
-                        }
-                        .padding(12)
+                OrbitSideQuestionTurnRowView(
+                    turn: turn,
+                    isLastTurn: isLastTurn,
+                    scope: scope,
+                    cwd: effectiveCwd,
+                    hostId: hostId,
+                    agentId: agentId,
+                    threadKey: threadKey,
+                    store: store,
+                    preferences: preferences,
+                    router: stageActionRouter,
+                    palette: palette,
+                    onSendToMain: { text in
+                        sendAnswerToScopedMainSession(text, scope: scope)
+                    },
+                    writeBlockedBanner: { reason, initialPrompt in
+                        writeBlockedRecoveryBanner(
+                            reason: reason,
+                            palette: palette,
+                            hostId: hostId,
+                            agentId: agentId,
+                            threadKey: threadKey,
+                            initialPrompt: initialPrompt,
+                            inBubble: true
+                        )
                     }
-                    .coordinateSpace(name: Self.scrollCoordinateSpaceName)
-                    .onAppear {
-                        scrollViewportHeight = viewportGeo.size.height
-                    }
-                    .onChange(of: viewportGeo.size.height) { _, nextH in
-                        scrollViewportHeight = nextH
-                    }
-                    .onPreferenceChange(OrbitSideQuestionBottomMaxYKey.self) { bottomMaxY in
-                        guard scrollViewportHeight > 20 else { return }
-                        let pinned = bottomMaxY <= (scrollViewportHeight + 44)
-                        if pinned != isPinnedToBottom {
-                            isPinnedToBottom = pinned
-                        }
-                    }
-                    .onChange(of: messages.last?.id) { _, lastId in
-                        guard isPinnedToBottom, let lastId else { return }
-                        scrollProxy.scrollTo(lastId, anchor: .bottom)
-                    }
-                    .onChange(of: messages.last?.text.utf8.count ?? 0) { _, _ in
-                        guard isPinnedToBottom else { return }
-                        if let lastId = messages.last?.id {
-                            scrollProxy.scrollTo(lastId, anchor: .bottom)
-                        }
-                    }
-                }
-
-                if !isPinnedToBottom && (!messages.isEmpty || isStreaming) {
-                    Button {
-                        isPinnedToBottom = true
-                        if let lastId = messages.last?.id {
-                            scrollProxy.scrollTo(lastId, anchor: .bottom)
-                        } else {
-                            scrollProxy.scrollTo("bottom-\(storageKey)", anchor: .bottom)
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "arrow.down")
-                                .font(.system(size: 11, weight: .semibold))
-                            Text(OrbitL10n.tr("Latest"))
-                                .font(.system(size: 11, weight: .medium))
-                        }
-                        .foregroundStyle(palette.fgPrimary)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .orbitLiquidGlassCapsule(interactive: true)
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.bottom, 10)
-                }
+                )
+                .background(
+                    OrbitMacTurnFrameReporter(
+                        turnKey: turn.id,
+                        anchorRegistry: turnAnchorRegistry
+                    )
+                )
+                .padding(.top, topGap)
             }
+        } emptyOverlay: {
+            emptySideQuestionPrompts(
+                palette: palette,
+                scope: scope,
+                scopedStageStore: scopedStageStore,
+                hostId: hostId,
+                agentId: agentId,
+                threadKey: threadKey,
+                storageKey: storageKey
+            )
+        } bottomDock: {
+            OrbitSideQuestionRichComposerView(
+                store: store,
+                preferences: preferences,
+                palette: palette,
+                hostId: hostId,
+                scopeMatchesActiveHost: scope.matchesActiveStoreHost(store),
+                validCwd: scope.validCwd,
+                storageKey: storageKey,
+                recentSessionFiles: scopedRecentFiles,
+                isBusy: isStreaming,
+                focusNonce: composerFocusNonce,
+                behindEvents: behindEvents,
+                hasMessages: hasMessages,
+                isRefreshingSnapshot: isRefreshingSnapshot,
+                onSubmit: { question in
+                    conversationController.requestScrollToBottom()
+                    submitSideQuestion(
+                        question: question,
+                        hostId: hostId,
+                        agentId: agentId,
+                        threadKey: threadKey,
+                        storageKey: storageKey
+                    )
+                },
+                onStop: {
+                    store.cancelSideQuestionScoped(
+                        hostId: hostId,
+                        agentId: agentId,
+                        threadKey: threadKey
+                    )
+                },
+                onSyncContext: {
+                    refreshSideQuestionContext(
+                        hostId: hostId,
+                        agentId: agentId,
+                        threadKey: threadKey,
+                        storageKey: storageKey
+                    )
+                },
+                onPromote: { newWorktree in
+                    Task { @MainActor in
+                        await store.promoteSideQuestionToSession(
+                            hostId: hostId,
+                            agentId: agentId,
+                            threadKey: threadKey,
+                            newWorktree: newWorktree,
+                            initialPrompt: promotePromptText
+                        )
+                    }
+                },
+                onNewThread: {
+                    openFreshSideQuestionTab(scope: scope)
+                },
+                onResetThread: {
+                    Task { @MainActor in
+                        pendingForceFreshForkByThreadKey.removeValue(forKey: storageKey)
+                        await store.resetSideQuestionThread(
+                            hostId: hostId,
+                            agentId: agentId,
+                            threadKey: threadKey
+                        )
+                    }
+                }
+            )
+            .id(storageKey)
         }
     }
 
-    // MARK: - Context-Aware Empty Prompts (Scoped to `scope.sessionScope`)
+    // MARK: - Context-Aware Empty Prompts (Minimalist Borderless Hover Rows on `palette.canvas`)
 
     @ViewBuilder
     func emptySideQuestionPrompts(
@@ -234,15 +200,30 @@ extension OrbitMacSideQuestionWorkbenchView {
             activeFile: activeFile
         )
 
-        VStack(alignment: .leading, spacing: 10) {
-            Text(OrbitL10n.tr("Ask a read-only side question without interrupting the active turn."))
-                .font(.system(size: 13))
-                .foregroundStyle(palette.fgMuted)
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Image(systemName: "text.bubble")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(palette.fgMuted)
+                    Text("/btw")
+                        .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(palette.fgPrimary)
+                }
+                Text(OrbitL10n.tr("Ask a read-only side question without interrupting the active turn."))
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(palette.fgMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.horizontal, 4)
 
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 2) {
                 ForEach(suggestions, id: \.self) { prompt in
-                    Button {
-                        isPinnedToBottom = true
+                    OrbitSideQuestionEmptyPromptRow(
+                        prompt: prompt,
+                        palette: palette
+                    ) {
+                        conversationController.requestScrollToBottom()
                         submitSideQuestion(
                             question: prompt,
                             hostId: hostId,
@@ -250,136 +231,11 @@ extension OrbitMacSideQuestionWorkbenchView {
                             threadKey: threadKey,
                             storageKey: storageKey
                         )
-                    } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: "sparkle")
-                                .font(.system(size: 11))
-                                .foregroundStyle(palette.fgMuted)
-                            Text(prompt)
-                                .font(.system(size: 13))
-                                .foregroundStyle(palette.fgSecondary)
-                                .lineLimit(2)
-                                .multilineTextAlignment(.leading)
-                            Spacer()
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
-                        .background(palette.elevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .strokeBorder(palette.hairline, lineWidth: 0.5)
-                        )
                     }
-                    .buttonStyle(.plain)
                 }
             }
         }
         .padding(.top, 8)
-    }
-
-    // MARK: - Message Bubble (Trace Disclosure Rendered ABOVE Assistant Answer!)
-
-    @ViewBuilder
-    func sideQuestionMessageBubble(
-        msg: OrbitSideQuestionMessage,
-        turnSteps: [OrbitSideQuestionTraceStep],
-        turnWriteBlockedReason: String?,
-        promoteInitialPrompt: String?,
-        isTurnStreaming: Bool,
-        scope: OrbitInspectorTabScopeContext,
-        hostId: String,
-        agentId: String,
-        threadKey: String,
-        palette: OrbitPalette
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Text(msg.isUser ? OrbitL10n.tr("You") : "/btw")
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(msg.isUser ? palette.fgSecondary : palette.fgMuted)
-                Spacer()
-                if !msg.isUser && !msg.text.isEmpty {
-                    Button {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(msg.text, forType: .string)
-                        store.showToast(OrbitL10n.tr("Copied answer"), style: .info)
-                    } label: {
-                        Image(systemName: "doc.on.doc")
-                            .font(.system(size: 11))
-                            .foregroundStyle(palette.fgMuted)
-                    }
-                    .buttonStyle(.plain)
-                    .help(OrbitL10n.tr("Copy"))
-
-                    Button {
-                        sendAnswerToScopedMainSession(msg.text, scope: scope)
-                    } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: "arrow.up.right.square")
-                                .font(.system(size: 11))
-                            Text(OrbitL10n.tr("Send to Main"))
-                                .font(.system(size: 11, weight: .medium))
-                        }
-                        .foregroundStyle(palette.fgMuted)
-                    }
-                    .buttonStyle(.plain)
-                    .help(OrbitL10n.tr("Send to main (⇧-Click to send now)"))
-                }
-            }
-
-            if msg.isUser {
-                Text(msg.text)
-                    .font(.system(size: 13))
-                    .foregroundStyle(palette.fgPrimary)
-                    .textSelection(.enabled)
-            } else {
-                if !turnSteps.isEmpty {
-                    sideQuestionTraceCard(
-                        steps: turnSteps,
-                        isStreaming: isTurnStreaming,
-                        scope: scope,
-                        palette: palette,
-                        entryTraceKey: msg.entryId ?? msg.id
-                    )
-                }
-
-                if let blocked = turnWriteBlockedReason, !blocked.isEmpty {
-                    writeBlockedRecoveryBanner(
-                        reason: blocked,
-                        palette: palette,
-                        hostId: hostId,
-                        agentId: agentId,
-                        threadKey: threadKey,
-                        initialPrompt: promoteInitialPrompt ?? blocked,
-                        inBubble: true
-                    )
-                }
-
-                if msg.text.isEmpty {
-                    if turnWriteBlockedReason == nil {
-                        HStack(spacing: 6) {
-                            OrbitMacActivitySpinner(.inline)
-                            Text(OrbitL10n.tr("Thinking…"))
-                                .font(.system(size: 13))
-                                .foregroundStyle(palette.fgMuted)
-                        }
-                    }
-                } else {
-                    OrbitInspectorAsyncMarkdownView(
-                        markdown: msg.text,
-                        density: preferences.density,
-                        compact: true,
-                        store: store,
-                        cacheKey: "btw::\(msg.id)::\(msg.text.utf8.count)",
-                        scope: scope,
-                        streaming: isTurnStreaming
-                    )
-                }
-            }
-        }
-        .padding(msg.isUser ? 12 : 10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .modifier(OrbitSideQuestionBubbleSurfaceModifier(isUser: msg.isUser, codeFill: palette.code, hairline: palette.hairline))
     }
 
     private func sendAnswerToScopedMainSession(_ text: String, scope: OrbitInspectorTabScopeContext) {
@@ -414,155 +270,200 @@ extension OrbitMacSideQuestionWorkbenchView {
             }
         }
     }
+}
 
-    @ViewBuilder
-    func sideQuestionTraceCard(
-        steps: [OrbitSideQuestionTraceStep],
-        isStreaming: Bool,
-        scope: OrbitInspectorTabScopeContext,
-        palette: OrbitPalette,
-        entryTraceKey: String
-    ) -> some View {
-        let isExpanded = expandedTraceByEntryKey[entryTraceKey] ?? isStreaming
-        VStack(alignment: .leading, spacing: 6) {
-            Button {
-                expandedTraceByEntryKey[entryTraceKey] = !isExpanded
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(palette.fgMuted)
-                    OrbitLucideIcon(.brain, size: 12)
-                        .foregroundStyle(palette.fgSecondary)
-                    Text(OrbitL10n.fmt("Trace (%d)", steps.count))
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(palette.fgSecondary)
-                    Spacer()
-                    if isStreaming {
-                        OrbitMacActivitySpinner(.inline)
-                    }
+// MARK: - Main-Stage-Aligned `/btw` Turn Row (Liquid Glass Prompt Bubble + Step Group Disclosure + Borderless Prose)
+
+private struct OrbitSideQuestionTurnRowView<WriteBlockedBanner: View>: View {
+    let turn: OrbitProjectedSideQuestionTurn
+    let isLastTurn: Bool
+    let scope: OrbitInspectorTabScopeContext
+    let cwd: String
+    let hostId: String
+    let agentId: String
+    let threadKey: String
+    @Bindable var store: OrbitMacAppStore
+    @Bindable var preferences: OrbitMacWindowPreferences
+    let router: OrbitMacStageActionRouter
+    let palette: OrbitPalette
+    let onSendToMain: (String) -> Void
+    @ViewBuilder let writeBlockedBanner: (String, String) -> WriteBlockedBanner
+
+    @State private var hoverState = OrbitTurnHoverState()
+
+    var body: some View {
+        let projectedSteps: OrbitProjectedStepGroup? = turn.traceSteps.isEmpty
+            ? nil
+            : OrbitSideQuestionTurnProjection.projectStepGroup(
+                steps: turn.traceSteps,
+                turnIndex: turn.turnIndex,
+                isStreaming: turn.isStreaming
+            )
+        let hasAssistantText = !turn.assistantText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let showsThinkingRow = turn.isStreaming
+            && !hasAssistantText
+            && projectedSteps == nil
+            && (turn.writeBlockedReason?.isEmpty ?? true)
+        let showsFooter = hasAssistantText && !turn.isStreaming
+
+        VStack(alignment: .leading, spacing: 14) {
+            if let promptItem = turn.userPromptItem {
+                let pres = OrbitMacStageLogic.extractPromptPresentation(from: promptItem)
+                if !pres.isEmpty {
+                    OrbitMacUserPromptBubble(
+                        item: promptItem,
+                        presentation: pres,
+                        cwd: cwd,
+                        density: preferences.density,
+                        highlightQuery: "",
+                        allowRewind: false,
+                        router: router
+                    )
+                    .equatable()
                 }
             }
-            .buttonStyle(.plain)
 
-            if isExpanded {
-                VStack(alignment: .leading, spacing: 5) {
-                    ForEach(steps) { step in
-                        let locations = step.detail.map { OrbitSideQuestionTracePathLogic.extractLocations(from: $0) } ?? []
-                        HStack(alignment: .top, spacing: 6) {
-                            stepIcon(for: step, palette: palette)
-                                .padding(.top, 2)
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(step.label)
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundStyle(step.isError ? palette.danger : palette.fgPrimary)
-                                if let detail = step.detail, !detail.isEmpty {
-                                    let trimmedDetail = detail.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    if locations.count == 1,
-                                       locations[0].displayText == trimmedDetail || locations[0].path == trimmedDetail
-                                    {
-                                        let loc = locations[0]
-                                        Button {
-                                            scope.openFileAtLocation(path: loc.path, line: loc.line, store: store)
-                                        } label: {
-                                            HStack(spacing: 4) {
-                                                Image(systemName: "doc.text")
-                                                    .font(.system(size: 11))
-                                                Text(loc.displayText)
-                                                    .font(.system(size: 11, design: .monospaced))
-                                                    .underline()
-                                                    .lineLimit(1)
-                                            }
-                                            .foregroundStyle(palette.fgSecondary)
-                                        }
-                                        .buttonStyle(.plain)
-                                    } else {
-                                        Text(detail)
-                                            .font(.system(size: 11, design: .monospaced))
-                                            .foregroundStyle(palette.fgMuted)
-                                            .lineLimit(4)
-                                        if !locations.isEmpty {
-                                            ScrollView(.horizontal, showsIndicators: false) {
-                                                HStack(spacing: 5) {
-                                                    ForEach(locations, id: \.self) { loc in
-                                                        Button {
-                                                            scope.openFileAtLocation(path: loc.path, line: loc.line, store: store)
-                                                        } label: {
-                                                            HStack(spacing: 3) {
-                                                                Image(systemName: "arrow.up.right.doc")
-                                                                    .font(.system(size: 11))
-                                                                Text(loc.displayText)
-                                                                    .font(.system(size: 11, design: .monospaced))
-                                                                    .lineLimit(1)
-                                                            }
-                                                            .foregroundStyle(palette.fgSecondary)
-                                                            .padding(.horizontal, 6)
-                                                            .padding(.vertical, 2)
-                                                            .background(palette.subtleFill, in: Capsule())
-                                                        }
-                                                        .buttonStyle(.plain)
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            Spacer(minLength: 4)
-                        }
-                    }
+            if let stepGroup = projectedSteps {
+                OrbitMacStepGroupDisclosure(
+                    items: stepGroup.items,
+                    summary: stepGroup.summary,
+                    isWorkActive: turn.isStreaming && !hasAssistantText,
+                    isTrailingLatest: isLastTurn && !hasAssistantText,
+                    autoOpenForError: stepGroup.hasError,
+                    liveStartedAtMs: nil,
+                    foldHint: nil,
+                    cwd: cwd,
+                    density: preferences.density,
+                    highlightQuery: "",
+                    router: router,
+                    agentId: agentId,
+                    turnIndex: turn.turnIndex,
+                    workOrdinal: 0,
+                    anchorSeq: Int64(turn.turnIndex + 1),
+                    stepDisplayMode: preferences.stepDisplayMode
+                )
+                .equatable()
+            }
+
+            if let blocked = turn.writeBlockedReason, !blocked.isEmpty {
+                writeBlockedBanner(blocked, turn.promoteInitialPrompt ?? blocked)
+            }
+
+            if hasAssistantText {
+                OrbitInspectorAsyncMarkdownView(
+                    markdown: turn.assistantText,
+                    density: preferences.density,
+                    compact: false,
+                    store: store,
+                    cacheKey: "btw::\(turn.assistantMessage?.id ?? turn.id)::\(turn.assistantText.utf8.count)",
+                    scope: scope,
+                    streaming: turn.isStreaming,
+                    externalRouter: router
+                )
+            } else if showsThinkingRow {
+                HStack(spacing: 7) {
+                    OrbitMacActivitySpinner(.inline)
+                    Text(OrbitL10n.tr("Thinking…"))
+                        .font(.system(size: 13, weight: .regular))
+                        .foregroundStyle(palette.fgMuted)
                 }
-                .padding(.top, 2)
+                .padding(.vertical, 3)
+            }
+
+            if showsFooter {
+                sideQuestionTurnFooter(replyText: turn.assistantText)
             }
         }
-        .padding(8)
-        .background(palette.elevated.opacity(0.75), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .strokeBorder(palette.hairline, lineWidth: 0.5)
-        )
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .onHover { hovering in
+            if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                return
+            }
+            if hoverState.isHovered != hovering {
+                hoverState.isHovered = hovering
+            }
+        }
     }
 
     @ViewBuilder
-    func stepIcon(for step: OrbitSideQuestionTraceStep, palette: OrbitPalette) -> some View {
-        if step.isRunning {
-            OrbitMacActivitySpinner(.inline)
-        } else if step.isError {
-            Image(systemName: "xmark.circle.fill")
-                .font(.system(size: 11))
-                .foregroundStyle(palette.danger)
-        } else if step.kind.lowercased().contains("think") || step.kind.lowercased().contains("reason") {
-            Image(systemName: "sparkles")
-                .font(.system(size: 11))
-                .foregroundStyle(palette.fgMuted)
-        } else {
-            Image(systemName: "wrench.and.screwdriver")
-                .font(.system(size: 11))
-                .foregroundStyle(palette.fgMuted)
+    private func sideQuestionTurnFooter(replyText: String) -> some View {
+        let isVisible = isLastTurn || hoverState.isHovered
+        ZStack(alignment: .leading) {
+            Color.clear
+                .frame(height: OrbitStageFooterStyle.buttonSize)
+            if isVisible {
+                HStack(spacing: 6) {
+                    OrbitMacStageCopyButton(text: replyText)
+
+                    OrbitMacGhostActionButton(
+                        cornerRadius: OrbitStageFooterStyle.buttonCornerRadius,
+                        horizontalPadding: 6,
+                        minSize: CGSize(width: 22, height: OrbitStageFooterStyle.buttonSize)
+                    ) {
+                        onSendToMain(replyText)
+                    } label: { isHovered in
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.up.right.square")
+                                .font(.system(size: 11, weight: .medium))
+                            Text(OrbitL10n.tr("Send to Main"))
+                                .font(.system(size: 11.5, weight: .medium))
+                        }
+                        .foregroundStyle(
+                            isHovered
+                                ? OrbitStageFooterStyle.hoveredActionForeground(in: palette)
+                                : OrbitStageFooterStyle.restingForeground(in: palette)
+                        )
+                    }
+                    .help(OrbitL10n.tr("Send to main (⇧-Click to send now)"))
+                }
+                .transition(.opacity)
+            }
         }
+        .frame(height: OrbitStageFooterStyle.buttonSize)
+        .animation(.easeOut(duration: 0.14), value: isVisible)
     }
 }
 
-private struct OrbitSideQuestionBubbleSurfaceModifier: ViewModifier {
-    let isUser: Bool
-    let codeFill: Color
-    let hairline: Color
+// MARK: - Quiet Hover Prompt Row for Empty `/btw` Thread
 
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if isUser {
-            content
-                .orbitLiquidGlassSurface(cornerRadius: 14, interactive: false)
-        } else {
-            content
-                .background(
-                    codeFill,
-                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(hairline, lineWidth: 0.5)
-                )
+private struct OrbitSideQuestionEmptyPromptRow: View {
+    let prompt: String
+    let palette: OrbitPalette
+    let action: () -> Void
+
+    @State private var isHovered: Bool = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: "sparkle")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(isHovered ? palette.fgSecondary : palette.fgMuted)
+                    .frame(width: 16, alignment: .center)
+                Text(prompt)
+                    .font(.system(size: 13, weight: .regular))
+                    .foregroundStyle(isHovered ? palette.fgPrimary : palette.fgSecondary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                Spacer(minLength: 4)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 7)
+            .background(
+                isHovered ? palette.activeRowFill : Color.clear,
+                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .orbitPointingHandCursor()
+        .onHover { hovering in
+            if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                return
+            }
+            if isHovered != hovering {
+                isHovered = hovering
+            }
         }
     }
 }

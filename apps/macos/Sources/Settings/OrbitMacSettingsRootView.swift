@@ -113,7 +113,6 @@ struct OrbitMacSettingsRootView: View {
                                 .foregroundStyle(palette.fgFaint)
                         }
                         .buttonStyle(.plain)
-                        .orbitPointingHandCursor()
                         .help(OrbitL10n.tr("Clear search"))
                     }
                 }
@@ -326,7 +325,6 @@ struct OrbitMacSettingsRootView: View {
                 .orbitLiquidGlassCapsule(interactive: true)
         }
         .buttonStyle(OrbitMacTactilePlainButtonStyle())
-        .orbitPointingHandCursor()
         .help("\(OrbitL10n.tr("Close")) (Esc)")
         .accessibilityLabel(OrbitL10n.tr("Close"))
     }
@@ -372,7 +370,6 @@ struct OrbitMacSettingsRootView: View {
             )
         }
         .buttonStyle(OrbitMacTactilePlainButtonStyle())
-        .orbitPointingHandCursor()
         .fixedSize()
         .help(OrbitL10n.tr("Inspect and configure a specific host without changing your active conversation"))
     }
@@ -668,7 +665,6 @@ private struct OrbitMacSettingsSidebarRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .orbitPointingHandCursor()
         .onHover { hovering in
             if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
                 return

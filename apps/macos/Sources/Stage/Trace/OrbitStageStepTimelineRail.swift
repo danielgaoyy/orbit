@@ -92,7 +92,6 @@ struct OrbitMacStepTimelineRail: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(OrbitMacTactilePlainButtonStyle())
-                .orbitPointingHandCursor()
             }
 
             let keyedVisibleItems: [(id: String, absoluteIdx: Int, item: FfiTimelineItem)] = {
@@ -180,11 +179,24 @@ struct OrbitMacStepTimelineRail: View {
     }
 
     static func itemNeedsLiveSubagents(_ item: FfiTimelineItem) -> Bool {
-        guard case let .toolCall(_, _, _, _, _, detail, stepDescriptor, _, _) = item else {
+        switch item {
+        case .agentMessage:
+            return true
+        case let .assistantMessage(_, _, text, _, _, _):
+            return text.contains("<") && text.range(of: "<agent-embed", options: .caseInsensitive) != nil
+        case let .toolCall(_, _, _, _, _, detail, stepDescriptor, _, _):
+            if case .subagent = detail { return true }
+            if stepDescriptor?.iconKind == .subagent { return true }
+            if case let .generic(toolName, argumentsJson) = detail {
+                return OrbitStageParityLogic.parseWaitAgentsToolCall(
+                    toolName: toolName,
+                    argumentsJson: argumentsJson
+                ) != nil || OrbitStageParityLogic.classifyGenericSubagentTool(toolName) != nil
+            }
+            return false
+        default:
             return false
         }
-        if case .subagent = detail { return true }
-        return stepDescriptor?.iconKind == .subagent
     }
 
     static func itemNeedsSubagentEntries(_ item: FfiTimelineItem) -> Bool {

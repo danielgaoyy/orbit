@@ -277,7 +277,16 @@ async fn handle_wire_rpc_fleet_inner(
             rt.account_slots.rename_slot(provider, &slot_id, &label).await?;
             Ok::<_, anyhow::Error>(())
         };
-        SetAccountFailoverPolicy { request_id: r, policy } => "set_failover_policy_failed" => |rt| rt.account_slots.set_policy(policy);
+        SetAccountFailoverPolicy { request_id: r, policy } => "set_failover_policy_failed" => |rt| async move {
+            rt.account_slots.set_policy(policy).await?;
+            let quotas = rt.account_slots.cached_quotas().await;
+            for updated in rt.account_slots.reconcile_active_failovers(&quotas).await {
+                let _ = rt.orchestrator.broadcast_tx.send(
+                    DaemonBroadcast::ConversationFailoverUpdated(updated),
+                );
+            }
+            Ok::<_, anyhow::Error>(())
+        };
     );
 
     let req = rpc_dispatch_ack!(req;

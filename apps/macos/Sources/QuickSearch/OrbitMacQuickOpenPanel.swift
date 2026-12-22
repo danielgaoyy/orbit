@@ -591,7 +591,6 @@ private struct OrbitMacQuickOpenRowView: View, Equatable {
             .contentShape(Rectangle())
         }
         .buttonStyle(OrbitMacTactilePlainButtonStyle())
-        .orbitPointingHandCursor()
         .onHover { isHovered = $0 }
     }
 }

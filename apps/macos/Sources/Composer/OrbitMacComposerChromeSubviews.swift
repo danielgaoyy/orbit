@@ -35,7 +35,6 @@ struct OrbitMacDirectiveTokenChip: View, Equatable {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .orbitPointingHandCursor()
 
             Button(action: onClear) {
                 Image(systemName: "xmark")
@@ -45,7 +44,6 @@ struct OrbitMacDirectiveTokenChip: View, Equatable {
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
-            .orbitPointingHandCursor()
             .accessibilityLabel(OrbitL10n.fmt("Remove /%@ directive", presentation.displayLabel))
         }
         .padding(.leading, 8)
@@ -124,7 +122,6 @@ struct OrbitMacVoiceRecordingStripView: View {
                     .background(palette.subtleFill, in: Circle())
             }
             .buttonStyle(.plain)
-            .orbitPointingHandCursor()
             .help("\(OrbitL10n.tr("Cancel Recording")) (Esc)")
         }
         .padding(.horizontal, 14)
@@ -163,7 +160,6 @@ struct OrbitMacPersonalAgentProcessingPill: View {
             )
         }
         .buttonStyle(.plain)
-        .orbitPointingHandCursor()
         .onHover { hovering in
             isHovered = hovering
         }
@@ -221,7 +217,6 @@ struct OrbitMacComposerActionCircleButton: View {
         }
         .buttonStyle(OrbitMacTactilePlainButtonStyle())
         .disabled(isMutedDisabled || state.isSubmitting)
-        .orbitPointingHandCursor(!(isMutedDisabled || state.isSubmitting))
         .onHover { isHovered = $0 }
         .accessibilityLabel(state.accessibilityLabel)
         .help(state.tooltip)
@@ -286,7 +281,6 @@ struct OrbitMacComposerMenuPill<Content: View>: View {
         )
         .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: isHovered)
-        .orbitPointingHandCursor()
         .onHover { isHovered = $0 }
     }
 }
@@ -306,7 +300,6 @@ struct OrbitMacComposerAttachIconLabel: View {
             )
             .contentShape(Circle())
             .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: isHovered)
-            .orbitPointingHandCursor()
             .onHover { isHovered = $0 }
     }
 }

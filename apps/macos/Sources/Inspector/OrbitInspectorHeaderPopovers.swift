@@ -159,7 +159,7 @@ struct OrbitInspectorNarrowHeaderOverflowButton: View {
                     } label: {
                         Label(
                             OrbitL10n.fmt("Services (%d/%d)", runningCount, resolvedScripts.scripts.count),
-                            systemImage: "play.square.stack"
+                            systemImage: OrbitMacInspectorView.iconName(for: .scripts)
                         )
                     }
                 }

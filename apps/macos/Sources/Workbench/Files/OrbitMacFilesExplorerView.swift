@@ -92,7 +92,8 @@ public struct OrbitMacFilesExplorerView: View {
         for key in store.ui.dirtyFileKeys where key.hasPrefix(prefix) {
             let rel = OrbitInspectorTabScopeContext.normalizeWorkspaceRelativePath(
                 String(key.dropFirst(prefix.count)),
-                cwd: sc.validCwd
+                cwd: sc.validCwd,
+                allowLocalSymlinkResolution: sc.isLocalHost
             )
             if !rel.isEmpty {
                 out.insert(rel)
@@ -122,7 +123,11 @@ public struct OrbitMacFilesExplorerView: View {
             return nil
         }()
         guard let rawPath = candidateTab?.targetId, !rawPath.isEmpty else { return nil }
-        return OrbitInspectorTabScopeContext.normalizeWorkspaceRelativePath(rawPath, cwd: sc.validCwd)
+        return OrbitInspectorTabScopeContext.normalizeWorkspaceRelativePath(
+            rawPath,
+            cwd: sc.validCwd,
+            allowLocalSymlinkResolution: sc.isLocalHost
+        )
     }
 
     public var body: some View {

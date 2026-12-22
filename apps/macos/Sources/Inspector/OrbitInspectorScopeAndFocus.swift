@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import OrbitAppleLogic
+import os
 import SwiftUI
 
 // MARK: - Canonical Per-Tab Inspector Scope & Path Normalization (`P1-INSP-02`, `P1-INSP-05`, `P3-MAC-INSP-01`)
@@ -146,6 +147,63 @@ struct OrbitInspectorTabScopeContext: Equatable {
         return paneSlot == 0
     }
 
+    private static let localSymlinkResolutionCache = OSAllocatedUnfairLock<[String: String]>(initialState: [:])
+    private static let localSymlinkResolutionCacheLimit = 512
+
+    /// Returns `true` for macOS `autofs` mount roots (`/home`, `/net`, `/Network`) and Linux-only
+    /// virtual/system roots where calling `FileManager` or `URL.resolvingSymlinksInPath()` on macOS
+    /// synchronously blocks on `automountd` kernel VFS IPC (25–60ms+ per uncached lookup!) and can
+    /// never refer to a local macOS workspace directory.
+    static func isUnsafeLocalFilesystemProbePath(_ rawPath: String) -> Bool {
+        let path = rawPath
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\\", with: "/")
+        guard path.hasPrefix("/") else { return false }
+        let blockedRoots = [
+            "/home",
+            "/System/Volumes/Data/home",
+            "/net",
+            "/System/Volumes/Data/net",
+            "/Network",
+            "/root",
+            "/proc",
+            "/sys",
+        ]
+        for root in blockedRoots {
+            if path == root || path.hasPrefix(root + "/") {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Pure zero-syscall lexical normalization of standard macOS `/private/{tmp,var,etc}` root aliases.
+    private static func stripMacPrivateAliasPrefix(_ path: String) -> String {
+        for alias in ["/private/tmp", "/private/var", "/private/etc"] {
+            if path == alias || path.hasPrefix(alias + "/") {
+                return String(path.dropFirst("/private".count))
+            }
+        }
+        return path
+    }
+
+    private static func resolveLocalSymlinkCached(_ path: String) -> String {
+        guard path.hasPrefix("/"), !isUnsafeLocalFilesystemProbePath(path) else {
+            return path
+        }
+        if let cached = localSymlinkResolutionCache.withLock({ $0[path] }) {
+            return cached
+        }
+        let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+        localSymlinkResolutionCache.withLock { cache in
+            if cache.count >= localSymlinkResolutionCacheLimit {
+                cache.removeAll(keepingCapacity: true)
+            }
+            cache[path] = resolved
+        }
+        return resolved
+    }
+
     private static func stripPathPrefix(_ path: String, base: String) -> String? {
         var normBase = base.replacingOccurrences(of: "\\", with: "/")
         while normBase.count > 1 && normBase.hasSuffix("/") {
@@ -162,9 +220,19 @@ struct OrbitInspectorTabScopeContext: Equatable {
         return nil
     }
 
-    /// Normalizes a file path relative to `cwd` (stripping leading `./`, trailing slashes, and workspace root prefix,
-    /// including symlink-resolved `cwd` aliases when both paths are absolute).
-    static func normalizeWorkspaceRelativePath(_ rawPath: String, cwd: String?) -> String {
+    /// Normalizes a file path relative to `cwd` (stripping leading `./`, trailing slashes, and workspace root prefix).
+    ///
+    /// - Strictly zero-syscall by default (`allowLocalSymlinkResolution == false`) so remote Linux/SSH
+    ///   paths (especially `/home/...` on macOS `autofs` `auto_home`) NEVER trigger local VFS / `automountd`
+    ///   stalls or bogus local tilde expansion on `@MainActor`.
+    /// - Standard macOS `/private/{tmp,var,etc}` aliases are matched purely lexically with zero syscalls.
+    /// - When `allowLocalSymlinkResolution == true` on a confirmed local host, symlink resolution is
+    ///   guarded against `autofs` paths and memoized in a bounded cache.
+    static func normalizeWorkspaceRelativePath(
+        _ rawPath: String,
+        cwd: String?,
+        allowLocalSymlinkResolution: Bool = false
+    ) -> String {
         var cleaned = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "\\", with: "/")
         while cleaned.hasPrefix("./") {
@@ -182,20 +250,38 @@ struct OrbitInspectorTabScopeContext: Equatable {
             return stripped
         }
 
-        // Resolve symlinked `cwd` (e.g. `/tmp` -> `/private/tmp` or worktree aliases) before exact relative stripping.
         guard cleaned.hasPrefix("/") else { return cleaned }
+
+        // Pure lexical match for standard macOS `/private/{tmp,var,etc}` aliases (zero syscalls).
+        let lexCwd = stripMacPrivateAliasPrefix(rawCwd)
+        let lexPath = stripMacPrivateAliasPrefix(cleaned)
+        if lexCwd != rawCwd || lexPath != cleaned {
+            if let stripped = stripPathPrefix(lexPath, base: lexCwd) {
+                return stripped
+            }
+        }
+
+        // Only probe the local macOS filesystem when explicitly authorized for a local host
+        // AND neither path enters a macOS `autofs` mount point (`/home`, `/net`, etc.).
+        guard allowLocalSymlinkResolution else { return cleaned }
+
         let expandedCwd = rawCwd.hasPrefix("~")
             ? (rawCwd as NSString).expandingTildeInPath
             : rawCwd
         if expandedCwd != rawCwd, let stripped = stripPathPrefix(cleaned, base: expandedCwd) {
             return stripped
         }
-        guard expandedCwd.hasPrefix("/") else { return cleaned }
-        let resolvedCwd = URL(fileURLWithPath: expandedCwd).resolvingSymlinksInPath().path
+        guard expandedCwd.hasPrefix("/"),
+              !isUnsafeLocalFilesystemProbePath(expandedCwd),
+              !isUnsafeLocalFilesystemProbePath(cleaned) else {
+            return cleaned
+        }
+
+        let resolvedCwd = resolveLocalSymlinkCached(expandedCwd)
         if resolvedCwd != expandedCwd, let stripped = stripPathPrefix(cleaned, base: resolvedCwd) {
             return stripped
         }
-        let resolvedPath = URL(fileURLWithPath: cleaned).resolvingSymlinksInPath().path
+        let resolvedPath = resolveLocalSymlinkCached(cleaned)
         if resolvedPath != cleaned {
             if let stripped = stripPathPrefix(resolvedPath, base: resolvedCwd) {
                 return stripped
@@ -214,7 +300,8 @@ struct OrbitInspectorTabScopeContext: Equatable {
         requestedPath: String,
         candidatePath: String,
         resolvedCandidatePath: String? = nil,
-        cwd: String?
+        cwd: String?,
+        allowLocalSymlinkResolution: Bool = false
     ) -> Bool {
         let reqTrimmed = requestedPath.trimmingCharacters(in: .whitespacesAndNewlines)
         let candTrimmed = candidatePath.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -226,13 +313,25 @@ struct OrbitInspectorTabScopeContext: Equatable {
             return true
         }
 
-        let normReq = normalizeWorkspaceRelativePath(reqTrimmed, cwd: cwd)
-        let normCand = normalizeWorkspaceRelativePath(candTrimmed, cwd: cwd)
+        let normReq = normalizeWorkspaceRelativePath(
+            reqTrimmed,
+            cwd: cwd,
+            allowLocalSymlinkResolution: allowLocalSymlinkResolution
+        )
+        let normCand = normalizeWorkspaceRelativePath(
+            candTrimmed,
+            cwd: cwd,
+            allowLocalSymlinkResolution: allowLocalSymlinkResolution
+        )
         if !normReq.isEmpty && normReq == normCand {
             return true
         }
         if let res = resolvedCandidatePath?.trimmingCharacters(in: .whitespacesAndNewlines), !res.isEmpty {
-            let normRes = normalizeWorkspaceRelativePath(res, cwd: cwd)
+            let normRes = normalizeWorkspaceRelativePath(
+                res,
+                cwd: cwd,
+                allowLocalSymlinkResolution: allowLocalSymlinkResolution
+            )
             if !normReq.isEmpty && normReq == normRes {
                 return true
             }
@@ -260,7 +359,11 @@ struct OrbitInspectorTabScopeContext: Equatable {
             ? (baseCwd as NSString).expandingTildeInPath
             : baseCwd
         guard expandedBase.hasPrefix("/") else { return nil }
-        let rel = normalizeWorkspaceRelativePath(trimmed, cwd: expandedBase)
+        let rel = normalizeWorkspaceRelativePath(
+            trimmed,
+            cwd: expandedBase,
+            allowLocalSymlinkResolution: true
+        )
         return rel.isEmpty ? expandedBase : (expandedBase as NSString).appendingPathComponent(rel)
     }
 
@@ -389,7 +492,8 @@ struct OrbitInspectorTabScopeContext: Equatable {
         content: String,
         expectedEtag: String?
     ) async -> Result<FfiWorkspaceFile, Error> {
-        let relPath = normalizeWorkspaceRelativePath(path, cwd: cwd)
+        let isLocal = hostId.isEmpty ? true : store.isHostLocal(hostId)
+        let relPath = normalizeWorkspaceRelativePath(path, cwd: cwd, allowLocalSymlinkResolution: isLocal)
         let wirePath = relPath.isEmpty ? path : relPath
         let result = await store.saveWorkspaceFileWithEtag(
             path: wirePath,

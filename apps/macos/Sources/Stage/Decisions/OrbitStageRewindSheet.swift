@@ -341,7 +341,6 @@ public struct OrbitMacStageRewindSheet: View {
                     }
                 }
                 .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
-                .orbitPointingHandCursor(!isSubmitting && !isLoadingPreview)
                 .keyboardShortcut(.defaultAction)
                 .disabled(isSubmitting || isLoadingPreview)
             }

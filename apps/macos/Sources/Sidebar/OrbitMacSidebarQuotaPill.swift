@@ -169,7 +169,6 @@ struct OrbitMacSidebarQuotaPill: View {
         }
         .buttonStyle(OrbitMacTactilePlainButtonStyle())
         .fixedSize()
-        .orbitPointingHandCursor()
         .help(
             summary.hasKnownWindow
                 ? "\(OrbitL10n.tr("Quotas")) · \(OrbitL10n.fmt("%d%% left", OrbitContextOccupancyLogic.clampedPercent(summary.minRemainingPercent)))"
@@ -298,7 +297,6 @@ struct OrbitMacSidebarQuotaPopoverView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .orbitPointingHandCursor()
         }
         .frame(width: Self.popoverWidth)
         .environment(\.orbitPalette, palette)
@@ -360,7 +358,6 @@ struct OrbitMacSidebarQuotaPopoverView: View {
                             .background(palette.subtleFill, in: Capsule())
                         }
                         .buttonStyle(.plain)
-                        .orbitPointingHandCursor()
                         .help(OrbitL10n.fmt("Add another %@ account", group.providerName))
                     }
                 }
@@ -475,7 +472,6 @@ struct OrbitMacSidebarQuotaPopoverView: View {
                                 .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                         }
                         .buttonStyle(.plain)
-                        .orbitPointingHandCursor()
                         .help(OrbitL10n.tr("Set as default for new conversations"))
                     } else if let credits = quota.creditsRemaining, credits.isFinite {
                         Text(String(format: "$%.2f", credits))

@@ -12,6 +12,7 @@ struct OrbitMacStageConversationView: View {
     let explicitScope: OrbitSessionScopeKey?
     let compactMode: Bool
     let mountsInlineDecisionsDeck: Bool
+    let hasFloatingBottomDock: Bool
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var rewindState: OrbitStageRewindSheetState
@@ -27,7 +28,8 @@ struct OrbitMacStageConversationView: View {
         controller: OrbitMacStageConversationController,
         explicitScope: OrbitSessionScopeKey? = nil,
         compactMode: Bool = false,
-        mountsInlineDecisionsDeck: Bool = false
+        mountsInlineDecisionsDeck: Bool = false,
+        hasFloatingBottomDock: Bool = false
     ) {
         self.store = store
         self.preferences = preferences
@@ -35,6 +37,7 @@ struct OrbitMacStageConversationView: View {
         self.explicitScope = explicitScope
         self.compactMode = compactMode
         self.mountsInlineDecisionsDeck = mountsInlineDecisionsDeck
+        self.hasFloatingBottomDock = hasFloatingBottomDock
 
         let rewindBox = OrbitStageRewindSheetState()
         _rewindState = State(initialValue: rewindBox)
@@ -354,9 +357,11 @@ struct OrbitMacStageConversationView: View {
             ) ?? jumpTargetWindowRange
         }()
 
-        // O(1) short-circuit when `stageStore.subagentBearingTurnKeys` is empty (95%+ of turns).
+        // O(1) short-circuit when no mounted turn contains subagent steps, agent messages, or embeds.
         let anyMountedTurnNeedsLiveSubagents: Bool = {
-            if let stageStore, stageStore.subagentBearingTurnKeys.isEmpty {
+            if let stageStore,
+               stageStore.subagentBearingTurnKeys.isEmpty,
+               stageStore.inlineAgentEmbedTurnKeys.isEmpty {
                 return false
             }
             return currentTurns.enumerated().contains { idx, turn in
@@ -373,16 +378,18 @@ struct OrbitMacStageConversationView: View {
                     isJumpTarget: isJumpTarget || (jumpTargetWindowRange?.contains(idx) == true)
                 )
                 guard inWindow else { return false }
-                return stageStore?.turnNeedsLiveSubagents(for: turn.key) ?? Self.turnNeedsLiveSubagents(turn)
+                let hasSubagent = stageStore?.turnNeedsLiveSubagents(for: turn.key) ?? Self.turnNeedsLiveSubagents(turn)
+                let hasEmbed = stageStore?.turnHasInlineAgentEmbed(for: turn.key) ?? Self.turnHasInlineAgentEmbed(turn)
+                return hasSubagent || hasEmbed
             }
         }()
 
+        // Always project the authoritative live subagent roster for subagent-bearing turns so
+        // Stage step rows, agent cards, wait chips, and `<agent-embed>` cards share the EXACT
+        // same avatar character AND real live status as Overview (never stale or mismatched).
         let sharedLiveSubagents: [OrbitOverviewSubagentItem] = {
             guard anyMountedTurnNeedsLiveSubagents,
-                  let scope = effectiveScope,
-                  hasLiveSubagentsInStage
-                    || store.fleet.totalPendingApprovals > 0
-                    || stageSubagents.isEmpty else {
+                  let scope = effectiveScope else {
                 return []
             }
             let hostsById = Dictionary(uniqueKeysWithValues: store.fleet.hosts.map { ($0.hostId, $0) })
@@ -514,14 +521,12 @@ struct OrbitMacStageConversationView: View {
                                         ? activeHighlightQuery
                                         : ""
                                     let needsLiveSubagents = collapsedHeight == nil && (
-                                        stageStore?.turnNeedsLiveSubagents(for: turn.key)
-                                            ?? Self.turnNeedsLiveSubagents(turn)
-                                    )
-                                    let needsMutableSubagentEntries = collapsedHeight == nil && (
-                                        needsLiveSubagents
+                                        (stageStore?.turnNeedsLiveSubagents(for: turn.key)
+                                            ?? Self.turnNeedsLiveSubagents(turn))
                                             || (stageStore?.turnHasInlineAgentEmbed(for: turn.key)
                                                 ?? Self.turnHasInlineAgentEmbed(turn))
                                     )
+                                    let needsMutableSubagentEntries = needsLiveSubagents
                                     let turnVersion = stageStore?.turnVersion(for: turn.key) ?? 0
                                     let topGap = idx < turnTopGaps.count ? turnTopGaps[idx] : 0
 
@@ -573,11 +578,13 @@ struct OrbitMacStageConversationView: View {
                             OrbitMacStageBottomSpacer(
                                 controller: controller,
                                 compactMode: compactMode,
+                                hasFloatingBottomDock: hasFloatingBottomDock,
                                 isLastTurnStreamingWithoutFooter: isLastTurnStreamingWithoutFooter
                             )
                         }
                         .coordinateSpace(name: OrbitMacTurnFrameReporter.coordinateSpaceName)
                     }
+                    .orbitGlassScrollEdgeEffect(.top)
                     .onChange(of: controller.scrollToTurnNonce) { _, _ in
                         guard let key = controller.scrollToTurnKey else { return }
                         if let unloadedSeq = OrbitStageOutlineBuilder.parseUnloadedSeqJumpToken(key),
@@ -624,7 +631,7 @@ struct OrbitMacStageConversationView: View {
                     }
                 }
 
-                if !compactMode && !currentTurns.isEmpty {
+                if (!compactMode || hasFloatingBottomDock) && !currentTurns.isEmpty {
                     OrbitMacStageBottomFadeMaskOverlay(controller: controller, canvasColor: palette.canvas)
                 }
 
@@ -666,7 +673,8 @@ struct OrbitMacStageConversationView: View {
                 OrbitMacStageJumpToLatestOverlay(
                     controller: controller,
                     stageStore: stageStore,
-                    compactMode: compactMode
+                    compactMode: compactMode,
+                    hasFloatingBottomDock: hasFloatingBottomDock
                 )
 
                 if !compactMode {
@@ -720,7 +728,7 @@ struct OrbitMacStageConversationView: View {
                 return handleStageFileDrop(providers: providers)
             }
 
-            if compactMode, let scope = effectiveScope {
+            if compactMode && !hasFloatingBottomDock, let scope = effectiveScope {
                 OrbitMacStageCompactDecisionFooter(
                     store: store,
                     preferences: preferences,

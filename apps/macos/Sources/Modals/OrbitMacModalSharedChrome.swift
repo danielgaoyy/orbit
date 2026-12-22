@@ -99,7 +99,6 @@ struct OrbitMacSheetHeader: View {
                     .background(isCloseHovered ? palette.activeRowFill : Color.clear, in: Circle())
             }
             .buttonStyle(OrbitMacTactilePlainButtonStyle())
-            .orbitPointingHandCursor(!isCloseDisabled)
             .onHover { isCloseHovered = $0 }
             .disabled(isCloseDisabled)
             .opacity(isCloseDisabled ? 0.4 : 1.0)

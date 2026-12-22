@@ -249,10 +249,10 @@ extension OrbitMacAppStore {
     public func fetchAccountSlotsSnapshot(hostId: String) async -> OrbitAccountSlotsSnapshot? {
         guard !hostId.isEmpty, let core = session?.core else { return nil }
         return await OrbitCoreExecutor.shared.run(lane: .utility) {
-            guard let json = try? core.listAccountSlotsJson(hostId: hostId) else {
+            guard let snap = try? core.listAccountSlots(hostId: hostId) else {
                 return nil
             }
-            return OrbitStageFailoverLogic.decodeSnapshot(fromJson: json)
+            return OrbitStageFailoverLogic.fromFfi(snap)
         }
     }
 

@@ -189,7 +189,12 @@ public struct OrbitMacCodeEditorView: View {
     }
 
     var normalizedRelPath: String {
-        let rel = OrbitInspectorTabScopeContext.normalizeWorkspaceRelativePath(path, cwd: scope.effectiveCwd)
+        let sc = scope
+        let rel = OrbitInspectorTabScopeContext.normalizeWorkspaceRelativePath(
+            path,
+            cwd: sc.effectiveCwd,
+            allowLocalSymlinkResolution: sc.isLocalHost
+        )
         return rel.isEmpty ? path : rel
     }
 
@@ -221,12 +226,22 @@ public struct OrbitMacCodeEditorView: View {
         if let active = store.sidePanel.activeTab,
            active.kind == .fileViewer,
            let target = active.targetId,
-           OrbitInspectorTabScopeContext.pathsMatchWorkspaceFile(requestedPath: path, candidatePath: target, cwd: sc.effectiveCwd) {
+           OrbitInspectorTabScopeContext.pathsMatchWorkspaceFile(
+               requestedPath: path,
+               candidatePath: target,
+               cwd: sc.effectiveCwd,
+               allowLocalSymlinkResolution: sc.isLocalHost
+           ) {
             return active
         }
         return store.sidePanel.tabs.first(where: {
             guard $0.kind == .fileViewer, let target = $0.targetId else { return false }
-            return OrbitInspectorTabScopeContext.pathsMatchWorkspaceFile(requestedPath: path, candidatePath: target, cwd: sc.effectiveCwd)
+            return OrbitInspectorTabScopeContext.pathsMatchWorkspaceFile(
+                requestedPath: path,
+                candidatePath: target,
+                cwd: sc.effectiveCwd,
+                allowLocalSymlinkResolution: sc.isLocalHost
+            )
         })
     }
 
@@ -242,11 +257,13 @@ public struct OrbitMacCodeEditorView: View {
     }
 
     func matchesCurrentPath(_ candidate: FfiWorkspaceFile) -> Bool {
-        OrbitInspectorTabScopeContext.pathsMatchWorkspaceFile(
+        let sc = scope
+        return OrbitInspectorTabScopeContext.pathsMatchWorkspaceFile(
             requestedPath: path,
             candidatePath: candidate.path,
             resolvedCandidatePath: candidate.resolvedPath,
-            cwd: scope.effectiveCwd
+            cwd: sc.effectiveCwd,
+            allowLocalSymlinkResolution: sc.isLocalHost
         )
     }
 
@@ -330,11 +347,20 @@ public struct OrbitMacCodeEditorView: View {
     var isFileInGitDiff: Bool {
         guard let review = scopedGitReview else { return false }
         let sc = scope
+        let normalizedTarget = OrbitInspectorTabScopeContext.normalizeWorkspaceRelativePath(
+            path,
+            cwd: sc.effectiveCwd,
+            allowLocalSymlinkResolution: sc.isLocalHost
+        )
         return review.changedFiles.contains {
-            OrbitInspectorTabScopeContext.pathsMatchWorkspaceFile(
-                requestedPath: path,
+            if $0.path == path || (!normalizedTarget.isEmpty && $0.path == normalizedTarget) {
+                return true
+            }
+            return OrbitInspectorTabScopeContext.pathsMatchWorkspaceFile(
+                requestedPath: normalizedTarget.isEmpty ? path : normalizedTarget,
                 candidatePath: $0.path,
-                cwd: sc.effectiveCwd
+                cwd: sc.effectiveCwd,
+                allowLocalSymlinkResolution: sc.isLocalHost
             )
         }
     }
@@ -349,7 +375,8 @@ public struct OrbitMacCodeEditorView: View {
         let computed = OrbitCodeEditorLogic.extractGitGutterMarkers(
             path: path,
             cwd: sc.effectiveCwd,
-            review: review
+            review: review,
+            allowLocalSymlinkResolution: sc.isLocalHost
         )
         documentBox.cachedGitMarkersKey = key
         documentBox.cachedGitMarkersByLine = computed

@@ -21,7 +21,6 @@ private struct OrbitMacBannerDismissButton: View {
                 )
         }
         .buttonStyle(OrbitMacTactilePlainButtonStyle())
-        .orbitPointingHandCursor()
         .onHover { isHovered = $0 }
         .accessibilityLabel(OrbitL10n.tr("Dismiss"))
     }
@@ -153,7 +152,6 @@ public struct OrbitMacContextBanner: View {
                         )
                 }
                 .buttonStyle(OrbitMacTactilePlainButtonStyle())
-                .orbitPointingHandCursor(!isBusy)
                 .disabled(isBusy)
                 .onHover { isActionHovered = $0 }
                 .fixedSize()
@@ -194,7 +192,6 @@ public struct OrbitMacContextBanner: View {
                         .overlay(Capsule().strokeBorder(palette.borderDefault, lineWidth: 0.5))
                 }
                 .buttonStyle(OrbitMacTactilePlainButtonStyle())
-                .orbitPointingHandCursor(!isBusy)
                 .disabled(isBusy)
                 .onHover { isActionHovered = $0 }
                 .fixedSize()
@@ -315,7 +312,6 @@ public struct OrbitMacAgentListItem: View, Equatable {
             .contentShape(Rectangle())
         }
         .buttonStyle(OrbitMacTactilePlainButtonStyle())
-        .orbitPointingHandCursor()
         .onHover { hovering in
             isHovered = hovering
         }
@@ -440,7 +436,6 @@ public struct OrbitMacZoomHUD: View {
                             .background(palette.subtleFill, in: Circle())
                     }
                     .buttonStyle(OrbitMacTactilePlainButtonStyle())
-                    .orbitPointingHandCursor(preferences.canZoomOut)
                     .disabled(!preferences.canZoomOut)
 
                     Text(zoomText)
@@ -461,7 +456,6 @@ public struct OrbitMacZoomHUD: View {
                             .background(palette.subtleFill, in: Circle())
                     }
                     .buttonStyle(OrbitMacTactilePlainButtonStyle())
-                    .orbitPointingHandCursor(preferences.canZoomIn)
                     .disabled(!preferences.canZoomIn)
 
                     if !preferences.isDefaultZoom {
@@ -478,7 +472,6 @@ public struct OrbitMacZoomHUD: View {
                                 .background(palette.subtleFill, in: Capsule())
                         }
                         .buttonStyle(OrbitMacTactilePlainButtonStyle())
-                        .orbitPointingHandCursor()
                     }
                 }
                 .padding(.horizontal, 10)
@@ -885,7 +878,6 @@ public struct OrbitMacToastBannerView: View {
                                 .background(pal.primary, in: Capsule())
                         }
                         .buttonStyle(OrbitMacTactilePlainButtonStyle())
-                        .orbitPointingHandCursor()
                     }
 
                     Button {
@@ -898,7 +890,6 @@ public struct OrbitMacToastBannerView: View {
                             .background(pal.subtleFill, in: Circle())
                     }
                     .buttonStyle(OrbitMacTactilePlainButtonStyle())
-                    .orbitPointingHandCursor()
                     .accessibilityLabel(OrbitL10n.tr("Dismiss notification"))
                 }
                 .padding(.horizontal, 12)

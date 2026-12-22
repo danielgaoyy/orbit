@@ -369,7 +369,6 @@ private struct OrbitMacComposerImageThumbView: View {
                 )
             }
             .buttonStyle(.plain)
-            .orbitPointingHandCursor(!item.isUploading)
             .help(tooltipText)
 
             Button(action: onRemove) {
@@ -379,7 +378,6 @@ private struct OrbitMacComposerImageThumbView: View {
                     .foregroundStyle(palette.fgPrimary, palette.elevated)
             }
             .buttonStyle(.plain)
-            .orbitPointingHandCursor()
             .offset(x: 4, y: -4)
             .opacity(isHovered || hasError ? 1 : 0.001)
             .accessibilityLabel(OrbitL10n.fmt("Remove %@", item.displayName))

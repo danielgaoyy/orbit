@@ -232,7 +232,6 @@ struct OrbitMacStageCodeBlockView: View, Equatable {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(OrbitMacTactilePlainButtonStyle())
-                .orbitPointingHandCursor()
             }
         }
         .background(
@@ -271,7 +270,6 @@ struct OrbitMacStageCodeBlockView: View, Equatable {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(OrbitMacTactilePlainButtonStyle())
-                .orbitPointingHandCursor()
                 .help(isEffectivelyExpanded ? OrbitL10n.tr("Collapse code block") : OrbitL10n.tr("Expand code block"))
             } else {
                 Text(displayLanguage)
@@ -423,25 +421,86 @@ struct OrbitMacStageCodeBlockView: View, Equatable {
 
     @ViewBuilder
     private func wrappedLineNumberedCodeView(limit: Int) -> some View {
-        let displayRows = buildPerLineAttributedRows(limit: limit)
+        let displayRows = buildPerLineNSAttributedRows(limit: limit)
+        let blockKey = expansionKey
+        let lineRole = OrbitStageSelectableRole.codeBlockLine(blockKey: blockKey, language: language)
+        let gutterFirstBaseline = ceil(
+            NSFont.monospacedSystemFont(ofSize: codeFontSize, weight: .regular).ascender
+        )
         VStack(alignment: .leading, spacing: Self.codeLineSpacing) {
             ForEach(displayRows.indices, id: \.self) { idx in
+                let row = displayRows[idx]
                 HStack(alignment: .firstTextBaseline, spacing: 0) {
                     Text("\(idx + 1)")
                         .font(.system(size: codeFontSize, design: .monospaced).monospacedDigit())
                         .foregroundStyle(palette.fgFaint)
                         .frame(width: gutterDigitWidth - 10, alignment: .trailing)
                         .padding(.trailing, 12)
-                    Text(displayRows[idx])
-                        .lineSpacing(Self.codeLineSpacing)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .textSelection(.enabled)
+                    OrbitMacInteractiveInlineTextView(
+                        attributed: row.attributed,
+                        signature: row.signature,
+                        isDark: isDark,
+                        textAlignment: .leading,
+                        minLineHeight: ceil(codeFontSize + 2),
+                        selectionRole: lineRole,
+                        allowsHorizontalUnboundedWidth: false,
+                        onOpenURL: { _ in }
+                    )
+                    .alignmentGuide(.firstTextBaseline) { _ in gutterFirstBaseline }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
+    }
+
+    private func buildPerLineNSAttributedRows(limit: Int) -> [(attributed: NSAttributedString, signature: Int)] {
+        let defaultInk = NSColor(palette.fgPrimary)
+        let sliceLines: [FfiHighlightedLine] = limit < lines.count ? Array(lines.prefix(limit)) : lines
+        if !sliceLines.isEmpty {
+            return sliceLines.enumerated().map { idx, line in
+                let attr = OrbitStageMarkdownCache.buildHighlightedCodeNSAttributedString(
+                    lines: [line],
+                    rawFallback: " ",
+                    codeFontSize: codeFontSize,
+                    lineSpacing: Self.codeLineSpacing,
+                    defaultInkColor: defaultInk,
+                    isDark: isDark,
+                    highlightQuery: highlightQuery
+                )
+                var h = Hasher()
+                h.combine(expansionKey)
+                h.combine(idx)
+                h.combine(attr.string)
+                h.combine(codeFontSize)
+                h.combine(isDark)
+                h.combine(highlightQuery)
+                return (attr, h.finalize())
+            }
+        }
+        let sliceRaw = limit < totalLineCount ? Self.prefixLines(of: rawCode, maxLines: limit) : rawCode
+        let rawLines = sliceRaw.split(separator: "\n", omittingEmptySubsequences: false).prefix(limit)
+        return rawLines.enumerated().map { idx, sub in
+            let text = sub.isEmpty ? " " : String(sub)
+            let attr = OrbitStageMarkdownCache.buildHighlightedCodeNSAttributedString(
+                lines: [],
+                rawFallback: text,
+                codeFontSize: codeFontSize,
+                lineSpacing: Self.codeLineSpacing,
+                defaultInkColor: defaultInk,
+                isDark: isDark,
+                highlightQuery: highlightQuery
+            )
+            var h = Hasher()
+            h.combine(expansionKey)
+            h.combine(idx)
+            h.combine(text)
+            h.combine(codeFontSize)
+            h.combine(isDark)
+            h.combine(highlightQuery)
+            return (attr, h.finalize())
+        }
     }
 
     private func setExpanded(_ expanded: Bool) {

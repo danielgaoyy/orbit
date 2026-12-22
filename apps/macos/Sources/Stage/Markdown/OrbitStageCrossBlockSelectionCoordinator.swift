@@ -9,6 +9,7 @@ import Foundation
 enum OrbitStageSelectableRole: Equatable {
     case prose
     case codeBlock(language: String)
+    case codeBlockLine(blockKey: String, language: String)
     case tableCell(tableKey: String, row: Int, col: Int)
 }
 
@@ -714,35 +715,88 @@ final class OrbitStageCrossBlockSelectionCoordinator {
         return out.joined(separator: "\n")
     }
 
+    /// Extracts copyable plain text from `storage` in `range`, seamlessly substituting any inline
+    /// `NSTextAttachment` (`\u{FFFC}`, e.g. complex WebKit MathML snapshots) with its `.orbitCopyText`.
+    static func extractPlainText(from storage: NSAttributedString, range: NSRange) -> String {
+        guard range.length > 0, range.location >= 0, NSMaxRange(range) <= storage.length else {
+            return ""
+        }
+        let raw = (storage.string as NSString).substring(with: range)
+        guard raw.contains("\u{FFFC}") else {
+            return raw
+        }
+        var out = ""
+        out.reserveCapacity(raw.count + 16)
+        let fullStr = storage.string as NSString
+        storage.enumerateAttribute(.orbitCopyText, in: range, options: []) { value, subRange, _ in
+            if let replacement = value as? String, !replacement.isEmpty {
+                out.append(replacement)
+            } else {
+                let piece = fullStr.substring(with: subRange)
+                if piece.contains("\u{FFFC}") {
+                    out.append(piece.replacingOccurrences(of: "\u{FFFC}", with: ""))
+                } else {
+                    out.append(piece)
+                }
+            }
+        }
+        return out
+    }
+
     static func assembleCopiedText(
         from segments: [(text: String, role: OrbitStageSelectableRole)]
     ) -> String {
         let nonEmpty = segments.filter { !$0.text.isEmpty }
         guard !nonEmpty.isEmpty else { return "" }
 
+        // Coalesce consecutive `.codeBlockLine` rows sharing the same `blockKey` into one `.codeBlock`.
+        var merged: [(text: String, role: OrbitStageSelectableRole)] = []
+        merged.reserveCapacity(nonEmpty.count)
+        for seg in nonEmpty {
+            if case let .codeBlockLine(blockKey, language) = seg.role {
+                if let last = merged.last,
+                   case let .codeBlockLine(prevKey, _) = last.role,
+                   prevKey == blockKey {
+                    merged[merged.count - 1] = (last.text + "\n" + seg.text, seg.role)
+                } else {
+                    merged.append((seg.text, .codeBlockLine(blockKey: blockKey, language: language)))
+                }
+            } else {
+                merged.append(seg)
+            }
+        }
+        let normalized: [(text: String, role: OrbitStageSelectableRole)] = merged.map { item in
+            if case let .codeBlockLine(_, language) = item.role {
+                return (item.text, .codeBlock(language: language))
+            }
+            return item
+        }
+
         // Single code block selected on its own: return exact verbatim code without fences.
-        if nonEmpty.count == 1 {
-            let only = nonEmpty[0]
+        if normalized.count == 1 {
+            let only = normalized[0]
             switch only.role {
-            case .codeBlock:
+            case .codeBlock, .codeBlockLine:
                 return only.text
             case .prose, .tableCell:
                 return normalizeListMarkerTabs(in: only.text)
             }
         }
 
-        let hasNonCodeBlock = nonEmpty.contains {
-            if case .codeBlock = $0.role { return false }
-            return true
+        let hasNonCodeBlock = normalized.contains {
+            switch $0.role {
+            case .codeBlock, .codeBlockLine: return false
+            case .prose, .tableCell: return true
+            }
         }
 
         var output = ""
         var prevRole: OrbitStageSelectableRole? = nil
 
-        for segment in nonEmpty {
+        for segment in normalized {
             let formatted: String
             switch segment.role {
-            case let .codeBlock(language):
+            case let .codeBlock(language), let .codeBlockLine(_, language):
                 if hasNonCodeBlock {
                     let fenceLang = language.trimmingCharacters(in: .whitespacesAndNewlines)
                     let trimmedEnd = segment.text.hasSuffix("\n") ? segment.text : (segment.text + "\n")
@@ -778,7 +832,7 @@ final class OrbitStageCrossBlockSelectionCoordinator {
             guard range.length > 0, let storage = entry.view.textStorage else { continue }
             let fullLen = storage.length
             guard range.location >= 0, NSMaxRange(range) <= fullLen else { continue }
-            let sub = (storage.string as NSString).substring(with: range)
+            let sub = Self.extractPlainText(from: storage, range: range)
             segments.append((sub, entry.view.selectionRole))
         }
         guard !segments.isEmpty else { return nil }

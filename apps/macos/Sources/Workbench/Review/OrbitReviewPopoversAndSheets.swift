@@ -145,7 +145,7 @@ struct OrbitReviewFilePickerPopover: View {
             }
         }
         .padding(10)
-        .frame(width: 280)
+        .frame(width: 320)
         .background(palette.drawer)
         .environment(\.orbitPalette, palette)
     }

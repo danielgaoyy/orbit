@@ -539,7 +539,6 @@ struct OrbitMacMediaPreviewSheetView: View {
                                 .orbitLiquidGlassCapsule(interactive: true)
                         }
                         .buttonStyle(OrbitMacTactilePlainButtonStyle())
-                        .orbitPointingHandCursor()
                         .orbitKbdTooltip(OrbitL10n.tr("Close"), shortcut: "Esc")
                         .accessibilityLabel(OrbitL10n.tr("Close preview"))
                     }

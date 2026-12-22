@@ -579,7 +579,6 @@ struct OrbitMacBoundedScrollBox<Content: View>: View {
     @ViewBuilder let content: () -> Content
 
     @Environment(\.orbitPalette) private var palette
-    @State private var measuredHeight: CGFloat? = nil
 
     init(
         allowsHorizontalScroll: Bool = false,
@@ -593,11 +592,6 @@ struct OrbitMacBoundedScrollBox<Content: View>: View {
         self.content = content
     }
 
-    private var isVerticallyScrollable: Bool {
-        guard let measuredHeight else { return false }
-        return measuredHeight > maxHeight + 0.5
-    }
-
     private var effectiveContentVersion: AnyHashable? {
         guard let contentVersion else { return nil }
         var hasher = Hasher()
@@ -607,66 +601,19 @@ struct OrbitMacBoundedScrollBox<Content: View>: View {
         return hasher.finalize()
     }
 
-    private func recordHeight(_ raw: CGFloat) {
-        guard raw.isFinite else { return }
-        let clamped = max(0, ceil(raw))
-        // Never allow a transient 0pt probe during a layout pass or `NSHostingController`
-        // update to flip `isVerticallyScrollable` `true -> false`, which would tear down
-        // the scroll view or clamp its `NSClipView` bounds origin back to `y = 0`.
-        if clamped <= 0.5, measuredHeight != nil {
-            return
-        }
-        if let current = measuredHeight, abs(current - clamped) <= 0.5 {
-            return
-        }
-        if measuredHeight == nil {
-            var tx = Transaction()
-            tx.disablesAnimations = true
-            withTransaction(tx) {
-                measuredHeight = clamped
-            }
-        } else {
-            measuredHeight = clamped
-        }
-    }
-
     var body: some View {
-        OrbitMacClampedHeightLayout(maxHeight: maxHeight, useBoundedProposal: isVerticallyScrollable) {
-            Group {
-                if !isVerticallyScrollable && !allowsHorizontalScroll {
-                    content()
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .topLeading)
-                        .background(heightProbe)
-                } else {
-                    OrbitNestedDisclosureScrollViewRepresentable(
-                        allowsVerticalScroll: isVerticallyScrollable,
-                        allowsHorizontalScroll: allowsHorizontalScroll,
-                        maxHeight: maxHeight,
-                        contentVersion: effectiveContentVersion,
-                        onMeasuredNaturalHeight: { height in
-                            recordHeight(height)
-                        }
-                    ) {
-                        content()
-                            .fixedSize(horizontal: allowsHorizontalScroll, vertical: true)
-                            .frame(maxWidth: allowsHorizontalScroll ? nil : .infinity, alignment: .topLeading)
-                    }
-                    .frame(height: isVerticallyScrollable ? maxHeight : measuredHeight, alignment: .top)
-                }
+        OrbitMacClampedHeightLayout(maxHeight: maxHeight, useBoundedProposal: true) {
+            OrbitNestedDisclosureScrollViewRepresentable(
+                allowsHorizontalScroll: allowsHorizontalScroll,
+                maxHeight: maxHeight,
+                contentVersion: effectiveContentVersion
+            ) {
+                content()
+                    .fixedSize(horizontal: allowsHorizontalScroll, vertical: true)
+                    .frame(maxWidth: allowsHorizontalScroll ? nil : .infinity, alignment: .topLeading)
             }
         }
         .clipped()
-    }
-
-    private var heightProbe: some View {
-        GeometryReader { geo in
-            Color.clear
-                .onAppear { recordHeight(geo.size.height) }
-                .onChange(of: geo.size.height) { _, next in
-                    recordHeight(next)
-                }
-        }
     }
 }
 
@@ -674,6 +621,16 @@ struct OrbitMacBoundedScrollBox<Content: View>: View {
 /// pinned at the top edge (`y = 0`) without subclassing non-open `NSHostingView`.
 @MainActor
 private final class OrbitDisclosureFlippedDocumentView: NSView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        clipsToBounds = true
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        clipsToBounds = true
+    }
+
     override var isFlipped: Bool { true }
 }
 
@@ -904,7 +861,9 @@ final class OrbitNestedDisclosureNSScrollView: NSScrollView {
         horizontalLineScroll = OrbitMacScrollPhysicsDecision.targetLineScroll
         verticalPageScroll = OrbitMacScrollPhysicsDecision.targetPageScroll
         horizontalPageScroll = OrbitMacScrollPhysicsDecision.targetPageScroll
+        clipsToBounds = true
         wantsLayer = true
+        layer?.masksToBounds = true
     }
 
     func syncScrollCapabilities(vertical: Bool, horizontal: Bool) {
@@ -1026,24 +985,21 @@ final class OrbitNestedDisclosureNSScrollView: NSScrollView {
 }
 
 private struct OrbitNestedDisclosureScrollViewRepresentable<Content: View>: NSViewRepresentable {
-    let allowsVerticalScroll: Bool
     let allowsHorizontalScroll: Bool
     let maxHeight: CGFloat
     let contentVersion: AnyHashable?
-    let onMeasuredNaturalHeight: (CGFloat) -> Void
     @ViewBuilder let content: () -> Content
 
     final class Coordinator {
         var hostingController: NSHostingController<Content>?
         var allowsHorizontalScroll: Bool = false
+        var maxHeight: CGFloat = 220
         var lastContentVersion: AnyHashable? = nil
         var hasSetInitialRootView: Bool = false
         var contentDirty: Bool = true
         var lastMeasureWidth: CGFloat = -1
         var lastFittedSize: CGSize = .zero
         var lastSyncedViewportSize: CGSize = .zero
-        var lastReportedNaturalHeight: CGFloat = -1
-        var onMeasuredNaturalHeight: ((CGFloat) -> Void)?
 
         @MainActor
         func measureIfNeeded(measureWidth: CGFloat) -> CGSize {
@@ -1091,6 +1047,14 @@ private struct OrbitNestedDisclosureScrollViewRepresentable<Content: View>: NSVi
                 return
             }
 
+            let needsVerticalScroll = fitHeight > maxHeight + 0.5
+            let needsHorizontalScroll = allowsHorizontalScroll
+                && (viewport.width <= 1 || fitWidth > viewport.width + 0.5)
+            scrollView.syncScrollCapabilities(
+                vertical: needsVerticalScroll,
+                horizontal: needsHorizontalScroll
+            )
+
             let preservedOrigin = scrollView.contentView.bounds.origin
             let targetWidth = allowsHorizontalScroll
                 ? max(viewport.width, fitWidth, 1)
@@ -1122,14 +1086,6 @@ private struct OrbitNestedDisclosureScrollViewRepresentable<Content: View>: NSVi
                     scrollView.reflectScrolledClipView(scrollView.contentView)
                 }
             }
-
-            if fitHeight > 0.5 && abs(lastReportedNaturalHeight - fitHeight) > 0.5 {
-                lastReportedNaturalHeight = fitHeight
-                let callback = onMeasuredNaturalHeight
-                DispatchQueue.main.async {
-                    callback?(fitHeight)
-                }
-            }
         }
     }
 
@@ -1145,13 +1101,13 @@ private struct OrbitNestedDisclosureScrollViewRepresentable<Content: View>: NSVi
         doc.addSubview(hc.view)
         context.coordinator.hostingController = hc
         context.coordinator.allowsHorizontalScroll = allowsHorizontalScroll
+        context.coordinator.maxHeight = maxHeight
         context.coordinator.lastContentVersion = contentVersion
         context.coordinator.hasSetInitialRootView = true
         context.coordinator.contentDirty = true
-        context.coordinator.onMeasuredNaturalHeight = onMeasuredNaturalHeight
         scrollView.documentView = doc
         scrollView.syncScrollCapabilities(
-            vertical: allowsVerticalScroll,
+            vertical: false,
             horizontal: allowsHorizontalScroll
         )
         let coordinator = context.coordinator
@@ -1168,6 +1124,7 @@ private struct OrbitNestedDisclosureScrollViewRepresentable<Content: View>: NSVi
         context: Context
     ) -> CGSize? {
         guard context.coordinator.hostingController != nil else { return nil }
+        context.coordinator.maxHeight = maxHeight
         let proposedWidth: CGFloat = {
             if let w = proposal.width, w.isFinite, w > 1 {
                 return w
@@ -1179,25 +1136,26 @@ private struct OrbitNestedDisclosureScrollViewRepresentable<Content: View>: NSVi
             : proposedWidth
         let fitted = context.coordinator.measureIfNeeded(measureWidth: measureWidth)
         let naturalHeight = fitted.height > 0.5 ? fitted.height : 1
-        let resolvedHeight: CGFloat = {
-            let clamped = min(naturalHeight, maxHeight)
-            if allowsVerticalScroll, let h = proposal.height, h.isFinite, h > 1 {
-                return min(h, maxHeight)
-            }
-            return clamped
-        }()
+        let needsVerticalScroll = naturalHeight > maxHeight + 0.5
+        let needsHorizontalScroll = allowsHorizontalScroll && (fitted.width > proposedWidth + 0.5)
+        scrollView.syncScrollCapabilities(
+            vertical: needsVerticalScroll,
+            horizontal: needsHorizontalScroll
+        )
+        // Always report the deterministic clamped height `min(naturalHeight, maxHeight)` regardless
+        // of speculative sub-proposals from parent `VStack`s (e.g. `remainingHeight / childCount`
+        // inside `OrbitMacTopAnchoredDisclosureLayout` -> `OrbitMacInlineDiffPreview`), preventing
+        // the scroll box from shrinking to ~82pt and leaving a blank void below the card.
+        let resolvedHeight = min(naturalHeight, maxHeight)
         return CGSize(width: proposedWidth, height: resolvedHeight)
     }
 
     func updateNSView(_ scrollView: OrbitNestedDisclosureNSScrollView, context: Context) {
         let coord = context.coordinator
-        coord.onMeasuredNaturalHeight = onMeasuredNaturalHeight
         let horizontalChanged = coord.allowsHorizontalScroll != allowsHorizontalScroll
+        let maxHeightChanged = abs(coord.maxHeight - maxHeight) > 0.5
         coord.allowsHorizontalScroll = allowsHorizontalScroll
-        scrollView.syncScrollCapabilities(
-            vertical: allowsVerticalScroll,
-            horizontal: allowsHorizontalScroll
-        )
+        coord.maxHeight = maxHeight
         guard let hc = coord.hostingController else {
             return
         }
@@ -1207,6 +1165,7 @@ private struct OrbitNestedDisclosureScrollViewRepresentable<Content: View>: NSVi
         // ticks or header hover flips on unchanged file-edit/shell/thinking step disclosures).
         let canSkipRootViewUpdate = coord.hasSetInitialRootView
             && !horizontalChanged
+            && !maxHeightChanged
             && contentVersion != nil
             && coord.lastContentVersion == contentVersion
         if !canSkipRootViewUpdate {

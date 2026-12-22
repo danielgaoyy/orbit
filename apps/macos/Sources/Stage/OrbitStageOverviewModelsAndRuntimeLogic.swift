@@ -291,26 +291,37 @@ public struct OrbitOverviewTouchedFilesAggregate: Equatable, Sendable {
     }
 }
 
-/// Rich Stage Activity Wave model linking directly to the highest-priority Overview section.
+/// Interaction target when tapping the inline Stage Activity Wave line.
+public enum OrbitActivityWaveTapAction: Equatable, Sendable {
+    case none
+    case openSubagent(OrbitOverviewSubagentItem)
+    case openOverviewSection(OrbitOverviewSectionID)
+}
+
+/// Rich Stage Activity Wave model linking directly to the highest-priority Overview section
+/// (or straight to a sole active/awaiting subagent for one-click navigation).
 public struct OrbitStageOverviewActivityWave: Equatable, Sendable {
     public let headline: String
     public let detail: String?
     public let hasRunningWork: Bool
     public let hasApprovalAlert: Bool
     public let primarySection: OrbitOverviewSectionID
+    public let directSubagent: OrbitOverviewSubagentItem?
 
     public init(
         headline: String,
         detail: String?,
         hasRunningWork: Bool,
         hasApprovalAlert: Bool,
-        primarySection: OrbitOverviewSectionID
+        primarySection: OrbitOverviewSectionID,
+        directSubagent: OrbitOverviewSubagentItem? = nil
     ) {
         self.headline = headline
         self.detail = detail
         self.hasRunningWork = hasRunningWork
         self.hasApprovalAlert = hasApprovalAlert
         self.primarySection = primarySection
+        self.directSubagent = directSubagent
     }
 }
 
@@ -563,6 +574,148 @@ public enum OrbitMacStageOverviewLogic {
         return out
     }
 
+    /// Canonical single-source lookup aligning a subagent's avatar character, live real status,
+    /// and inspector jump target across Stage step rows, wait-agent chips, agent messages,
+    /// inline `<agent-embed>` cards, Overview rows, and Inspector tabs.
+    public struct ResolvedSubagentMatch: Equatable, Sendable {
+        public let seed: String
+        public let asset: OrbitSubagentAvatarAsset
+        public let status: OrbitSubagentAvatarStatus
+        public let openTargetId: String?
+        public let title: String
+        public let isFromLiveRoster: Bool
+    }
+
+    public static func resolveSubagentMatch(
+        childAgentId: String? = nil,
+        callId: String? = nil,
+        roleOrTitle: String? = nil,
+        liveSubagents: [OrbitOverviewSubagentItem],
+        subagentEntries: [FfiSessionSubagentEntry]
+    ) -> ResolvedSubagentMatch? {
+        let cleanChildId = childAgentId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let cleanCallId = callId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let cleanRole = roleOrTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        if !liveSubagents.isEmpty {
+            let avatarsById = assignSubagentAvatars(liveSubagents)
+            let matchedItem: OrbitOverviewSubagentItem? = {
+                if !cleanChildId.isEmpty,
+                   let byChild = liveSubagents.first(where: {
+                       $0.childAgentId == cleanChildId
+                           || $0.providerSubagentId == cleanChildId
+                           || $0.rawEntryId == cleanChildId
+                           || $0.id.hasSuffix("::\(cleanChildId)")
+                   }) {
+                    return byChild
+                }
+                if !cleanCallId.isEmpty,
+                   let byCall = liveSubagents.first(where: {
+                       $0.rawEntryId == cleanCallId
+                           || $0.id == "native::\(cleanCallId)"
+                           || $0.providerSubagentId == cleanCallId
+                           || $0.childAgentId == cleanCallId
+                   }) {
+                    return byCall
+                }
+                if !cleanRole.isEmpty {
+                    let roleMatches = liveSubagents.filter { item in
+                        item.title.compare(cleanRole, options: .caseInsensitive) == .orderedSame
+                            || item.role.compare(cleanRole, options: .caseInsensitive) == .orderedSame
+                    }
+                    if let activeMatch = roleMatches.first(where: { $0.isActive }) {
+                        return activeMatch
+                    }
+                    if let firstMatch = roleMatches.first {
+                        return firstMatch
+                    }
+                }
+                return nil
+            }()
+
+            if let match = matchedItem {
+                let asset = avatarsById[match.id]
+                    ?? OrbitSubagentAvatarRoster.resolve(slug: match.avatarSlug, seed: match.avatarSeed)
+                let openId: String? = {
+                    if let cid = match.childAgentId, !cid.isEmpty { return cid }
+                    if let pid = match.providerSubagentId, !pid.isEmpty { return pid }
+                    return cleanChildId.isEmpty ? nil : cleanChildId
+                }()
+                return ResolvedSubagentMatch(
+                    seed: match.avatarSeed,
+                    asset: asset,
+                    status: match.avatarStatus,
+                    openTargetId: openId,
+                    title: match.title,
+                    isFromLiveRoster: true
+                )
+            }
+        }
+
+        if !subagentEntries.isEmpty {
+            let entrySeeds = subagentEntries.map { $0.childAgentId ?? $0.providerSubagentId ?? $0.id }
+            let assignedBySeed = OrbitSubagentAvatarRoster.assign(seeds: entrySeeds)
+            let matchedEntry: FfiSessionSubagentEntry? = {
+                if !cleanChildId.isEmpty,
+                   let byChild = subagentEntries.first(where: {
+                       $0.childAgentId == cleanChildId
+                           || $0.providerSubagentId == cleanChildId
+                           || $0.id == cleanChildId
+                   }) {
+                    return byChild
+                }
+                if !cleanCallId.isEmpty,
+                   let byCall = subagentEntries.first(where: {
+                       $0.id == cleanCallId
+                           || $0.providerSubagentId == cleanCallId
+                           || $0.childAgentId == cleanCallId
+                   }) {
+                    return byCall
+                }
+                if !cleanRole.isEmpty {
+                    let roleMatches = subagentEntries.filter {
+                        $0.role.compare(cleanRole, options: .caseInsensitive) == .orderedSame
+                    }
+                    if let running = roleMatches.first(where: { $0.status == .running }) {
+                        return running
+                    }
+                    if let first = roleMatches.first {
+                        return first
+                    }
+                }
+                return nil
+            }()
+
+            if let entry = matchedEntry {
+                let seed = entry.childAgentId ?? entry.providerSubagentId ?? entry.id
+                let status: OrbitSubagentAvatarStatus = {
+                    switch entry.status {
+                    case .running: return .running
+                    case .completed: return .completed
+                    case .failed: return .failed
+                    case .denied: return .canceled
+                    }
+                }()
+                let asset = OrbitSubagentAvatarRoster.resolve(
+                    slug: entry.avatarSlug,
+                    assigned: assignedBySeed[seed],
+                    seed: seed
+                )
+                let openId = entry.childAgentId ?? entry.providerSubagentId
+                return ResolvedSubagentMatch(
+                    seed: seed,
+                    asset: asset,
+                    status: status,
+                    openTargetId: openId,
+                    title: entry.role.isEmpty ? seed : entry.role,
+                    isFromLiveRoster: false
+                )
+            }
+        }
+
+        return nil
+    }
+
     /// Canonical local archive key for provider-native subagents stored in `store.ui.archivedProviderSubagentKeys`.
     public static func providerSubagentArchiveKey(
         hostId: String,
@@ -662,6 +815,10 @@ public enum OrbitMacStageOverviewLogic {
                     if agent.statusLabel.localizedCaseInsensitiveContains("error")
                         || agent.statusLabel.localizedCaseInsensitiveContains("fail") {
                         return .failed
+                    }
+                    if agent.statusLabel.localizedCaseInsensitiveContains("cancel")
+                        || agent.statusLabel.localizedCaseInsensitiveContains("stop") {
+                        return .denied
                     }
                     return .completed
                 }()
@@ -802,6 +959,120 @@ public enum OrbitMacStageOverviewLogic {
             )
         }
 
+        // 2.5. Reconcile live `hostDetailsById[hostId].providerSubagents[parentAgentId]` so
+        // provider-native subagents (e.g. Antigravity / Claude Code `invoke_subagent`) reflect
+        // real-time daemon status immediately even before the next Stage insights delta arrives.
+        if let parentDetail = hostDetailsById[hostId],
+           let liveDescriptors = parentDetail.providerSubagents[parentAgentId],
+           !liveDescriptors.isEmpty {
+            let parentCard = parentDetail.agents.first(where: { $0.agentId == parentAgentId })
+            let parentInactive: Bool = {
+                guard let parentCard else { return false }
+                if parentCard.archivedAtRfc3339 != nil { return true }
+                let lower = parentCard.statusLabel.lowercased()
+                return lower.contains("closed") || lower.contains("error")
+            }()
+
+            for desc in liveDescriptors {
+                let liveStatus: OrbitOverviewSubagentItem.Status = {
+                    switch desc.status {
+                    case .running: return parentInactive ? .completed : .running
+                    case .completed: return .completed
+                    case .failed: return .failed
+                    case .canceled: return .denied
+                    }
+                }()
+                let descUpdatedMs = parseRfc3339Ms(desc.updatedAtRfc3339)
+
+                let matchedKey: String? = {
+                    if let byId = itemsByKey.first(where: { _, item in
+                        item.providerSubagentId == desc.subagentId
+                            || item.rawEntryId == desc.subagentId
+                            || item.id == "native::\(desc.subagentId)"
+                            || item.id == "native::provider:\(desc.subagentId)"
+                    })?.key {
+                        return byId
+                    }
+                    let cleanTitle = desc.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !cleanTitle.isEmpty else { return nil }
+                    return itemsByKey
+                        .filter { _, item in
+                            !item.isManaged
+                                && item.providerSubagentId == nil
+                                && item.title.compare(cleanTitle, options: .caseInsensitive) == .orderedSame
+                        }
+                        .min(by: { $0.value.updatedAtMs < $1.value.updatedAtMs })?
+                        .key
+                }()
+
+                if let existingKey = matchedKey, let existing = itemsByKey[existingKey] {
+                    // Never overwrite an explicit failed launch tool call with a stale running descriptor.
+                    let preserveFailedLaunch = existing.status == .failed && liveStatus == .running && existing.providerSubagentId == nil
+                    let effectiveStatus = preserveFailedLaunch ? existing.status : liveStatus
+                    itemsByKey[existingKey] = OrbitOverviewSubagentItem(
+                        id: existing.id,
+                        hostId: existing.hostId,
+                        hostName: existing.hostName,
+                        childAgentId: existing.childAgentId,
+                        title: existing.title.isEmpty ? (desc.title.isEmpty ? desc.subagentId : desc.title) : existing.title,
+                        role: existing.role.isEmpty ? (desc.subtitle ?? "") : existing.role,
+                        provider: existing.provider ?? parentCard?.provider,
+                        model: existing.model,
+                        status: effectiveStatus,
+                        isManaged: existing.isManaged,
+                        updatedAtMs: max(existing.updatedAtMs, descUpdatedMs),
+                        parentAgentId: existing.parentAgentId ?? parentAgentId,
+                        parentHostId: existing.parentHostId ?? hostId,
+                        depth: existing.depth,
+                        lineage: existing.lineage,
+                        avatarSlug: existing.avatarSlug,
+                        providerSubagentId: desc.subagentId,
+                        rawEntryId: existing.rawEntryId,
+                        logPath: existing.logPath ?? logPathByTaskId[desc.subagentId],
+                        accountSlotId: existing.accountSlotId
+                    )
+                } else {
+                    let rawKey = "provider:\(desc.subagentId)"
+                    let archiveKey = providerSubagentArchiveKey(
+                        hostId: hostId,
+                        parentAgentId: parentAgentId,
+                        entryId: rawKey
+                    )
+                    let altArchiveKey = providerSubagentArchiveKey(
+                        hostId: hostId,
+                        parentAgentId: parentAgentId,
+                        entryId: desc.subagentId
+                    )
+                    guard !archivedProviderSubagentKeys.contains(archiveKey),
+                          !archivedProviderSubagentKeys.contains(altArchiveKey) else {
+                        continue
+                    }
+                    let compositeKey = "native::\(rawKey)"
+                    itemsByKey[compositeKey] = OrbitOverviewSubagentItem(
+                        id: compositeKey,
+                        hostId: hostId,
+                        hostName: nil,
+                        childAgentId: nil,
+                        title: desc.title.isEmpty ? desc.subagentId : desc.title,
+                        role: desc.subtitle ?? "",
+                        provider: parentCard?.provider,
+                        model: nil,
+                        status: liveStatus,
+                        isManaged: false,
+                        updatedAtMs: descUpdatedMs,
+                        parentAgentId: parentAgentId,
+                        parentHostId: hostId,
+                        depth: 1,
+                        lineage: [],
+                        avatarSlug: nil,
+                        providerSubagentId: desc.subagentId,
+                        rawEntryId: rawKey,
+                        logPath: logPathByTaskId[desc.subagentId]
+                    )
+                }
+            }
+        }
+
         // 3. Order deterministically using shared depth-8 DFS pre-order `OrbitSubagentTreeLogic`.
         let treeNodes: [OrbitSubagentTreeNode] = itemsByKey.values.map { item in
             let treeStatus: OrbitSubagentStatusKind = {
@@ -872,6 +1143,12 @@ public enum OrbitMacStageOverviewLogic {
         let hasLiveGoal = activeGoal.map { $0.status != .paused } ?? false
         let hasPausedGoal = activeGoal?.status == .paused
 
+        let canDirectOpen: (OrbitOverviewSubagentItem) -> Bool = { item in
+            let hasChild = item.childAgentId.map { !$0.isEmpty } ?? false
+            let hasProvider = item.providerSubagentId.map { !$0.isEmpty } ?? false
+            return hasChild || hasProvider
+        }
+
         // While foreground is running, ONLY show the wave when a subagent needs urgent approval.
         if isForegroundRunning {
             guard !awaitingSubagents.isEmpty else { return nil }
@@ -880,12 +1157,16 @@ public enum OrbitMacStageOverviewLogic {
                 ? OrbitL10n.tr("1 subagent needs approval")
                 : OrbitL10n.fmt("%d subagents need approval", count)
             let hint = clippedHint(awaitingSubagents.first?.title)
+            let soleAwaiting = (awaitingSubagents.count == 1 && canDirectOpen(awaitingSubagents[0]))
+                ? awaitingSubagents[0]
+                : nil
             return OrbitStageOverviewActivityWave(
                 headline: headline,
                 detail: hint,
                 hasRunningWork: false,
                 hasApprovalAlert: true,
-                primarySection: .subagents
+                primarySection: .subagents,
+                directSubagent: soleAwaiting
             )
         }
 
@@ -943,6 +1224,20 @@ public enum OrbitMacStageOverviewLogic {
             return .goals
         }()
 
+        let directSubagent: OrbitOverviewSubagentItem? = {
+            if awaitingSubagents.count == 1, canDirectOpen(awaitingSubagents[0]) {
+                return awaitingSubagents[0]
+            }
+            if awaitingSubagents.isEmpty,
+               runningSubagents.count == 1,
+               runningShellTasks.isEmpty,
+               totalTimerCount == 0,
+               canDirectOpen(runningSubagents[0]) {
+                return runningSubagents[0]
+            }
+            return nil
+        }()
+
         let secondaryHint: String? = {
             if let firstAwaiting = awaitingSubagents.first {
                 return clippedHint(firstAwaiting.title)
@@ -967,11 +1262,33 @@ public enum OrbitMacStageOverviewLogic {
 
         return OrbitStageOverviewActivityWave(
             headline: parts.joined(separator: " · "),
-            detail: secondaryHint ?? OrbitL10n.tr("Open Overview for live status"),
+            detail: secondaryHint,
             hasRunningWork: !runningSubagents.isEmpty || !runningShellTasks.isEmpty || hasLiveGoal,
             hasApprovalAlert: !awaitingSubagents.isEmpty,
-            primarySection: primarySection
+            primarySection: primarySection,
+            directSubagent: directSubagent
         )
+    }
+
+    /// Resolves click behavior for the inline Stage Activity Wave (Tauri restraint + direct subagent jump):
+    /// - Blocking approval alerts are ALWAYS actionable (direct to sole awaiting subagent or Overview `.subagents`).
+    /// - Routine background activity stays calm non-interactive text while Overview is already open,
+    ///   and becomes a one-click jump (sole subagent directly, or Overview section) when Overview is hidden.
+    public static func resolveActivityWaveTapAction(
+        model: OrbitStageOverviewActivityWave,
+        isOverviewVisible: Bool
+    ) -> OrbitActivityWaveTapAction {
+        if model.hasApprovalAlert {
+            if let direct = model.directSubagent {
+                return .openSubagent(direct)
+            }
+            return .openOverviewSection(.subagents)
+        }
+        guard !isOverviewVisible else { return .none }
+        if let direct = model.directSubagent {
+            return .openSubagent(direct)
+        }
+        return .openOverviewSection(model.primarySection)
     }
 
     private static func clippedHint(_ raw: String?, maxLength: Int = 60) -> String? {

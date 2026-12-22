@@ -508,6 +508,8 @@ public final class OrbitMacComposerParityState {
     @ObservationIgnored
     var dirtyRichAttachmentDraftKeys: Set<String> = []
     @ObservationIgnored
+    var typedAccountSlotsCacheByHost: [String: (ffi: FfiAccountSlotsSnapshot, snapshot: OrbitAccountSlotsSnapshot)] = [:]
+    @ObservationIgnored
     var decodedAccountSlotsCacheByHost: [String: (json: String, snapshot: OrbitAccountSlotsSnapshot)] = [:]
     @ObservationIgnored
     var inFlightAccountSlotsFetchHosts: Set<String> = []
@@ -585,6 +587,9 @@ public final class OrbitMacComposerParityState {
         if fallbackAccountSlotsByHost.keys.contains(where: { !liveHostIds.contains($0) }) {
             fallbackAccountSlotsByHost = fallbackAccountSlotsByHost.filter { liveHostIds.contains($0.key) }
         }
+        if typedAccountSlotsCacheByHost.keys.contains(where: { !liveHostIds.contains($0) }) {
+            typedAccountSlotsCacheByHost = typedAccountSlotsCacheByHost.filter { liveHostIds.contains($0.key) }
+        }
         if decodedAccountSlotsCacheByHost.keys.contains(where: { !liveHostIds.contains($0) }) {
             decodedAccountSlotsCacheByHost = decodedAccountSlotsCacheByHost.filter { liveHostIds.contains($0.key) }
         }
@@ -640,6 +645,7 @@ public final class OrbitMacComposerParityState {
         draftWorktreeRepoPath = nil
         draftAccountSlotsByKey.removeAll()
         fallbackAccountSlotsByHost.removeAll()
+        typedAccountSlotsCacheByHost.removeAll()
         decodedAccountSlotsCacheByHost.removeAll()
         inFlightAccountSlotsFetchHosts.removeAll()
         gitReposCache.removeAll()

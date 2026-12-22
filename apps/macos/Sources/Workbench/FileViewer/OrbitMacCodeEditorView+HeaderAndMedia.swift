@@ -277,9 +277,9 @@ extension OrbitMacCodeEditorView {
                     Text(isSaving ? OrbitL10n.tr("Saving…") : OrbitL10n.tr("Save"))
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(palette.onPrimary)
-                        .padding(.horizontal, 8)
+                        .padding(.horizontal, 9)
                         .frame(height: 22)
-                        .background(palette.primary, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        .background(palette.primary, in: Capsule())
                 }
                 .buttonStyle(.plain)
                 .fixedSize()

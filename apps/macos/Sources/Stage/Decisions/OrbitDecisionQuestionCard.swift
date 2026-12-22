@@ -119,7 +119,6 @@ struct OrbitDecisionQuestionCard: View {
                     }
                 }
                 .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
-                .orbitPointingHandCursor(canSubmit && !isSubmitting)
                 .disabled(!canSubmit || isSubmitting)
             }
             .padding(.horizontal, 14)

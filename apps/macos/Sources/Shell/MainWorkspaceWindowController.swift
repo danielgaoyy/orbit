@@ -133,6 +133,7 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
         static let commandPalette = NSToolbarItem.Identifier("orbit.commandPalette")
         static let toggleOverview = NSToolbarItem.Identifier("orbit.toggleOverview")
         static let workbenchTrackingSeparator = NSToolbarItem.Identifier("orbit.workbenchTrackingSeparator")
+        static let inspectorTabStrip = NSToolbarItem.Identifier("orbit.inspectorTabStrip")
         static let toggleInspector = NSToolbarItem.Identifier("orbit.toggleInspector")
         static let conversationActions = NSToolbarItem.Identifier("orbit.conversationActions")
     }
@@ -221,6 +222,7 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
 
     let splitViewController = OrbitMainSplitViewController()
     let inspectorHostState = OrbitMacInspectorHostState()
+    let inspectorToolbarBridge = OrbitMacInspectorToolbarBridge()
     let sheetHostState = OrbitMacWindowSheetHostState()
     let sidebarHostController: NSHostingController<OrbitMacSidebarView>
     let stageController: OrbitStageContainerViewController
@@ -254,6 +256,8 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
     var isZoomHudVisible = false
     weak var commandPaletteToolbarItem: NSToolbarItem?
     weak var overviewToolbarItem: NSToolbarItem?
+    weak var inspectorTabStripToolbarItem: NSToolbarItem?
+    weak var inspectorTabStripMaxWidthConstraint: NSLayoutConstraint?
     weak var inspectorToolbarItem: NSToolbarItem?
     weak var conversationActionsToolbarItem: NSToolbarItem?
 
@@ -269,6 +273,7 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
     var pendingLiveResizeInspectorWidth: (width: Double, viewportWidth: Double)?
     var hasPendingDefaultModeWidthFlush: Bool = false
     var pendingInspectorRefreshTask: Task<Void, Never>?
+    var pendingInspectorTeardownTask: Task<Void, Never>?
 
     private var toastBannerHost: OrbitAutoPassThroughHostingView<OrbitMacShellToastBannerHost>?
     private var zoomHudHost: OrbitAutoPassThroughHostingView<OrbitMacShellZoomHUDHost>?
@@ -439,6 +444,7 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
                 store: store,
                 preferences: preferences,
                 hostState: self.inspectorHostState,
+                toolbarBridge: self.inspectorToolbarBridge,
                 onClose: { box.onCloseInspector?() }
             )
         )
@@ -507,6 +513,9 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
         }
         actionBox.onCloseInspector = { [weak self] in
             self?.setInspectorCollapsed(true)
+        }
+        inspectorToolbarBridge.onFocusInspector = { [weak self] in
+            self?.setWindowInspectorFocused(true)
         }
         splitViewController.onToggleSidebarOverride = { [weak self] _ in
             self?.toggleSidebar()

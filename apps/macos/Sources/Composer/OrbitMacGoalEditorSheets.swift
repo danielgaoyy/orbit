@@ -77,7 +77,6 @@ public struct OrbitMacEditGoalSheet: View {
                         .background(pal.subtleFill, in: Circle())
                 }
                 .buttonStyle(.plain)
-                .orbitPointingHandCursor(!isSaving)
                 .keyboardShortcut(.cancelAction)
                 .disabled(isSaving)
             }

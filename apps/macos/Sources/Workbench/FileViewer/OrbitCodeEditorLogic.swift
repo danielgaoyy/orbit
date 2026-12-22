@@ -428,14 +428,25 @@ public enum OrbitCodeEditorLogic {
     public static func extractGitGutterMarkers(
         path: String,
         cwd: String? = nil,
-        review: FfiGitReview?
+        review: FfiGitReview?,
+        allowLocalSymlinkResolution: Bool = false
     ) -> [Int: OrbitGutterGitMarker] {
         guard let review else { return [:] }
+        let normalizedTarget = OrbitInspectorTabScopeContext.normalizeWorkspaceRelativePath(
+            path,
+            cwd: cwd,
+            allowLocalSymlinkResolution: allowLocalSymlinkResolution
+        )
+        let matchTarget = normalizedTarget.isEmpty ? path : normalizedTarget
         guard let diffFile = review.diffFiles.first(where: {
-            OrbitInspectorTabScopeContext.pathsMatchWorkspaceFile(
-                requestedPath: path,
+            if $0.path == path || $0.path == matchTarget {
+                return true
+            }
+            return OrbitInspectorTabScopeContext.pathsMatchWorkspaceFile(
+                requestedPath: matchTarget,
                 candidatePath: $0.path,
-                cwd: cwd
+                cwd: cwd,
+                allowLocalSymlinkResolution: allowLocalSymlinkResolution
             )
         }) else {
             return [:]

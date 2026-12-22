@@ -429,7 +429,6 @@ struct OrbitMacStageLiveStallBanner: View {
                 }
             }
             .buttonStyle(OrbitMacProminentCapsuleButtonStyle(tint: palette.warning))
-            .orbitPointingHandCursor()
             .disabled(isInterrupting)
 
             Button(OrbitL10n.tr("Stop")) {
@@ -532,6 +531,7 @@ struct OrbitMacStageCompactDecisionFooter: View {
     @Bindable var preferences: OrbitMacWindowPreferences
     let stageStore: OrbitStageStore?
     let scope: OrbitSessionScopeKey
+    var horizontalPadding: CGFloat = 12
 
     var body: some View {
         OrbitLiquidGlassGroup(spacing: 8) {
@@ -563,7 +563,7 @@ struct OrbitMacStageCompactDecisionFooter: View {
                 }
             }
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, horizontalPadding)
     }
 }
 
@@ -571,16 +571,23 @@ struct OrbitMacStageJumpToLatestOverlay: View {
     @Bindable var controller: OrbitMacStageConversationController
     let stageStore: OrbitStageStore?
     var compactMode: Bool = false
+    var hasFloatingBottomDock: Bool = false
+    var hasTurnsOverride: Bool? = nil
+    var isRunningOverride: Bool? = nil
 
     @Environment(\.orbitPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        let hasTurns = stageStore?.hasTurns == true
+        let hasTurns = hasTurnsOverride ?? (stageStore?.hasTurns == true)
         let showButton = !controller.isNearBottom && hasTurns
-        let isRunning = showButton && (stageStore?.agentCard?.isForegroundRunning ?? false)
+        let isRunning = showButton && (isRunningOverride ?? (stageStore?.agentCard?.isForegroundRunning ?? false))
         let shouldPulse = isRunning && !reduceMotion && OrbitMacAppVisibilityState.shared.isVisible
-        let bottomInset: CGFloat = compactMode ? 16 : max(96, controller.bottomDockInset + 12)
+        let bottomInset = OrbitMacConversationDockMetrics.jumpToLatestBottomInset(
+            compactMode: compactMode,
+            hasFloatingBottomDock: hasFloatingBottomDock,
+            bottomDockInset: controller.bottomDockInset
+        )
         let trailingInset: CGFloat = compactMode ? 0 : controller.overviewReserveWidth
 
         // Keep the single 30×30pt Liquid Glass button mounted whenever the session has turns so

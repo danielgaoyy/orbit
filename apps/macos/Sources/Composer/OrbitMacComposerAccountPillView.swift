@@ -58,6 +58,7 @@ struct OrbitMacModelPickerAccountSection: View {
                 slotsForProvider: pSlots,
                 quotas: domainQuotas,
                 newSessionStrategy: snap.newSessionStrategy,
+                slotRoles: snap.slotRoles,
                 model: model,
                 nowMs: nowMs
             )
@@ -94,6 +95,15 @@ struct OrbitMacModelPickerAccountSection: View {
         let activeNeedsAuth = activeSlot?.authState == .authRequired || activeSlot?.authState == .unauthenticated
 
         let hasExplicitPin = (resolvedDraft?.source == .draftOverride || resolvedDraft?.source == .projectPin)
+        let availability = OrbitAccountsQuotaLogic.summarizeProviderAvailability(
+            slots: pSlots,
+            quotas: domainQuotas,
+            slotRoles: snap.slotRoles,
+            model: model,
+            nowMs: nowMs
+        )
+        let hasHealthySpare = availability.readyCount > (activePoolExhausted ? 0 : 1)
+        let isLowWithSpare = !activePoolExhausted && (activeRemaining.map { $0 <= 10 } ?? false) && hasHealthySpare
         let isVisible = supportsMulti && (signedInCount >= 2 || hasExplicitPin || activePoolExhausted || activeNeedsAuth)
 
         let defaultLabel = OrbitL10n.tr("Default")
@@ -101,11 +111,17 @@ struct OrbitMacModelPickerAccountSection: View {
             OrbitAccountsQuotaLogic.formatAccountShortLabel($0, defaultLabel: defaultLabel)
         } ?? defaultLabel
         let sortedSlots = OrbitAccountsQuotaLogic.sortAccountSlots(pSlots, quotas: domainQuotas, nowMs: nowMs)
-        let isAutoDraftPolicy = (agentId == nil && snap.newSessionStrategy == "least_used_weekly" && signedInCount >= 2)
+        let isAutoDraftPolicy = (
+            agentId == nil
+            && (snap.newSessionStrategy == "least_used_weekly" || snap.newSessionStrategy == "soonest_reset")
+            && signedInCount >= 2
+        )
         let autoPredictedSlot: OrbitAccountSlotRecord? = isAutoDraftPolicy
-            ? OrbitAccountsQuotaLogic.predictLeastUsedWeeklySlot(
+            ? OrbitAccountsQuotaLogic.predictAutoSelectedSlot(
                 slots: pSlots,
                 quotas: domainQuotas,
+                strategy: snap.newSessionStrategy,
+                slotRoles: snap.slotRoles,
                 model: model,
                 nowMs: nowMs
             )
@@ -147,6 +163,20 @@ struct OrbitMacModelPickerAccountSection: View {
                                     .padding(.horizontal, 5)
                                     .padding(.vertical, 1)
                                     .background(palette.recessed, in: Capsule())
+                            } else if !isExpanded, resolvedDraft?.skippedExhaustedPreferred == true {
+                                Text(OrbitL10n.tr("Auto-skipped"))
+                                    .font(.system(size: 9.5, weight: .medium))
+                                    .foregroundStyle(palette.warning)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(palette.warning.opacity(0.12), in: Capsule())
+                            } else if !isExpanded, isLowWithSpare {
+                                Text(OrbitL10n.tr("Low · Spare Ready"))
+                                    .font(.system(size: 9.5, weight: .medium))
+                                    .foregroundStyle(palette.warning)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(palette.warning.opacity(0.12), in: Capsule())
                             }
 
                             Spacer(minLength: 4)
@@ -187,11 +217,26 @@ struct OrbitMacModelPickerAccountSection: View {
                         .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
                     .buttonStyle(.plain)
-                    .orbitPointingHandCursor()
                     .onHover { isHeaderHovered = $0 }
 
                     if isExpanded {
                         VStack(spacing: 2) {
+                            if resolvedDraft?.skippedExhaustedPreferred == true {
+                                Text(OrbitL10n.tr("Skipped exhausted default account"))
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(palette.fgMuted)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 9)
+                                    .padding(.bottom, 2)
+                            } else if isLowWithSpare {
+                                Text(OrbitL10n.tr("Low quota · healthy spare available"))
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(palette.warning)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 9)
+                                    .padding(.bottom, 2)
+                            }
+
                             if isAutoDraftPolicy, projectPin == nil, let predicted = autoPredictedSlot {
                                 let isAutoActive = (draftOverride == nil)
                                 let predictedName = OrbitAccountsQuotaLogic.formatAccountShortLabel(
@@ -199,6 +244,7 @@ struct OrbitMacModelPickerAccountSection: View {
                                     defaultLabel: defaultLabel
                                 )
                                 OrbitMacAccountAutoRow(
+                                    strategy: snap.newSessionStrategy,
                                     isSelected: isAutoActive,
                                     predictedLabel: predictedName,
                                     palette: palette
@@ -214,6 +260,7 @@ struct OrbitMacModelPickerAccountSection: View {
                                 let isActive = (activeSlot?.slotId == slot.slotId)
                                     && !(isAutoDraftPolicy && projectPin == nil && draftOverride == nil)
                                 let isProjectPinned = (agentId == nil && projectPin == slot.slotId)
+                                let slotRole = OrbitAccountsQuotaLogic.schedulingRole(for: slot, in: snap.slotRoles)
                                 let weeklyRem = OrbitAccountsQuotaLogic.getSlotRemainingPercent(
                                     slot: slot,
                                     quotas: domainQuotas,
@@ -226,7 +273,20 @@ struct OrbitMacModelPickerAccountSection: View {
                                     nowMs: nowMs,
                                     model: model
                                 )
-                                let resetHint = OrbitMacAccountSwitcherPopoverView.resolveResetTooltip(
+                                let primaryResetMs = OrbitAccountsQuotaLogic.getSlotPrimaryResetAtMs(
+                                    slot: slot,
+                                    quotas: domainQuotas,
+                                    model: model,
+                                    nowMs: nowMs
+                                )
+                                let compactReset = OrbitSettingsFormatters.formatCompactResetDurationMs(
+                                    primaryResetMs,
+                                    nowMs: nowMs
+                                )
+                                let resetHint = OrbitSettingsFormatters.formatResetCountdownMs(
+                                    primaryResetMs,
+                                    nowMs: nowMs
+                                ) ?? OrbitMacAccountSwitcherPopoverView.resolveResetTooltip(
                                     for: slot,
                                     provider: provider,
                                     slug: slug,
@@ -236,12 +296,14 @@ struct OrbitMacModelPickerAccountSection: View {
                                 )
                                 OrbitMacAccountSlotSwitcherRow(
                                     slot: slot,
+                                    role: slotRole,
                                     isActive: isActive,
                                     isProjectPinned: isProjectPinned,
                                     isBusy: busySlotId == slot.slotId,
                                     isAnyBusy: busySlotId != nil,
                                     remainingPercent: weeklyRem,
                                     isPoolExhausted: poolExhausted,
+                                    compactReset: compactReset,
                                     resetHint: resetHint,
                                     palette: palette,
                                     onSelect: {
@@ -334,7 +396,15 @@ struct OrbitMacModelPickerAccountSection: View {
             defaultLabel: OrbitL10n.tr("Default")
         )
         guard let agentId, !agentId.isEmpty else {
-            if let projectPinSlotId, projectPinSlotId == slot.slotId {
+            let domainQuotas = OrbitKeyedProviderQuota.buildDomainQuotas(from: store.fleet.quotasByHostId[hostId] ?? [])
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+            let isTargetExhausted = OrbitAccountsQuotaLogic.isSlotExhausted(
+                slot: slot,
+                quotas: domainQuotas,
+                nowMs: nowMs,
+                model: model
+            )
+            if let projectPinSlotId, projectPinSlotId == slot.slotId, !isTargetExhausted {
                 store.setDraftAccountSlot(hostId: hostId, provider: provider, slotId: nil)
             } else {
                 store.setDraftAccountSlot(hostId: hostId, provider: provider, slotId: slot.slotId)
@@ -354,13 +424,12 @@ struct OrbitMacModelPickerAccountSection: View {
         }
 
         busySlotId = slot.slotId
-        let resumePartial = failover?.status == .pausedPartialTurn
         Task { @MainActor in
             let ok = await store.switchConversationAccountSlot(
                 hostId: hostId,
                 agentId: agentId,
                 targetSlot: slot,
-                resumePartialTurn: resumePartial
+                resumePartialTurn: false
             )
             busySlotId = nil
             if ok {
@@ -429,6 +498,7 @@ struct OrbitMacAccountSwitcherPopoverView: View {
                 slotsForProvider: pSlots,
                 quotas: domainQuotas,
                 newSessionStrategy: snap.newSessionStrategy,
+                slotRoles: snap.slotRoles,
                 model: model,
                 nowMs: nowMs
             )
@@ -449,11 +519,17 @@ struct OrbitMacAccountSwitcherPopoverView: View {
         let defaultLabel = OrbitL10n.tr("Default")
         let providerName = OrbitMacComposerLogic.providerDisplayName(provider)
         let sortedSlots = OrbitAccountsQuotaLogic.sortAccountSlots(pSlots, quotas: domainQuotas, nowMs: nowMs)
-        let isAutoDraftPolicy = (agentId == nil && snap.newSessionStrategy == "least_used_weekly" && signedInCount >= 2)
+        let isAutoDraftPolicy = (
+            agentId == nil
+            && (snap.newSessionStrategy == "least_used_weekly" || snap.newSessionStrategy == "soonest_reset")
+            && signedInCount >= 2
+        )
         let autoPredictedSlot: OrbitAccountSlotRecord? = isAutoDraftPolicy
-            ? OrbitAccountsQuotaLogic.predictLeastUsedWeeklySlot(
+            ? OrbitAccountsQuotaLogic.predictAutoSelectedSlot(
                 slots: pSlots,
                 quotas: domainQuotas,
+                strategy: snap.newSessionStrategy,
+                slotRoles: snap.slotRoles,
                 model: model,
                 nowMs: nowMs
             )
@@ -484,6 +560,7 @@ struct OrbitMacAccountSwitcherPopoverView: View {
                         defaultLabel: defaultLabel
                     )
                     OrbitMacAccountAutoRow(
+                        strategy: snap.newSessionStrategy,
                         isSelected: isAutoActive,
                         predictedLabel: predictedName,
                         palette: palette
@@ -497,6 +574,7 @@ struct OrbitMacAccountSwitcherPopoverView: View {
                     let isActive = (activeSlot?.slotId == slot.slotId)
                         && !(isAutoDraftPolicy && projectPin == nil && draftOverride == nil)
                     let isProjectPinned = (agentId == nil && projectPin == slot.slotId)
+                    let slotRole = OrbitAccountsQuotaLogic.schedulingRole(for: slot, in: snap.slotRoles)
                     let weeklyRem = OrbitAccountsQuotaLogic.getSlotRemainingPercent(
                         slot: slot,
                         quotas: domainQuotas,
@@ -509,7 +587,20 @@ struct OrbitMacAccountSwitcherPopoverView: View {
                         nowMs: nowMs,
                         model: model
                     )
-                    let resetHint = Self.resolveResetTooltip(
+                    let primaryResetMs = OrbitAccountsQuotaLogic.getSlotPrimaryResetAtMs(
+                        slot: slot,
+                        quotas: domainQuotas,
+                        model: model,
+                        nowMs: nowMs
+                    )
+                    let compactReset = OrbitSettingsFormatters.formatCompactResetDurationMs(
+                        primaryResetMs,
+                        nowMs: nowMs
+                    )
+                    let resetHint = OrbitSettingsFormatters.formatResetCountdownMs(
+                        primaryResetMs,
+                        nowMs: nowMs
+                    ) ?? Self.resolveResetTooltip(
                         for: slot,
                         provider: provider,
                         slug: slug,
@@ -519,12 +610,14 @@ struct OrbitMacAccountSwitcherPopoverView: View {
                     )
                     OrbitMacAccountSlotSwitcherRow(
                         slot: slot,
+                        role: slotRole,
                         isActive: isActive,
                         isProjectPinned: isProjectPinned,
                         isBusy: busySlotId == slot.slotId,
                         isAnyBusy: busySlotId != nil,
                         remainingPercent: weeklyRem,
                         isPoolExhausted: poolExhausted,
+                        compactReset: compactReset,
                         resetHint: resetHint,
                         palette: palette,
                         onSelect: {
@@ -637,7 +730,15 @@ struct OrbitMacAccountSwitcherPopoverView: View {
             defaultLabel: OrbitL10n.tr("Default")
         )
         guard let agentId, !agentId.isEmpty else {
-            if let projectPinSlotId, projectPinSlotId == slot.slotId {
+            let domainQuotas = OrbitKeyedProviderQuota.buildDomainQuotas(from: store.fleet.quotasByHostId[hostId] ?? [])
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+            let isTargetExhausted = OrbitAccountsQuotaLogic.isSlotExhausted(
+                slot: slot,
+                quotas: domainQuotas,
+                nowMs: nowMs,
+                model: model
+            )
+            if let projectPinSlotId, projectPinSlotId == slot.slotId, !isTargetExhausted {
                 store.setDraftAccountSlot(hostId: hostId, provider: provider, slotId: nil)
             } else {
                 store.setDraftAccountSlot(hostId: hostId, provider: provider, slotId: slot.slotId)
@@ -653,13 +754,12 @@ struct OrbitMacAccountSwitcherPopoverView: View {
         }
 
         busySlotId = slot.slotId
-        let resumePartial = failover?.status == .pausedPartialTurn
         Task { @MainActor in
             let ok = await store.switchConversationAccountSlot(
                 hostId: hostId,
                 agentId: agentId,
                 targetSlot: slot,
-                resumePartialTurn: resumePartial
+                resumePartialTurn: false
             )
             busySlotId = nil
             if ok {
@@ -686,6 +786,7 @@ struct OrbitMacAccountSwitcherPopoverView: View {
 // MARK: - Shared Minimal Account Switcher Rows & Footer Buttons
 
 private struct OrbitMacAccountAutoRow: View {
+    let strategy: String
     let isSelected: Bool
     let predictedLabel: String
     let palette: OrbitPalette
@@ -694,10 +795,13 @@ private struct OrbitMacAccountAutoRow: View {
     @State private var isHovered: Bool = false
 
     var body: some View {
+        let title = strategy == "soonest_reset"
+            ? OrbitL10n.tr("Auto (Soonest Reset)")
+            : OrbitL10n.tr("Auto (Most Quota)")
         Button(action: onSelect) {
             HStack(spacing: 6) {
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(OrbitL10n.tr("Auto (Most Quota)"))
+                    Text(title)
                         .font(.system(size: 12, weight: isSelected ? .medium : .regular))
                         .foregroundStyle(palette.fgPrimary)
                         .lineLimit(1)
@@ -729,19 +833,20 @@ private struct OrbitMacAccountAutoRow: View {
             .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
         .buttonStyle(.plain)
-        .orbitPointingHandCursor()
         .onHover { isHovered = $0 }
     }
 }
 
 private struct OrbitMacAccountSlotSwitcherRow: View {
     let slot: OrbitAccountSlotRecord
+    let role: OrbitAccountSlotSchedulingRole
     let isActive: Bool
     let isProjectPinned: Bool
     let isBusy: Bool
     let isAnyBusy: Bool
     let remainingPercent: Int?
     let isPoolExhausted: Bool
+    let compactReset: String?
     let resetHint: String?
     let palette: OrbitPalette
     let onSelect: () -> Void
@@ -762,6 +867,11 @@ private struct OrbitMacAccountSlotSwitcherRow: View {
 
         let rowTooltip: String = {
             var parts: [String] = [displayName]
+            if role == .standby {
+                parts.append(OrbitL10n.tr("Standby"))
+            } else if role == .paused {
+                parts.append(OrbitL10n.tr("Manual Only"))
+            }
             if let rem = remainingPercent {
                 parts.append(OrbitL10n.fmt("%d%% left", rem))
             } else if isPoolExhausted {
@@ -780,7 +890,7 @@ private struct OrbitMacAccountSlotSwitcherRow: View {
                         HStack(spacing: 5) {
                             Text(displayName)
                                 .font(.system(size: 12, weight: isActive ? .medium : .regular))
-                                .foregroundStyle(palette.fgPrimary)
+                                .foregroundStyle(role == .paused && !isActive ? palette.fgMuted : palette.fgPrimary)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
 
@@ -801,6 +911,21 @@ private struct OrbitMacAccountSlotSwitcherRow: View {
                                         isActive ? palette.recessed : palette.subtleFill,
                                         in: Capsule()
                                     )
+                            }
+                            if role == .standby {
+                                Text(OrbitL10n.tr("Standby"))
+                                    .font(.system(size: 9.5, weight: .medium))
+                                    .foregroundStyle(palette.fgFaint)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(palette.subtleFill, in: Capsule())
+                            } else if role == .paused {
+                                Text(OrbitL10n.tr("Manual"))
+                                    .font(.system(size: 9.5, weight: .medium))
+                                    .foregroundStyle(palette.fgFaint)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(palette.subtleFill, in: Capsule())
                             }
                         }
 
@@ -826,7 +951,6 @@ private struct OrbitMacAccountSlotSwitcherRow: View {
             }
             .buttonStyle(.plain)
             .disabled(isAnyBusy)
-            .orbitPointingHandCursor(!isAnyBusy)
 
             if showSetDefault {
                 Button(action: onSetDefault) {
@@ -845,7 +969,6 @@ private struct OrbitMacAccountSlotSwitcherRow: View {
                 }
                 .buttonStyle(.plain)
                 .padding(.trailing, 5)
-                .orbitPointingHandCursor()
                 .onHover { isDefaultBtnHovered = $0 }
                 .help(OrbitL10n.tr("Set as default for new conversations"))
             }
@@ -874,14 +997,30 @@ private struct OrbitMacAccountSlotSwitcherRow: View {
                     if isPoolExhausted || rem <= 25 { return palette.warning }
                     return palette.fgMuted
                 }()
-                Text("\(rem)%")
-                    .font(.system(size: 11, weight: .medium))
-                    .monospacedDigit()
-                    .foregroundStyle(remColor)
+                HStack(spacing: 3) {
+                    Text("\(rem)%")
+                        .font(.system(size: 11, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(remColor)
+                    if let compactReset, !compactReset.isEmpty {
+                        Text("· \(compactReset)")
+                            .font(.system(size: 10, weight: .regular))
+                            .monospacedDigit()
+                            .foregroundStyle(palette.fgFaint)
+                    }
+                }
             } else if isPoolExhausted {
-                Text(OrbitL10n.tr("Exhausted"))
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(palette.warning)
+                HStack(spacing: 3) {
+                    Text(OrbitL10n.tr("Exhausted"))
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(palette.warning)
+                    if let compactReset, !compactReset.isEmpty {
+                        Text("· \(compactReset)")
+                            .font(.system(size: 10, weight: .regular))
+                            .monospacedDigit()
+                            .foregroundStyle(palette.fgFaint)
+                    }
+                }
             }
 
             Group {
@@ -941,7 +1080,6 @@ private struct OrbitMacAccountFooterButton: View {
         }
         .buttonStyle(.plain)
         .disabled(isDisabled)
-        .orbitPointingHandCursor(!isDisabled)
         .onHover { isHovered = $0 }
     }
 }

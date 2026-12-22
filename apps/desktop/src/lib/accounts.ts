@@ -1,6 +1,12 @@
-import { resolvePoolAwareQuotaSelection } from "./composer-footer-prefs.ts";
+import {
+  filterRelevantQuotaWindows,
+  isWeeklyQuotaWindow,
+  resolvePoolAwareQuotaSelection,
+} from "./composer-footer-prefs.ts";
 import type {
+  AccountSelectionStrategy,
   AccountSlotAuthState,
+  AccountSlotSchedulingRole,
   AgentCardView,
   ConversationFailoverState,
   FailoverCandidateSummary,
@@ -10,6 +16,23 @@ import type {
 } from "./ipc/types.ts";
 
 export const DEFAULT_ACCOUNT_SLOT_ID = "default";
+export const SOONEST_RESET_SHORT_HEADROOM_FLOOR = 15;
+export const SOONEST_RESET_WEEKLY_HEADROOM_FLOOR = 10;
+
+export function accountSlotRoleKey(provider: ProviderKind | string, slotId: string): string {
+  const cleanSlot = slotId.trim() || DEFAULT_ACCOUNT_SLOT_ID;
+  return `${String(provider).trim()}::${cleanSlot}`;
+}
+
+export function getSlotSchedulingRole(
+  slot: Pick<ProviderAccountSlot, "provider" | "slot_id">,
+  slotRoles?: Readonly<Record<string, AccountSlotSchedulingRole | string>> | null,
+): AccountSlotSchedulingRole {
+  if (!slotRoles) return "auto";
+  const raw = slotRoles[accountSlotRoleKey(slot.provider, slot.slot_id)]?.trim().toLowerCase();
+  if (raw === "standby" || raw === "paused") return raw;
+  return "auto";
+}
 
 export const MULTI_ACCOUNT_PROVIDERS: readonly ProviderKind[] = [
   "antigravity",
@@ -441,23 +464,240 @@ export function resolveProjectAccountSlotId(
   return bestSlot;
 }
 
-/**
- * Predict the slot the daemon will pick when `new_session_strategy === "least_used_weekly"`
- * (pool-aware weekly remaining %, broken by pool-aware 5h/effective headroom %, then default).
- */
-export function predictLeastUsedWeeklySlot(
-  slots: readonly ProviderAccountSlot[],
+export interface SlotPoolQuotaMetrics {
+  shortRemaining: number | null;
+  shortResetsAtMs: number | null;
+  weeklyRemaining: number | null;
+  weeklyResetsAtMs: number | null;
+  effectiveRemaining: number | null;
+  earliestResetAtMs: number | null;
+  isExhausted: boolean;
+}
+
+export function getSlotPoolQuotaMetrics(
+  slot: Pick<ProviderAccountSlot, "provider" | "slot_id" | "is_system_default" | "cooldown_until">,
+  quotas: readonly ProviderQuotaSnapshot[],
+  model: string | null = null,
+): SlotPoolQuotaMetrics {
+  const cooldownMs = slot.cooldown_until ? Date.parse(slot.cooldown_until) : Number.NaN;
+  const baseReset = Number.isNaN(cooldownMs) ? null : cooldownMs;
+  const snap = findQuotaSnapshotForSlot(slot, quotas);
+  if (!snap || snap.error || snap.windows.length === 0) {
+    return {
+      shortRemaining: null,
+      shortResetsAtMs: null,
+      weeklyRemaining: null,
+      weeklyResetsAtMs: null,
+      effectiveRemaining: null,
+      earliestResetAtMs: baseReset,
+      isExhausted: false,
+    };
+  }
+
+  const normModel = (model ?? "").trim().toLowerCase();
+  const hasModelPool =
+    Boolean(normModel) &&
+    ((snap.provider === "antigravity" &&
+      (normModel.includes("gemini") ||
+        normModel.includes("claude") ||
+        normModel.includes("opus") ||
+        normModel.includes("sonnet") ||
+        normModel.includes("haiku") ||
+        normModel.includes("gpt"))) ||
+      (snap.provider === "claude_code" &&
+        (normModel.includes("opus") ||
+          normModel.includes("sonnet") ||
+          normModel.includes("haiku"))));
+
+  let targetWindows: readonly ProviderQuotaSnapshot["windows"][number][] = snap.windows;
+  if (hasModelPool) {
+    targetWindows = filterRelevantQuotaWindows(snap.windows, { provider: snap.provider, model });
+  } else if (snap.provider === "antigravity") {
+    const gemini = [];
+    const claudeGpt = [];
+    const shared = [];
+    for (const w of snap.windows) {
+      const lower = (w.label ?? "").toLowerCase();
+      if (lower.includes("gemini")) gemini.push(w);
+      else if (
+        lower.includes("claude") ||
+        lower.includes("gpt") ||
+        lower.includes("opus") ||
+        lower.includes("sonnet")
+      ) {
+        claudeGpt.push(w);
+      } else {
+        shared.push(w);
+      }
+    }
+    if (gemini.length > 0 || claudeGpt.length > 0) {
+      let bestRem = -2;
+      let bestPool = snap.windows;
+      for (const pool of [gemini, claudeGpt]) {
+        if (pool.length === 0) continue;
+        const combined = [...pool, ...shared];
+        const rem =
+          resolvePoolAwareQuotaSelection(combined, { provider: snap.provider, model: null }, false)
+            .remainingPercent ?? -1;
+        if (rem > bestRem) {
+          bestRem = rem;
+          bestPool = combined;
+        }
+      }
+      targetWindows = bestPool;
+    }
+  } else if (snap.provider === "claude_code") {
+    const general = snap.windows.filter((w) => !(w.label ?? "").toLowerCase().includes("opus"));
+    if (general.length > 0) targetWindows = general;
+  }
+
+  let shortRemaining: number | null = null;
+  let shortResetsAtMs: number | null = null;
+  let weeklyRemaining: number | null = null;
+  let weeklyResetsAtMs: number | null = null;
+  let effectiveRemaining: number | null = null;
+  let earliestResetAtMs: number | null = baseReset;
+
+  for (const w of targetWindows) {
+    const ts = w.resets_at ? Date.parse(w.resets_at) : Number.NaN;
+    const validTs = Number.isNaN(ts) ? null : ts;
+    if (validTs !== null) {
+      earliestResetAtMs =
+        earliestResetAtMs === null ? validTs : Math.min(earliestResetAtMs, validTs);
+    }
+    const weekly = isWeeklyQuotaWindow(w);
+    if (weekly) {
+      if (validTs !== null) {
+        weeklyResetsAtMs =
+          weeklyResetsAtMs === null ? validTs : Math.min(weeklyResetsAtMs, validTs);
+      }
+    } else if (validTs !== null) {
+      shortResetsAtMs = shortResetsAtMs === null ? validTs : Math.min(shortResetsAtMs, validTs);
+    }
+    if (!w.unknown && Number.isFinite(w.used_percent)) {
+      const rem = Math.max(0, Math.min(100, 100 - w.used_percent));
+      effectiveRemaining = effectiveRemaining === null ? rem : Math.min(effectiveRemaining, rem);
+      if (weekly) {
+        weeklyRemaining = weeklyRemaining === null ? rem : Math.min(weeklyRemaining, rem);
+      } else {
+        shortRemaining = shortRemaining === null ? rem : Math.min(shortRemaining, rem);
+      }
+    }
+  }
+
+  return {
+    shortRemaining,
+    shortResetsAtMs,
+    weeklyRemaining,
+    weeklyResetsAtMs,
+    effectiveRemaining,
+    earliestResetAtMs,
+    isExhausted: effectiveRemaining !== null && effectiveRemaining <= 0.01,
+  };
+}
+
+function primaryFutureResetMs(metrics: SlotPoolQuotaMetrics, nowMs: number): number | null {
+  const shortFuture =
+    metrics.shortResetsAtMs !== null && metrics.shortResetsAtMs > nowMs
+      ? metrics.shortResetsAtMs
+      : null;
+  const weeklyFuture =
+    metrics.weeklyResetsAtMs !== null && metrics.weeklyResetsAtMs > nowMs
+      ? metrics.weeklyResetsAtMs
+      : null;
+  const shortUsed = metrics.shortRemaining !== null && metrics.shortRemaining < 99.5;
+  if (shortFuture !== null && (shortUsed || weeklyFuture === null)) {
+    return shortFuture;
+  }
+  return (
+    weeklyFuture ??
+    shortFuture ??
+    (metrics.earliestResetAtMs !== null && metrics.earliestResetAtMs > nowMs
+      ? metrics.earliestResetAtMs
+      : null)
+  );
+}
+
+function meetsSoonestResetSafeHeadroom(metrics: SlotPoolQuotaMetrics): boolean {
+  if (metrics.isExhausted) return false;
+  const shortOk =
+    metrics.shortRemaining === null ||
+    metrics.shortRemaining >= SOONEST_RESET_SHORT_HEADROOM_FLOOR;
+  const weeklyOk =
+    metrics.weeklyRemaining === null ||
+    metrics.weeklyRemaining >= SOONEST_RESET_WEEKLY_HEADROOM_FLOOR;
+  return shortOk && weeklyOk;
+}
+
+export function getSlotPrimaryResetAt(
+  slot: Pick<ProviderAccountSlot, "provider" | "slot_id" | "is_system_default" | "cooldown_until">,
   quotas: readonly ProviderQuotaSnapshot[],
   model: string | null = null,
   nowMs = Date.now(),
+): string | null {
+  const metrics = getSlotPoolQuotaMetrics(slot, quotas, model);
+  const ts = primaryFutureResetMs(metrics, nowMs);
+  return ts !== null ? new Date(ts).toISOString() : null;
+}
+
+export interface ProviderAvailabilitySummary {
+  readyCount: number;
+  totalSignedIn: number;
+  earliestExhaustedResetAt: string | null;
+}
+
+export function summarizeProviderAvailability(
+  slots: readonly ProviderAccountSlot[],
+  quotas: readonly ProviderQuotaSnapshot[],
+  slotRoles?: Readonly<Record<string, AccountSlotSchedulingRole | string>> | null,
+  model: string | null = null,
+  nowMs = Date.now(),
+): ProviderAvailabilitySummary {
+  let readyCount = 0;
+  let totalSignedIn = 0;
+  let earliestResetMs: number | null = null;
+  for (const slot of slots) {
+    if (slot.auth_state === "unauthenticated") continue;
+    totalSignedIn += 1;
+    const role = getSlotSchedulingRole(slot, slotRoles);
+    const exhausted = isSlotExhausted(slot, quotas, nowMs, { model });
+    if (slot.auth_state !== "auth_required" && !exhausted && role !== "paused") {
+      readyCount += 1;
+    } else if (exhausted) {
+      const resetMs = primaryFutureResetMs(getSlotPoolQuotaMetrics(slot, quotas, model), nowMs);
+      if (resetMs !== null) {
+        earliestResetMs = earliestResetMs === null ? resetMs : Math.min(earliestResetMs, resetMs);
+      }
+    }
+  }
+  return {
+    readyCount,
+    totalSignedIn,
+    earliestExhaustedResetAt: earliestResetMs !== null ? new Date(earliestResetMs).toISOString() : null,
+  };
+}
+
+/**
+ * Mirrors Rust `orbit_protocol::rank_account_slot_candidates` across all 3 strategies
+ * (`default_slot`, `least_used_weekly`, `soonest_reset`) and per-slot roles (`auto` > `standby`,
+ * excluding `paused`).
+ */
+export function predictAutoSelectedSlot(
+  slots: readonly ProviderAccountSlot[],
+  quotas: readonly ProviderQuotaSnapshot[],
+  strategy: AccountSelectionStrategy | null | undefined,
+  slotRoles?: Readonly<Record<string, AccountSlotSchedulingRole | string>> | null,
+  model: string | null = null,
+  nowMs = Date.now(),
 ): ProviderAccountSlot | null {
-  let best: {
+  const resolvedStrategy: AccountSelectionStrategy = strategy ?? "default_slot";
+  type Cand = {
     slot: ProviderAccountSlot;
-    known: boolean;
-    weeklyRem: number;
-    effRem: number;
-    isDef: boolean;
-  } | null = null;
+    roleRank: number;
+    metrics: SlotPoolQuotaMetrics;
+    primaryReset: number | null;
+  };
+  const eligible: Cand[] = [];
   for (const slot of slots) {
     if (
       slot.auth_state === "unauthenticated" ||
@@ -470,52 +710,147 @@ export function predictLeastUsedWeeklySlot(
       const ts = Date.parse(slot.cooldown_until);
       if (!Number.isNaN(ts) && ts > nowMs) continue;
     }
+    const role = getSlotSchedulingRole(slot, slotRoles);
+    if (role === "paused") continue;
     if (isSlotExhausted(slot, quotas, nowMs, { model })) continue;
-    const weeklyRem = getSlotRemainingPercent(slot, quotas, { model, preferWeekly: true });
-    const effRem = getSlotRemainingPercent(slot, quotas, { model, preferWeekly: false });
-    const cand = {
+    const metrics = getSlotPoolQuotaMetrics(slot, quotas, model);
+    if (metrics.isExhausted) continue;
+    eligible.push({
       slot,
-      known: weeklyRem !== null,
-      weeklyRem: weeklyRem ?? -1,
-      effRem: effRem ?? -1,
-      isDef: Boolean(slot.is_default),
-    };
-    const isBetter =
-      !best ||
-      (cand.known && !best.known) ||
-      (cand.known === best.known &&
-        (cand.weeklyRem > best.weeklyRem ||
-          (cand.weeklyRem === best.weeklyRem &&
-            (cand.effRem > best.effRem ||
-              (cand.effRem === best.effRem && cand.isDef && !best.isDef)))));
-    if (isBetter) {
-      best = cand;
-    }
+      roleRank: role === "auto" ? 0 : 1,
+      metrics,
+      primaryReset: primaryFutureResetMs(metrics, nowMs),
+    });
   }
-  return best?.slot ?? null;
+  if (eligible.length === 0) return null;
+
+  eligible.sort((a, b) => {
+    if (a.roleRank !== b.roleRank) return a.roleRank - b.roleRank;
+    if (resolvedStrategy === "least_used_weekly") {
+      const aW = a.metrics.weeklyRemaining ?? a.metrics.effectiveRemaining;
+      const bW = b.metrics.weeklyRemaining ?? b.metrics.effectiveRemaining;
+      const aKnown = aW !== null;
+      const bKnown = bW !== null;
+      if (aKnown !== bKnown) return aKnown ? -1 : 1;
+      const aVal = aW ?? -1;
+      const bVal = bW ?? -1;
+      if (Math.abs(aVal - bVal) > 0.001) return bVal - aVal;
+      const aEff = a.metrics.effectiveRemaining ?? -1;
+      const bEff = b.metrics.effectiveRemaining ?? -1;
+      if (Math.abs(aEff - bEff) > 0.001) return bEff - aEff;
+      if (Boolean(a.slot.is_default) !== Boolean(b.slot.is_default)) {
+        return a.slot.is_default ? -1 : 1;
+      }
+      return a.slot.slot_id.localeCompare(b.slot.slot_id);
+    }
+    if (resolvedStrategy === "soonest_reset") {
+      const bucket = (c: Cand): number => {
+        if (meetsSoonestResetSafeHeadroom(c.metrics)) {
+          return c.primaryReset !== null ? 0 : 1;
+        }
+        return 2;
+      };
+      const ba = bucket(a);
+      const bb = bucket(b);
+      if (ba !== bb) return ba - bb;
+      if (ba === 0) {
+        const ra = a.primaryReset ?? Number.MAX_SAFE_INTEGER;
+        const rb = b.primaryReset ?? Number.MAX_SAFE_INTEGER;
+        if (ra !== rb) return ra - rb;
+        const aEff = a.metrics.effectiveRemaining ?? -1;
+        const bEff = b.metrics.effectiveRemaining ?? -1;
+        if (Math.abs(aEff - bEff) > 0.001) return bEff - aEff;
+        if (Boolean(a.slot.is_default) !== Boolean(b.slot.is_default)) {
+          return a.slot.is_default ? -1 : 1;
+        }
+        return a.slot.slot_id.localeCompare(b.slot.slot_id);
+      }
+      if (ba === 1) {
+        const aVal = a.metrics.weeklyRemaining ?? a.metrics.effectiveRemaining ?? -1;
+        const bVal = b.metrics.weeklyRemaining ?? b.metrics.effectiveRemaining ?? -1;
+        if (Math.abs(aVal - bVal) > 0.001) return bVal - aVal;
+        if (Boolean(a.slot.is_default) !== Boolean(b.slot.is_default)) {
+          return a.slot.is_default ? -1 : 1;
+        }
+        return a.slot.slot_id.localeCompare(b.slot.slot_id);
+      }
+      const aEff = a.metrics.effectiveRemaining ?? -1;
+      const bEff = b.metrics.effectiveRemaining ?? -1;
+      if (Math.abs(aEff - bEff) > 0.001) return bEff - aEff;
+      const aW = a.metrics.weeklyRemaining ?? -1;
+      const bW = b.metrics.weeklyRemaining ?? -1;
+      if (Math.abs(aW - bW) > 0.001) return bW - aW;
+      const ra = a.primaryReset ?? Number.MAX_SAFE_INTEGER;
+      const rb = b.primaryReset ?? Number.MAX_SAFE_INTEGER;
+      if (ra !== rb) return ra - rb;
+      if (Boolean(a.slot.is_default) !== Boolean(b.slot.is_default)) {
+        return a.slot.is_default ? -1 : 1;
+      }
+      return a.slot.slot_id.localeCompare(b.slot.slot_id);
+    }
+    // default_slot
+    if (Boolean(a.slot.is_default) !== Boolean(b.slot.is_default)) {
+      return a.slot.is_default ? -1 : 1;
+    }
+    const aHeadroom = meetsSoonestResetSafeHeadroom(a.metrics);
+    const bHeadroom = meetsSoonestResetSafeHeadroom(b.metrics);
+    if (aHeadroom !== bHeadroom) return aHeadroom ? -1 : 1;
+    const aRem = a.metrics.weeklyRemaining ?? a.metrics.effectiveRemaining ?? -1;
+    const bRem = b.metrics.weeklyRemaining ?? b.metrics.effectiveRemaining ?? -1;
+    if (Math.abs(aRem - bRem) > 0.001) return bRem - aRem;
+    const aEff = a.metrics.effectiveRemaining ?? -1;
+    const bEff = b.metrics.effectiveRemaining ?? -1;
+    if (Math.abs(aEff - bEff) > 0.001) return bEff - aEff;
+    return a.slot.slot_id.localeCompare(b.slot.slot_id);
+  });
+
+  return eligible[0]?.slot ?? null;
 }
 
-export type DraftAccountSource = "draft_override" | "project_pin" | "auto_least_used" | "host_default";
+/**
+ * Predict the slot the daemon will pick when `new_session_strategy === "least_used_weekly"`
+ * (pool-aware weekly remaining %, broken by pool-aware 5h/effective headroom %, then default).
+ */
+export function predictLeastUsedWeeklySlot(
+  slots: readonly ProviderAccountSlot[],
+  quotas: readonly ProviderQuotaSnapshot[],
+  model: string | null = null,
+  nowMs = Date.now(),
+): ProviderAccountSlot | null {
+  return predictAutoSelectedSlot(slots, quotas, "least_used_weekly", undefined, model, nowMs);
+}
+
+export type DraftAccountSource =
+  | "draft_override"
+  | "project_pin"
+  | "auto_least_used"
+  | "auto_soonest_reset"
+  | "auto_fallback"
+  | "host_default";
 
 export interface ResolvedDraftAccount {
   slot: ProviderAccountSlot | null;
   source: DraftAccountSource;
   explicitRequestSlotId: string | null;
+  skippedExhaustedPreferred: boolean;
 }
 
 /**
  * Resolve effective new-session account with strict precedence:
- * `draftOverride > projectPin > hostPolicy (least_used_weekly / default_slot)`.
+ * `draftOverride > healthy projectPin > hostPolicy (soonest_reset / least_used_weekly / default_slot)`
+ * automatically skipping exhausted default or project-pinned accounts when a healthy spare exists.
  */
 export function resolveEffectiveDraftAccount(args: {
   draftOverrideSlotId: string | null | undefined;
   projectPinnedSlotId: string | null | undefined;
   slotsForProvider: readonly ProviderAccountSlot[];
   quotas: readonly ProviderQuotaSnapshot[];
-  newSessionStrategy: "default_slot" | "least_used_weekly" | null | undefined;
+  newSessionStrategy: AccountSelectionStrategy | null | undefined;
+  slotRoles?: Readonly<Record<string, AccountSlotSchedulingRole | string>> | null;
   model?: string | null;
   nowMs?: number;
 }): ResolvedDraftAccount {
+  const nowMs = args.nowMs ?? Date.now();
   const findAuthenticated = (rawId: string | null | undefined): ProviderAccountSlot | null => {
     const id = rawId?.trim();
     if (!id) return null;
@@ -527,25 +862,91 @@ export function resolveEffectiveDraftAccount(args: {
     return matched;
   };
 
+  // 1. Explicit per-chat draft override always wins.
   const draftSlot = findAuthenticated(args.draftOverrideSlotId);
   if (draftSlot) {
-    return { slot: draftSlot, source: "draft_override", explicitRequestSlotId: draftSlot.slot_id };
+    return {
+      slot: draftSlot,
+      source: "draft_override",
+      explicitRequestSlotId: draftSlot.slot_id,
+      skippedExhaustedPreferred: false,
+    };
   }
+
+  const autoPredicted =
+    args.slotsForProvider.length > 1
+      ? predictAutoSelectedSlot(
+          args.slotsForProvider,
+          args.quotas,
+          args.newSessionStrategy,
+          args.slotRoles,
+          args.model ?? null,
+          nowMs,
+        )
+      : null;
+
+  // 2. Project pin wins while healthy; falls back cleanly to a healthy spare if exhausted.
   const projectSlot = findAuthenticated(args.projectPinnedSlotId);
   if (projectSlot) {
-    return { slot: projectSlot, source: "project_pin", explicitRequestSlotId: projectSlot.slot_id };
-  }
-  if (args.newSessionStrategy === "least_used_weekly" && args.slotsForProvider.length > 1) {
-    const predicted = predictLeastUsedWeeklySlot(
-      args.slotsForProvider,
-      args.quotas,
-      args.model ?? null,
-      args.nowMs ?? Date.now(),
-    );
-    if (predicted) {
-      return { slot: predicted, source: "auto_least_used", explicitRequestSlotId: null };
+    const projectExhausted = isSlotExhausted(projectSlot, args.quotas, nowMs, {
+      model: args.model ?? null,
+    });
+    if (projectExhausted && autoPredicted && autoPredicted.slot_id !== projectSlot.slot_id) {
+      return {
+        slot: autoPredicted,
+        source: "auto_fallback",
+        explicitRequestSlotId: null,
+        skippedExhaustedPreferred: true,
+      };
     }
+    return {
+      slot: projectSlot,
+      source: "project_pin",
+      explicitRequestSlotId: projectSlot.slot_id,
+      skippedExhaustedPreferred: false,
+    };
   }
+
+  // 3. Host strategy (soonest_reset / least_used_weekly / default_slot with exhausted skip).
+  if (autoPredicted) {
+    if (args.newSessionStrategy === "soonest_reset") {
+      return {
+        slot: autoPredicted,
+        source: "auto_soonest_reset",
+        explicitRequestSlotId: null,
+        skippedExhaustedPreferred: false,
+      };
+    }
+    if (args.newSessionStrategy === "least_used_weekly") {
+      return {
+        slot: autoPredicted,
+        source: "auto_least_used",
+        explicitRequestSlotId: null,
+        skippedExhaustedPreferred: false,
+      };
+    }
+    const defaultSlot = resolveActiveSlotForAgent(null, args.slotsForProvider, null);
+    if (defaultSlot && defaultSlot.slot_id !== autoPredicted.slot_id) {
+      return {
+        slot: autoPredicted,
+        source: "auto_fallback",
+        explicitRequestSlotId: null,
+        skippedExhaustedPreferred: true,
+      };
+    }
+    return {
+      slot: autoPredicted,
+      source: "host_default",
+      explicitRequestSlotId: null,
+      skippedExhaustedPreferred: false,
+    };
+  }
+
   const fallback = resolveActiveSlotForAgent(null, args.slotsForProvider, null);
-  return { slot: fallback, source: "host_default", explicitRequestSlotId: null };
+  return {
+    slot: fallback,
+    source: "host_default",
+    explicitRequestSlotId: null,
+    skippedExhaustedPreferred: false,
+  };
 }

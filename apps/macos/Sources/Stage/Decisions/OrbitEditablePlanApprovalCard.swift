@@ -472,7 +472,6 @@ public struct OrbitMacEditablePlanApprovalCard: View {
                             }
                         }
                         .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
-                        .orbitPointingHandCursor(!isBusy && canSendRevision)
                         .disabled(isBusy || !canSendRevision)
                     }
                 }
@@ -533,7 +532,6 @@ public struct OrbitMacEditablePlanApprovalCard: View {
                     }
                 }
                 .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
-                .orbitPointingHandCursor(!isBusy)
                 .disabled(isBusy)
             }
             .padding(.horizontal, 14)

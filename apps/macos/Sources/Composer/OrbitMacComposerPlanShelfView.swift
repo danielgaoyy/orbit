@@ -387,7 +387,6 @@ public struct OrbitMacComposerPlanShelfView: View {
                         }
                         .buttonStyle(.plain)
                         .disabled(hasPendingDecisions)
-                        .orbitPointingHandCursor(!hasPendingDecisions)
 
                         if plan.canDismiss {
                             Button {
@@ -408,7 +407,6 @@ public struct OrbitMacComposerPlanShelfView: View {
                                     .background(palette.subtleFill.opacity(isHeaderHovered ? 1 : 0.6), in: Circle())
                             }
                             .buttonStyle(.plain)
-                            .orbitPointingHandCursor()
                             .padding(.trailing, 8)
                             .help(OrbitL10n.tr("Dismiss Plan Checklist"))
                         }

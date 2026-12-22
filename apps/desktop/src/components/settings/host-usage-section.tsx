@@ -35,13 +35,19 @@ import { ProviderIcon } from "@/components/ui/provider-icons";
 import { Segmented, type SegmentedOption } from "@/components/ui/segmented";
 import {
   DEFAULT_ACCOUNT_SLOT_ID,
+  accountSlotRoleKey,
   authStateI18nKey,
   countExtraManagedSlots,
   countSignedInAccounts,
   formatAccountDisplayName,
+  formatResetRemaining,
+  getSlotPrimaryResetAt,
   getSlotRemainingPercent,
+  getSlotSchedulingRole,
   hasCustomAccountAlias,
   isSlotExhausted,
+  predictAutoSelectedSlot,
+  summarizeProviderAvailability,
 } from "@/lib/accounts";
 import { t, useI18n } from "@/lib/i18n";
 import {
@@ -49,6 +55,7 @@ import {
   type AcpAgentAvailability,
   type AccountIsolationKind,
   type AccountSelectionStrategy,
+  type AccountSlotSchedulingRole,
   type AccountSlotsSnapshotView,
   type AgentCardView,
   type ProviderAccountSlot,
@@ -713,12 +720,19 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
             />
             <SettingSelectRow<AccountSelectionStrategy>
               title={t("usage.newSessionStrategyTitle")}
-              description={t("usage.newSessionStrategyDesc")}
+              description={t(
+                (slotsView.policy.new_session_strategy ?? "default_slot") === "soonest_reset"
+                  ? "usage.strategySoonestResetDesc"
+                  : (slotsView.policy.new_session_strategy ?? "default_slot") === "least_used_weekly"
+                    ? "usage.strategyLeastUsedWeeklyDesc"
+                    : "usage.strategyDefaultSlotDesc",
+              )}
               value={slotsView.policy.new_session_strategy ?? "default_slot"}
               disabled={slotBusy}
               options={[
-                { value: "default_slot", label: t("usage.strategyDefaultSlot") },
+                { value: "soonest_reset", label: t("usage.strategySoonestReset") },
                 { value: "least_used_weekly", label: t("usage.strategyLeastUsedWeekly") },
+                { value: "default_slot", label: t("usage.strategyDefaultSlot") },
               ]}
               onChange={(strategy) =>
                 void runSlotMutation(() =>
@@ -730,33 +744,116 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
               }
             />
 
-            <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
-              <div className="flex flex-wrap items-center gap-2">
-                <SettingSelect<ProviderKind>
-                  align="start"
-                  value={newProvider}
-                  options={ONE_CLICK_LOGIN_PROVIDERS}
-                  onChange={setNewProvider}
-                />
-                <Badge variant="secondary" className="font-mono text-[11px] tabular-nums">
-                  {t("accounts.signedInCount", {
-                    count: countSignedInAccounts(nativeSlots, newProvider),
-                  })}
-                </Badge>
-              </div>
-              <Button
-                type="button"
-                size="sm"
-                variant="default"
-                disabled={oneClickDisabled}
-                onClick={() =>
-                  setLoginDialog({ open: true, provider: newProvider, slotId: null })
-                }
-              >
-                <Plus data-icon="inline-start" />
-                {t(atAccountCap ? "usage.accountCapReached" : "accounts.addNewOneClick")}
-              </Button>
-            </div>
+            {(() => {
+              const nowMs = Date.now();
+              const resetFmts = {
+                now: () => t("usage.now"),
+                mins: (mins: number) => t("usage.durationMins", { mins }),
+                hours: (hours: number) => t("usage.durationHours", { hours }),
+                hoursMins: (hours: number, mins: number) =>
+                  t("usage.durationHoursMins", { hours, mins }),
+                days: (days: number) => t("usage.durationDays", { days }),
+                daysHours: (days: number, hours: number) =>
+                  t("usage.durationDaysHours", { days, hours }),
+              };
+              const providerScopedSlots = nativeSlots.filter((s) => s.provider === newProvider);
+              const avail = summarizeProviderAvailability(
+                providerScopedSlots,
+                quotas,
+                slotsView.policy.slot_roles,
+                null,
+                nowMs,
+              );
+              const predicted =
+                avail.totalSignedIn >= 2
+                  ? predictAutoSelectedSlot(
+                      providerScopedSlots,
+                      quotas,
+                      slotsView.policy.new_session_strategy ?? "default_slot",
+                      slotsView.policy.slot_roles,
+                      null,
+                      nowMs,
+                    )
+                  : null;
+              const availResetLabel = avail.earliestExhaustedResetAt
+                ? formatResetRemaining(avail.earliestExhaustedResetAt, resetFmts, nowMs)
+                : null;
+              const predictedRem = predicted
+                ? getSlotRemainingPercent(predicted, quotas, { preferWeekly: true })
+                : null;
+              const predictedResetIso = predicted
+                ? getSlotPrimaryResetAt(predicted, quotas, null, nowMs)
+                : null;
+              const predictedResetLabel = predictedResetIso
+                ? formatResetRemaining(predictedResetIso, resetFmts, nowMs)
+                : null;
+              return (
+                <>
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <SettingSelect<ProviderKind>
+                        align="start"
+                        value={newProvider}
+                        options={ONE_CLICK_LOGIN_PROVIDERS}
+                        onChange={setNewProvider}
+                      />
+                      {avail.totalSignedIn >= 2 ? (
+                        <Badge
+                          variant={
+                            avail.readyCount === 0
+                              ? "warning"
+                              : avail.readyCount === avail.totalSignedIn
+                                ? "success"
+                                : "secondary"
+                          }
+                          className="font-mono text-[11px] tabular-nums"
+                        >
+                          {t("accounts.readyRatio", {
+                            ready: avail.readyCount,
+                            total: avail.totalSignedIn,
+                          })}
+                          {availResetLabel
+                            ? ` · ${t("usage.resetsIn", { duration: availResetLabel })}`
+                            : ""}
+                        </Badge>
+                      ) : (
+                        <Badge variant="secondary" className="font-mono text-[11px] tabular-nums">
+                          {t("accounts.signedInCount", {
+                            count: countSignedInAccounts(nativeSlots, newProvider),
+                          })}
+                        </Badge>
+                      )}
+                    </div>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="default"
+                      disabled={oneClickDisabled}
+                      onClick={() =>
+                        setLoginDialog({ open: true, provider: newProvider, slotId: null })
+                      }
+                    >
+                      <Plus data-icon="inline-start" />
+                      {t(atAccountCap ? "usage.accountCapReached" : "accounts.addNewOneClick")}
+                    </Button>
+                  </div>
+                  {predicted && (
+                    <div className="text-ink-muted border-border-subtle flex flex-wrap items-center gap-1.5 border-t px-4 py-2 text-[11.5px]">
+                      <span>{t("usage.nextSessionPredictionPrefix")}</span>
+                      <span className="text-ink-primary font-medium">
+                        {formatAccountDisplayName(predicted, t("accounts.defaultLabel"))}
+                      </span>
+                      {predictedRem !== null && (
+                        <span className="font-mono tabular-nums">· {predictedRem}%</span>
+                      )}
+                      {predictedResetLabel && (
+                        <span>· {t("usage.resetsIn", { duration: predictedResetLabel })}</span>
+                      )}
+                    </div>
+                  )}
+                </>
+              );
+            })()}
 
             {nativeSlots.length === 0 ? (
               <div className="text-ink-muted px-4 py-4 text-[13px]">{t("usage.noAccountSlots")}</div>
@@ -769,6 +866,21 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
                 const hasAlias = hasCustomAccountAlias(slot);
                 const remaining = getSlotRemainingPercent(slot, quotas, { preferWeekly: true });
                 const exhausted = isSlotExhausted(slot, quotas);
+                const slotResetIso = getSlotPrimaryResetAt(slot, quotas, null);
+                const slotResetDur = slotResetIso
+                  ? formatResetRemaining(slotResetIso, {
+                      now: () => t("usage.now"),
+                      mins: (mins) => t("usage.durationMins", { mins }),
+                      hours: (hours) => t("usage.durationHours", { hours }),
+                      hoursMins: (hours, mins) => t("usage.durationHoursMins", { hours, mins }),
+                      days: (days) => t("usage.durationDays", { days }),
+                      daysHours: (days, hours) => t("usage.durationDaysHours", { days, hours }),
+                    })
+                  : null;
+                const slotRole = getSlotSchedulingRole(slot, slotsView.policy.slot_roles);
+                const roleKey = accountSlotRoleKey(slot.provider, slot.slot_id);
+                const showRoleSelect =
+                  countSignedInAccounts(nativeSlots, slot.provider) >= 2 || slotRole !== "auto";
                 const needsAuth =
                   slot.auth_state === "unauthenticated" || slot.auth_state === "auth_required";
                 const effectiveState = exhausted ? "exhausted" : slot.auth_state;
@@ -864,8 +976,8 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
                               }
                             >
                               {remaining !== null && !needsAuth
-                                ? t("accounts.remainingPct", { pct: remaining })
-                                : t(authStateI18nKey(effectiveState))}
+                                ? `${t("accounts.remainingPct", { pct: remaining })}${slotResetDur ? ` · ${slotResetDur}` : ""}`
+                                : `${t(authStateI18nKey(effectiveState))}${exhausted && slotResetDur ? ` · ${slotResetDur}` : ""}`}
                             </Badge>
                           </div>
                           {hasAlias && slot.account_email && (
@@ -877,6 +989,31 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
                       )}
                     </div>
                     <div className="flex shrink-0 items-center gap-1.5">
+                      {showRoleSelect && !isEditingName && (
+                        <SettingSelect<AccountSlotSchedulingRole>
+                          value={slotRole}
+                          disabled={slotBusy}
+                          options={[
+                            { value: "auto", label: t("accounts.roleAuto") },
+                            { value: "standby", label: t("accounts.roleStandby") },
+                            { value: "paused", label: t("accounts.rolePaused") },
+                          ]}
+                          onChange={(nextRole) => {
+                            const nextRoles = { ...(slotsView.policy.slot_roles ?? {}) };
+                            if (nextRole === "auto") {
+                              delete nextRoles[roleKey];
+                            } else {
+                              nextRoles[roleKey] = nextRole;
+                            }
+                            void runSlotMutation(() =>
+                              orbitIpc.setAccountFailoverPolicy(hostId, {
+                                ...slotsView.policy,
+                                slot_roles: nextRoles,
+                              }),
+                            );
+                          }}
+                        />
+                      )}
                       {!isEditingName && (
                         <Button
                           type="button"

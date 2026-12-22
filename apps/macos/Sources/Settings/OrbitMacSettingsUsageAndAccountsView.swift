@@ -171,7 +171,7 @@ public struct OrbitMacSettingsUsageAndAccountsView: View {
                         Task { @MainActor in await loadUsageAndSlots(hostId: hid) }
                     }
                 }
-                .onChange(of: store.fleet.accountSlotsJsonByHostId[hid]) { _, _ in
+                .onChange(of: store.fleet.accountSlotsSnapshotByHostId[hid]) { _, _ in
                     if isSettingsVisible {
                         Task { @MainActor in await loadUsageAndSlots(hostId: hid) }
                     }
@@ -339,9 +339,14 @@ public struct OrbitMacSettingsUsageAndAccountsView: View {
                     }
                 )
             ) {
-                Text(OrbitL10n.tr("Default Account Slot")).tag("default_slot")
+                Text(OrbitL10n.tr("Soonest Reset (Save Quota)")).tag("soonest_reset")
                 Text(OrbitL10n.tr("Least-Used Weekly Quota")).tag("least_used_weekly")
+                Text(OrbitL10n.tr("Default Account (Skip Exhausted)")).tag("default_slot")
             }
+
+            Text(strategyExplanation(for: policy.new_session_strategy))
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
         } header: {
             Text(OrbitL10n.tr("Failover & Selection Policy"))
         }
@@ -361,6 +366,23 @@ public struct OrbitMacSettingsUsageAndAccountsView: View {
                 sortedDomain,
                 provider: providerSlug
             )
+            let availability = OrbitAccountsQuotaLogic.summarizeProviderAvailability(
+                slots: sortedDomain,
+                quotas: domainQuotas,
+                slotRoles: policy.slot_roles,
+                model: nil,
+                nowMs: nowMs
+            )
+            let predictedNext = availability.totalSignedIn >= 2
+                ? OrbitAccountsQuotaLogic.predictAutoSelectedSlot(
+                    slots: sortedDomain,
+                    quotas: domainQuotas,
+                    strategy: policy.new_session_strategy,
+                    slotRoles: policy.slot_roles,
+                    model: nil,
+                    nowMs: nowMs
+                )
+                : nil
             let canAddMore = (cap?.supported ?? true) && extraManagedCount < maxExtraSlots
             let ffiProvider = OrbitMacAppStore.parseProviderKind(providerSlug) ?? .codex
 
@@ -391,12 +413,18 @@ public struct OrbitMacSettingsUsageAndAccountsView: View {
                         }
                     }
                 } else {
+                    if let predictedNext {
+                        nextSessionPredictionRow(slot: predictedNext, nowMs: nowMs)
+                    }
                     ForEach(sortedDomain) { domainSlot in
                         if let wireSlot = slotById[domainSlot.slotId] {
                             accountSlotRow(
                                 hostId: hostId,
                                 wireSlot: wireSlot,
                                 domainSlot: domainSlot,
+                                policy: policy,
+                                showRoleControl: availability.totalSignedIn >= 2
+                                    || OrbitAccountsQuotaLogic.schedulingRole(for: domainSlot, in: policy.slot_roles) != .auto,
                                 ffiProvider: ffiProvider,
                                 nowMs: nowMs
                             )
@@ -407,9 +435,26 @@ public struct OrbitMacSettingsUsageAndAccountsView: View {
                 HStack(spacing: 8) {
                     OrbitProviderIcon(provider: ffiProvider, size: 15)
                     Text(OrbitSettingsProviderCatalog.providerLabel(providerSlug))
-                    OrbitSettingsStatusBadge(
-                        text: OrbitL10n.fmt("%d signed in", OrbitAccountsQuotaLogic.countSignedInAccounts(sortedDomain, provider: providerSlug))
-                    )
+                    if availability.totalSignedIn >= 2 {
+                        let availTone: OrbitSettingsBadgeTone = availability.readyCount == 0
+                            ? .warning
+                            : (availability.readyCount < availability.totalSignedIn ? .info : .success)
+                        let resetSuffix: String = {
+                            if let ms = availability.earliestExhaustedResetAtMs,
+                               let dur = OrbitSettingsFormatters.formatCompactResetDurationMs(ms, nowMs: nowMs) {
+                                return " · " + OrbitL10n.fmt("resets in %@", dur)
+                            }
+                            return ""
+                        }()
+                        OrbitSettingsStatusBadge(
+                            text: OrbitL10n.fmt("%d/%d ready", availability.readyCount, availability.totalSignedIn) + resetSuffix,
+                            tone: availTone
+                        )
+                    } else {
+                        OrbitSettingsStatusBadge(
+                            text: OrbitL10n.fmt("%d signed in", availability.totalSignedIn)
+                        )
+                    }
                     Spacer()
                     if let supportedKinds = cap?.supported_isolation_kinds,
                        supportedKinds.contains("api_key") || supportedKinds.contains("gcp_adc") {
@@ -448,17 +493,73 @@ public struct OrbitMacSettingsUsageAndAccountsView: View {
         return result
     }
 
+    private func strategyExplanation(for strategy: String) -> String {
+        switch strategy {
+        case "soonest_reset":
+            return OrbitL10n.tr("Uses healthy accounts whose quota window resets soonest (≥15% headroom) so expiring quota isn't wasted, preserving untouched backups.")
+        case "least_used_weekly":
+            return OrbitL10n.tr("Automatically picks the available account with the highest remaining weekly quota and spreads parallel subagents across accounts.")
+        default:
+            return OrbitL10n.tr("Prefers the provider's default account and automatically skips to a healthy spare whenever the default is exhausted or cooling down.")
+        }
+    }
+
+    private func roleDisplayLabel(_ role: OrbitAccountSlotSchedulingRole) -> String {
+        switch role {
+        case .auto: return OrbitL10n.tr("Auto")
+        case .standby: return OrbitL10n.tr("Standby")
+        case .paused: return OrbitL10n.tr("Manual Only")
+        }
+    }
+
+    private func nextSessionPredictionRow(slot: OrbitAccountSlotRecord, nowMs: Int64) -> some View {
+        let name = OrbitAccountsQuotaLogic.formatAccountDisplayName(slot, defaultLabel: OrbitL10n.tr("Default"))
+        let rem = OrbitAccountsQuotaLogic.getSlotRemainingPercent(slot: slot, quotas: domainQuotas, preferWeekly: true)
+        let resetMs = OrbitAccountsQuotaLogic.getSlotPrimaryResetAtMs(slot: slot, quotas: domainQuotas, nowMs: nowMs)
+        let resetText = OrbitSettingsFormatters.formatResetCountdownMs(resetMs, nowMs: nowMs)
+
+        return HStack(spacing: 6) {
+            Image(systemName: "sparkles")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+            Text(OrbitL10n.tr("Next new conversation:"))
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+            Text(name)
+                .font(.system(size: 11.5, weight: .medium))
+            if let rem {
+                Text("· \(rem)%")
+                    .font(.system(size: 11.5))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+            if let resetText {
+                Text("· \(resetText)")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 4)
+        }
+        .padding(.vertical, 1)
+    }
+
     private func accountSlotRow(
         hostId: String,
         wireSlot: OrbitWireProviderAccountSlot,
         domainSlot: OrbitAccountSlotRecord,
+        policy: OrbitWireAccountFailoverPolicy,
+        showRoleControl: Bool,
         ffiProvider: FfiProviderKind,
         nowMs: Int64
     ) -> some View {
         let displayName = OrbitAccountsQuotaLogic.formatAccountDisplayName(domainSlot)
         let remaining = OrbitAccountsQuotaLogic.getSlotRemainingPercent(slot: domainSlot, quotas: domainQuotas)
         let exhausted = OrbitAccountsQuotaLogic.isSlotExhausted(slot: domainSlot, quotas: domainQuotas, nowMs: nowMs)
+        let resetMs = OrbitAccountsQuotaLogic.getSlotPrimaryResetAtMs(slot: domainSlot, quotas: domainQuotas, nowMs: nowMs)
+        let resetCountdown = OrbitSettingsFormatters.formatCompactResetDurationMs(resetMs, nowMs: nowMs)
         let isSystemDefault = domainSlot.isSystemDefault || domainSlot.slotId == OrbitAccountsQuotaLogic.defaultSlotId
+        let role = OrbitAccountsQuotaLogic.schedulingRole(for: domainSlot, in: policy.slot_roles)
+        let roleKey = OrbitAccountsQuotaLogic.accountSlotRoleKey(provider: domainSlot.provider, slotId: domainSlot.slotId)
 
         return HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 3) {
@@ -477,9 +578,15 @@ public struct OrbitMacSettingsUsageAndAccountsView: View {
                         tone: OrbitAccountSlotAuthFormatting.tone(domainSlot.authState, exhausted: exhausted)
                     )
                     if let remaining {
+                        let remSuffix = resetCountdown.map { " · \($0)" } ?? ""
                         OrbitSettingsStatusBadge(
-                            text: OrbitL10n.fmt("%d%% left", remaining),
+                            text: OrbitL10n.fmt("%d%% left", remaining) + remSuffix,
                             tone: remaining <= 10 ? .danger : (remaining <= 25 ? .warning : .success)
+                        )
+                    } else if exhausted, let resetCountdown {
+                        OrbitSettingsStatusBadge(
+                            text: OrbitL10n.fmt("resets in %@", resetCountdown),
+                            tone: .warning
                         )
                     }
                 }
@@ -491,6 +598,33 @@ public struct OrbitMacSettingsUsageAndAccountsView: View {
             }
 
             Spacer(minLength: 8)
+
+            if showRoleControl {
+                Menu {
+                    ForEach(OrbitAccountSlotSchedulingRole.allCases, id: \.self) { candidateRole in
+                        Button {
+                            var next = policy
+                            if candidateRole == .auto {
+                                next.slot_roles.removeValue(forKey: roleKey)
+                            } else {
+                                next.slot_roles[roleKey] = candidateRole.rawValue
+                            }
+                            Task { @MainActor in await saveFailoverPolicy(hostId: hostId, policy: next) }
+                        } label: {
+                            if candidateRole == role {
+                                Label(roleDisplayLabel(candidateRole), systemImage: "checkmark")
+                            } else {
+                                Text(roleDisplayLabel(candidateRole))
+                            }
+                        }
+                    }
+                } label: {
+                    Text(roleDisplayLabel(role))
+                }
+                .controlSize(.small)
+                .disabled(isMutatingSlots)
+                .help(OrbitL10n.tr("Control whether Orbit auto-selects this account, reserves it as Standby overflow, or keeps it Manual Only"))
+            }
 
             if !domainSlot.isDefault {
                 Menu(OrbitL10n.tr("Set Default")) {
@@ -620,12 +754,11 @@ public struct OrbitMacSettingsUsageAndAccountsView: View {
             }
             group.addTask { @MainActor in
                 do {
-                    let raw = try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
-                        try core.listAccountSlotsJson(hostId: capturedHostId)
+                    let ffiSnap = try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
+                        try core.listAccountSlots(hostId: capturedHostId)
                     }
-                    guard self.isCurrentHost(capturedHostId), let data = raw.data(using: .utf8) else { return }
-                    let decoded = try JSONDecoder().decode(OrbitWireAccountSlotsSnapshotView.self, from: data)
-                    self.accountsSnapshot = decoded
+                    guard self.isCurrentHost(capturedHostId) else { return }
+                    self.accountsSnapshot = OrbitWireAccountSlotsSnapshotView(ffi: ffiSnap)
                 } catch {
                     guard self.isCurrentHost(capturedHostId) else { return }
                     self.errorMessage = error.localizedDescription

@@ -395,6 +395,7 @@ struct OrbitMacStageTurnCardView: View, Equatable {
                         permissionContext: permissionContext,
                         density: density,
                         highlightQuery: highlightQuery,
+                        liveSubagents: liveSubagents,
                         subagentEntries: subagentEntries,
                         router: router,
                         onResolvePermissionCheckpoint: onResolvePermissionCheckpoint
@@ -408,6 +409,7 @@ struct OrbitMacStageTurnCardView: View, Equatable {
                         blocks: blocks,
                         density: density,
                         highlightQuery: highlightQuery,
+                        liveSubagents: liveSubagents,
                         subagentEntries: subagentEntries,
                         router: router,
                         kind: kind,
@@ -440,6 +442,7 @@ struct OrbitMacStageTurnCardView: View, Equatable {
                         density: density,
                         highlightQuery: highlightQuery,
                         isStreaming: isActivelyStreamingTail,
+                        liveSubagents: liveSubagents,
                         subagentEntries: subagentEntries,
                         router: router
                     )

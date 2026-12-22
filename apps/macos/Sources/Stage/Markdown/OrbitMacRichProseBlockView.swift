@@ -23,11 +23,13 @@ enum OrbitStageMarkdownSegment: Equatable {
 
 enum OrbitStageMarkdownSegmenter {
     /// Returns `true` when `block` can be compiled cleanly into a unified `NSAttributedString`
-    /// prose run without losing inline math snapshots or interactive inline audio/video players.
+    /// prose run without losing async WebKit math snapshots or interactive inline audio/video players.
+    /// Simple inline math (subscripts, superscripts, Greek, operators) renders natively inside the
+    /// unified prose run with zero WebKit overhead and seamless single-view cross-block selection.
     static func isMergeableProseBlock(_ block: FfiRichBlock) -> Bool {
         switch block {
         case let .heading(_, spans):
-            return !spansContainInlineMath(spans)
+            return !spansRequireAsyncWebKitInlineMath(spans)
 
         case let .paragraph(spans):
             let cleaned = OrbitMacStageMarkdownView.sanitizeDirectiveSpans(spans)
@@ -38,31 +40,38 @@ enum OrbitStageMarkdownSegmenter {
             if OrbitMacStageMarkdownView.extractStandaloneDisplayMath(from: cleaned) != nil {
                 return false
             }
-            if spansContainInlineMath(cleaned) {
+            if spansRequireAsyncWebKitInlineMath(cleaned) {
                 return false
             }
             return true
 
         case let .listItem(_, _, _, _, spans):
             let cleaned = OrbitMacStageMarkdownView.sanitizeDirectiveSpans(spans)
-            return !spansContainInlineMath(cleaned)
+            return !spansRequireAsyncWebKitInlineMath(cleaned)
 
         case let .blockQuote(spans):
             let cleaned = OrbitMacStageMarkdownView.sanitizeDirectiveSpans(spans)
-            return !spansContainInlineMath(cleaned)
+            return !spansRequireAsyncWebKitInlineMath(cleaned)
 
         case .horizontalRule, .codeBlock, .table, .mathBlock, .media:
             return false
         }
     }
 
-    private static func spansContainInlineMath(_ spans: [FfiInlineSpan]) -> Bool {
+    private static func spansRequireAsyncWebKitInlineMath(_ spans: [FfiInlineSpan]) -> Bool {
         for span in spans {
-            if let mml = span.mathMl, !mml.isEmpty { return true }
+            if let mml = span.mathMl, !mml.isEmpty {
+                if !OrbitMathLatexRenderer.canRenderNativelyAsAttributedString(span.text) {
+                    return true
+                }
+                continue
+            }
             if !span.inlineCode && span.linkUrl == nil && span.text.contains("$") {
                 let parts = OrbitMacRichInlineTextView.splitInlineDollarMath(span.text)
-                if parts.contains(where: \.isMath) {
-                    return true
+                for part in parts where part.isMath {
+                    if !OrbitMathLatexRenderer.canRenderNativelyAsAttributedString(part.text) {
+                        return true
+                    }
                 }
             }
         }

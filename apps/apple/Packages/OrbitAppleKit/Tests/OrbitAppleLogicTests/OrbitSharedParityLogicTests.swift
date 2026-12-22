@@ -1115,5 +1115,132 @@ final class OrbitSharedParityLogicTests: XCTestCase {
         XCTAssertEqual(autoResolved.source, .autoLeastUsed)
         XCTAssertEqual(autoResolved.slot?.slotId, "slot_2")
         XCTAssertNil(autoResolved.explicitRequestSlotId)
+
+        // SoonestReset + Standby/Paused roles + Exhausted default/project-pin skipping
+        let nowMs: Int64 = 1_770_000_000_000
+        let hourMs: Int64 = 3_600_000
+        let soonQuotas: [OrbitQuotaSnapshotRecord] = [
+            OrbitQuotaSnapshotRecord(
+                provider: "antigravity",
+                accountSlotId: nil,
+                windows: [
+                    OrbitQuotaWindowRecord(
+                        label: "Claude & GPT Models · 5-Hour Quota",
+                        usedPercent: 100,
+                        resetsAtMs: nowMs + hourMs
+                    ),
+                ]
+            ),
+            OrbitQuotaSnapshotRecord(
+                provider: "antigravity",
+                accountSlotId: "slot_1",
+                windows: [
+                    OrbitQuotaWindowRecord(
+                        label: "Claude & GPT Models · 5-Hour Quota",
+                        usedPercent: 45,
+                        resetsAtMs: nowMs + 2 * hourMs
+                    ),
+                    OrbitQuotaWindowRecord(
+                        label: "Claude & GPT Models · Weekly Quota",
+                        usedPercent: 30,
+                        resetsAtMs: nowMs + 96 * hourMs
+                    ),
+                ]
+            ),
+            OrbitQuotaSnapshotRecord(
+                provider: "antigravity",
+                accountSlotId: "slot_2",
+                windows: [
+                    OrbitQuotaWindowRecord(
+                        label: "Claude & GPT Models · 5-Hour Quota",
+                        usedPercent: 92, // 8% remaining < 15% safe headroom floor
+                        resetsAtMs: nowMs + hourMs / 2
+                    ),
+                    OrbitQuotaWindowRecord(
+                        label: "Claude & GPT Models · Weekly Quota",
+                        usedPercent: 20,
+                        resetsAtMs: nowMs + 120 * hourMs
+                    ),
+                ]
+            ),
+        ]
+
+        // DefaultSlot skips exhausted default -> picks healthy slot_1 with skippedExhaustedPreferred = true
+        let defaultSkip = OrbitAccountsQuotaLogic.resolveEffectiveDraftAccount(
+            draftOverrideSlotId: nil,
+            projectPinnedSlotId: nil,
+            slotsForProvider: slots,
+            quotas: soonQuotas,
+            newSessionStrategy: "default_slot",
+            model: "claude-opus-4-6",
+            nowMs: nowMs
+        )
+        XCTAssertEqual(defaultSkip.source, .autoFallback)
+        XCTAssertEqual(defaultSkip.slot?.slotId, "slot_1")
+        XCTAssertTrue(defaultSkip.skippedExhaustedPreferred)
+        XCTAssertNil(defaultSkip.explicitRequestSlotId)
+
+        // Exhausted project pin falls back to healthy spare automatically
+        let projectSkip = OrbitAccountsQuotaLogic.resolveEffectiveDraftAccount(
+            draftOverrideSlotId: nil,
+            projectPinnedSlotId: "default",
+            slotsForProvider: slots,
+            quotas: soonQuotas,
+            newSessionStrategy: "soonest_reset",
+            model: "claude-opus-4-6",
+            nowMs: nowMs
+        )
+        XCTAssertEqual(projectSkip.source, .autoFallback)
+        XCTAssertEqual(projectSkip.slot?.slotId, "slot_1")
+        XCTAssertTrue(projectSkip.skippedExhaustedPreferred)
+
+        // SoonestReset picks slot_1 (55% >= 15% headroom) over low-headroom slot_2 (8%)
+        let soonest = OrbitAccountsQuotaLogic.resolveEffectiveDraftAccount(
+            draftOverrideSlotId: nil,
+            projectPinnedSlotId: nil,
+            slotsForProvider: slots,
+            quotas: soonQuotas,
+            newSessionStrategy: "soonest_reset",
+            model: "claude-opus-4-6",
+            nowMs: nowMs
+        )
+        XCTAssertEqual(soonest.source, .autoSoonestReset)
+        XCTAssertEqual(soonest.slot?.slotId, "slot_1")
+
+        // Paused slot_1 falls back to remaining slot_2; availability summary counts ready/total
+        let roles = ["antigravity::slot_1": "paused"]
+        let pausedFallback = OrbitAccountsQuotaLogic.predictAutoSelectedSlot(
+            slots: slots,
+            quotas: soonQuotas,
+            strategy: "soonest_reset",
+            slotRoles: roles,
+            model: "claude-opus-4-6",
+            nowMs: nowMs
+        )
+        XCTAssertEqual(pausedFallback?.slotId, "slot_2")
+
+        let summary = OrbitAccountsQuotaLogic.summarizeProviderAvailability(
+            slots: slots,
+            quotas: soonQuotas,
+            slotRoles: roles,
+            model: "claude-opus-4-6",
+            nowMs: nowMs
+        )
+        XCTAssertEqual(summary.readyCount, 1)
+        XCTAssertEqual(summary.totalSignedIn, 3)
+        XCTAssertEqual(summary.earliestExhaustedResetAtMs, nowMs + hourMs)
+
+        // Short (15%) and weekly (10%) headroom thresholds must evaluate independently:
+        // 80% short + 12% weekly clears safe headroom.
+        let indepMetrics = OrbitSlotPoolQuotaMetrics(
+            shortRemaining: 80,
+            shortResetsAtMs: nowMs + hourMs,
+            weeklyRemaining: 12,
+            weeklyResetsAtMs: nowMs + 48 * hourMs,
+            effectiveRemaining: 12,
+            earliestResetAtMs: nowMs + hourMs,
+            isExhausted: false
+        )
+        XCTAssertTrue(indepMetrics.meetsSafeHeadroom)
     }
 }

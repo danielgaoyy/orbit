@@ -596,7 +596,11 @@ extension OrbitMacFilesExplorerView {
             }
             for openTab in store.sidePanel.tabs where openTab.kind == .fileViewer && tabBelongsToDeletedWorkspace(openTab) {
                 if let target = openTab.targetId {
-                    let normTarget = OrbitInspectorTabScopeContext.normalizeWorkspaceRelativePath(target, cwd: scope.validCwd)
+                    let normTarget = OrbitInspectorTabScopeContext.normalizeWorkspaceRelativePath(
+                        target,
+                        cwd: scope.validCwd,
+                        allowLocalSymlinkResolution: scope.isLocalHost
+                    )
                     if normTarget == row.path || normTarget.hasPrefix(deletedDirPrefix) {
                         store.sidePanel.closeTab(id: openTab.id)
                     }
@@ -611,7 +615,8 @@ extension OrbitMacFilesExplorerView {
                    OrbitInspectorTabScopeContext.pathsMatchWorkspaceFile(
                        requestedPath: target,
                        candidatePath: row.path,
-                       cwd: scope.validCwd
+                       cwd: scope.validCwd,
+                       allowLocalSymlinkResolution: scope.isLocalHost
                    )
                 {
                     store.sidePanel.closeTab(id: openTab.id)

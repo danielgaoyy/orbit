@@ -34,6 +34,7 @@ public final class OrbitFleetStore {
     /// `hostDetailsById` (which mutates whenever any sibling agent on the host changes).
     public private(set) var quotasByHostId: [String: [FfiProviderQuota]] = [:]
     public private(set) var connectionStateByHostId: [String: FfiConnectionState] = [:]
+    public private(set) var accountSlotsSnapshotByHostId: [String: FfiAccountSlotsSnapshot] = [:]
     public private(set) var accountSlotsJsonByHostId: [String: String] = [:]
     public private(set) var totalPendingApprovals: UInt32 = 0
     public private(set) var isRefreshingFleet: Bool = false
@@ -342,6 +343,10 @@ public final class OrbitFleetStore {
            connectionStateByHostId.keys.contains(where: { !liveIds.contains($0) }) {
             connectionStateByHostId = connectionStateByHostId.filter { liveIds.contains($0.key) }
         }
+        if !accountSlotsSnapshotByHostId.isEmpty,
+           accountSlotsSnapshotByHostId.keys.contains(where: { !liveIds.contains($0) }) {
+            accountSlotsSnapshotByHostId = accountSlotsSnapshotByHostId.filter { liveIds.contains($0.key) }
+        }
         if !accountSlotsJsonByHostId.isEmpty,
            accountSlotsJsonByHostId.keys.contains(where: { !liveIds.contains($0) }) {
             accountSlotsJsonByHostId = accountSlotsJsonByHostId.filter { liveIds.contains($0.key) }
@@ -371,6 +376,13 @@ public final class OrbitFleetStore {
         }
         if connectionStateByHostId[hostId] != detail.host.connectionState {
             connectionStateByHostId[hostId] = detail.host.connectionState
+        }
+        if let typedSlots = detail.accountSlotsSnapshot {
+            if accountSlotsSnapshotByHostId[hostId] != typedSlots {
+                accountSlotsSnapshotByHostId[hostId] = typedSlots
+            }
+        } else if accountSlotsSnapshotByHostId[hostId] != nil {
+            accountSlotsSnapshotByHostId.removeValue(forKey: hostId)
         }
         if let slotsJson = detail.accountSlotsSnapshotJson, !slotsJson.isEmpty {
             if accountSlotsJsonByHostId[hostId] != slotsJson {
@@ -599,6 +611,9 @@ public final class OrbitFleetStore {
                         if self.connectionStateByHostId[hostId] != nil {
                             self.connectionStateByHostId.removeValue(forKey: hostId)
                         }
+                        if self.accountSlotsSnapshotByHostId[hostId] != nil {
+                            self.accountSlotsSnapshotByHostId.removeValue(forKey: hostId)
+                        }
                         if self.accountSlotsJsonByHostId[hostId] != nil {
                             self.accountSlotsJsonByHostId.removeValue(forKey: hostId)
                         }
@@ -742,6 +757,8 @@ public final class OrbitFleetStore {
         hostDetailsById = [:]
         quotasByHostId = [:]
         connectionStateByHostId = [:]
+        accountSlotsSnapshotByHostId = [:]
+        accountSlotsJsonByHostId = [:]
         totalPendingApprovals = 0
         lastFleetRevision = 0
         lastSidebarRevision = 0

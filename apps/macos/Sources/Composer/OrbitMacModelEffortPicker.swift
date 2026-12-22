@@ -13,6 +13,7 @@ struct OrbitMacModelEffortPopoverView: View {
     let selectedProfileId: String?
     let onSelectProfile: ((OrbitMacAgentProfileOption) -> Void)?
     let onDismiss: () -> Void
+    var explicitScope: OrbitSessionScopeKey? = nil
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -24,16 +25,27 @@ struct OrbitMacModelEffortPopoverView: View {
     @State var hermesSourceFilter: String = ""
     @State var acpModelQuery: String = ""
 
-    var activeAgent: FfiAgentCard? { store.activeAgent }
-    var canSwitchProvider: Bool { activeAgent == nil }
+    var activeAgent: FfiAgentCard? {
+        if let explicitScope {
+            if let stageCard = store.stagePool.existingStore(for: explicitScope)?.agentCard,
+               stageCard.agentId == explicitScope.agentId {
+                return stageCard
+            }
+            return store.fleet.hostDetailsById[explicitScope.hostId]?.agents
+                .first(where: { $0.agentId == explicitScope.agentId })
+        }
+        return store.activeAgent
+    }
+    var effectiveHostId: String? { explicitScope?.hostId ?? store.activeComposerHostId }
+    var canSwitchProvider: Bool { explicitScope == nil && activeAgent == nil }
     var activeProvider: FfiProviderKind { activeAgent?.provider ?? store.draftProvider }
 
     var hostProviderCatalogs: [FfiProviderModelCatalog] {
-        store.providerCatalogs(forHostId: store.activeComposerHostId)
+        store.providerCatalogs(forHostId: effectiveHostId)
     }
 
     var hostAcpAgents: [FfiAcpAgentAvailability] {
-        OrbitMacModelEffortMenuController.resolvedHostAcpAgents(for: store)
+        OrbitMacModelEffortMenuController.resolvedHostAcpAgents(for: store, hostId: effectiveHostId)
     }
 
     var installedAcpAgents: [FfiAcpAgentAvailability] {
@@ -41,7 +53,7 @@ struct OrbitMacModelEffortPopoverView: View {
     }
 
     var selectableProviders: [FfiProviderKind] {
-        let hostInstalled = store.availableProviders(forHostId: store.activeComposerHostId)
+        let hostInstalled = store.availableProviders(forHostId: effectiveHostId)
         return OrbitMacComposerLogic.selectableProviders(
             from: hostProviderCatalogs,
             availableProviders: hostInstalled.isEmpty && installedAcpAgents.isEmpty ? nil : hostInstalled,
@@ -373,7 +385,7 @@ struct OrbitMacModelEffortPopoverView: View {
                 )
             }
 
-            if let composerHostId = store.activeComposerHostId, !composerHostId.isEmpty {
+            if let composerHostId = effectiveHostId, !composerHostId.isEmpty {
                 OrbitMacModelPickerAccountSection(
                     store: store,
                     hostId: composerHostId,
@@ -443,7 +455,7 @@ struct OrbitMacModelEffortPopoverView: View {
             activeEffort: isModelActive ? activePresentation.effort : store.draftEffortsByProvider[provider],
             catalogDefault: catalog?.configuredDefaultEffort
         )
-        if store.activeAgent == nil {
+        if explicitScope == nil && store.activeAgent == nil {
             if provider != .acp {
                 store.draftAcpAgentId = nil
             }
@@ -453,7 +465,8 @@ struct OrbitMacModelEffortPopoverView: View {
             provider: provider,
             modelId: row.id,
             effort: targetEffort,
-            fastMode: row.supportsFastMode ? nil : false
+            fastMode: row.supportsFastMode ? nil : false,
+            targetScope: explicitScope
         )
         if dismissAfter {
             onDismiss()
@@ -468,7 +481,7 @@ struct OrbitMacModelEffortPopoverView: View {
         nextEnabled: Bool
     ) {
         if isModelActive {
-            store.setComposerFastMode(nextEnabled)
+            store.setComposerFastMode(nextEnabled, targetScope: explicitScope)
         } else {
             let targetEffort = OrbitMacComposerLogic.resolveRowTargetEffort(
                 row: row,
@@ -476,7 +489,7 @@ struct OrbitMacModelEffortPopoverView: View {
                 activeEffort: store.draftEffortsByProvider[provider],
                 catalogDefault: catalog?.configuredDefaultEffort
             )
-            if store.activeAgent == nil {
+            if explicitScope == nil && store.activeAgent == nil {
                 if provider != .acp {
                     store.draftAcpAgentId = nil
                 }
@@ -486,14 +499,15 @@ struct OrbitMacModelEffortPopoverView: View {
                 provider: provider,
                 modelId: row.id,
                 effort: targetEffort,
-                fastMode: nextEnabled
+                fastMode: nextEnabled,
+                targetScope: explicitScope
             )
         }
     }
 
     private func triggerSilentRefreshIfEmpty() {
         guard !isRefreshingModels else { return }
-        guard let hostId = store.activeComposerHostId,
+        guard let hostId = effectiveHostId,
               !hostId.isEmpty,
               let core = store.session?.core else {
             return
@@ -520,14 +534,23 @@ struct OrbitMacUnifiedModelEffortButton: View {
     var profiles: [OrbitMacAgentProfileOption] = []
     var selectedProfileId: String? = nil
     var onSelectProfile: ((OrbitMacAgentProfileOption) -> Void)? = nil
+    var explicitScope: OrbitSessionScopeKey? = nil
 
     @Environment(\.orbitPalette) private var palette
     @State private var isPopoverPresented: Bool = false
 
     var body: some View {
-        // Prefer `activeStageStore.agentCard` so 30Hz streaming or sibling-session updates in
+        // Prefer `stageStore.agentCard` so 30Hz streaming or sibling-session updates in
         // `store.fleet.hostDetailsById` never invalidate the model/effort pill.
         let activeAgent: FfiAgentCard? = {
+            if let explicitScope {
+                if let stageCard = store.stagePool.existingStore(for: explicitScope)?.agentCard,
+                   stageCard.agentId == explicitScope.agentId {
+                    return stageCard
+                }
+                return store.fleet.hostDetailsById[explicitScope.hostId]?.agents
+                    .first(where: { $0.agentId == explicitScope.agentId })
+            }
             guard !store.isDraftNewSession else { return nil }
             if let stageCard = store.activeStageStore?.agentCard,
                stageCard.agentId == store.activeScope?.agentId {
@@ -535,9 +558,10 @@ struct OrbitMacUnifiedModelEffortButton: View {
             }
             return store.activeAgent
         }()
+        let hostId = explicitScope?.hostId ?? store.activeComposerHostId
         let provider = activeAgent?.provider ?? store.draftProvider
-        let hostAcpAgents = OrbitMacModelEffortMenuController.resolvedHostAcpAgents(for: store)
-        let catalog = store.providerCatalogs(forHostId: store.activeComposerHostId)
+        let hostAcpAgents = OrbitMacModelEffortMenuController.resolvedHostAcpAgents(for: store, hostId: hostId)
+        let catalog = store.providerCatalogs(forHostId: hostId)
             .first(where: { $0.provider == provider })
         let presentation = OrbitMacComposerLogic.resolveModelPresentation(
             provider: provider,
@@ -560,6 +584,7 @@ struct OrbitMacUnifiedModelEffortButton: View {
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(palette.fgPrimary)
                     .lineLimit(1)
+                    .truncationMode(.tail)
 
                 if let activeEffort = presentation.effort {
                     Text(OrbitMacComposerLogic.effortLabel(activeEffort, compact: true))
@@ -579,7 +604,6 @@ struct OrbitMacUnifiedModelEffortButton: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .orbitPointingHandCursor()
         .help(presentation.tooltip)
         .popover(isPresented: $isPopoverPresented, arrowEdge: .top) {
             OrbitMacModelEffortPopoverView(
@@ -588,7 +612,8 @@ struct OrbitMacUnifiedModelEffortButton: View {
                 profiles: profiles,
                 selectedProfileId: selectedProfileId,
                 onSelectProfile: onSelectProfile,
-                onDismiss: { isPopoverPresented = false }
+                onDismiss: { isPopoverPresented = false },
+                explicitScope: explicitScope
             )
             .environment(\.orbitPalette, palette)
         }

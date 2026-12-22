@@ -105,7 +105,10 @@ struct OrbitMacStageOverviewPanel: View {
             && !(activeAgent?.isForegroundRunning ?? false)
 
         let insightsSubagents = insights?.subagents ?? []
+        let hasLiveHostSubagents = (hostDetail?.providerSubagents[agentId]?.isEmpty == false)
+            || (hostDetail?.agents.contains(where: { $0.parentAgentId == agentId && $0.archivedAtRfc3339 == nil }) == true)
         let hasSubagentCandidates = !insightsSubagents.isEmpty
+            || hasLiveHostSubagents
             || activeAgent?.hasRunningSubagents == true
             || activeAgent?.isBackgroundWaiting == true
             || !rawBackgroundTasks.isEmpty
@@ -219,7 +222,7 @@ struct OrbitMacStageOverviewPanel: View {
                 VStack(spacing: 2) {
                     OrbitOverviewQuickBarRow(
                         title: OrbitL10n.tr("overview.review", defaultValue: "Review"),
-                        symbol: "arrow.left.arrow.right",
+                        symbol: OrbitMacInspectorView.iconName(for: .review),
                         isSelected: isReviewActive,
                         action: {
                             store.toggleOrOpenInspectorTab(.review, title: OrbitL10n.tr("sidePanel.actionReview", defaultValue: "Review"))
@@ -265,7 +268,7 @@ struct OrbitMacStageOverviewPanel: View {
                     if showGroupNotes {
                         OrbitOverviewQuickBarRow(
                             title: OrbitL10n.tr("Group Notes"),
-                            symbol: "doc.text",
+                            symbol: OrbitMacInspectorView.iconName(for: .board),
                             isSelected: isBoardActive,
                             action: {
                                 store.toggleOrOpenInspectorTab(
@@ -579,7 +582,9 @@ struct OrbitMacStageOverviewPanel: View {
                                                     store.openInspectorTab(
                                                         .fileViewer,
                                                         title: OrbitPathLogic.basename(logPath),
-                                                        targetId: logPath
+                                                        targetId: logPath,
+                                                        explicitHostId: hostId.isEmpty ? nil : hostId,
+                                                        explicitCwd: cwd.isEmpty ? nil : cwd
                                                     )
                                                 }
                                             )

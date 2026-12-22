@@ -14,12 +14,12 @@ struct OrbitMacSideQuestionWorkbenchView: View {
     var paneSlot: Int = 0
 
     @Environment(\.colorScheme) var colorScheme
-    @State var expandedTraceByEntryKey: [String: Bool] = [:]
     @State var composerFocusNonce: Int = 1
     @State var isRefreshingSnapshot: Bool = false
     @State var pendingForceFreshForkByThreadKey: [String: Bool] = [:]
-    @State var isPinnedToBottom: Bool = true
-    @State var scrollViewportHeight: CGFloat = 0
+    @State var conversationController = OrbitMacStageConversationController()
+    @State var turnAnchorRegistry = OrbitMacStageTurnAnchorRegistry()
+    @State var stageActionRouter: OrbitMacStageActionRouter
 
     init(
         store: OrbitMacAppStore,
@@ -33,6 +33,8 @@ struct OrbitMacSideQuestionWorkbenchView: View {
         self.threadKey = threadKey
         self.tab = tab
         self.paneSlot = paneSlot
+        let initialScope = OrbitInspectorTabScopeContext.resolve(tab: tab, paneSlot: paneSlot, store: store)
+        self._stageActionRouter = State(initialValue: OrbitInspectorAsyncMarkdownView.makeRouter(store: store, scope: initialScope))
     }
 
     var scopeContext: OrbitInspectorTabScopeContext {
@@ -127,27 +129,6 @@ struct OrbitMacSideQuestionWorkbenchView: View {
         return (providerKind, providerLabel, modelLabel)
     }
 
-    func resolveTurnTraceSteps(
-        for msg: OrbitSideQuestionMessage,
-        isLatestAssistant: Bool,
-        isThreadStreaming: Bool,
-        threadStorageKey: String
-    ) -> [OrbitSideQuestionTraceStep] {
-        let entryKey = msg.entryId ?? msg.id
-        let liveByEntry = store.ui.sideQuestionStepsByEntryId[entryKey]
-            ?? store.sideQuestionSteps(forEntryId: entryKey, threadStorageKey: nil)
-        if !liveByEntry.isEmpty && liveByEntry.count >= msg.steps.count {
-            return liveByEntry
-        }
-        if !msg.steps.isEmpty {
-            return msg.steps
-        }
-        if isLatestAssistant && isThreadStreaming {
-            return store.ui.sideQuestionStepsByThreadKey[threadStorageKey] ?? []
-        }
-        return []
-    }
-
     var body: some View {
         let palette = preferences.resolvedPalette(for: colorScheme)
         let scope = scopeContext
@@ -163,7 +144,6 @@ struct OrbitMacSideQuestionWorkbenchView: View {
         let isPendingFreshFork = pendingForceFreshForkByThreadKey[key] ?? false
         let promotePromptText = messages.last(where: { $0.isUser })?.text
             ?? messages.last(where: { !$0.isUser && !$0.text.isEmpty })?.text
-        let latestAssistantId = messages.last(where: { !$0.isUser })?.id
         let latestAssistantMsg = messages.last(where: { !$0.isUser })
         let latestAssistantBlockedReason: String? = {
             guard let msg = latestAssistantMsg else { return nil }
@@ -185,28 +165,21 @@ struct OrbitMacSideQuestionWorkbenchView: View {
             return nil
         }()
         let scopedRecentFiles = Array((scopedStageStore?.insights?.touchedFiles ?? []).prefix(5))
-        let hasAssistantBubbleForInFlightTurn: Bool = {
-            guard let last = messages.last else { return false }
-            return !last.isUser
-        }()
+        let projectedTurns = OrbitSideQuestionTurnProjection.buildTurns(
+            messages: messages,
+            threadTraceSteps: threadTraceSteps,
+            isStreaming: isStreaming,
+            threadWriteBlockedReason: writeBlockedReason,
+            storageKey: key,
+            stepsByEntryId: store.ui.sideQuestionStepsByEntryId,
+            writeBlockedByEntryId: store.ui.sideQuestionWriteBlockedByEntryId
+        )
+        let hasTurnBlockedReason = projectedTurns.contains { !($0.writeBlockedReason?.isEmpty ?? true) }
 
         VStack(spacing: 0) {
-            paneHeader(
-                palette: palette,
-                scope: scope,
-                hostId: hostId,
-                agentId: agentId,
-                threadKey: tKey,
-                storageKey: key,
-                meta: meta,
-                messages: messages,
-                isStreaming: isStreaming,
-                isPendingFreshFork: isPendingFreshFork,
-                promotePromptText: promotePromptText
-            )
-
             if let blocked = writeBlockedReason,
                !blocked.isEmpty,
+               !hasTurnBlockedReason,
                (latestAssistantBlockedReason?.isEmpty ?? true)
             {
                 writeBlockedRecoveryBanner(
@@ -215,12 +188,14 @@ struct OrbitMacSideQuestionWorkbenchView: View {
                     hostId: hostId,
                     agentId: agentId,
                     threadKey: tKey,
-                    initialPrompt: promotePromptText ?? blocked
+                    initialPrompt: promotePromptText ?? blocked,
+                    inBubble: true
                 )
-                OrbitMacHairline()
+                .padding(.horizontal, 14)
+                .padding(.top, 10)
             }
 
-            sideQuestionTranscriptScrollView(
+            sideQuestionConversationSurface(
                 palette: palette,
                 scope: scope,
                 scopedStageStore: scopedStageStore,
@@ -228,57 +203,23 @@ struct OrbitMacSideQuestionWorkbenchView: View {
                 agentId: agentId,
                 threadKey: tKey,
                 storageKey: key,
-                messages: messages,
-                threadTraceSteps: threadTraceSteps,
+                turns: projectedTurns,
+                scopedRecentFiles: scopedRecentFiles,
                 isStreaming: isStreaming,
-                writeBlockedReason: writeBlockedReason,
-                promotePromptText: promotePromptText,
-                latestAssistantId: latestAssistantId,
-                hasAssistantBubbleForInFlightTurn: hasAssistantBubbleForInFlightTurn
+                behindEvents: isPendingFreshFork ? 0 : (meta?.behindEvents ?? 0),
+                hasMessages: !messages.isEmpty,
+                promotePromptText: promotePromptText
             )
-
-            OrbitMacHairline()
-
-            OrbitSideQuestionRichComposerView(
-                store: store,
-                palette: palette,
-                hostId: hostId,
-                scopeMatchesActiveHost: scope.matchesActiveStoreHost(store),
-                validCwd: scope.validCwd,
-                storageKey: key,
-                recentSessionFiles: scopedRecentFiles,
-                isBusy: isStreaming,
-                sendOnEnter: preferences.sendOnEnter,
-                fontSize: 13,
-                focusNonce: composerFocusNonce,
-                onSubmit: { question in
-                    isPinnedToBottom = true
-                    submitSideQuestion(
-                        question: question,
-                        hostId: hostId,
-                        agentId: agentId,
-                        threadKey: tKey,
-                        storageKey: key
-                    )
-                },
-                onStop: {
-                    store.cancelSideQuestionScoped(
-                        hostId: hostId,
-                        agentId: agentId,
-                        threadKey: tKey
-                    )
-                }
-            )
-            .id(key)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .background(palette.drawer)
         }
+        .background(palette.canvas)
         .onAppear {
             composerFocusNonce &+= 1
         }
+        .onChange(of: scope) { _, nextScope in
+            stageActionRouter = OrbitInspectorAsyncMarkdownView.makeRouter(store: store, scope: nextScope)
+        }
         .onChange(of: key) { _, _ in
-            isPinnedToBottom = true
+            conversationController.isNearBottom = true
             composerFocusNonce &+= 1
         }
         .onChange(of: tab?.id) { _, _ in
@@ -301,195 +242,7 @@ struct OrbitMacSideQuestionWorkbenchView: View {
         }
     }
 
-    // MARK: - Single 36pt Quiet Header (320pt Narrow-Safe via `ViewThatFits`)
-
-    @ViewBuilder
-    private func paneHeader(
-        palette: OrbitPalette,
-        scope: OrbitInspectorTabScopeContext,
-        hostId: String,
-        agentId: String,
-        threadKey: String,
-        storageKey: String,
-        meta: OrbitSideQuestionThreadMeta?,
-        messages: [OrbitSideQuestionMessage],
-        isStreaming: Bool,
-        isPendingFreshFork: Bool,
-        promotePromptText: String?
-    ) -> some View {
-        let resolved = resolvedProviderAndModel(scope: scope, storageKey: storageKey, meta: meta)
-        let isWarm = meta?.warm == true
-        let behind = meta?.behindEvents ?? 0
-
-        OrbitInspectorPaneHeader(palette: palette) {
-            if let providerKind = resolved.providerKind {
-                OrbitProviderIcon(provider: providerKind, size: 13)
-            } else {
-                Image(systemName: "bubble.left.and.text.bubble.right")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(palette.fgMuted)
-            }
-
-            Text("\(resolved.providerLabel) · \(resolved.modelLabel)")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(palette.fgSecondary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .layoutPriority(0)
-
-            if behind > 0 && !isPendingFreshFork {
-                Button {
-                    refreshSideQuestionContext(
-                        hostId: hostId,
-                        agentId: agentId,
-                        threadKey: threadKey,
-                        storageKey: storageKey
-                    )
-                } label: {
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 4) {
-                            Circle()
-                                .fill(palette.warning)
-                                .frame(width: 5, height: 5)
-                            Text(behind == 1 ? OrbitL10n.tr("1 new · Sync") : OrbitL10n.fmt("%llu new · Sync", behind))
-                                .font(.system(size: 11, weight: .semibold))
-                                .monospacedDigit()
-                                .lineLimit(1)
-                        }
-                        HStack(spacing: 4) {
-                            Circle()
-                                .fill(palette.warning)
-                                .frame(width: 5, height: 5)
-                            Text("+\(behind)")
-                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                .monospacedDigit()
-                                .lineLimit(1)
-                        }
-                    }
-                    .foregroundStyle(palette.warning)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(palette.warning.opacity(0.12), in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .fixedSize()
-                .disabled(isRefreshingSnapshot || isStreaming)
-                .help(OrbitL10n.tr("Sync side session with latest main conversation events"))
-            } else {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 4) {
-                        Circle()
-                            .fill(isWarm ? palette.direct : palette.fgFaint)
-                            .frame(width: 5, height: 5)
-                        Text(
-                            isPendingFreshFork
-                                ? OrbitL10n.tr("Queued")
-                                : (isWarm ? OrbitL10n.tr("Fork") : OrbitL10n.tr("Read-only"))
-                        )
-                        .font(.system(size: 11))
-                        .foregroundStyle(palette.fgMuted)
-                        .lineLimit(1)
-                    }
-                    Circle()
-                        .fill(isWarm ? palette.direct : palette.fgFaint)
-                        .frame(width: 6, height: 6)
-                }
-                .fixedSize()
-                .help(
-                    isPendingFreshFork
-                        ? OrbitL10n.tr("Fresh fork queued")
-                        : (isWarm ? OrbitL10n.tr("Warm fork active") : OrbitL10n.tr("Read-only side session"))
-                )
-            }
-        } trailing: {
-            if isStreaming {
-                OrbitInspectorIconButton(
-                    systemName: "stop.fill",
-                    help: OrbitL10n.tr("Stop /btw"),
-                    tint: palette.danger,
-                    palette: palette
-                ) {
-                    store.cancelSideQuestionScoped(
-                        hostId: hostId,
-                        agentId: agentId,
-                        threadKey: threadKey
-                    )
-                }
-            } else {
-                if !messages.isEmpty {
-                    ViewThatFits(in: .horizontal) {
-                        splitPromoteMenu(
-                            palette: palette,
-                            hostId: hostId,
-                            agentId: agentId,
-                            threadKey: threadKey,
-                            initialPrompt: promotePromptText,
-                            prominent: false,
-                            compact: false
-                        )
-                        splitPromoteMenu(
-                            palette: palette,
-                            hostId: hostId,
-                            agentId: agentId,
-                            threadKey: threadKey,
-                            initialPrompt: promotePromptText,
-                            prominent: false,
-                            compact: true
-                        )
-                    }
-                }
-
-                OrbitInspectorIconButton(
-                    systemName: "plus",
-                    help: OrbitL10n.tr("New /btw Tab"),
-                    palette: palette
-                ) {
-                    openFreshSideQuestionTab(scope: scope)
-                }
-
-                Menu {
-                    Button {
-                        refreshSideQuestionContext(
-                            hostId: hostId,
-                            agentId: agentId,
-                            threadKey: threadKey,
-                            storageKey: storageKey
-                        )
-                    } label: {
-                        Label(OrbitL10n.tr("Sync Latest Main Context"), systemImage: "arrow.triangle.2.circlepath")
-                    }
-                    .disabled(isRefreshingSnapshot || hostId.isEmpty)
-
-                    Divider()
-
-                    Button(role: .destructive) {
-                        Task { @MainActor in
-                            pendingForceFreshForkByThreadKey.removeValue(forKey: storageKey)
-                            await store.resetSideQuestionThread(
-                                hostId: hostId,
-                                agentId: agentId,
-                                threadKey: threadKey
-                            )
-                        }
-                    } label: {
-                        Label(OrbitL10n.tr("Reset Thread"), systemImage: "trash")
-                    }
-                    .disabled(messages.isEmpty)
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(palette.fgMuted)
-                        .frame(width: 26, height: 26)
-                }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .help(OrbitL10n.tr("Side Question Options"))
-            }
-        }
-    }
-
-    private func openFreshSideQuestionTab(scope: OrbitInspectorTabScopeContext) {
+    func openFreshSideQuestionTab(scope: OrbitInspectorTabScopeContext) {
         let freshKey = "btw-\(UUID().uuidString.lowercased().prefix(6))"
         scope.openInspectorTab(
             .sideQuestion,

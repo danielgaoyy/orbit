@@ -549,3 +549,202 @@ fn refresh_pending_permissions_and_reset_workspace_board_dispatch_cleanly() {
     );
     core.reset_workspace_board("host_ops".into(), "ws_1".into(), None, None);
 }
+
+#[test]
+fn typed_account_slots_and_telemetry_records_roundtrip_without_json() {
+    use chrono::TimeZone;
+    use orbit_client_core::contract::AccountSlotsSnapshotView;
+    use orbit_protocol::{
+        AccountFailoverMode, AccountFailoverPolicy, AccountIsolationKind, AccountSelectionStrategy,
+        AccountSlotAuthState, ConversationFailoverState, ConversationFailoverStatus,
+        FailoverCandidateSummary, ProviderAccountSlot, ProviderLoginMethodOption,
+        ProviderMultiAccountCapability, SessionTelemetrySnapshot, SessionTelemetryStats,
+        SessionUsage, TurnTelemetry,
+    };
+
+    let created = chrono::Utc
+        .timestamp_millis_opt(1_770_000_000_000)
+        .single()
+        .expect("timestamp");
+    let cooldown = chrono::Utc
+        .timestamp_millis_opt(1_770_000_360_000)
+        .single()
+        .expect("cooldown");
+
+    let view = AccountSlotsSnapshotView {
+        slots: vec![ProviderAccountSlot {
+            slot_id: "slot_2".into(),
+            provider: ProviderKind::Antigravity,
+            label: "Work Gmail".into(),
+            isolation_kind: AccountIsolationKind::EnvDir,
+            account_email: Some("work@example.com".into()),
+            is_system_default: false,
+            principal_hash: Some("hash_abc".into()),
+            is_default: true,
+            auth_state: AccountSlotAuthState::Cooldown,
+            cooldown_until: Some(cooldown),
+            created_at: created,
+            last_used_at: Some(created),
+        }],
+        capabilities: vec![ProviderMultiAccountCapability {
+            provider: ProviderKind::Antigravity,
+            supported: true,
+            max_slots: 3,
+            isolation_kind: AccountIsolationKind::EnvDir,
+            supported_isolation_kinds: vec![AccountIsolationKind::EnvDir],
+            reason: None,
+            alternatives: vec![],
+            login_methods: vec![ProviderLoginMethodOption {
+                id: "google".into(),
+                label: "Google".into(),
+                isolation_kind: AccountIsolationKind::EnvDir,
+                accepts_code_input: false,
+                requires_plugin: None,
+                is_custom: false,
+            }],
+        }],
+        policy: AccountFailoverPolicy {
+            mode: AccountFailoverMode::AutoAfterOptIn,
+            opt_in_confirmed: true,
+            max_burst_retries: 4,
+            spare_probe_interval_secs: 600,
+            new_session_strategy: AccountSelectionStrategy::SoonestReset,
+            slot_roles: std::collections::BTreeMap::from([(
+                "antigravity::slot_2".into(),
+                orbit_protocol::AccountSlotSchedulingRole::Standby,
+            )]),
+        },
+        active_failovers: vec![ConversationFailoverState {
+            agent_id: "ag_1".into(),
+            provider: ProviderKind::Antigravity,
+            current_slot_id: Some("default".into()),
+            status: ConversationFailoverStatus::OfferAvailable,
+            epoch: 2,
+            generation: 5,
+            burst_retries: 1,
+            pending_msg_id: Some("msg_9".into()),
+            candidates: vec![FailoverCandidateSummary {
+                slot_id: "slot_2".into(),
+                label: "Work Gmail".into(),
+                remaining_percent: Some(87.5),
+                resets_at: Some(cooldown),
+            }],
+            earliest_reset_at: Some(cooldown),
+            partial_turn_summary: None,
+            detail: Some("quota reached".into()),
+            default_credential_changed: false,
+            detected_default_account: None,
+            updated_at: created,
+        }],
+    };
+
+    let ffi_snap: FfiAccountSlotsSnapshot = view.into();
+    assert_eq!(ffi_snap.slots.len(), 1);
+    assert_eq!(ffi_snap.slots[0].provider, FfiProviderKind::Antigravity);
+    assert_eq!(
+        ffi_snap.slots[0].auth_state,
+        FfiAccountSlotAuthState::Cooldown
+    );
+    assert_eq!(ffi_snap.slots[0].cooldown_until_ms, Some(1_770_000_360_000));
+    assert_eq!(ffi_snap.slots[0].created_at_ms, 1_770_000_000_000);
+    assert_eq!(ffi_snap.capabilities.len(), 1);
+    assert_eq!(ffi_snap.capabilities[0].login_methods.len(), 1);
+    assert_eq!(ffi_snap.policy.mode, FfiAccountFailoverMode::AutoAfterOptIn);
+    assert_eq!(
+        ffi_snap.policy.new_session_strategy,
+        FfiAccountSelectionStrategy::SoonestReset
+    );
+    assert_eq!(
+        ffi_snap.policy.slot_roles.get("antigravity::slot_2"),
+        Some(&FfiAccountSlotSchedulingRole::Standby)
+    );
+    assert_eq!(ffi_snap.active_failovers.len(), 1);
+    assert_eq!(
+        ffi_snap.active_failovers[0].status,
+        FfiConversationFailoverStatus::OfferAvailable
+    );
+    assert_eq!(
+        ffi_snap.active_failovers[0].candidates[0].remaining_percent,
+        Some(87.5)
+    );
+
+    // HostDetail must populate typed `account_slots_snapshot` and skip hot-path JSON stringification.
+    let core = OrbitMobileCore::open_in_memory().expect("open");
+    let kp = orbit_crypto::HostIdentityKeypair::generate().expect("keypair");
+    let offer = orbit_crypto::PairingOffer {
+        host_id: "host_typed_slots".into(),
+        hostname: "orbit-dev".into(),
+        label: None,
+        daemon_pubkey_b64: kp.public_key_b64,
+        direct_endpoints: Vec::new(),
+        relay_url: None,
+        pairing_secret: "secret".into(),
+    };
+    core.pair_host(offer.to_qr_uri().expect("uri"))
+        .expect("pair host");
+    let detail = core
+        .host_detail("host_typed_slots".into())
+        .expect("host detail");
+    assert!(detail.account_slots_snapshot.is_some());
+    assert!(detail.account_slots_snapshot_json.is_none());
+
+    let tel = SessionTelemetrySnapshot {
+        agent_id: "ag_tel".into(),
+        last_turn: Some(TurnTelemetry {
+            output_tps: Some(72.5),
+            ttft_ms: Some(410),
+            active_generation_ms: 1500,
+            total_duration_ms: 3200,
+            steps: 3,
+            model_duration_ms: 2000,
+            tool_duration_ms: 1200,
+            ttft_sum_ms: 1230,
+            ttft_samples: 3,
+            input_tokens: 4096,
+            output_tokens: 256,
+            timed_output_tokens: 256,
+            cache_read_tokens: 2048,
+            cache_write_tokens: 128,
+            estimated_cost_usd: 0.012,
+            cost_is_official: true,
+            is_streaming: false,
+            is_estimated: false,
+            model: Some("claude-opus-5-5".into()),
+            updated_at_ms: 1_770_000_000_000,
+        }),
+        session_usage: SessionUsage {
+            agent_id: "ag_tel".into(),
+            turns: 2,
+            input_tokens: 8000,
+            output_tokens: 512,
+            cache_read_tokens: 4000,
+            cache_write_tokens: 256,
+            estimated_cost_usd: 0.024,
+            cache_savings_usd: 0.008,
+        },
+        session_stats: SessionTelemetryStats {
+            turns: 2,
+            steps: 6,
+            model_duration_ms: 4000,
+            tool_duration_ms: 2400,
+            active_generation_ms: 3000,
+            ttft_sum_ms: 2460,
+            ttft_samples: 6,
+            output_tps: Some(72.5),
+            input_tokens: 8000,
+            output_tokens: 512,
+            cache_read_tokens: 4000,
+            cache_write_tokens: 256,
+            cost_usd: 0.024,
+            cache_savings_usd: 0.008,
+            cost_is_official: true,
+        },
+    };
+    let ffi_tel: FfiSessionTelemetrySnapshot = tel.into();
+    assert_eq!(ffi_tel.agent_id, "ag_tel");
+    assert_eq!(
+        ffi_tel.last_turn.as_ref().and_then(|t| t.output_tps),
+        Some(72.5)
+    );
+    assert_eq!(ffi_tel.session_stats.cost_usd, 0.024);
+}

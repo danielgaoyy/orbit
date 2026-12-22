@@ -95,7 +95,6 @@ struct OrbitMacComposerRichAttachmentChip: View {
             }
             .buttonStyle(.plain)
             .disabled(!hasError && chipPresentation.onTap == nil)
-            .orbitPointingHandCursor(hasError || chipPresentation.onTap != nil)
 
             Button(action: onRemove) {
                 Image(systemName: "xmark.circle.fill")
@@ -104,7 +103,6 @@ struct OrbitMacComposerRichAttachmentChip: View {
                     .foregroundStyle(isRemoveHovered ? palette.fgSecondary : palette.fgFaint)
             }
             .buttonStyle(.plain)
-            .orbitPointingHandCursor()
             .onHover { hovering in
                 isRemoveHovered = hovering
             }
@@ -322,7 +320,6 @@ struct OrbitMacComposerInlineMentionChip: View {
                     )
             }
             .buttonStyle(.plain)
-            .orbitPointingHandCursor()
             .onHover { hovering in
                 isRemoveHovered = hovering
             }
@@ -486,7 +483,6 @@ struct OrbitMacComposerTextPreviewPopover: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .orbitPointingHandCursor()
             }
 
             ScrollView([.vertical, .horizontal]) {

@@ -251,6 +251,8 @@ public final class OrbitMacAppStore {
     /// finished blue dots without spamming duplicate FFI RPCs.
     @ObservationIgnored
     var lastMarkedSeenSeqByScope: [OrbitSessionScopeKey: UInt64] = [:]
+    @ObservationIgnored
+    var lastAutoMarkReadAtByScope: [OrbitSessionScopeKey: Date] = [:]
     /// Stores `latestSeq` when a user explicitly clicks "Mark as Unread", suppressing automatic
     /// read-clearing when leaving the thread until the user re-selects it or a newer seq arrives.
     @ObservationIgnored
@@ -836,19 +838,33 @@ public final class OrbitMacAppStore {
     /// Atomically applies `(provider?, modelId, effort, fastMode?)` — mirrors Tauri's unified
     /// `ComposerModelPicker` so direct Level-1 clicks commit that model's default effort and
     /// Level-2 clicks commit `(model, chosenEffort)` in a single RPC call.
+    /// Pass `targetScope` to mutate a Subagent or Mission Peer session without affecting Main Stage.
     public func selectComposerModelAndEffort(
         provider explicitProvider: FfiProviderKind? = nil,
         modelId: String,
         effort: FfiReasoningEffort?,
-        fastMode explicitFastMode: Bool? = nil
+        fastMode explicitFastMode: Bool? = nil,
+        targetScope: OrbitSessionScopeKey? = nil
     ) {
+        let resolvedScope = targetScope ?? activeScope
+        let scopedAgent: FfiAgentCard? = {
+            if let targetScope {
+                return stagePool.existingStore(for: targetScope)?.agentCard
+                    ?? fleet.hostDetailsById[targetScope.hostId]?.agents.first(where: { $0.agentId == targetScope.agentId })
+            }
+            return activeAgent
+        }()
         let effectiveProvider: FfiProviderKind = {
-            if activeAgent == nil, let explicitProvider {
+            if let scopedAgent {
+                return scopedAgent.provider
+            }
+            if let explicitProvider {
                 return explicitProvider
             }
             return effectiveComposerProvider
         }()
-        let catalog = activeProviderCatalogs.first(where: { $0.provider == effectiveProvider })
+        let catalogs = resolvedScope.map { providerCatalogs(forHostId: $0.hostId) } ?? activeProviderCatalogs
+        let catalog = catalogs.first(where: { $0.provider == effectiveProvider })
         let normalizedModelId: String? = modelId == "default" ? nil : modelId
         let targetSpec = OrbitMacComposerLogic.resolveActiveModelSpec(modelId: normalizedModelId, catalog: catalog)
         let resolvedEffort = OrbitMacComposerLogic.resolveEffectiveEffort(
@@ -864,10 +880,10 @@ public final class OrbitMacAppStore {
         let resolvedFast: Bool? = {
             if !supportsFast { return false }
             if let explicitFastMode { return explicitFastMode }
-            return activeAgent?.fastMode ?? draftFastMode
+            return scopedAgent?.fastMode ?? draftFastMode
         }()
 
-        if let scope = activeScope, let core = session?.core {
+        if let scope = resolvedScope, let core = session?.core {
             Task { @MainActor [weak self] in
                 await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
                     core.setAgentConfigWithFastMode(
@@ -885,7 +901,7 @@ public final class OrbitMacAppStore {
                 }
                 self.syncDerivedActiveState()
             }
-        } else {
+        } else if targetScope == nil {
             let providerChanged = explicitProvider != nil && explicitProvider != draftProvider
             if let explicitProvider {
                 draftProvider = explicitProvider
@@ -945,7 +961,35 @@ public final class OrbitMacAppStore {
         }
     }
 
-    public func setComposerFastMode(_ enabled: Bool) {
+    public func setComposerFastMode(
+        _ enabled: Bool,
+        targetScope: OrbitSessionScopeKey? = nil
+    ) {
+        if let targetScope {
+            guard let core = session?.core else { return }
+            let scopedAgent = stagePool.existingStore(for: targetScope)?.agentCard
+                ?? fleet.hostDetailsById[targetScope.hostId]?.agents.first(where: { $0.agentId == targetScope.agentId })
+            if let scopedAgent {
+                let catalog = providerCatalogs(forHostId: targetScope.hostId)
+                    .first(where: { $0.provider == scopedAgent.provider })
+                let spec = OrbitMacComposerLogic.resolveActiveModelSpec(modelId: scopedAgent.model, catalog: catalog)
+                guard OrbitMacComposerLogic.modelSupportsFastMode(provider: scopedAgent.provider, spec: spec) else {
+                    return
+                }
+            }
+            Task { @MainActor [weak self] in
+                await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
+                    core.setAgentFastMode(hostId: targetScope.hostId, agentId: targetScope.agentId, fastMode: enabled)
+                }
+                guard let self, self.session != nil else { return }
+                await self.refreshAndReconcileHostDetail(hostId: targetScope.hostId, core: core)
+                if let stage = self.stagePool.existingStore(for: targetScope) {
+                    await stage.refreshDelta(core: core)
+                }
+                self.syncDerivedActiveState()
+            }
+            return
+        }
         guard effectiveComposerSupportsFastMode else { return }
         if let scope = activeScope, let core = session?.core {
             Task { @MainActor [weak self] in
@@ -967,9 +1011,12 @@ public final class OrbitMacAppStore {
         }
     }
 
-    public func selectComposerMode(_ mode: FfiSessionMode) {
+    public func selectComposerMode(
+        _ mode: FfiSessionMode,
+        targetScope: OrbitSessionScopeKey? = nil
+    ) {
         let normalized = OrbitMacComposerLogic.normalizePermissionMode(mode)
-        if let scope = activeScope, let core = session?.core {
+        if let scope = targetScope ?? activeScope, let core = session?.core {
             Task { @MainActor [weak self] in
                 await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
                     core.setSessionMode(hostId: scope.hostId, agentId: scope.agentId, mode: normalized)
@@ -981,7 +1028,7 @@ public final class OrbitMacAppStore {
                 }
                 self.syncDerivedActiveState()
             }
-        } else {
+        } else if targetScope == nil {
             draftMode = normalized
             hasHydratedLiveDraftConfig = true
             syncDraftConfigToPeersAndPreferences(modeChanged: true)

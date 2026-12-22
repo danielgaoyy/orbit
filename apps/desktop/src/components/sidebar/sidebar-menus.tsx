@@ -2,6 +2,7 @@ import { copyTextToClipboard } from "@/lib/clipboard";
 import {
   Archive,
   ArrowLeftRight,
+  Check,
   CheckCircle2,
   Circle,
   Columns2,
@@ -26,13 +27,24 @@ import {
   Sparkles,
   Trash2,
   Unlink,
+  UserCircle2,
   UserPlus,
   type LucideIcon,
 } from "lucide-react";
 import type { ReactNode } from "react";
 import {
+  MULTI_ACCOUNT_PROVIDERS,
+  countSignedInAccounts,
+  formatAccountDisplayName,
+  formatAccountShortLabel,
+  getSlotRemainingPercent,
+  projectAccountSlotKey,
+} from "@/lib/accounts";
+import {
   type AgentCardView,
   type HostCardView,
+  type ProviderKind,
+  formatProviderLabel,
   isWindowsDesktop,
   type SidebarProjectGroupView,
   type SidebarWorkspaceGroupView,
@@ -511,6 +523,13 @@ export function SharedProjectMenu({
   onRequestCreateWorkspace?: (req: CreateWorkspaceRequest) => void;
 }) {
   const { t } = useI18n();
+  const hostAccountSlots = useOrbitSelector((s) =>
+    target ? (s.hostDetails[target.host.host_id]?.account_slots ?? null) : null,
+  );
+  const hostQuotas = useOrbitSelector((s) =>
+    target ? (s.hostDetails[target.host.host_id]?.quotas ?? null) : null,
+  );
+  const projectAccountSlots = useOrbitSelector((s) => s.projectAccountSlots);
   if (!target) return null;
   const { project: proj, host, anchor } = target;
   const isLocal = isLocalHostCard(host);
@@ -519,6 +538,67 @@ export function SharedProjectMenu({
     (proj.unclassified_conversations ?? proj.conversations).filter(
       (c) => !c.agent.background && !c.agent.archived_at_rfc3339,
     ).length >= 2;
+  const multiAccountProviders: ProviderKind[] = hostAccountSlots
+    ? MULTI_ACCOUNT_PROVIDERS.filter((p) => countSignedInAccounts(hostAccountSlots, p) >= 2)
+    : [];
+
+  const renderProviderAccountItems = (prov: ProviderKind) => {
+    const slots = (hostAccountSlots ?? []).filter(
+      (s) => s.provider === prov && s.auth_state !== "unauthenticated" && s.auth_state !== "auth_required",
+    );
+    const quotas = hostQuotas ?? [];
+    const pinKey = projectAccountSlotKey(proj.host_id, proj.primary_cwd, prov);
+    const pinnedSlotId = pinKey ? (projectAccountSlots[pinKey] ?? null) : null;
+    const providerLabel = formatProviderLabel(prov);
+    const defaultLabel = t("accounts.defaultLabel");
+    return (
+      <>
+        <DropdownMenuItem
+          onSelect={() => {
+            orbitActions.setProjectAccountSlot(proj.host_id, proj.primary_cwd, prov, null);
+            orbitActions.showToast(t("accounts.projectPinClearedToast", { provider: providerLabel }));
+          }}
+        >
+          <span className="flex w-full items-center justify-between gap-3">
+            <span className="flex items-center gap-2 whitespace-nowrap">
+              <Sparkles className="text-ink-muted size-[13px]" />
+              <span>{t("accounts.projectUseHostPolicy")}</span>
+            </span>
+            {!pinnedSlotId && <Check className="text-ink-primary size-[13px] shrink-0" />}
+          </span>
+        </DropdownMenuItem>
+        <DropdownMenuSeparator />
+        {slots.map((slot) => {
+          const displayName = formatAccountDisplayName(slot, defaultLabel);
+          const rem = getSlotRemainingPercent(slot, quotas, { preferWeekly: true });
+          const isSelected = pinnedSlotId === slot.slot_id;
+          return (
+            <DropdownMenuItem
+              key={slot.slot_id}
+              onSelect={() => {
+                orbitActions.setProjectAccountSlot(proj.host_id, proj.primary_cwd, prov, slot.slot_id);
+                orbitActions.showToast(
+                  t("accounts.projectPinnedToast", { provider: providerLabel, label: displayName }),
+                );
+              }}
+            >
+              <span className="flex w-full min-w-0 items-center justify-between gap-3">
+                <span className="truncate">{displayName}</span>
+                <span className="flex shrink-0 items-center gap-1.5">
+                  {rem !== null && (
+                    <span className="text-ink-muted font-mono text-[11px] tabular-nums">
+                      {rem}%
+                    </span>
+                  )}
+                  {isSelected && <Check className="text-ink-primary size-[13px]" />}
+                </span>
+              </span>
+            </DropdownMenuItem>
+          );
+        })}
+      </>
+    );
+  };
 
   return (
     <AnchoredMenu menuKey={proj.id} anchor={anchor} onClose={onClose}>
@@ -562,6 +642,48 @@ export function SharedProjectMenu({
           />
         )}
       </DropdownMenuGroup>
+
+      {multiAccountProviders.length > 0 && (
+        <>
+          <DropdownMenuSeparator />
+          <DropdownMenuGroup>
+            <DropdownMenuSub>
+              <MenuSubHeader icon={UserCircle2} label={t("accounts.projectDefaultMenu")} />
+              <DropdownMenuSubContent>
+                {multiAccountProviders.length === 1
+                  ? renderProviderAccountItems(multiAccountProviders[0])
+                  : multiAccountProviders.map((prov) => {
+                      const pinKey = projectAccountSlotKey(proj.host_id, proj.primary_cwd, prov);
+                      const pinnedId = pinKey ? (projectAccountSlots[pinKey] ?? null) : null;
+                      const pinnedSlot = pinnedId
+                        ? (hostAccountSlots ?? []).find(
+                            (s) => s.provider === prov && s.slot_id === pinnedId,
+                          )
+                        : null;
+                      const shortPin = pinnedSlot
+                        ? formatAccountShortLabel(pinnedSlot, t("accounts.defaultLabel"))
+                        : null;
+                      return (
+                        <DropdownMenuSub key={prov}>
+                          <DropdownMenuSubTrigger>
+                            <span className="flex items-center gap-2 whitespace-nowrap">
+                              <span>{formatProviderLabel(prov)}</span>
+                              {shortPin && (
+                                <span className="text-ink-muted text-[11px]">({shortPin})</span>
+                              )}
+                            </span>
+                          </DropdownMenuSubTrigger>
+                          <DropdownMenuSubContent>
+                            {renderProviderAccountItems(prov)}
+                          </DropdownMenuSubContent>
+                        </DropdownMenuSub>
+                      );
+                    })}
+              </DropdownMenuSubContent>
+            </DropdownMenuSub>
+          </DropdownMenuGroup>
+        </>
+      )}
 
       {(onRequestCreateWorkspace || canAutoGroup) && (
         <>

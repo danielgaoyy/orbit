@@ -82,6 +82,7 @@ export const STATE_KEY_TOPIC: Readonly<Record<keyof OrbitUiState, StoreTopic>> =
   draftAcpAgentId: "composer",
   draftModels: "composer",
   draftAccountSlots: "composer",
+  projectAccountSlots: "composer",
   draftEffort: "composer",
   draftFastMode: "composer",
   draftMode: "composer",

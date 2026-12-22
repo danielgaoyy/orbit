@@ -11,8 +11,12 @@ import {
   getSlotResetAt,
   getSlotUsedPercent,
   isSlotExhausted,
+  predictLeastUsedWeeklySlot,
+  projectAccountSlotKey,
   resolveActiveSlotForAgent,
+  resolveEffectiveDraftAccount,
   resolveEffectiveFailoverCandidates,
+  resolveProjectAccountSlotId,
   resolveRefreshLoginTargetSlot,
 } from "./accounts.ts";
 import type {
@@ -371,4 +375,104 @@ test("Antigravity dual-pool quota does not mark Gemini-healthy slot exhausted wh
     getSlotRemainingPercent(slot, quotas, { model: "claude-sonnet-4-6", preferWeekly: true }),
     0,
   );
+});
+
+test("project account pinning resolves exact + longest ancestor prefix and honors draft > project > auto > default precedence", () => {
+  const keyRoot = projectAccountSlotKey("host_1", "/Users/dev/work/", "antigravity");
+  assert.equal(keyRoot, "host_1::/Users/dev/work::antigravity");
+  const keyNested = projectAccountSlotKey("host_1", "/Users/dev/work/subrepo", "antigravity");
+  const pinMap: Record<string, string> = {
+    [keyRoot]: "slot_1",
+    [keyNested]: "slot_2",
+  };
+
+  assert.equal(
+    resolveProjectAccountSlotId(pinMap, "host_1", "/Users/dev/work", "antigravity"),
+    "slot_1",
+  );
+  assert.equal(
+    resolveProjectAccountSlotId(pinMap, "host_1", "/Users/dev/work/apps/macos", "antigravity"),
+    "slot_1",
+  );
+  assert.equal(
+    resolveProjectAccountSlotId(pinMap, "host_1", "/Users/dev/work/subrepo/src", "antigravity"),
+    "slot_2",
+  );
+  assert.equal(
+    resolveProjectAccountSlotId(pinMap, "host_1", "/Users/dev/personal", "antigravity"),
+    null,
+  );
+
+  const sDefault = makeSlot({ slot_id: "default", is_system_default: true, is_default: true });
+  const s1 = makeSlot({ slot_id: "slot_1", is_system_default: false, is_default: false });
+  const s2 = makeSlot({ slot_id: "slot_2", is_system_default: false, is_default: false });
+  const quotas: ProviderQuotaSnapshot[] = [
+    {
+      provider: "antigravity",
+      account_slot_id: "slot_1",
+      account_label: "one@gmail.com",
+      windows: [
+        { label: "Claude & GPT Models · Weekly Quota", used_percent: 20, resets_at: null },
+        { label: "Claude & GPT Models · 5-Hour Quota", used_percent: 85, resets_at: null },
+      ],
+      credits_remaining: null,
+      error: null,
+      updated_at: "2026-12-21T00:00:00Z",
+    },
+    {
+      provider: "antigravity",
+      account_slot_id: "slot_2",
+      account_label: "two@gmail.com",
+      windows: [
+        { label: "Claude & GPT Models · Weekly Quota", used_percent: 20, resets_at: null },
+        { label: "Claude & GPT Models · 5-Hour Quota", used_percent: 10, resets_at: null },
+      ],
+      credits_remaining: null,
+      error: null,
+      updated_at: "2026-12-21T00:00:00Z",
+    },
+  ];
+
+  // Weekly tie (both 80%) breaks in favor of higher 5h pool headroom (slot_2: 90% vs slot_1: 15%).
+  assert.equal(
+    predictLeastUsedWeeklySlot([sDefault, s1, s2], quotas, "claude-opus-4-6")?.slot_id,
+    "slot_2",
+  );
+
+  // 1. Draft override beats project pin & auto policy.
+  const fromDraft = resolveEffectiveDraftAccount({
+    draftOverrideSlotId: "default",
+    projectPinnedSlotId: "slot_1",
+    slotsForProvider: [sDefault, s1, s2],
+    quotas,
+    newSessionStrategy: "least_used_weekly",
+    model: "claude-opus-4-6",
+  });
+  assert.equal(fromDraft.source, "draft_override");
+  assert.equal(fromDraft.explicitRequestSlotId, "default");
+
+  // 2. Project pin beats auto least_used_weekly when draft override is absent.
+  const fromProject = resolveEffectiveDraftAccount({
+    draftOverrideSlotId: null,
+    projectPinnedSlotId: "slot_1",
+    slotsForProvider: [sDefault, s1, s2],
+    quotas,
+    newSessionStrategy: "least_used_weekly",
+    model: "claude-opus-4-6",
+  });
+  assert.equal(fromProject.source, "project_pin");
+  assert.equal(fromProject.explicitRequestSlotId, "slot_1");
+
+  // 3. Auto policy returns predicted slot but leaves explicitRequestSlotId null for daemon routing.
+  const fromAuto = resolveEffectiveDraftAccount({
+    draftOverrideSlotId: null,
+    projectPinnedSlotId: null,
+    slotsForProvider: [sDefault, s1, s2],
+    quotas,
+    newSessionStrategy: "least_used_weekly",
+    model: "claude-opus-4-6",
+  });
+  assert.equal(fromAuto.source, "auto_least_used");
+  assert.equal(fromAuto.slot?.slot_id, "slot_2");
+  assert.equal(fromAuto.explicitRequestSlotId, null);
 });

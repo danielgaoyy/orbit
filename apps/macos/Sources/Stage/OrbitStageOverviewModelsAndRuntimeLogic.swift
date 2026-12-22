@@ -51,6 +51,82 @@ public struct OrbitOverviewDockLayout: Equatable, Sendable {
     }
 }
 
+/// Motion strategy for animated split-pane open/close transitions (matching Tauri `workspace-motion.tsx`):
+/// - `.lockedGlide`: reading column width is unchanged (`colFrom == colTo`, e.g. wide displays),
+///   so Stage locks width and glides horizontally at 120fps with zero TextKit / SwiftUI reflow.
+/// - `.fluidWidth`: reading column width genuinely narrows or widens (`colFrom != colTo`),
+///   so Stage smoothly compresses/expands in real time with monotonic `D_from → D_to` Overview
+///   reserve interpolation — zero initial jump, zero mid-flight whiplash, and zero settle jump.
+public enum OrbitStageSplitTransitionMode: Equatable, Sendable {
+    case lockedGlide
+    case fluidWidth
+}
+
+/// Deterministic Stage lane geometry plan for animated split-pane open/close transitions
+/// (Right Inspector & Left Sidebar).
+public struct OrbitStageSplitTransitionPlan: Equatable, Sendable {
+    public let mode: OrbitStageSplitTransitionMode
+    public let startStageWidth: CGFloat
+    public let targetStageWidth: CGFloat
+    public let startOverviewReserve: CGFloat
+    public let targetOverviewReserve: CGFloat
+    public let lockedLaneWidth: CGFloat
+    public let startMinX: CGFloat
+    public let targetMinX: CGFloat
+    public let readingColumnWidthChanges: Bool
+    public let targetOverviewLayout: OrbitOverviewDockLayout
+    /// Stage width threshold at which a newly docking Overview card may begin fading in
+    /// without overlapping the expanding conversation column.
+    public let overviewRevealStageWidth: CGFloat
+
+    public init(
+        mode: OrbitStageSplitTransitionMode,
+        startStageWidth: CGFloat,
+        targetStageWidth: CGFloat,
+        startOverviewReserve: CGFloat,
+        targetOverviewReserve: CGFloat,
+        lockedLaneWidth: CGFloat,
+        startMinX: CGFloat,
+        targetMinX: CGFloat,
+        readingColumnWidthChanges: Bool,
+        targetOverviewLayout: OrbitOverviewDockLayout,
+        overviewRevealStageWidth: CGFloat
+    ) {
+        self.mode = mode
+        self.startStageWidth = startStageWidth
+        self.targetStageWidth = targetStageWidth
+        self.startOverviewReserve = startOverviewReserve
+        self.targetOverviewReserve = targetOverviewReserve
+        self.lockedLaneWidth = lockedLaneWidth
+        self.startMinX = startMinX
+        self.targetMinX = targetMinX
+        self.readingColumnWidthChanges = readingColumnWidthChanges
+        self.targetOverviewLayout = targetOverviewLayout
+        self.overviewRevealStageWidth = overviewRevealStageWidth
+    }
+
+    public func progress(forStageWidth stageWidth: CGFloat) -> CGFloat {
+        let delta = targetStageWidth - startStageWidth
+        guard abs(delta) > 0.5 else { return 1.0 }
+        return min(1.0, max(0.0, (stageWidth - startStageWidth) / delta))
+    }
+
+    /// Interpolates the horizontal origin (`minX`) of the width-locked Stage lane in `.lockedGlide`
+    /// mode strictly as a function of live `stageWidth` (zero phase drift).
+    public func interpolatedMinX(forStageWidth stageWidth: CGFloat) -> CGFloat {
+        let p = progress(forStageWidth: stageWidth)
+        return startMinX + (targetMinX - startMinX) * p
+    }
+
+    /// Interpolates the trailing Overview reserve strictly monotonically (`D_from → D_to`) in
+    /// `.fluidWidth` mode so effective lane width (`stageWidth - reserve`) narrows or widens
+    /// smoothly with zero initial snap and zero mid-flight whiplash.
+    public func interpolatedOverviewReserve(forStageWidth stageWidth: CGFloat) -> CGFloat {
+        let p = progress(forStageWidth: stageWidth)
+        return max(0, startOverviewReserve + (targetOverviewReserve - startOverviewReserve) * p)
+    }
+}
+
 /// Aggregated subagent entry displayed inside the Overview panel's Live Runtime tier.
 public struct OrbitOverviewSubagentItem: Identifiable, Equatable, Hashable, Sendable {
     public enum Status: Equatable, Hashable, Sendable {
@@ -81,6 +157,7 @@ public struct OrbitOverviewSubagentItem: Identifiable, Equatable, Hashable, Send
     public let providerSubagentId: String?
     public let rawEntryId: String
     public let logPath: String?
+    public let accountSlotId: String?
 
     public init(
         id: String,
@@ -101,7 +178,8 @@ public struct OrbitOverviewSubagentItem: Identifiable, Equatable, Hashable, Send
         avatarSlug: String? = nil,
         providerSubagentId: String? = nil,
         rawEntryId: String = "",
-        logPath: String? = nil
+        logPath: String? = nil,
+        accountSlotId: String? = nil
     ) {
         self.id = id
         self.hostId = hostId
@@ -122,6 +200,7 @@ public struct OrbitOverviewSubagentItem: Identifiable, Equatable, Hashable, Send
         self.providerSubagentId = providerSubagentId
         self.rawEntryId = rawEntryId.isEmpty ? id : rawEntryId
         self.logPath = logPath
+        self.accountSlotId = accountSlotId
     }
 
     public var isActive: Bool {
@@ -152,6 +231,7 @@ public struct OrbitOverviewSubagentItem: Identifiable, Equatable, Hashable, Send
             && lhs.providerSubagentId == rhs.providerSubagentId
             && lhs.rawEntryId == rhs.rawEntryId
             && lhs.logPath == rhs.logPath
+            && lhs.accountSlotId == rhs.accountSlotId
     }
 
     public func hash(into hasher: inout Hasher) {
@@ -173,6 +253,7 @@ public struct OrbitOverviewSubagentItem: Identifiable, Equatable, Hashable, Send
         hasher.combine(providerSubagentId)
         hasher.combine(rawEntryId)
         hasher.combine(logPath)
+        hasher.combine(accountSlotId)
     }
 
     /// Canonical seed matching Tauri Desktop `session-selectors.ts` (`childAgentId || providerSubagentId || callId || key`).
@@ -329,6 +410,76 @@ public enum OrbitMacStageOverviewLogic {
                 maxHeight: maxHeight
             )
         }
+    }
+
+    /// Computes a deterministic zero-intermediate-reflow transition plan for animated
+    /// split-pane collapse/expand (Right Inspector or Left Sidebar), predicting the final
+    /// Overview dock state up front so Stage never experiences mid-animation Overview whiplash.
+    public static func planSplitTransition(
+        currentStageWidth: CGFloat,
+        targetStageWidth: CGFloat,
+        stageHeight: CGFloat,
+        topInset: CGFloat,
+        wasDocked: Bool,
+        currentOverviewReserve: CGFloat,
+        isDesktopOpenPref: Bool,
+        isPopoverOpen: Bool,
+        hasActiveConversation: Bool,
+        maxReadingWidth: CGFloat,
+        horizontalInset: CGFloat = 34,
+        scrollerAllowance: CGFloat = 0,
+        overrideStartCenterX: CGFloat? = nil
+    ) -> OrbitStageSplitTransitionPlan {
+        let targetOverview = resolveDockLayout(
+            stageWidth: targetStageWidth,
+            stageHeight: stageHeight,
+            topInset: topInset,
+            wasDocked: wasDocked,
+            isDesktopOpenPref: isDesktopOpenPref,
+            isPopoverOpen: isPopoverOpen,
+            hasActiveConversation: hasActiveConversation
+        )
+
+        let clampedScroller = max(0, scrollerAllowance)
+        let startReserve = max(0, currentOverviewReserve)
+        let targetReserve = max(0, targetOverview.reserveWidth)
+        let laneFrom = max(1, currentStageWidth - startReserve)
+        let laneTo = max(1, targetStageWidth - targetReserve)
+        let capWidth = maxReadingWidth + horizontalInset * 2 + clampedScroller
+
+        let colFrom = min(maxReadingWidth, max(1, laneFrom - horizontalInset * 2 - clampedScroller))
+        let colTo = min(maxReadingWidth, max(1, laneTo - horizontalInset * 2 - clampedScroller))
+        let readingColumnWidthChanges = abs(colTo - colFrom) > 0.5
+        let mode: OrbitStageSplitTransitionMode = readingColumnWidthChanges ? .fluidWidth : .lockedGlide
+
+        let lockedLaneWidth = max(1, min(laneTo, capWidth))
+        let targetMinX = max(0, (laneTo - lockedLaneWidth) * 0.5)
+        let startCenterX = overrideStartCenterX ?? (laneFrom * 0.5)
+        let rawStartMinX = max(0, startCenterX - lockedLaneWidth * 0.5)
+        let startMinX: CGFloat = {
+            if overrideStartCenterX != nil, currentStageWidth > lockedLaneWidth {
+                return min(rawStartMinX, currentStageWidth - lockedLaneWidth)
+            }
+            return rawStartMinX
+        }()
+        let overviewRevealStageWidth = min(
+            targetStageWidth,
+            max(dockMinStageWidth, laneTo + dockReserveWidth * 0.5)
+        )
+
+        return OrbitStageSplitTransitionPlan(
+            mode: mode,
+            startStageWidth: currentStageWidth,
+            targetStageWidth: targetStageWidth,
+            startOverviewReserve: startReserve,
+            targetOverviewReserve: targetReserve,
+            lockedLaneWidth: lockedLaneWidth,
+            startMinX: startMinX,
+            targetMinX: targetMinX,
+            readingColumnWidthChanges: readingColumnWidthChanges,
+            targetOverviewLayout: targetOverview,
+            overviewRevealStageWidth: overviewRevealStageWidth
+        )
     }
 
     // MARK: - Review & Terminal Quick-Bar Summaries
@@ -541,7 +692,8 @@ public enum OrbitMacStageOverviewLogic {
                     avatarSlug: nil,
                     providerSubagentId: nil,
                     rawEntryId: agent.agentId,
-                    logPath: logPathByTaskId[agent.agentId]
+                    logPath: logPathByTaskId[agent.agentId],
+                    accountSlotId: agent.labels["orbit.account_slot_id"]
                 )
                 queue.append((childHostId, agent.agentId, childDepth))
             }
@@ -585,7 +737,8 @@ public enum OrbitMacStageOverviewLogic {
                         avatarSlug: entry.avatarSlug ?? existing.avatarSlug,
                         providerSubagentId: entry.providerSubagentId ?? existing.providerSubagentId,
                         rawEntryId: entry.id,
-                        logPath: existing.logPath ?? matchedLogPath
+                        logPath: existing.logPath ?? matchedLogPath,
+                        accountSlotId: existing.accountSlotId
                     )
                     continue
                 }

@@ -5,6 +5,91 @@ import SwiftUI
 
 // MARK: - Raycast Agents + Apple HIG Native AppKit Window & Automatic Liquid Glass Split Shell
 
+/// Lightweight `NSSplitViewController` subclass that routes AppKit's built-in `.toggleSidebar`
+/// toolbar action through `MainWorkspaceWindowController`'s coordinated zero-reflow transition.
+@MainActor
+final class OrbitMainSplitViewController: NSSplitViewController {
+    var onToggleSidebarOverride: ((Any?) -> Void)?
+
+    override func toggleSidebar(_ sender: Any?) {
+        if let onToggleSidebarOverride {
+            onToggleSidebarOverride(sender)
+            return
+        }
+        super.toggleSidebar(sender)
+    }
+}
+
+/// Plain clipping container (zero `NSGlassEffectView`) wrapping `OrbitMacInspectorView` so
+/// animated expand/collapse slides the Right Side Panel cleanly at its full target width
+/// without squishing tabs, Diff views, Code Editor, or Subagent panes across 0→480pt.
+@MainActor
+final class OrbitInspectorSlideContainerViewController: NSViewController {
+    let hostingController: NSHostingController<OrbitMacInspectorView>
+    private var trailingConstraint: NSLayoutConstraint?
+    private var lockedWidthConstraint: NSLayoutConstraint?
+    private(set) var isWidthLockedForSlide: Bool = false
+
+    init(hostingController: NSHostingController<OrbitMacInspectorView>) {
+        self.hostingController = hostingController
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func loadView() {
+        let container = NSView(frame: .zero)
+        container.wantsLayer = true
+        container.clipsToBounds = true
+        self.view = container
+
+        addChild(hostingController)
+        let hostView = hostingController.view
+        hostView.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(hostView)
+
+        let trailing = hostView.trailingAnchor.constraint(equalTo: container.trailingAnchor)
+        let lockedWidth = hostView.widthAnchor.constraint(
+            equalToConstant: CGFloat(OrbitSidePanelScopeModel.defaultWidth)
+        )
+        lockedWidth.isActive = false
+        NSLayoutConstraint.activate([
+            hostView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            trailing,
+            hostView.topAnchor.constraint(equalTo: container.topAnchor),
+            hostView.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+        ])
+        trailingConstraint = trailing
+        lockedWidthConstraint = lockedWidth
+    }
+
+    func lockWidthForSlide(_ targetWidth: CGFloat) {
+        loadViewIfNeeded()
+        let clamped = max(CGFloat(OrbitSidePanelScopeModel.minWidth), targetWidth)
+        isWidthLockedForSlide = true
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        trailingConstraint?.isActive = false
+        lockedWidthConstraint?.constant = clamped
+        lockedWidthConstraint?.isActive = true
+        view.layoutSubtreeIfNeeded()
+        CATransaction.commit()
+    }
+
+    func unlockWidthAfterSlide() {
+        guard isWidthLockedForSlide else { return }
+        isWidthLockedForSlide = false
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        lockedWidthConstraint?.isActive = false
+        trailingConstraint?.isActive = true
+        view.layoutSubtreeIfNeeded()
+        CATransaction.commit()
+    }
+}
+
 @MainActor
 private final class OrbitMainWorkspaceWindow: NSWindow {
     override func performClose(_ sender: Any?) {
@@ -134,12 +219,13 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
 
     var onWindowWillClose: (() -> Void)?
 
-    let splitViewController = NSSplitViewController()
+    let splitViewController = OrbitMainSplitViewController()
     let inspectorHostState = OrbitMacInspectorHostState()
     let sheetHostState = OrbitMacWindowSheetHostState()
     let sidebarHostController: NSHostingController<OrbitMacSidebarView>
     let stageController: OrbitStageContainerViewController
     let inspectorHostController: NSHostingController<OrbitMacInspectorView>
+    let inspectorContainerController: OrbitInspectorSlideContainerViewController
     let sidebarSplitItem: NSSplitViewItem
     let stageSplitItem: NSSplitViewItem
     let inspectorSplitItem: NSSplitViewItem
@@ -153,10 +239,13 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
     var isObservingWindowState = false
     var isSyncingInspectorCollapse = false
     var isInspectorCollapseAnimating = false
+    var isInspectorTransitionAnimating = false
+    var inspectorTransitionGeneration: UInt64 = 0
     var isApplyingStoredInspectorWidth = false
     var inspectorCollapsedObservation: NSKeyValueObservation?
     let splitResizeObserver = OrbitNotificationObserverHolder()
     var hasAppliedInitialSidebarWidth = false
+    var lastNonCollapsedSidebarWidth: CGFloat = MainWorkspaceWindowController.defaultSidebarWidth
     var sidebarAutoCollapsedForNarrowWidth = false
     var inspectorAutoCollapsedForNarrowWidth = false
     var isUpdatingResponsiveSidebar = false
@@ -354,6 +443,9 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
             )
         )
         self.inspectorHostController.sizingOptions = []
+        self.inspectorContainerController = OrbitInspectorSlideContainerViewController(
+            hostingController: self.inspectorHostController
+        )
 
         // 1. Leading Translucent Sidebar — automatic macOS 14/15 vibrancy & macOS 26/27 Liquid Glass!
         let sidebarItem = NSSplitViewItem(sidebarWithViewController: sidebarHostController)
@@ -374,7 +466,7 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
         // Use `NSSplitViewItem(viewController:)` instead of `inspectorWithViewController:` so macOS 26/27 Tahoe
         // never wraps code editors, diffs, terminals, or subagent transcripts in an opaque/frosted `NSGlassEffectView`
         // that washes out the top tab strip and overlays SwiftUI/NSTextView content.
-        let inspectorItem = NSSplitViewItem(viewController: inspectorHostController)
+        let inspectorItem = NSSplitViewItem(viewController: inspectorContainerController)
         inspectorItem.minimumThickness = CGFloat(OrbitSidePanelScopeModel.minWidth)
         inspectorItem.maximumThickness = Self.maxInspectorWidth
         inspectorItem.holdingPriority = NSLayoutConstraint.Priority(260)
@@ -415,6 +507,9 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
         }
         actionBox.onCloseInspector = { [weak self] in
             self?.setInspectorCollapsed(true)
+        }
+        splitViewController.onToggleSidebarOverride = { [weak self] _ in
+            self?.toggleSidebar()
         }
 
         splitViewController.addSplitViewItem(sidebarSplitItem)
@@ -695,7 +790,7 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
         guard loc.y <= window.contentLayoutRect.maxY else { return }
 
         if !inspectorSplitItem.isCollapsed {
-            let inspectorView = inspectorHostController.view
+            let inspectorView = inspectorContainerController.view
             if inspectorView.window === window {
                 let ptInInspector = inspectorView.convert(loc, from: nil)
                 if inspectorView.bounds.contains(ptInInspector) {

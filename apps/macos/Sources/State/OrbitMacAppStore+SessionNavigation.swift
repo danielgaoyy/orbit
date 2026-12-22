@@ -288,6 +288,16 @@ extension OrbitMacAppStore {
                 stagePool.pin(nextScope)
                 activeStageStore = reattached
             }
+            // Re-clicking an already-selected conversation should still clear any lingering
+            // completed/manual-unread state instead of returning early silently.
+            markScopeReadImmediately(
+                hostId: hostId,
+                agentId: resolvedAgentId,
+                latestSeqHint: activeStageStore?.latestSeq ?? 0,
+                force: manualUnreadSuppressedAutoReadScopes[nextScope] != nil
+                    || resolvedFleetAgentCard(hostId: hostId, agentId: resolvedAgentId)?.isUnread == true
+                    || resolvedFleetAgentCard(hostId: hostId, agentId: resolvedAgentId)?.attentionLabel?.lowercased() == "finished"
+            )
             if let existing = activeStageStore,
                !existing.isHydrating,
                (existing.stage == nil || existing.needsRefresh),
@@ -304,6 +314,12 @@ extension OrbitMacAppStore {
         let prevHostId = fleet.selectedHostId
         let prevCwd = activeCwd
         let nextKnownCwd = resolvedConversationCwd(hostId: hostId, agentId: resolvedAgentId)
+
+        // Flush read watermark for the session we are leaving so a turn that finished while the
+        // user was actively viewing it never pops its blue dot back up on switch-away.
+        if let prevScope, prevScope != nextScope, !isDraftNewSession, workspacePanel == .conversation {
+            markActiveScopeReadOnExitIfEligible(prevScope)
+        }
 
         if workspacePanel != .conversation { workspacePanel = .conversation }
         if isDraftNewSession { isDraftNewSession = false }
@@ -359,6 +375,15 @@ extension OrbitMacAppStore {
             }
             return
         }
+        // Mark the newly selected conversation read IMMEDIATELY (outside the cancellable
+        // `selectSessionTask` / `openAndRefreshDelta` chain) so fast switching across sidebar rows
+        // never cancels the read RPC and leaves a completed blue dot behind on switch-away.
+        markScopeReadImmediately(
+            hostId: hostId,
+            agentId: resolvedAgentId,
+            latestSeqHint: stageStore.latestSeq,
+            force: true
+        )
         let shouldConnectHost = fleet.hosts.first(where: { $0.hostId == hostId })?.connectionState == .disconnected
         selectSessionTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -407,10 +432,18 @@ extension OrbitMacAppStore {
                     }
                 }
                 group.addTask { @MainActor in
-                    _ = await OrbitCoreExecutor.shared.runCancellable(lane: .utility) {
-                        core.markAgentRead(hostId: hostId, agentId: effectiveScope.agentId)
-                        return true
-                    }
+                    // Follow up after delta hydration only if newer events arrived since the
+                    // immediate mark-read dispatched on click.
+                    let latestAfterOpen = max(
+                        self.stagePool.existingStore(for: effectiveScope)?.latestSeq ?? 0,
+                        self.resolvedFleetAgentCard(hostId: hostId, agentId: effectiveScope.agentId)?.latestSeq ?? 0
+                    )
+                    self.markScopeReadImmediately(
+                        hostId: hostId,
+                        agentId: effectiveScope.agentId,
+                        latestSeqHint: latestAfterOpen,
+                        force: false
+                    )
                 }
             }
             let latestScope = self.resolvedCanonicalScope(for: effectiveScope)
@@ -641,6 +674,9 @@ extension OrbitMacAppStore {
 
     public func selectHost(_ hostId: String) {
         if let prevScope = activeScope {
+            if !isDraftNewSession, workspacePanel == .conversation {
+                markActiveScopeReadOnExitIfEligible(prevScope)
+            }
             stagePool.unpin(prevScope)
         }
         selectSessionTask?.cancel()
@@ -699,6 +735,9 @@ extension OrbitMacAppStore {
 
         selectSessionTask?.cancel()
         if let prevScope = activeScope {
+            if !isDraftNewSession, workspacePanel == .conversation {
+                markActiveScopeReadOnExitIfEligible(prevScope)
+            }
             stagePool.unpin(prevScope)
         }
         if workspacePanel != .conversation { workspacePanel = .conversation }
@@ -763,6 +802,9 @@ extension OrbitMacAppStore {
             return
         }
         if let prevScope = activeScope {
+            if !isDraftNewSession, workspacePanel == .conversation {
+                markActiveScopeReadOnExitIfEligible(prevScope)
+            }
             stagePool.unpin(prevScope)
         }
         selectSessionTask?.cancel()
@@ -800,6 +842,9 @@ extension OrbitMacAppStore {
             return
         }
         if let prevScope = activeScope {
+            if !isDraftNewSession, workspacePanel == .conversation {
+                markActiveScopeReadOnExitIfEligible(prevScope)
+            }
             stagePool.unpin(prevScope)
         }
         selectSessionTask?.cancel()
@@ -832,5 +877,130 @@ extension OrbitMacAppStore {
            let ref = fetched.personalAgent {
             selectSession(hostId: ref.hostId, agentId: ref.agentId)
         }
+    }
+
+    // MARK: - Unified Read / Seen Watermark Synchronization
+
+    /// Dispatches `markAgentRead` / `markAgentSeen` off-main on the `.localStore` fast lane so
+    /// switching sidebar conversations quickly never cancels read-clearing behind `openAndRefreshDelta`.
+    func markScopeReadImmediately(
+        hostId: String,
+        agentId: String,
+        latestSeqHint: UInt64 = 0,
+        force: Bool
+    ) {
+        let cleanHost = hostId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanAgent = agentId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanHost.isEmpty, !cleanAgent.isEmpty, !cleanAgent.hasPrefix("opt_") else { return }
+        let scope = resolvedCanonicalScope(for: OrbitSessionScopeKey(hostId: cleanHost, agentId: cleanAgent))
+        guard scope.isValid, !scope.agentId.hasPrefix("opt_") else { return }
+
+        if force {
+            manualUnreadSuppressedAutoReadScopes.removeValue(forKey: scope)
+        }
+
+        let card = resolvedFleetAgentCard(hostId: scope.hostId, agentId: scope.agentId)
+        let stageLatest = stagePool.existingStoreUntracked(for: scope)?.latestSeq ?? 0
+        let targetSeq = max(latestSeqHint, card?.latestSeq ?? 0, stageLatest)
+        let lastMarked = lastMarkedSeenSeqByScope[scope]
+        let attention = card?.attentionLabel?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let needsAttentionClear = attention == "finished"
+            || attention == "manual_unread"
+            || (card?.isUnread == true)
+
+        guard OrbitAgentLogic.shouldDispatchMarkAgentSeen(
+            lastMarkedSeq: lastMarked,
+            nextSeq: targetSeq,
+            force: force || needsAttentionClear
+        ) else {
+            return
+        }
+        if targetSeq > 0 {
+            lastMarkedSeenSeqByScope[scope] = max(lastMarked ?? 0, targetSeq)
+        }
+        guard let core = session?.core else { return }
+        let useAuthoritativeRead = force || needsAttentionClear || targetSeq == 0
+        let targetHost = scope.hostId
+        let targetAgent = scope.agentId
+        Task { @MainActor [weak self] in
+            await OrbitCoreExecutor.shared.run(lane: .localStore) {
+                if useAuthoritativeRead {
+                    core.markAgentRead(hostId: targetHost, agentId: targetAgent)
+                } else {
+                    core.markAgentSeen(hostId: targetHost, agentId: targetAgent, seq: targetSeq)
+                }
+            }
+            guard let self, self.session != nil, useAuthoritativeRead else { return }
+            await self.fleet.refreshSidebar(core: core)
+        }
+    }
+
+    func markActiveScopeReadOnExitIfEligible(_ scope: OrbitSessionScopeKey) {
+        guard scope.isValid,
+              !scope.agentId.hasPrefix("opt_"),
+              OrbitMacAppVisibilityState.shared.isVisible else {
+            return
+        }
+        let card = resolvedFleetAgentCard(hostId: scope.hostId, agentId: scope.agentId)
+        let attention = card?.attentionLabel?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if attention == "manual_unread" {
+            return
+        }
+        let currentLatest = max(
+            card?.latestSeq ?? 0,
+            stagePool.existingStoreUntracked(for: scope)?.latestSeq ?? 0
+        )
+        if let suppressedAtSeq = manualUnreadSuppressedAutoReadScopes[scope],
+           currentLatest <= suppressedAtSeq {
+            return
+        }
+        let shouldForceClear = attention == "finished" || (card?.isUnread == true)
+        markScopeReadImmediately(
+            hostId: scope.hostId,
+            agentId: scope.agentId,
+            latestSeqHint: currentLatest,
+            force: shouldForceClear
+        )
+    }
+
+    func markActiveVisibleSessionReadIfNeeded() {
+        guard OrbitMacAppVisibilityState.shared.isVisible,
+              workspacePanel == .conversation,
+              !isDraftNewSession,
+              let scope = activeScope,
+              scope.isValid,
+              !scope.agentId.hasPrefix("opt_") else {
+            return
+        }
+        let card = resolvedFleetAgentCard(hostId: scope.hostId, agentId: scope.agentId)
+        let attention = card?.attentionLabel?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if attention == "manual_unread" {
+            return
+        }
+        let currentLatest = max(
+            card?.latestSeq ?? 0,
+            activeStageStore?.latestSeq ?? 0
+        )
+        if let suppressedAtSeq = manualUnreadSuppressedAutoReadScopes[scope] {
+            if currentLatest <= suppressedAtSeq {
+                return
+            }
+            manualUnreadSuppressedAutoReadScopes.removeValue(forKey: scope)
+        }
+        let isFinished = attention == "finished"
+        let hasNewSeq = currentLatest > (lastMarkedSeenSeqByScope[scope] ?? 0)
+        guard isFinished || hasNewSeq else { return }
+        markScopeReadImmediately(
+            hostId: scope.hostId,
+            agentId: scope.agentId,
+            latestSeqHint: currentLatest,
+            force: isFinished
+        )
     }
 }

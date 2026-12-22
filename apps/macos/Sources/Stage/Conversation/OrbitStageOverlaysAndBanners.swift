@@ -576,15 +576,19 @@ struct OrbitMacStageJumpToLatestOverlay: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        let showButton = !controller.isNearBottom && (stageStore?.hasTurns == true)
+        let hasTurns = stageStore?.hasTurns == true
+        let showButton = !controller.isNearBottom && hasTurns
         let isRunning = showButton && (stageStore?.agentCard?.isForegroundRunning ?? false)
         let shouldPulse = isRunning && !reduceMotion && OrbitMacAppVisibilityState.shared.isVisible
         let bottomInset: CGFloat = compactMode ? 16 : max(96, controller.bottomDockInset + 12)
         let trailingInset: CGFloat = compactMode ? 0 : controller.overviewReserveWidth
 
+        // Keep the single 30×30pt Liquid Glass button mounted whenever the session has turns so
+        // crossing `isNearBottom` never allocates a fresh `NSGlassEffectView` / `CABackdropLayer`
+        // shader pipeline mid-flick during 120Hz scrolling.
         VStack {
             Spacer()
-            if showButton {
+            if hasTurns {
                 Button {
                     controller.requestScrollToBottom()
                 } label: {
@@ -602,14 +606,17 @@ struct OrbitMacStageJumpToLatestOverlay: View {
                     .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
+                .allowsHitTesting(showButton)
+                .accessibilityHidden(!showButton)
                 .accessibilityValue(isRunning ? OrbitL10n.tr("Running") : "")
                 .help(OrbitL10n.tr("Jump to latest"))
                 .padding(.bottom, bottomInset)
                 .padding(.trailing, trailingInset)
-                .transition(.opacity.combined(with: .scale(scale: 0.92)))
+                .opacity(showButton ? 1 : 0)
+                .scaleEffect(showButton ? 1 : 0.92)
+                .animation(.easeOut(duration: 0.16), value: showButton)
             }
         }
-        .animation(.easeOut(duration: 0.16), value: showButton)
     }
 
     @ViewBuilder
@@ -825,8 +832,9 @@ struct OrbitMacTurnFrameReporter: View {
 
     private func report(_ rect: CGRect) {
         anchorRegistry.update(turnKey: turnKey, frame: rect)
-        // Skip polluting persistent height cache with transient frames while user is live-resizing the window.
-        let isLiveResize = NSApp.keyWindow?.inLiveResize == true
+        // Skip polluting persistent height cache with transient frames while user is live-resizing
+        // the window, dragging a split divider, or animating a split-pane transition.
+        let isLiveResize = OrbitMacResizePerformanceState.shared.isSplitOrLiveResizeActive(for: NSApp.keyWindow)
         if !isLiveResize, let ctx = heightCacheContext, rect.height > 1.0 {
             OrbitStageTurnHeightCache.shared.record(
                 height: rect.height,

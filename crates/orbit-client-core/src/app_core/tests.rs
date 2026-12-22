@@ -24688,3 +24688,77 @@ fn reconcile_fleet_mesh_converges_on_mesh_retired_rpc_error() {
         "reconcile must abort immediately and NOT send SyncMeshMembers for retired mesh"
     );
 }
+
+#[test]
+fn pending_agent_read_guard_blocks_stale_finished_and_allows_newer_or_manual_unread() {
+    use super::state::PendingAgentReadGuard;
+
+    let now = Utc::now();
+    let make_summary = |latest_seq: u64, read_seq: u64, attention: AttentionState| AgentSummary {
+        agent_id: "ag_read_guard".into(),
+        workspace_id: "ws_1".into(),
+        cwd: "/repo".into(),
+        title: "Read Guard".into(),
+        provider: ProviderKind::Antigravity,
+        model: None,
+        effort: None,
+        fast_mode: false,
+        mode: SessionMode::Default,
+        status: AgentStatus::Idle,
+        parent_agent_id: None,
+        parent_host_id: None,
+        latest_seq,
+        timeline_epoch: 1,
+        created_at: now,
+        updated_at: now,
+        archived_at: None,
+        background: false,
+        auto_archive: false,
+        profile_id: None,
+        labels: HashMap::new(),
+        attention,
+        last_activity_at: Some(now),
+        last_human_prompt_at: Some(now),
+        queued_prompts: vec![],
+        read_seq,
+        is_pinned: false,
+        pinned_order: 0,
+        handle: None,
+        cluster_suggestion: None,
+        task_summary: None,
+        forked_from_agent_id: None,
+        forked_at_seq: None,
+        acp_agent_id: None,
+        has_pending_async_work: false,
+        waiting_on: None,
+        foreground_started_at_ms: None,
+        foreground_phase: None,
+    };
+
+    let guard = PendingAgentReadGuard {
+        req_id: Uuid::new_v4(),
+        seen_seq: 42,
+        set_at: std::time::Instant::now(),
+    };
+
+    // 1. Stale in-flight snapshot with old read_seq & Finished is clamped and cleared.
+    let mut stale = make_summary(42, 30, AttentionState::Finished);
+    assert!(!guard.apply_or_should_retire(&mut stale));
+    assert_eq!(stale.read_seq, 42);
+    assert_eq!(stale.attention, AttentionState::None);
+
+    // 2. Genuinely newer turn completion retires the guard and preserves Finished.
+    let mut newer_finished = make_summary(45, 42, AttentionState::Finished);
+    assert!(guard.apply_or_should_retire(&mut newer_finished));
+    assert_eq!(newer_finished.attention, AttentionState::Finished);
+
+    // 3. Explicit ManualUnread always wins and retires the guard.
+    let mut manual_unread = make_summary(42, 42, AttentionState::ManualUnread);
+    assert!(guard.apply_or_should_retire(&mut manual_unread));
+    assert_eq!(manual_unread.attention, AttentionState::ManualUnread);
+
+    // 4. Server catch-up retires the guard cleanly.
+    let mut caught_up = make_summary(42, 42, AttentionState::None);
+    assert!(guard.apply_or_should_retire(&mut caught_up));
+    assert_eq!(caught_up.read_seq, 42);
+}

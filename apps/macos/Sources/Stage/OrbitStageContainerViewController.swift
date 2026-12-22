@@ -5,6 +5,31 @@ import SwiftUI
 
 // MARK: - AppKit Stage Container (Native macOS Conversation Stream + Floating Composer + Pending Decisions)
 
+/// Clipping backdrop wrapper for Stage's conversation stream + left conversation lane.
+/// Clips strictly to Stage bounds (preventing width-locked split transitions from ever bleeding
+/// across the split divider) while painting `palette.canvas` behind temporarily centered lanes
+/// and leaving `outlineRailHostingView` / `overviewPanelHostingView` completely unclipped above.
+@MainActor
+private final class OrbitStageCanvasClipView: NSView {
+    weak var preferences: OrbitMacWindowPreferences?
+
+    override var wantsUpdateLayer: Bool { true }
+
+    override func updateLayer() {
+        super.updateLayer()
+        guard let layer else { return }
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        if let palette = preferences?.resolvedPalette(for: isDark ? .dark : .light) {
+            layer.backgroundColor = NSColor(palette.canvas).cgColor
+        }
+    }
+
+    func syncCanvasColorImmediately() {
+        wantsLayer = true
+        updateLayer()
+    }
+}
+
 /// Dedicated marker view for the left Stage conversation lane so overlays (e.g. Composer `/` & `@`
 /// autocomplete) can anchor directly inside its coordinate space without screen-space `NSPanel` hacks.
 @MainActor
@@ -31,9 +56,15 @@ final class OrbitStageContainerViewController: NSViewController {
     private let emptyStateHostState = OrbitStageEmptyStateHostState()
     private let overviewPopoverMonitor = OrbitOverviewPopoverDismissMonitorBox()
 
+    private var stageContentClipView = OrbitStageCanvasClipView()
     private(set) var conversationLaneView: NSView = OrbitStageConversationLaneView()
+    private var conversationLaneLeadingConstraint: NSLayoutConstraint?
     private var conversationLaneTrailingConstraint: NSLayoutConstraint?
+    private var conversationLaneWidthConstraint: NSLayoutConstraint?
     private var conversationHostingView: NSHostingView<OrbitMacStageConversationView>?
+    private var conversationHostLeadingConstraint: NSLayoutConstraint?
+    private var conversationHostTrailingConstraint: NSLayoutConstraint?
+    private var conversationHostWidthConstraint: NSLayoutConstraint?
     private var workspacePanelHostingView: NSHostingView<OrbitMacWorkspacePanelsView>?
     private var emptyStateHostingView: NSHostingView<OrbitStageEmptyStateView>?
     private(set) var outlineRailHostingView: OrbitOutlineRailHostingView?
@@ -118,6 +149,19 @@ final class OrbitStageContainerViewController: NSViewController {
     private var pendingOverviewLayout: OrbitOverviewDockLayout? = nil
     private var overviewTransitionGeneration: UInt64 = 0
     private var isOverviewTargetVisible: Bool = false
+    private var activeSplitTransitionPlan: OrbitStageSplitTransitionPlan? = nil
+    private var splitTransitionGeneration: UInt64 = 0
+    private var splitTransitionFallbackWorkItem: DispatchWorkItem? = nil
+    private var splitTransitionNeedsDelayedOverviewReveal: Bool = false
+    private var splitTransitionPerfToken: UInt64? = nil
+
+    var isSplitTransitionActive: Bool {
+        activeSplitTransitionPlan != nil
+    }
+
+    var currentSplitTransitionPlanForTest: OrbitStageSplitTransitionPlan? {
+        activeSplitTransitionPlan
+    }
 
     init(
         store: OrbitMacAppStore,
@@ -135,6 +179,7 @@ final class OrbitStageContainerViewController: NSViewController {
     }
 
     deinit {
+        splitTransitionFallbackWorkItem?.cancel()
         overviewPopoverMonitor.stop()
         bottomDockFrameObserver.invalidate()
         stageContextObserver.invalidate()
@@ -145,9 +190,28 @@ final class OrbitStageContainerViewController: NSViewController {
         root.wantsLayer = true
         self.view = root
 
-        // 1. Native macOS Conversation Stream (full Stage width so its native overlay scrollbar sits
-        //    pinned to the far-right window edge even when Overview is docked, while inner content,
-        //    Find bar, and Jump-to-Latest reserve `overviewReserveWidth` to avoid any overlap).
+        // Dedicated clipping backdrop wrapper for conversation stream + conversation lane so
+        // width-locked split transitions clip cleanly at the divider edge while Overview and
+        // Outline Rail stay unclipped above with full Liquid Glass shadows.
+        let clipView = OrbitStageCanvasClipView(frame: root.bounds)
+        clipView.preferences = preferences
+        clipView.wantsLayer = true
+        clipView.clipsToBounds = true
+        clipView.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(clipView)
+        NSLayoutConstraint.activate([
+            clipView.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            clipView.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            clipView.topAnchor.constraint(equalTo: root.topAnchor),
+            clipView.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+        ])
+        clipView.syncCanvasColorImmediately()
+        stageContentClipView = clipView
+
+        // 1. Native macOS Conversation Stream (full Stage width at rest so its native overlay
+        //    scrollbar sits pinned to the far-right window edge even when Overview is docked,
+        //    while locking to `lockedLaneWidth` during animated split transitions to guarantee
+        //    zero intermediate SwiftUI / TextKit reflows).
         let conversationHost = NSHostingView(
             rootView: OrbitMacStageConversationView(
                 store: store,
@@ -157,30 +221,43 @@ final class OrbitStageContainerViewController: NSViewController {
         )
         conversationHost.sizingOptions = []
         conversationHost.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(conversationHost)
+        clipView.addSubview(conversationHost)
+        let convLeading = conversationHost.leadingAnchor.constraint(equalTo: clipView.leadingAnchor)
+        let convTrailing = conversationHost.trailingAnchor.constraint(equalTo: clipView.trailingAnchor)
+        let convWidth = conversationHost.widthAnchor.constraint(equalToConstant: 760)
+        convWidth.isActive = false
+        conversationHostLeadingConstraint = convLeading
+        conversationHostTrailingConstraint = convTrailing
+        conversationHostWidthConstraint = convWidth
         NSLayoutConstraint.activate([
-            conversationHost.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            conversationHost.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            conversationHost.topAnchor.constraint(equalTo: root.topAnchor),
-            conversationHost.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            convLeading,
+            convTrailing,
+            conversationHost.topAnchor.constraint(equalTo: clipView.topAnchor),
+            conversationHost.bottomAnchor.constraint(equalTo: clipView.bottomAnchor),
         ])
         conversationHostingView = conversationHost
 
-        // 0. True Left Conversation Lane Overlay (pass-through container for Empty State + Outline
-        //    Rail + Composer + `/` `@` autocomplete). When Overview is docked on the right (`>= 996pt`),
+        // 0. True Left Conversation Lane Overlay (pass-through container for Empty State +
+        //    Composer + `/` `@` autocomplete). When Overview is docked on the right (`>= 996pt`),
         //    `conversationLaneTrailingConstraint` physically stops at `-320pt` so Composer & chrome
-        //    never overlap Overview.
+        //    never overlap Overview. During animated split transitions, glides in 1:1 lockstep with
+        //    `conversationHostingView` at constant `lockedLaneWidth`.
         let lane = OrbitStageConversationLaneView(frame: root.bounds)
         lane.wantsLayer = true
         lane.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(lane)
-        let laneTrailing = lane.trailingAnchor.constraint(equalTo: root.trailingAnchor)
+        clipView.addSubview(lane)
+        let laneLeading = lane.leadingAnchor.constraint(equalTo: clipView.leadingAnchor)
+        let laneTrailing = lane.trailingAnchor.constraint(equalTo: clipView.trailingAnchor)
+        let laneWidth = lane.widthAnchor.constraint(equalToConstant: 760)
+        laneWidth.isActive = false
+        conversationLaneLeadingConstraint = laneLeading
         conversationLaneTrailingConstraint = laneTrailing
+        conversationLaneWidthConstraint = laneWidth
         NSLayoutConstraint.activate([
-            lane.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            laneLeading,
             laneTrailing,
-            lane.topAnchor.constraint(equalTo: root.topAnchor),
-            lane.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            lane.topAnchor.constraint(equalTo: clipView.topAnchor),
+            lane.bottomAnchor.constraint(equalTo: clipView.bottomAnchor),
         ])
         conversationLaneView = lane
 
@@ -204,8 +281,8 @@ final class OrbitStageContainerViewController: NSViewController {
         emptyStateHostingView = emptyHost
 
         // 2b. Serene Leading-Edge macOS 26 Liquid Glass Outline Jump Rail
-        // Fixed-width pass-through host: zero AutoLayout churn on hover/resize, zero Overview collision,
-        // and forwards left-edge scroll-wheel gestures to the conversation scroll view.
+        // Mounted directly on `root` at `leading = 0` so it stays glued to Stage's leading edge
+        // during locked-lane split glides and its Liquid Glass popovers are never clipped.
         let outlineHost = OrbitOutlineRailHostingView(
             rootView: OrbitStageOutlineRailView(
                 model: outlineRailModel,
@@ -222,13 +299,13 @@ final class OrbitStageContainerViewController: NSViewController {
         }
         outlineHost.translatesAutoresizingMaskIntoConstraints = false
         outlineHost.isHidden = true
-        lane.addSubview(outlineHost)
-        let outlineBottom = outlineHost.bottomAnchor.constraint(equalTo: lane.bottomAnchor, constant: -108)
+        root.addSubview(outlineHost)
+        let outlineBottom = outlineHost.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -108)
         outlineBottom.priority = .defaultHigh
         NSLayoutConstraint.activate([
-            outlineHost.leadingAnchor.constraint(equalTo: lane.leadingAnchor),
+            outlineHost.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             outlineHost.widthAnchor.constraint(equalToConstant: OrbitStageOutlineLayout.hostWidth),
-            outlineHost.topAnchor.constraint(equalTo: lane.safeAreaLayoutGuide.topAnchor, constant: 12),
+            outlineHost.topAnchor.constraint(equalTo: root.safeAreaLayoutGuide.topAnchor, constant: 12),
             outlineBottom,
             outlineHost.heightAnchor.constraint(greaterThanOrEqualToConstant: 120),
         ])
@@ -377,6 +454,7 @@ final class OrbitStageContainerViewController: NSViewController {
 
     override func viewDidDisappear() {
         super.viewDidDisappear()
+        endSplitTransition()
         isObserving = false
         observationGeneration &+= 1
         overviewPopoverMonitor.stop()
@@ -384,10 +462,36 @@ final class OrbitStageContainerViewController: NSViewController {
         outlineRailHostingView?.teardownEventMonitor()
     }
 
+    override func viewWillLayout() {
+        super.viewWillLayout()
+        if activeSplitTransitionPlan != nil {
+            let currentSize = view.bounds.size
+            let heightChanged = abs(currentSize.height - lastLayoutStageSize.height) > 1.0
+            if !heightChanged && (view.window?.inLiveResize != true) {
+                updateSplitTransitionProgress(forStageWidth: currentSize.width, fromWillLayout: true)
+            }
+        }
+    }
+
     override func viewDidLayout() {
         super.viewDidLayout()
         let currentSize = view.bounds.size
         let currentTopInset = view.safeAreaInsets.top + 12
+        if activeSplitTransitionPlan != nil {
+            let heightChanged = abs(currentSize.height - lastLayoutStageSize.height) > 1.0
+            if heightChanged || (view.window?.inLiveResize == true) {
+                lastLayoutStageSize = currentSize
+                lastLayoutTopInset = currentTopInset
+                endSplitTransition()
+            } else if abs(currentSize.width - lastLayoutStageSize.width) > 0.25 {
+                lastLayoutStageSize = currentSize
+                lastLayoutTopInset = currentTopInset
+                updateSplitTransitionProgress(forStageWidth: currentSize.width, fromWillLayout: false)
+                return
+            } else {
+                return
+            }
+        }
         if abs(currentSize.width - lastLayoutStageSize.width) > 0.5
             || abs(currentSize.height - lastLayoutStageSize.height) > 0.5
             || abs(currentTopInset - lastLayoutTopInset) > 0.5 {
@@ -396,6 +500,312 @@ final class OrbitStageContainerViewController: NSViewController {
             _ = syncOverviewLayout(deferStoreMutations: true)
         }
         syncBottomDockHeightIfNeeded()
+    }
+
+    // MARK: - Hybrid Split-Pane Transition Coordination (Locked Glide + Monotonic Fluid Width)
+
+    /// Begins a coordinated Stage transition synchronized 1:1 with AppKit's split-pane
+    /// collapse/expand animation:
+    /// - `.lockedGlide` when reading width is unchanged (120fps pure-origin glide, 0 reflows);
+    /// - `.fluidWidth` when reading width genuinely compresses/expands (real continuous width
+    ///   change with monotonic `D_from → D_to` Overview reserve interpolation, zero initial snap,
+    ///   zero mid-flight Overview whiplash, and zero settle snap).
+    @discardableResult
+    func beginSplitTransition(
+        targetStageWidth: CGFloat,
+        duration: TimeInterval = 0.22
+    ) -> UInt64 {
+        loadViewIfNeeded()
+        splitTransitionGeneration &+= 1
+        let gen = splitTransitionGeneration
+        splitTransitionFallbackWorkItem?.cancel()
+        splitTransitionFallbackWorkItem = nil
+
+        let currentStageWidth = view.bounds.width
+        let stageHeight = view.bounds.height
+        let topInset = view.safeAreaInsets.top + 12
+        guard store.workspacePanel == .conversation,
+              currentStageWidth > 1,
+              targetStageWidth > 1,
+              abs(targetStageWidth - currentStageWidth) > 0.5 else {
+            if activeSplitTransitionPlan != nil || splitTransitionPerfToken != nil {
+                endSplitTransition(generation: gen)
+            }
+            _ = syncOverviewLayout(deferStoreMutations: false)
+            return gen
+        }
+
+        let hasActiveConversation = !store.isDraftNewSession && store.activeScope != nil
+        let previousPlan = activeSplitTransitionPlan
+        let overrideStartCenterX: CGFloat? = {
+            guard let prev = previousPlan, prev.mode == .lockedGlide else { return nil }
+            let currentMinX = conversationHostLeadingConstraint?.constant ?? prev.startMinX
+            return currentMinX + prev.lockedLaneWidth * 0.5
+        }()
+        let liveCurrentReserve: CGFloat = {
+            if let prev = previousPlan, prev.mode == .fluidWidth {
+                return conversationController.syncReserveBox.trailingReserve
+            }
+            return currentOverviewReserveWidth
+        }()
+        let scrollerAllowance: CGFloat = NSScroller.preferredScrollerStyle == .legacy
+            ? NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy)
+            : 0
+        let plan = OrbitMacStageOverviewLogic.planSplitTransition(
+            currentStageWidth: currentStageWidth,
+            targetStageWidth: targetStageWidth,
+            stageHeight: stageHeight,
+            topInset: topInset,
+            wasDocked: lastOverviewCanDock,
+            currentOverviewReserve: liveCurrentReserve,
+            isDesktopOpenPref: preferences.isOverviewPanelOpen,
+            isPopoverOpen: store.isOverviewPopoverOpen,
+            hasActiveConversation: hasActiveConversation,
+            maxReadingWidth: preferences.density.stageMaxReadingWidth,
+            horizontalInset: 34,
+            scrollerAllowance: scrollerAllowance,
+            overrideStartCenterX: overrideStartCenterX
+        )
+
+        if splitTransitionPerfToken == nil {
+            splitTransitionPerfToken = OrbitMacResizePerformanceState.shared.beginSplitTransition()
+        }
+        if plan.readingColumnWidthChanges {
+            conversationController.onPrepareForWidthTransition?()
+        }
+
+        // Pre-apply the predicted final Overview layout at Frame 0 (zero mid-flight whiplash).
+        let wasOverviewVisible = isOverviewTargetVisible
+            || (overviewPanelHostingView?.isHidden == false && (overviewPanelHostingView?.alphaValue ?? 0) > 0.01)
+        let targetLayout = plan.targetOverviewLayout
+        lastOverviewCanDock = targetLayout.canDock
+        pendingOverviewLayout = nil
+        lastAppliedOverviewLayout = targetLayout
+        lastLayoutStageSize = view.bounds.size
+        lastLayoutTopInset = topInset
+
+        let shouldUpdateSharedCanDock = view.window?.isKeyWindow == true || NSApp.keyWindow == nil
+        if shouldUpdateSharedCanDock && store.stageCanDockOverview != targetLayout.canDock {
+            store.stageCanDockOverview = targetLayout.canDock
+            if targetLayout.canDock && store.isOverviewPopoverOpen {
+                store.isOverviewPopoverOpen = false
+            }
+        }
+        if overviewHostState.isDocked != targetLayout.isDocked {
+            overviewHostState.isDocked = targetLayout.isDocked
+        }
+        if abs(overviewHostState.maxHeight - targetLayout.maxHeight) > 1.0 {
+            overviewHostState.maxHeight = targetLayout.maxHeight
+        }
+        syncOverviewPopoverDismissMonitor(layout: targetLayout)
+        overviewPanelHostingView?.isDockedColumnMode = false
+
+        let allowMotion = (view.window?.isVisible == true)
+            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if wasOverviewVisible && !targetLayout.isVisible {
+            // Overview is undocking as the side panel enters: fade out immediately at Frame 0.
+            splitTransitionNeedsDelayedOverviewReveal = false
+            applyOverviewPanelVisibility(
+                wantsVisible: false,
+                shouldAnimate: allowMotion,
+                fadeOutDuration: 0.14
+            )
+        } else if !wasOverviewVisible
+            && targetLayout.isVisible
+            && targetLayout.isDocked
+            && targetStageWidth > currentStageWidth
+            && currentStageWidth < plan.overviewRevealStageWidth {
+            // Overview is newly docking as Stage expands: wait until the retreating panel clears
+            // `overviewRevealStageWidth` so Overview fades cleanly into open space without overlap.
+            splitTransitionNeedsDelayedOverviewReveal = true
+        } else {
+            splitTransitionNeedsDelayedOverviewReveal = false
+            applyOverviewPanelVisibility(
+                wantsVisible: targetLayout.isVisible,
+                shouldAnimate: allowMotion
+            )
+        }
+
+        activeSplitTransitionPlan = plan
+        stageContentClipView.syncCanvasColorImmediately()
+
+        switch plan.mode {
+        case .lockedGlide:
+            // Reading width is identical before and after: freeze lane width ONCE and glide
+            // `origin.x` cleanly at 120fps with zero TextKit / SwiftUI reflows.
+            Self.withoutImplicitAnimations {
+                conversationController.setOverviewReserveWidth(0)
+                if abs(bottomDockHostState.overviewReserveWidth) > 0.5 {
+                    bottomDockHostState.overviewReserveWidth = 0
+                }
+                conversationHostTrailingConstraint?.isActive = false
+                conversationHostWidthConstraint?.constant = plan.lockedLaneWidth
+                conversationHostWidthConstraint?.isActive = true
+                conversationHostLeadingConstraint?.constant = plan.startMinX
+
+                conversationLaneTrailingConstraint?.isActive = false
+                conversationLaneWidthConstraint?.constant = plan.lockedLaneWidth
+                conversationLaneWidthConstraint?.isActive = true
+                conversationLaneLeadingConstraint?.constant = plan.startMinX
+
+                stageContentClipView.layoutSubtreeIfNeeded()
+            }
+
+        case .fluidWidth:
+            // Reading width genuinely compresses/expands: stay on normal full-width constraints
+            // starting at exact `startOverviewReserve` (0.0pt jump at t = 0!) and interpolate
+            // `syncReserveBox.trailingReserve` + `conversationLaneTrailingConstraint` monotonically
+            // from `startOverviewReserve → targetOverviewReserve` as Stage changes width.
+            Self.withoutImplicitAnimations {
+                let needsConstraintRestore = (conversationHostWidthConstraint?.isActive == true)
+                    || (conversationLaneWidthConstraint?.isActive == true)
+                conversationController.syncReserveBox.trailingReserve = plan.startOverviewReserve
+                if abs(bottomDockHostState.overviewReserveWidth) > 0.5 {
+                    bottomDockHostState.overviewReserveWidth = 0
+                }
+                conversationHostWidthConstraint?.isActive = false
+                conversationHostLeadingConstraint?.constant = 0
+                conversationHostTrailingConstraint?.isActive = true
+
+                conversationLaneWidthConstraint?.isActive = false
+                conversationLaneLeadingConstraint?.constant = 0
+                conversationLaneTrailingConstraint?.constant = -plan.startOverviewReserve
+                conversationLaneTrailingConstraint?.isActive = true
+
+                if needsConstraintRestore {
+                    stageContentClipView.layoutSubtreeIfNeeded()
+                }
+            }
+        }
+
+        if abs(currentOverviewReserveWidth - targetLayout.reserveWidth) > 0.5 {
+            currentOverviewReserveWidth = targetLayout.reserveWidth
+            onOverviewReserveWidthChanged?(targetLayout.reserveWidth)
+        }
+
+        // Safety fallback so Stage can never remain in transition mode if AppKit cancels completion.
+        let fallbackDelay = max(0.28, duration + 0.16)
+        let fallbackItem = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                self?.endSplitTransition(generation: gen)
+            }
+        }
+        splitTransitionFallbackWorkItem = fallbackItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + fallbackDelay, execute: fallbackItem)
+        return gen
+    }
+
+    /// Synchronizes Stage lane geometry 1:1 with AppKit's live split width on every frame
+    /// (invoked from `viewWillLayout()` BEFORE subviews lay out for zero 1-frame lag).
+    func updateSplitTransitionProgress(forStageWidth stageWidth: CGFloat, fromWillLayout: Bool = false) {
+        guard let plan = activeSplitTransitionPlan else { return }
+        switch plan.mode {
+        case .lockedGlide:
+            let nextMinX = plan.interpolatedMinX(forStageWidth: stageWidth)
+            let currentMinX = conversationHostLeadingConstraint?.constant ?? nextMinX
+            if abs(currentMinX - nextMinX) > 0.25 {
+                Self.withoutImplicitAnimations {
+                    conversationHostLeadingConstraint?.constant = nextMinX
+                    conversationLaneLeadingConstraint?.constant = nextMinX
+                    if !fromWillLayout {
+                        stageContentClipView.layoutSubtreeIfNeeded()
+                    }
+                }
+            }
+
+        case .fluidWidth:
+            let nextReserve = plan.interpolatedOverviewReserve(forStageWidth: stageWidth)
+            let prevReserve = conversationController.syncReserveBox.trailingReserve
+            let reserveChanged = abs(prevReserve - nextReserve) > 0.25
+            conversationController.syncReserveBox.trailingReserve = nextReserve
+            if let laneTrailing = conversationLaneTrailingConstraint,
+               abs(laneTrailing.constant - (-nextReserve)) > 0.25 {
+                Self.withoutImplicitAnimations {
+                    laneTrailing.constant = -nextReserve
+                    if !fromWillLayout {
+                        if reserveChanged {
+                            conversationHostingView?.needsLayout = true
+                        }
+                        stageContentClipView.layoutSubtreeIfNeeded()
+                    }
+                }
+            } else if !fromWillLayout && reserveChanged {
+                Self.withoutImplicitAnimations {
+                    conversationHostingView?.needsLayout = true
+                    stageContentClipView.layoutSubtreeIfNeeded()
+                }
+            }
+        }
+        if splitTransitionNeedsDelayedOverviewReveal && stageWidth >= plan.overviewRevealStageWidth {
+            splitTransitionNeedsDelayedOverviewReveal = false
+            let allowMotion = (view.window?.isVisible == true)
+                && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            applyOverviewPanelVisibility(
+                wantsVisible: plan.targetOverviewLayout.isVisible,
+                shouldAnimate: allowMotion,
+                fadeInDuration: 0.18
+            )
+        }
+    }
+
+    /// Finalizes the split transition and reconciles resting `@Observable` reserve / scroll state
+    /// against Stage's exact final bounds (0.0pt visual shift on both `.lockedGlide` and `.fluidWidth`).
+    func endSplitTransition(generation: UInt64? = nil) {
+        if let generation, generation != splitTransitionGeneration {
+            return
+        }
+        splitTransitionFallbackWorkItem?.cancel()
+        splitTransitionFallbackWorkItem = nil
+
+        let hadTransition = (activeSplitTransitionPlan != nil) || (splitTransitionPerfToken != nil)
+        activeSplitTransitionPlan = nil
+        splitTransitionNeedsDelayedOverviewReveal = false
+
+        let perfTokenToRelease = splitTransitionPerfToken
+        splitTransitionPerfToken = nil
+        defer {
+            if let perfTokenToRelease {
+                OrbitMacResizePerformanceState.shared.endSplitTransition(token: perfTokenToRelease)
+            }
+            if hadTransition {
+                conversationController.onDidEndWidthTransition?()
+            }
+        }
+        guard hadTransition else { return }
+
+        Self.withoutImplicitAnimations {
+            // Pre-compute final Overview layout & update `syncReserveBox` BEFORE unlocking
+            // `conversationHostingView` back to full Stage width so `OrbitStageLaneReserveLayout`
+            // observes the exact matching `(finalStageWidth, finalReserve)` pair synchronously
+            // on the very first layout pass (zero 1-frame over-expansion or vertical jump!).
+            lastAppliedOverviewLayout = nil
+            let finalLayout = OrbitMacStageOverviewLogic.resolveDockLayout(
+                stageWidth: view.bounds.width,
+                stageHeight: view.bounds.height,
+                topInset: view.safeAreaInsets.top + 12,
+                wasDocked: lastOverviewCanDock,
+                isDesktopOpenPref: preferences.isOverviewPanelOpen,
+                isPopoverOpen: store.isOverviewPopoverOpen,
+                hasActiveConversation: store.workspacePanel == .conversation
+                    && !store.isDraftNewSession
+                    && store.activeScope != nil
+            )
+            conversationController.setOverviewReserveWidth(finalLayout.reserveWidth)
+            conversationLaneTrailingConstraint?.constant = -finalLayout.reserveWidth
+
+            conversationHostWidthConstraint?.isActive = false
+            conversationHostLeadingConstraint?.constant = 0
+            conversationHostTrailingConstraint?.isActive = true
+
+            conversationLaneWidthConstraint?.isActive = false
+            conversationLaneLeadingConstraint?.constant = 0
+            conversationLaneTrailingConstraint?.isActive = true
+
+            _ = syncOverviewLayout(deferStoreMutations: false)
+            stageContentClipView.layoutSubtreeIfNeeded()
+        }
+        lastLayoutStageSize = view.bounds.size
+        syncBottomDockHeightIfNeeded(immediate: true)
     }
 
     func syncBottomDockHeightIfNeeded(immediate: Bool = false) {
@@ -460,6 +870,19 @@ final class OrbitStageContainerViewController: NSViewController {
 
     @discardableResult
     func syncOverviewLayout(deferStoreMutations: Bool = false) -> Bool {
+        if activeSplitTransitionPlan != nil {
+            let currentScopeKey = store.activeScope?.storageKey ?? "__none__"
+            let switchedAwayFromConversation = store.workspacePanel != .conversation
+                || (!lastOverviewScopeKey.isEmpty && currentScopeKey != lastOverviewScopeKey)
+            if switchedAwayFromConversation {
+                endSplitTransition()
+            } else {
+                // Keep the predicted target Overview layout locked until the split animation settles
+                // so mid-flight `observeStateChanges` or `viewDidLayout` ticks never trigger whiplash.
+                return false
+            }
+        }
+
         let stageWidth = view.bounds.width
         let stageHeight = view.bounds.height
         let topInset = view.safeAreaInsets.top + 12
@@ -489,6 +912,7 @@ final class OrbitStageContainerViewController: NSViewController {
                 DispatchQueue.main.async { [weak self] in
                     guard let self, let pending = self.pendingOverviewLayout else { return }
                     self.pendingOverviewLayout = nil
+                    guard self.activeSplitTransitionPlan == nil else { return }
                     _ = self.applyOverviewLayout(pending)
                 }
             }
@@ -496,6 +920,122 @@ final class OrbitStageContainerViewController: NSViewController {
         }
         pendingOverviewLayout = nil
         return applyOverviewLayout(layout)
+    }
+
+    private func applyOverviewPanelVisibility(
+        wantsVisible: Bool,
+        shouldAnimate: Bool,
+        fadeInDuration: CFTimeInterval = 0.20,
+        fadeOutDuration: CFTimeInterval = 0.16
+    ) {
+        guard let overviewHost = overviewPanelHostingView else {
+            if overviewHostState.isVisible != wantsVisible {
+                overviewHostState.isVisible = wantsVisible
+            }
+            return
+        }
+        guard isOverviewTargetVisible != wantsVisible
+            || (wantsVisible && overviewHost.isHidden)
+            || (!wantsVisible && !overviewHost.isHidden && overviewHost.alphaValue > 0.01) else {
+            return
+        }
+        isOverviewTargetVisible = wantsVisible
+        overviewTransitionGeneration &+= 1
+        let gen = overviewTransitionGeneration
+        overviewHost.wantsLayer = true
+        overviewHost.isInteractiveForHitTest = wantsVisible
+
+        if wantsVisible {
+            if !overviewHostState.isVisible {
+                overviewHostState.isVisible = true
+            }
+            if shouldAnimate {
+                let startAlpha: CGFloat = overviewHost.isHidden ? 0 : overviewHost.alphaValue
+                Self.withoutImplicitAnimations {
+                    overviewHost.isHidden = false
+                    overviewHost.alphaValue = 1
+                    overviewHost.layer?.transform = CATransform3DIdentity
+                }
+                if let layer = overviewHost.layer {
+                    layer.removeAnimation(forKey: "orbit.overviewFade")
+                    layer.removeAnimation(forKey: "orbit.overviewSlide")
+                    let fade = CABasicAnimation(keyPath: "opacity")
+                    fade.fromValue = Float(startAlpha)
+                    fade.toValue = 1.0
+                    fade.duration = fadeInDuration
+                    fade.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+                    layer.add(fade, forKey: "orbit.overviewFade")
+
+                    let slide = CABasicAnimation(keyPath: "transform.translation.x")
+                    slide.fromValue = startAlpha <= 0.02 ? 14.0 : 0.0
+                    slide.toValue = 0.0
+                    slide.duration = fadeInDuration
+                    slide.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+                    layer.add(slide, forKey: "orbit.overviewSlide")
+                }
+            } else {
+                Self.withoutImplicitAnimations {
+                    overviewHost.layer?.removeAnimation(forKey: "orbit.overviewFade")
+                    overviewHost.layer?.removeAnimation(forKey: "orbit.overviewSlide")
+                    overviewHost.alphaValue = 1
+                    overviewHost.layer?.transform = CATransform3DIdentity
+                    overviewHost.isHidden = false
+                }
+            }
+        } else if shouldAnimate && !overviewHost.isHidden {
+            let startAlpha = overviewHost.alphaValue
+            Self.withoutImplicitAnimations {
+                overviewHost.alphaValue = 0
+                overviewHost.layer?.transform = CATransform3DIdentity
+            }
+            if let layer = overviewHost.layer {
+                layer.removeAnimation(forKey: "orbit.overviewFade")
+                layer.removeAnimation(forKey: "orbit.overviewSlide")
+                CATransaction.begin()
+                CATransaction.setCompletionBlock { [weak self, weak overviewHost] in
+                    Task { @MainActor [weak self, weak overviewHost] in
+                        guard let self,
+                              let overviewHost,
+                              self.overviewTransitionGeneration == gen,
+                              !self.isOverviewTargetVisible else {
+                            return
+                        }
+                        Self.withoutImplicitAnimations {
+                            overviewHost.isHidden = true
+                            overviewHost.layer?.transform = CATransform3DIdentity
+                        }
+                        if self.overviewHostState.isVisible {
+                            self.overviewHostState.isVisible = false
+                        }
+                    }
+                }
+                let fade = CABasicAnimation(keyPath: "opacity")
+                fade.fromValue = Float(startAlpha)
+                fade.toValue = 0.0
+                fade.duration = fadeOutDuration
+                fade.timingFunction = CAMediaTimingFunction(name: .easeIn)
+                layer.add(fade, forKey: "orbit.overviewFade")
+
+                let slide = CABasicAnimation(keyPath: "transform.translation.x")
+                slide.fromValue = 0.0
+                slide.toValue = 14.0
+                slide.duration = fadeOutDuration
+                slide.timingFunction = CAMediaTimingFunction(name: .easeIn)
+                layer.add(slide, forKey: "orbit.overviewSlide")
+                CATransaction.commit()
+            }
+        } else {
+            Self.withoutImplicitAnimations {
+                overviewHost.layer?.removeAnimation(forKey: "orbit.overviewFade")
+                overviewHost.layer?.removeAnimation(forKey: "orbit.overviewSlide")
+                overviewHost.alphaValue = 0
+                overviewHost.layer?.transform = CATransform3DIdentity
+                overviewHost.isHidden = true
+            }
+            if overviewHostState.isVisible {
+                overviewHostState.isVisible = false
+            }
+        }
     }
 
     @discardableResult
@@ -553,120 +1093,13 @@ final class OrbitStageContainerViewController: NSViewController {
         }
 
         // Smooth GPU-composited show/hide transition for the Overview column / popover.
-        if let overviewHost = overviewPanelHostingView {
-            let wantsVisible = layout.isVisible
-            if isOverviewTargetVisible != wantsVisible
-                || (wantsVisible && overviewHost.isHidden)
-                || (!wantsVisible && !overviewHost.isHidden && overviewHost.alphaValue > 0.01) {
-                isOverviewTargetVisible = wantsVisible
-                overviewTransitionGeneration &+= 1
-                let gen = overviewTransitionGeneration
-                overviewHost.wantsLayer = true
-                overviewHost.isInteractiveForHitTest = wantsVisible
-
-                if wantsVisible {
-                    if !overviewHostState.isVisible {
-                        overviewHostState.isVisible = true
-                    }
-                    if shouldAnimate {
-                        let startAlpha: CGFloat = overviewHost.isHidden ? 0 : overviewHost.alphaValue
-                        Self.withoutImplicitAnimations {
-                            overviewHost.isHidden = false
-                            overviewHost.alphaValue = 1
-                            overviewHost.layer?.transform = CATransform3DIdentity
-                        }
-                        if let layer = overviewHost.layer {
-                            layer.removeAnimation(forKey: "orbit.overviewFade")
-                            layer.removeAnimation(forKey: "orbit.overviewSlide")
-                            let fade = CABasicAnimation(keyPath: "opacity")
-                            fade.fromValue = Float(startAlpha)
-                            fade.toValue = 1.0
-                            fade.duration = 0.20
-                            fade.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
-                            layer.add(fade, forKey: "orbit.overviewFade")
-
-                            let slide = CABasicAnimation(keyPath: "transform.translation.x")
-                            slide.fromValue = startAlpha <= 0.02 ? 14.0 : 0.0
-                            slide.toValue = 0.0
-                            slide.duration = 0.20
-                            slide.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
-                            layer.add(slide, forKey: "orbit.overviewSlide")
-                        }
-                    } else {
-                        Self.withoutImplicitAnimations {
-                            overviewHost.layer?.removeAnimation(forKey: "orbit.overviewFade")
-                            overviewHost.layer?.removeAnimation(forKey: "orbit.overviewSlide")
-                            overviewHost.alphaValue = 1
-                            overviewHost.layer?.transform = CATransform3DIdentity
-                            overviewHost.isHidden = false
-                        }
-                    }
-                } else if shouldAnimate && !overviewHost.isHidden {
-                    let startAlpha = overviewHost.alphaValue
-                    Self.withoutImplicitAnimations {
-                        overviewHost.alphaValue = 0
-                        overviewHost.layer?.transform = CATransform3DIdentity
-                    }
-                    if let layer = overviewHost.layer {
-                        layer.removeAnimation(forKey: "orbit.overviewFade")
-                        layer.removeAnimation(forKey: "orbit.overviewSlide")
-                        CATransaction.begin()
-                        CATransaction.setCompletionBlock { [weak self, weak overviewHost] in
-                            Task { @MainActor [weak self, weak overviewHost] in
-                                guard let self,
-                                      let overviewHost,
-                                      self.overviewTransitionGeneration == gen,
-                                      !self.isOverviewTargetVisible else {
-                                    return
-                                }
-                                Self.withoutImplicitAnimations {
-                                    overviewHost.isHidden = true
-                                    overviewHost.layer?.transform = CATransform3DIdentity
-                                }
-                                if self.overviewHostState.isVisible {
-                                    self.overviewHostState.isVisible = false
-                                }
-                            }
-                        }
-                        let fade = CABasicAnimation(keyPath: "opacity")
-                        fade.fromValue = Float(startAlpha)
-                        fade.toValue = 0.0
-                        fade.duration = 0.16
-                        fade.timingFunction = CAMediaTimingFunction(name: .easeIn)
-                        layer.add(fade, forKey: "orbit.overviewFade")
-
-                        let slide = CABasicAnimation(keyPath: "transform.translation.x")
-                        slide.fromValue = 0.0
-                        slide.toValue = 14.0
-                        slide.duration = 0.16
-                        slide.timingFunction = CAMediaTimingFunction(name: .easeIn)
-                        layer.add(slide, forKey: "orbit.overviewSlide")
-                        CATransaction.commit()
-                    }
-                } else {
-                    Self.withoutImplicitAnimations {
-                        overviewHost.layer?.removeAnimation(forKey: "orbit.overviewFade")
-                        overviewHost.layer?.removeAnimation(forKey: "orbit.overviewSlide")
-                        overviewHost.alphaValue = 0
-                        overviewHost.layer?.transform = CATransform3DIdentity
-                        overviewHost.isHidden = true
-                    }
-                    if overviewHostState.isVisible {
-                        overviewHostState.isVisible = false
-                    }
-                }
-            }
-        } else if overviewHostState.isVisible != layout.isVisible {
-            overviewHostState.isVisible = layout.isVisible
-        }
+        applyOverviewPanelVisibility(wantsVisible: layout.isVisible, shouldAnimate: shouldAnimate)
 
         // `conversationHostingView` spans the full Stage width so its native macOS overlay
         // scrollbar hugs the far-right window edge; inner content/overlays reserve `layout.reserveWidth`
         // so nothing ever slides beneath the docked Overview card. Meanwhile `conversationLaneView`
         // physically stops at `-320pt`, so Composer & Empty State keep reserve `0` (zero double-reserve!).
-        if abs(conversationController.overviewReserveWidth - layout.reserveWidth) > 0.5 {
-            conversationController.overviewReserveWidth = layout.reserveWidth
-        }
+        conversationController.setOverviewReserveWidth(layout.reserveWidth)
         if abs(bottomDockHostState.overviewReserveWidth) > 0.5 {
             bottomDockHostState.overviewReserveWidth = 0
         }

@@ -478,6 +478,30 @@ public struct OrbitDepletionForecast: Equatable, Hashable, Sendable {
     }
 }
 
+public enum OrbitDraftAccountSource: String, Equatable, Hashable, Sendable {
+    case draftOverride
+    case projectPin
+    case autoLeastUsed
+    case hostDefault
+}
+
+public struct OrbitResolvedDraftAccount: Equatable, Hashable, Sendable {
+    public let slot: OrbitAccountSlotRecord?
+    public let source: OrbitDraftAccountSource
+    /// Concrete slot ID to pass in `CreateSessionRequest.accountSlotId` (`nil` when letting daemon apply host policy).
+    public let explicitRequestSlotId: String?
+
+    public init(
+        slot: OrbitAccountSlotRecord?,
+        source: OrbitDraftAccountSource,
+        explicitRequestSlotId: String?
+    ) {
+        self.slot = slot
+        self.source = source
+        self.explicitRequestSlotId = explicitRequestSlotId
+    }
+}
+
 public enum OrbitAccountsQuotaLogic {
     public static let defaultSlotId = "default"
     public static let multiAccountProviders: [String] = ["antigravity", "codex", "claude_code", "pi"]
@@ -950,5 +974,227 @@ public enum OrbitAccountsQuotaLogic {
             estimatedHoursUntilDepletion: hoursLeft,
             willDepleteBeforeReset: willDeplete
         )
+    }
+
+    public static func countExtraManagedSlots(
+        _ slots: [OrbitAccountSlotRecord],
+        provider: String
+    ) -> Int {
+        let normProvider = canonicalProvider(provider)
+        return slots.reduce(into: 0) { count, slot in
+            guard canonicalProvider(slot.provider) == normProvider else { return }
+            if !slot.isSystemDefault && slot.slotId != defaultSlotId {
+                count += 1
+            }
+        }
+    }
+
+    public static func countSignedInAccounts(
+        _ slots: [OrbitAccountSlotRecord],
+        provider: String
+    ) -> Int {
+        let normProvider = canonicalProvider(provider)
+        return slots.reduce(into: 0) { count, slot in
+            guard canonicalProvider(slot.provider) == normProvider else { return }
+            if slot.authState != .unauthenticated {
+                count += 1
+            }
+        }
+    }
+
+    public static func normalizeProjectPathForAccountPin(_ rawPath: String) -> String {
+        var trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        trimmed = trimmed.replacingOccurrences(of: "\\", with: "/")
+        while trimmed.count > 1 && trimmed.hasSuffix("/") {
+            trimmed.removeLast()
+        }
+        return trimmed
+    }
+
+    public static func projectAccountSlotKey(
+        hostId: String,
+        cwd: String,
+        provider: String
+    ) -> String {
+        let h = hostId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let p = normalizeProjectPathForAccountPin(cwd)
+        let prov = canonicalProvider(provider)
+        guard !h.isEmpty, !p.isEmpty, !prov.isEmpty else { return "" }
+        return "\(h)::\(p)::\(prov)"
+    }
+
+    /// Resolves a project-pinned account slot ID for `(hostId, cwd, provider)` using exact match
+    /// first, then longest matching ancestor directory prefix so sub-paths inherit project pins.
+    public static func resolveProjectAccountSlotId(
+        from map: [String: String],
+        hostId: String,
+        cwd: String,
+        provider: String
+    ) -> String? {
+        let h = hostId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normCwd = normalizeProjectPathForAccountPin(cwd)
+        let prov = canonicalProvider(provider)
+        guard !h.isEmpty, !normCwd.isEmpty, !prov.isEmpty, !map.isEmpty else { return nil }
+
+        let exactKey = "\(h)::\(normCwd)::\(prov)"
+        if let exact = map[exactKey]?.trimmingCharacters(in: .whitespacesAndNewlines), !exact.isEmpty {
+            return exact
+        }
+
+        let prefix = "\(h)::"
+        let suffix = "::\(prov)"
+        var bestLen = -1
+        var bestSlot: String?
+        for (k, rawVal) in map {
+            let val = rawVal.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !val.isEmpty, k.hasPrefix(prefix), k.hasSuffix(suffix) else { continue }
+            let start = k.index(k.startIndex, offsetBy: prefix.count)
+            let end = k.index(k.endIndex, offsetBy: -suffix.count)
+            guard start < end else { continue }
+            let pinnedDir = normalizeProjectPathForAccountPin(String(k[start..<end]))
+            guard !pinnedDir.isEmpty else { continue }
+            if pinnedDir == normCwd {
+                return val
+            }
+            let dirWithSlash = pinnedDir == "/" ? "/" : "\(pinnedDir)/"
+            if normCwd.hasPrefix(dirWithSlash), pinnedDir.count > bestLen {
+                bestLen = pinnedDir.count
+                bestSlot = val
+            }
+        }
+        return bestSlot
+    }
+
+    /// Mirrors `crates/orbit-daemon/src/account_slots.rs::select_slot_for_new_session`
+    /// (pool-aware weekly remaining %, broken by pool-aware 5h/effective headroom %, then default).
+    public static func predictLeastUsedWeeklySlot(
+        slots: [OrbitAccountSlotRecord],
+        quotas: [OrbitQuotaSnapshotRecord],
+        model: String? = nil,
+        nowMs: Int64
+    ) -> OrbitAccountSlotRecord? {
+        var best: (slot: OrbitAccountSlotRecord, known: Bool, weeklyRem: Int, effRem: Int, isDefault: Bool)?
+        for slot in slots {
+            if slot.authState == .unauthenticated || slot.authState == .authRequired || slot.authState == .exhausted {
+                continue
+            }
+            if let cooldownUntil = slot.cooldownUntilMs, cooldownUntil > nowMs {
+                continue
+            }
+            if isSlotExhausted(slot: slot, quotas: quotas, nowMs: nowMs, model: model) {
+                continue
+            }
+            let weeklyRem = getSlotRemainingPercent(slot: slot, quotas: quotas, model: model, preferWeekly: true)
+            let effRem = getSlotRemainingPercent(slot: slot, quotas: quotas, model: model, preferWeekly: false)
+            let cand = (
+                slot: slot,
+                known: weeklyRem != nil,
+                weeklyRem: weeklyRem ?? -1,
+                effRem: effRem ?? -1,
+                isDefault: slot.isDefault
+            )
+            let isBetter: Bool
+            if let prev = best {
+                if cand.known != prev.known {
+                    isBetter = cand.known
+                } else if cand.weeklyRem != prev.weeklyRem {
+                    isBetter = cand.weeklyRem > prev.weeklyRem
+                } else if cand.effRem != prev.effRem {
+                    isBetter = cand.effRem > prev.effRem
+                } else {
+                    isBetter = cand.isDefault && !prev.isDefault
+                }
+            } else {
+                isBetter = true
+            }
+            if isBetter {
+                best = cand
+            }
+        }
+        return best?.slot
+    }
+
+    /// Resolves effective new-session account with strict precedence:
+    /// `draftOverride > projectPin > hostPolicy (least_used_weekly / default_slot)`.
+    public static func resolveEffectiveDraftAccount(
+        draftOverrideSlotId: String?,
+        projectPinnedSlotId: String?,
+        slotsForProvider: [OrbitAccountSlotRecord],
+        quotas: [OrbitQuotaSnapshotRecord],
+        newSessionStrategy: String,
+        model: String? = nil,
+        nowMs: Int64
+    ) -> OrbitResolvedDraftAccount {
+        func findAuthenticated(_ rawId: String?) -> OrbitAccountSlotRecord? {
+            guard let id = rawId?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty else {
+                return nil
+            }
+            guard let matched = slotsForProvider.first(where: { $0.slotId == id }) else {
+                return nil
+            }
+            guard matched.authState != .unauthenticated && matched.authState != .authRequired else {
+                return nil
+            }
+            return matched
+        }
+
+        if let draftSlot = findAuthenticated(draftOverrideSlotId) {
+            return OrbitResolvedDraftAccount(
+                slot: draftSlot,
+                source: .draftOverride,
+                explicitRequestSlotId: draftSlot.slotId
+            )
+        }
+        if let projectSlot = findAuthenticated(projectPinnedSlotId) {
+            return OrbitResolvedDraftAccount(
+                slot: projectSlot,
+                source: .projectPin,
+                explicitRequestSlotId: projectSlot.slotId
+            )
+        }
+        if newSessionStrategy == "least_used_weekly", slotsForProvider.count > 1,
+           let predicted = predictLeastUsedWeeklySlot(
+               slots: slotsForProvider,
+               quotas: quotas,
+               model: model,
+               nowMs: nowMs
+           )
+        {
+            return OrbitResolvedDraftAccount(
+                slot: predicted,
+                source: .autoLeastUsed,
+                explicitRequestSlotId: nil
+            )
+        }
+        let fallback = resolveActiveSlotForAgent(
+            pinnedSlotId: nil,
+            failoverStatus: nil,
+            failoverCurrentSlotId: nil,
+            slotsForProvider: slotsForProvider
+        )
+        return OrbitResolvedDraftAccount(
+            slot: fallback,
+            source: .hostDefault,
+            explicitRequestSlotId: nil
+        )
+    }
+
+    /// Returns the set of raw window labels governing `(provider, model)` so UI popovers
+    /// can visually highlight the active model's quota pool.
+    public static func activePoolWindowLabels(
+        windows: [OrbitQuotaWindowRecord],
+        provider: String,
+        model: String?
+    ) -> Set<String> {
+        let normProvider = canonicalProvider(provider)
+        let normModel = (model ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let relevant = normModel.isEmpty
+            ? windows
+            : filterRelevantQuotaWindows(windows, provider: normProvider, model: normModel)
+        let known = relevant.filter { !$0.unknown && $0.usedPercent.isFinite }
+        let weekly = known.filter(isWeeklyQuotaWindow)
+        let chosen = weekly.isEmpty ? known : weekly
+        return Set(chosen.map(\.label))
     }
 }

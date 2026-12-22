@@ -171,6 +171,11 @@ public struct OrbitMacSettingsUsageAndAccountsView: View {
                         Task { @MainActor in await loadUsageAndSlots(hostId: hid) }
                     }
                 }
+                .onChange(of: store.fleet.accountSlotsJsonByHostId[hid]) { _, _ in
+                    if isSettingsVisible {
+                        Task { @MainActor in await loadUsageAndSlots(hostId: hid) }
+                    }
+                }
                 .task(id: "\(isSettingsVisible)::\(hid)::\(selectedDays)") {
                     guard isSettingsVisible else { return }
                     await loadUsageAndSlots(hostId: hid)
@@ -351,8 +356,12 @@ public struct OrbitMacSettingsUsageAndAccountsView: View {
                 nowMs: nowMs
             )
             let slotById = Dictionary(uniqueKeysWithValues: rawSlots.map { ($0.slot_id, $0) })
-            let maxSlots = max(1, cap?.max_slots ?? 3)
-            let canAddMore = (cap?.supported ?? true) && rawSlots.count < maxSlots
+            let maxExtraSlots = max(1, cap?.max_slots ?? 3)
+            let extraManagedCount = OrbitAccountsQuotaLogic.countExtraManagedSlots(
+                sortedDomain,
+                provider: providerSlug
+            )
+            let canAddMore = (cap?.supported ?? true) && extraManagedCount < maxExtraSlots
             let ffiProvider = OrbitMacAppStore.parseProviderKind(providerSlug) ?? .codex
 
             Section {
@@ -398,7 +407,9 @@ public struct OrbitMacSettingsUsageAndAccountsView: View {
                 HStack(spacing: 8) {
                     OrbitProviderIcon(provider: ffiProvider, size: 15)
                     Text(OrbitSettingsProviderCatalog.providerLabel(providerSlug))
-                    OrbitSettingsStatusBadge(text: "\(rawSlots.count)/\(maxSlots)")
+                    OrbitSettingsStatusBadge(
+                        text: OrbitL10n.fmt("%d signed in", OrbitAccountsQuotaLogic.countSignedInAccounts(sortedDomain, provider: providerSlug))
+                    )
                     Spacer()
                     if let supportedKinds = cap?.supported_isolation_kinds,
                        supportedKinds.contains("api_key") || supportedKinds.contains("gcp_adc") {
@@ -566,9 +577,17 @@ public struct OrbitMacSettingsUsageAndAccountsView: View {
 
     private func affectedSessionCount(for slot: OrbitWireProviderAccountSlot) -> Int {
         guard let agents = hostDetail?.agents else { return 0 }
+        let isDefaultSlot = slot.is_default ?? false
         return agents.filter { agent in
-            agent.archivedAtRfc3339 == nil
-                && OrbitSettingsProviderCatalog.providerSlug(agent.provider) == slot.provider
+            guard agent.archivedAtRfc3339 == nil,
+                  OrbitSettingsProviderCatalog.providerSlug(agent.provider) == slot.provider else {
+                return false
+            }
+            let pinnedSlotId = agent.labels["orbit.account_slot_id"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let pinnedSlotId, !pinnedSlotId.isEmpty {
+                return pinnedSlotId == slot.slot_id
+            }
+            return isDefaultSlot
         }.count
     }
 

@@ -28,6 +28,14 @@ extension OrbitMacAppStore {
             }
             let isDirectGit = inspection?.isGitRepo ?? sidebarProject?.isGitRepo ?? false
             let provider = draftProvider
+            let resolvedDraftAccount = hostId.map { hid in
+                resolvedDraftAccount(
+                    hostId: hid,
+                    cwd: baseCwd,
+                    provider: provider,
+                    model: draftModel
+                )
+            }
             let snapshot = DraftSubmissionSnapshot(
                 hostId: hostId,
                 cwd: baseCwd,
@@ -44,7 +52,8 @@ extension OrbitMacAppStore {
                 worktreeRepoPath: composerParity.draftWorktreeRepoPath,
                 worktreeBranchPrefix: windowPreferences?.worktreeBranchPrefix ?? "auto",
                 isDirectGit: isDirectGit,
-                draftKey: resolvedDraftKey
+                draftKey: resolvedDraftKey,
+                accountSlotId: resolvedDraftAccount?.explicitRequestSlotId
             )
             return .newDraft(snapshot)
         }
@@ -1004,7 +1013,7 @@ extension OrbitMacAppStore {
             workspaceId: snapshot.workspaceId,
             handle: nil,
             autoCluster: nil,
-            accountSlotId: nil
+            accountSlotId: snapshot.accountSlotId
         )
 
         let createdAgentId: String = await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
@@ -1020,6 +1029,10 @@ extension OrbitMacAppStore {
         }
 
         let createdScope = OrbitSessionScopeKey(hostId: hostId, agentId: createdAgentId)
+        if let draftOverride = draftAccountSlotId(hostId: hostId, provider: snapshot.provider),
+           draftOverride == snapshot.accountSlotId {
+            setDraftAccountSlot(hostId: hostId, provider: snapshot.provider, slotId: nil)
+        }
         let shouldAutoSelect = composer.activeDraftKey == snapshot.draftKey
         let createdCwd = resolvedConversationCwd(hostId: hostId, agentId: createdAgentId) ?? effectiveCwd
         promoteDraftSidePanelScope(hostId: hostId, toAgentId: createdAgentId, newCwd: createdCwd)

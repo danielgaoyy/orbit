@@ -63,6 +63,22 @@ final class OrbitMacSidebarNativeMenuController: NSObject {
 
         menu.addItem(.separator())
 
+        if let store = router.store,
+           let accountMenu = makeProjectDefaultAccountSubmenu(
+               hostId: model.hostId,
+               projectCwd: model.primaryCwd,
+               store: store
+           ) {
+            menu.addItem(
+                makeSubmenuItem(
+                    title: OrbitL10n.tr("Default Account"),
+                    symbol: "person.crop.circle",
+                    submenu: accountMenu
+                )
+            )
+            menu.addItem(.separator())
+        }
+
         menu.addItem(
             makeItem(
                 title: OrbitL10n.tr("Rename Project"),
@@ -494,6 +510,94 @@ final class OrbitMacSidebarNativeMenuController: NSObject {
         )
 
         return menu
+    }
+
+    private func makeProjectDefaultAccountSubmenu(
+        hostId: String,
+        projectCwd: String,
+        store: OrbitMacAppStore
+    ) -> NSMenu? {
+        let providers = store.multiAccountProvidersWithMultipleSlots(hostId: hostId)
+        guard !providers.isEmpty else { return nil }
+
+        let quotas = store.domainQuotas(forHostId: hostId)
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+        let defaultLabel = OrbitL10n.tr("Default")
+
+        func populateProviderItems(into menu: NSMenu, provider: FfiProviderKind) {
+            let slots = OrbitAccountsQuotaLogic.sortAccountSlots(
+                store.providerAccountSlots(hostId: hostId, provider: provider)
+                    .filter { $0.authState != .unauthenticated && $0.authState != .authRequired },
+                quotas: quotas,
+                nowMs: nowMs
+            )
+            let pinnedSlotId = store.exactProjectAccountSlotId(hostId: hostId, cwd: projectCwd, provider: provider)
+            let providerName = OrbitMacComposerLogic.providerDisplayName(provider)
+
+            let autoItem = makeItem(
+                title: OrbitL10n.tr("Use Host Policy (Auto)"),
+                symbol: "sparkles",
+                action: {
+                    store.setProjectAccountSlot(hostId: hostId, cwd: projectCwd, provider: provider, slotId: nil)
+                    store.showToast(
+                        OrbitL10n.fmt("Reset %@ project account to host policy", providerName),
+                        style: .info
+                    )
+                }
+            )
+            autoItem.state = (pinnedSlotId == nil) ? .on : .off
+            menu.addItem(autoItem)
+            menu.addItem(.separator())
+
+            for slot in slots {
+                let displayName = OrbitAccountsQuotaLogic.formatAccountDisplayName(slot, defaultLabel: defaultLabel)
+                let rem = OrbitAccountsQuotaLogic.getSlotRemainingPercent(slot: slot, quotas: quotas, preferWeekly: true)
+                let title = rem.map { "\(displayName) · \($0)%" } ?? displayName
+                let item = makeItem(
+                    title: title,
+                    symbol: "person.crop.circle",
+                    action: {
+                        store.setProjectAccountSlot(
+                            hostId: hostId,
+                            cwd: projectCwd,
+                            provider: provider,
+                            slotId: slot.slotId
+                        )
+                        store.showToast(
+                            OrbitL10n.fmt("Pinned %@ to %@ for this project", providerName, displayName),
+                            style: .success
+                        )
+                    }
+                )
+                item.state = (pinnedSlotId == slot.slotId) ? .on : .off
+                menu.addItem(item)
+            }
+        }
+
+        let root = NSMenu(title: OrbitL10n.tr("Default Account"))
+        root.autoenablesItems = false
+        if providers.count == 1, let single = providers.first {
+            populateProviderItems(into: root, provider: single)
+        } else {
+            for provider in providers {
+                let sub = NSMenu(title: OrbitMacComposerLogic.providerDisplayName(provider))
+                sub.autoenablesItems = false
+                populateProviderItems(into: sub, provider: provider)
+                let pinned = store.exactProjectAccountSlotId(hostId: hostId, cwd: projectCwd, provider: provider)
+                let providerLabel = OrbitMacComposerLogic.providerDisplayName(provider)
+                let title: String = {
+                    guard let pinned,
+                          let slot = store.providerAccountSlots(hostId: hostId, provider: provider)
+                              .first(where: { $0.slotId == pinned }) else {
+                        return providerLabel
+                    }
+                    let short = OrbitAccountsQuotaLogic.formatAccountShortLabel(slot, defaultLabel: defaultLabel)
+                    return "\(providerLabel) (\(short))"
+                }()
+                root.addItem(makeSubmenuItem(title: title, symbol: "person.crop.circle", submenu: sub))
+            }
+        }
+        return root
     }
 
     private func makeExternalEditorSubmenu(

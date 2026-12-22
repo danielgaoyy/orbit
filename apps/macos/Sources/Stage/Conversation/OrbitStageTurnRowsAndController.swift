@@ -1,5 +1,6 @@
 import AppKit
 import Observation
+import os
 import OrbitAppleDesign
 import SwiftUI
 
@@ -9,6 +10,18 @@ import SwiftUI
 struct OrbitVisibleTurnWindow: Equatable {
     let firstKey: String
     let lastKey: String
+}
+
+/// Non-observed synchronous mirror of `overviewReserveWidth` read inside `OrbitStageLaneReserveLayout`
+/// so simultaneous AppKit width-constraint transitions and Overview reserve changes always observe
+/// the matching `(hostWidth, trailingReserve)` pair in the exact same synchronous layout pass.
+final class OrbitStageSyncReserveBox: Sendable {
+    private let state = OSAllocatedUnfairLock<CGFloat>(initialState: 0)
+
+    var trailingReserve: CGFloat {
+        get { state.withLock { $0 } }
+        set { state.withLock { $0 = newValue } }
+    }
 }
 
 @MainActor
@@ -30,7 +43,25 @@ final class OrbitMacStageConversationController {
     var visibleTurnWindow: OrbitVisibleTurnWindow?
     var highlightedTurnKey: String?
     var bottomDockInset: CGFloat = 118
-    var overviewReserveWidth: CGFloat = 0
+    var overviewReserveWidth: CGFloat = 0 {
+        didSet {
+            syncReserveBox.trailingReserve = overviewReserveWidth
+        }
+    }
+    @ObservationIgnored let syncReserveBox = OrbitStageSyncReserveBox()
+    /// Non-observed hook invoked by `OrbitStageContainerViewController` immediately before a
+    /// split-pane width transition changes the reading column width so `OrbitMacScrollViewObserver`
+    /// preserves the user's exact visible turn anchor without triggering any SwiftUI invalidation.
+    @ObservationIgnored var onPrepareForWidthTransition: (() -> Void)?
+    @ObservationIgnored var onDidEndWidthTransition: (() -> Void)?
+
+    func setOverviewReserveWidth(_ nextReserve: CGFloat) {
+        let clamped = nextReserve.isFinite ? max(0, nextReserve) : 0
+        syncReserveBox.trailingReserve = clamped
+        if abs(overviewReserveWidth - clamped) > 0.5 {
+            overviewReserveWidth = clamped
+        }
+    }
 
     func openFindBar() {
         isFindOpen = true

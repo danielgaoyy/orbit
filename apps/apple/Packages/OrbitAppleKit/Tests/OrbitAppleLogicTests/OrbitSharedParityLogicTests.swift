@@ -983,4 +983,137 @@ final class OrbitSharedParityLogicTests: XCTestCase {
         // 7. Patrol duration rollover rounds total seconds before dividing (`119_600ms` -> `"2m 0s"`, never `"1m 60s"`)
         XCTAssertEqual(OrbitPatrolReportModel.formatDuration(119_600), "2m 0s")
     }
+
+    func testMultiAccountProjectPinningPoolTieBreakAndDraftPrecedence() {
+        let slots = [
+            OrbitAccountSlotRecord(
+                provider: "antigravity",
+                slotId: "default",
+                label: "Antigravity (Default)",
+                accountEmail: "main@example.com",
+                isDefault: true,
+                isSystemDefault: true,
+                authState: .ready
+            ),
+            OrbitAccountSlotRecord(
+                provider: "antigravity",
+                slotId: "slot_1",
+                label: "Work",
+                accountEmail: "work@example.com",
+                isDefault: false,
+                isSystemDefault: false,
+                authState: .ready
+            ),
+            OrbitAccountSlotRecord(
+                provider: "antigravity",
+                slotId: "slot_2",
+                label: "Personal",
+                accountEmail: "personal@example.com",
+                isDefault: false,
+                isSystemDefault: false,
+                authState: .ready
+            ),
+        ]
+
+        // System default does not count toward the 3 extra managed slots cap.
+        XCTAssertEqual(OrbitAccountsQuotaLogic.countExtraManagedSlots(slots, provider: "antigravity"), 2)
+        XCTAssertEqual(OrbitAccountsQuotaLogic.countSignedInAccounts(slots, provider: "antigravity"), 3)
+
+        let rootKey = OrbitAccountsQuotaLogic.projectAccountSlotKey(
+            hostId: "host_1",
+            cwd: "/Users/dev/work/",
+            provider: "antigravity"
+        )
+        XCTAssertEqual(rootKey, "host_1::/Users/dev/work::antigravity")
+        let nestedKey = OrbitAccountsQuotaLogic.projectAccountSlotKey(
+            hostId: "host_1",
+            cwd: "/Users/dev/work/subrepo",
+            provider: "antigravity"
+        )
+        let pinMap = [rootKey: "slot_1", nestedKey: "slot_2"]
+        XCTAssertEqual(
+            OrbitAccountsQuotaLogic.resolveProjectAccountSlotId(
+                from: pinMap,
+                hostId: "host_1",
+                cwd: "/Users/dev/work/apps/macos",
+                provider: "antigravity"
+            ),
+            "slot_1"
+        )
+        XCTAssertEqual(
+            OrbitAccountsQuotaLogic.resolveProjectAccountSlotId(
+                from: pinMap,
+                hostId: "host_1",
+                cwd: "/Users/dev/work/subrepo/pkg",
+                provider: "antigravity"
+            ),
+            "slot_2"
+        )
+
+        let quotas = [
+            OrbitQuotaSnapshotRecord(
+                provider: "antigravity",
+                accountSlotId: "slot_1",
+                windows: [
+                    OrbitQuotaWindowRecord(label: "Claude & GPT Models · Weekly Quota", usedPercent: 20),
+                    OrbitQuotaWindowRecord(label: "Claude & GPT Models · 5-Hour Quota", usedPercent: 85),
+                ]
+            ),
+            OrbitQuotaSnapshotRecord(
+                provider: "antigravity",
+                accountSlotId: "slot_2",
+                windows: [
+                    OrbitQuotaWindowRecord(label: "Claude & GPT Models · Weekly Quota", usedPercent: 20),
+                    OrbitQuotaWindowRecord(label: "Claude & GPT Models · 5-Hour Quota", usedPercent: 10),
+                ]
+            ),
+        ]
+
+        // Weekly tie (both 80%) picks slot_2 due to higher 5h headroom (90% vs 15%).
+        let predicted = OrbitAccountsQuotaLogic.predictLeastUsedWeeklySlot(
+            slots: slots,
+            quotas: quotas,
+            model: "claude-opus-4-6",
+            nowMs: 1_000
+        )
+        XCTAssertEqual(predicted?.slotId, "slot_2")
+
+        // Precedence: draftOverride > projectPin > autoLeastUsed > hostDefault
+        let draftResolved = OrbitAccountsQuotaLogic.resolveEffectiveDraftAccount(
+            draftOverrideSlotId: "default",
+            projectPinnedSlotId: "slot_1",
+            slotsForProvider: slots,
+            quotas: quotas,
+            newSessionStrategy: "least_used_weekly",
+            model: "claude-opus-4-6",
+            nowMs: 1_000
+        )
+        XCTAssertEqual(draftResolved.source, .draftOverride)
+        XCTAssertEqual(draftResolved.explicitRequestSlotId, "default")
+
+        let projectResolved = OrbitAccountsQuotaLogic.resolveEffectiveDraftAccount(
+            draftOverrideSlotId: nil,
+            projectPinnedSlotId: "slot_1",
+            slotsForProvider: slots,
+            quotas: quotas,
+            newSessionStrategy: "least_used_weekly",
+            model: "claude-opus-4-6",
+            nowMs: 1_000
+        )
+        XCTAssertEqual(projectResolved.source, .projectPin)
+        XCTAssertEqual(projectResolved.explicitRequestSlotId, "slot_1")
+
+        let autoResolved = OrbitAccountsQuotaLogic.resolveEffectiveDraftAccount(
+            draftOverrideSlotId: nil,
+            projectPinnedSlotId: nil,
+            slotsForProvider: slots,
+            quotas: quotas,
+            newSessionStrategy: "least_used_weekly",
+            model: "claude-opus-4-6",
+            nowMs: 1_000
+        )
+        XCTAssertEqual(autoResolved.source, .autoLeastUsed)
+        XCTAssertEqual(autoResolved.slot?.slotId, "slot_2")
+        XCTAssertNil(autoResolved.explicitRequestSlotId)
+    }
 }

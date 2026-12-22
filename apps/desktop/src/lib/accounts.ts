@@ -381,3 +381,171 @@ export function formatResetRemaining(
   const remHours = hours % 24;
   return remHours > 0 ? formatters.daysHours(days, remHours) : formatters.days(days);
 }
+
+export function normalizeProjectPathForAccountPin(rawPath: string): string {
+  let clean = rawPath.trim().replace(/\\/g, "/");
+  if (!clean) return "";
+  while (clean.length > 1 && clean.endsWith("/")) {
+    clean = clean.slice(0, -1);
+  }
+  return clean;
+}
+
+export function projectAccountSlotKey(
+  hostId: string,
+  cwd: string,
+  provider: ProviderKind | string,
+): string {
+  const h = hostId.trim();
+  const p = normalizeProjectPathForAccountPin(cwd);
+  const prov = String(provider).trim();
+  if (!h || !p || !prov) return "";
+  return `${h}::${p}::${prov}`;
+}
+
+/**
+ * Resolve a project-pinned account slot for `(hostId, cwd, provider)` using exact match first,
+ * then longest matching ancestor directory prefix so subdirectories inherit project pins.
+ */
+export function resolveProjectAccountSlotId(
+  map: Readonly<Record<string, string>> | null | undefined,
+  hostId: string | null | undefined,
+  cwd: string | null | undefined,
+  provider: ProviderKind | null | undefined,
+): string | null {
+  if (!map || !hostId || !cwd || !provider) return null;
+  const h = hostId.trim();
+  const normCwd = normalizeProjectPathForAccountPin(cwd);
+  if (!h || !normCwd) return null;
+
+  const exact = map[`${h}::${normCwd}::${provider}`]?.trim();
+  if (exact) return exact;
+
+  const prefix = `${h}::`;
+  const suffix = `::${provider}`;
+  let bestLen = -1;
+  let bestSlot: string | null = null;
+  for (const [k, rawVal] of Object.entries(map)) {
+    const val = rawVal?.trim();
+    if (!val || !k.startsWith(prefix) || !k.endsWith(suffix)) continue;
+    const rawDir = k.slice(prefix.length, k.length - suffix.length);
+    const pinnedDir = normalizeProjectPathForAccountPin(rawDir);
+    if (!pinnedDir) continue;
+    if (pinnedDir === normCwd) return val;
+    const dirWithSlash = pinnedDir === "/" ? "/" : `${pinnedDir}/`;
+    if (normCwd.startsWith(dirWithSlash) && pinnedDir.length > bestLen) {
+      bestLen = pinnedDir.length;
+      bestSlot = val;
+    }
+  }
+  return bestSlot;
+}
+
+/**
+ * Predict the slot the daemon will pick when `new_session_strategy === "least_used_weekly"`
+ * (pool-aware weekly remaining %, broken by pool-aware 5h/effective headroom %, then default).
+ */
+export function predictLeastUsedWeeklySlot(
+  slots: readonly ProviderAccountSlot[],
+  quotas: readonly ProviderQuotaSnapshot[],
+  model: string | null = null,
+  nowMs = Date.now(),
+): ProviderAccountSlot | null {
+  let best: {
+    slot: ProviderAccountSlot;
+    known: boolean;
+    weeklyRem: number;
+    effRem: number;
+    isDef: boolean;
+  } | null = null;
+  for (const slot of slots) {
+    if (
+      slot.auth_state === "unauthenticated" ||
+      slot.auth_state === "auth_required" ||
+      slot.auth_state === "exhausted"
+    ) {
+      continue;
+    }
+    if (slot.cooldown_until) {
+      const ts = Date.parse(slot.cooldown_until);
+      if (!Number.isNaN(ts) && ts > nowMs) continue;
+    }
+    if (isSlotExhausted(slot, quotas, nowMs, { model })) continue;
+    const weeklyRem = getSlotRemainingPercent(slot, quotas, { model, preferWeekly: true });
+    const effRem = getSlotRemainingPercent(slot, quotas, { model, preferWeekly: false });
+    const cand = {
+      slot,
+      known: weeklyRem !== null,
+      weeklyRem: weeklyRem ?? -1,
+      effRem: effRem ?? -1,
+      isDef: Boolean(slot.is_default),
+    };
+    const isBetter =
+      !best ||
+      (cand.known && !best.known) ||
+      (cand.known === best.known &&
+        (cand.weeklyRem > best.weeklyRem ||
+          (cand.weeklyRem === best.weeklyRem &&
+            (cand.effRem > best.effRem ||
+              (cand.effRem === best.effRem && cand.isDef && !best.isDef)))));
+    if (isBetter) {
+      best = cand;
+    }
+  }
+  return best?.slot ?? null;
+}
+
+export type DraftAccountSource = "draft_override" | "project_pin" | "auto_least_used" | "host_default";
+
+export interface ResolvedDraftAccount {
+  slot: ProviderAccountSlot | null;
+  source: DraftAccountSource;
+  explicitRequestSlotId: string | null;
+}
+
+/**
+ * Resolve effective new-session account with strict precedence:
+ * `draftOverride > projectPin > hostPolicy (least_used_weekly / default_slot)`.
+ */
+export function resolveEffectiveDraftAccount(args: {
+  draftOverrideSlotId: string | null | undefined;
+  projectPinnedSlotId: string | null | undefined;
+  slotsForProvider: readonly ProviderAccountSlot[];
+  quotas: readonly ProviderQuotaSnapshot[];
+  newSessionStrategy: "default_slot" | "least_used_weekly" | null | undefined;
+  model?: string | null;
+  nowMs?: number;
+}): ResolvedDraftAccount {
+  const findAuthenticated = (rawId: string | null | undefined): ProviderAccountSlot | null => {
+    const id = rawId?.trim();
+    if (!id) return null;
+    const matched = args.slotsForProvider.find((s) => s.slot_id === id) ?? null;
+    if (!matched) return null;
+    if (matched.auth_state === "unauthenticated" || matched.auth_state === "auth_required") {
+      return null;
+    }
+    return matched;
+  };
+
+  const draftSlot = findAuthenticated(args.draftOverrideSlotId);
+  if (draftSlot) {
+    return { slot: draftSlot, source: "draft_override", explicitRequestSlotId: draftSlot.slot_id };
+  }
+  const projectSlot = findAuthenticated(args.projectPinnedSlotId);
+  if (projectSlot) {
+    return { slot: projectSlot, source: "project_pin", explicitRequestSlotId: projectSlot.slot_id };
+  }
+  if (args.newSessionStrategy === "least_used_weekly" && args.slotsForProvider.length > 1) {
+    const predicted = predictLeastUsedWeeklySlot(
+      args.slotsForProvider,
+      args.quotas,
+      args.model ?? null,
+      args.nowMs ?? Date.now(),
+    );
+    if (predicted) {
+      return { slot: predicted, source: "auto_least_used", explicitRequestSlotId: null };
+    }
+  }
+  const fallback = resolveActiveSlotForAgent(null, args.slotsForProvider, null);
+  return { slot: fallback, source: "host_default", explicitRequestSlotId: null };
+}

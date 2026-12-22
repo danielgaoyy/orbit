@@ -14481,10 +14481,11 @@ public struct FfiHostDetail: Equatable, Hashable {
     public var workflowRuns: [FfiWorkflowRunRecord]
     public var archivedWorkspaces: [FfiWorkspaceSummary]
     public var workspaceScripts: [String: [FfiWorkspaceScriptInfo]]?
+    public var accountSlotsSnapshotJson: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(revision: UInt64, host: FfiHostCard, discoveredProjects: [FfiDiscoveredProject], directoryListing: FfiDirectoryListing?, providerCatalogs: [FfiProviderModelCatalog], workspaces: [FfiWorkspaceSummary], agents: [FfiAgentCard], archivedAgents: [FfiAgentCard], lastCreatedAgentId: String?, replacedOptimisticAgents: [String: String], quotas: [FfiProviderQuota], terminals: [FfiTerminalSummary], activeTerminalId: String?, activeTerminalSlot: UInt8, schedules: [FfiScheduleSpec], providerSubagents: [String: [FfiProviderSubagentDescriptor]], gitReposByCwd: [String: FfiGitReposInspection], workspaceBoards: [String: FfiWorkspaceBoardSnapshot], workspaceEvents: [String: [FfiWorkspaceEvent]], workspaceOrganizeStatus: [String: FfiWorkspaceOrganizeStatus], acpAgents: [FfiAcpAgentAvailability], artifacts: [FfiArtifactSummary], conditionalTimers: [FfiConditionalTimerRecord], goalRuns: [FfiGoalRunRecord], monitorWatches: [FfiMonitorWatchRecord], workflowRuns: [FfiWorkflowRunRecord], archivedWorkspaces: [FfiWorkspaceSummary] = [], workspaceScripts: [String: [FfiWorkspaceScriptInfo]]? = nil) {
+    public init(revision: UInt64, host: FfiHostCard, discoveredProjects: [FfiDiscoveredProject], directoryListing: FfiDirectoryListing?, providerCatalogs: [FfiProviderModelCatalog], workspaces: [FfiWorkspaceSummary], agents: [FfiAgentCard], archivedAgents: [FfiAgentCard], lastCreatedAgentId: String?, replacedOptimisticAgents: [String: String], quotas: [FfiProviderQuota], terminals: [FfiTerminalSummary], activeTerminalId: String?, activeTerminalSlot: UInt8, schedules: [FfiScheduleSpec], providerSubagents: [String: [FfiProviderSubagentDescriptor]], gitReposByCwd: [String: FfiGitReposInspection], workspaceBoards: [String: FfiWorkspaceBoardSnapshot], workspaceEvents: [String: [FfiWorkspaceEvent]], workspaceOrganizeStatus: [String: FfiWorkspaceOrganizeStatus], acpAgents: [FfiAcpAgentAvailability], artifacts: [FfiArtifactSummary], conditionalTimers: [FfiConditionalTimerRecord], goalRuns: [FfiGoalRunRecord], monitorWatches: [FfiMonitorWatchRecord], workflowRuns: [FfiWorkflowRunRecord], archivedWorkspaces: [FfiWorkspaceSummary] = [], workspaceScripts: [String: [FfiWorkspaceScriptInfo]]? = nil, accountSlotsSnapshotJson: String? = nil) {
         self.revision = revision
         self.host = host
         self.discoveredProjects = discoveredProjects
@@ -14513,6 +14514,7 @@ public struct FfiHostDetail: Equatable, Hashable {
         self.workflowRuns = workflowRuns
         self.archivedWorkspaces = archivedWorkspaces
         self.workspaceScripts = workspaceScripts
+        self.accountSlotsSnapshotJson = accountSlotsSnapshotJson
     }
 
     
@@ -14558,7 +14560,8 @@ public struct FfiConverterTypeFfiHostDetail: FfiConverterRustBuffer {
                 monitorWatches: FfiConverterSequenceTypeFfiMonitorWatchRecord.read(from: &buf), 
                 workflowRuns: FfiConverterSequenceTypeFfiWorkflowRunRecord.read(from: &buf), 
                 archivedWorkspaces: FfiConverterSequenceTypeFfiWorkspaceSummary.read(from: &buf), 
-                workspaceScripts: FfiConverterOptionDictionaryStringSequenceTypeFfiWorkspaceScriptInfo.read(from: &buf)
+                workspaceScripts: FfiConverterOptionDictionaryStringSequenceTypeFfiWorkspaceScriptInfo.read(from: &buf), 
+                accountSlotsSnapshotJson: FfiConverterOptionString.read(from: &buf)
         )
     }
 
@@ -14591,6 +14594,7 @@ public struct FfiConverterTypeFfiHostDetail: FfiConverterRustBuffer {
         FfiConverterSequenceTypeFfiWorkflowRunRecord.write(value.workflowRuns, into: &buf)
         FfiConverterSequenceTypeFfiWorkspaceSummary.write(value.archivedWorkspaces, into: &buf)
         FfiConverterOptionDictionaryStringSequenceTypeFfiWorkspaceScriptInfo.write(value.workspaceScripts, into: &buf)
+        FfiConverterOptionString.write(value.accountSlotsSnapshotJson, into: &buf)
     }
 }
 

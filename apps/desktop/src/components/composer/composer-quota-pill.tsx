@@ -19,7 +19,9 @@ import {
   hasCustomAccountAlias,
   isMultiAccountProvider,
   isSlotExhausted,
+  predictLeastUsedWeeklySlot,
   resolveActiveSlotForAgent,
+  resolveProjectAccountSlotId,
 } from "@/lib/accounts";
 import { shouldRunWithTtl, useAutoRevalidate } from "@/lib/auto-revalidate";
 import {
@@ -64,49 +66,6 @@ export interface ComposerQuotaPillProps {
 }
 
 /**
- * Predict the slot the daemon will pick when `new_session_strategy === "least_used_weekly"` and
- * no explicit per-draft slot override is set, so users see the exact account before sending.
- */
-function pickPredictedLeastUsedWeeklySlot(
-  slots: readonly ProviderAccountSlot[],
-  quotas: readonly ProviderQuotaSnapshot[],
-  model: string | null,
-): ProviderAccountSlot | null {
-  const nowMs = Date.now();
-  let best: { slot: ProviderAccountSlot; known: boolean; rem: number; isDef: boolean } | null = null;
-  for (const slot of slots) {
-    if (
-      slot.auth_state === "unauthenticated" ||
-      slot.auth_state === "auth_required" ||
-      slot.auth_state === "exhausted"
-    ) {
-      continue;
-    }
-    if (slot.cooldown_until) {
-      const ts = Date.parse(slot.cooldown_until);
-      if (!Number.isNaN(ts) && ts > nowMs) continue;
-    }
-    if (isSlotExhausted(slot, quotas, nowMs, { model })) continue;
-    const weeklyRem = getSlotRemainingPercent(slot, quotas, { model, preferWeekly: true });
-    const cand = {
-      slot,
-      known: weeklyRem !== null,
-      rem: weeklyRem ?? -1,
-      isDef: Boolean(slot.is_default),
-    };
-    if (
-      !best ||
-      (cand.known && !best.known) ||
-      (cand.known === best.known &&
-        (cand.rem > best.rem || (cand.rem === best.rem && cand.isDef && !best.isDef)))
-    ) {
-      best = cand;
-    }
-  }
-  return best?.slot ?? null;
-}
-
-/**
  * Unified Account + Weekly Quota capsule for `ComposerFooterBar`.
  *
  * - Single account: stays visually identical (`— 剩余 99%`) with click-only cadence breakdown.
@@ -142,11 +101,35 @@ export const ComposerQuotaPill = memo(function ComposerQuotaPill({
     if (agentId || !hostId || !provider) return null;
     return s.draftAccountSlots[`${hostId}::${provider}`] ?? null;
   });
+  const selectedWorkspaceCwd = useOrbitSelector((s) => s.selectedWorkspaceCwd);
+  const projectAccountSlots = useOrbitSelector((s) => s.projectAccountSlots);
   const activeFailover = useOrbitSelector((s) =>
     agentId
       ? (s.hostDetails[hostId]?.active_failovers?.find((f) => f.agent_id === agentId) ?? null)
       : null,
   );
+
+  const projectPinnedSlotId = useMemo(() => {
+    if (agentId || !hostId || !provider || !selectedWorkspaceCwd) return null;
+    const raw = resolveProjectAccountSlotId(
+      projectAccountSlots,
+      hostId,
+      selectedWorkspaceCwd,
+      provider,
+    );
+    if (!raw) return null;
+    const pSlots = allSlots.filter((sl) => sl.provider === provider);
+    if (pSlots.length === 0) return raw;
+    const matched = pSlots.find((sl) => sl.slot_id === raw);
+    if (
+      !matched ||
+      matched.auth_state === "unauthenticated" ||
+      matched.auth_state === "auth_required"
+    ) {
+      return null;
+    }
+    return raw;
+  }, [agentId, hostId, provider, selectedWorkspaceCwd, projectAccountSlots, allSlots]);
 
   const effectiveDraftOverrideSlotId = useMemo(() => {
     if (!draftOverrideSlotId || !provider) return null;
@@ -176,7 +159,9 @@ export const ComposerQuotaPill = memo(function ComposerQuotaPill({
     }
   }, [agentId, hostId, provider, draftOverrideSlotId, effectiveDraftOverrideSlotId, allSlots.length]);
 
-  const pinnedSlotId = agentId ? agentPinnedSlotId : effectiveDraftOverrideSlotId;
+  const pinnedSlotId = agentId
+    ? agentPinnedSlotId
+    : (effectiveDraftOverrideSlotId ?? projectPinnedSlotId);
 
   const [internalOpen, setInternalOpen] = useState(false);
   const [busySlotId, setBusySlotId] = useState<string | null>(null);
@@ -260,6 +245,7 @@ export const ComposerQuotaPill = memo(function ComposerQuotaPill({
   const isLeastUsedDraftAuto =
     !agentId &&
     !effectiveDraftOverrideSlotId &&
+    !projectPinnedSlotId &&
     failoverPolicy?.new_session_strategy === "least_used_weekly";
 
   const { providerSlots, signedInCount, activeSlot, snapshot, presentation, resetAtIso } =
@@ -285,7 +271,7 @@ export const ComposerQuotaPill = memo(function ComposerQuotaPill({
         : { provider, labels: undefined };
       const predictedAutoSlot =
         isLeastUsedDraftAuto && pSlots.length > 1
-          ? pickPredictedLeastUsedWeeklySlot(pSlots, quotas, model)
+          ? predictLeastUsedWeeklySlot(pSlots, quotas, model)
           : null;
       const slot =
         predictedAutoSlot ?? resolveActiveSlotForAgent(slotHint, pSlots, activeFailover);
@@ -370,7 +356,9 @@ export const ComposerQuotaPill = memo(function ComposerQuotaPill({
   const atAccountCap = extraCount >= maxExtraSlots;
 
   const showAccountLabelOnTrigger = Boolean(
-    activeSlot && supportsMultiAccount && (signedInCount >= 2 || Boolean(effectiveDraftOverrideSlotId)),
+    activeSlot &&
+      supportsMultiAccount &&
+      (signedInCount >= 2 || Boolean(effectiveDraftOverrideSlotId) || Boolean(projectPinnedSlotId)),
   );
   const showSwitcherSection = Boolean(
     supportsMultiAccount && (providerSlots.length >= 2 || canOneClickLogin),
@@ -394,7 +382,11 @@ export const ComposerQuotaPill = memo(function ComposerQuotaPill({
       }
       const displayName = formatAccountDisplayName(slot, t("accounts.defaultLabel"));
       if (!agentId) {
-        orbitActions.setDraftAccountSlot(hostId, provider, slot.slot_id);
+        if (projectPinnedSlotId && projectPinnedSlotId === slot.slot_id) {
+          orbitActions.setDraftAccountSlot(hostId, provider, null);
+        } else {
+          orbitActions.setDraftAccountSlot(hostId, provider, slot.slot_id);
+        }
         orbitActions.showToast(t("accounts.draftSelectedToast", { label: displayName }));
         setOpen(false);
         return;
@@ -435,6 +427,7 @@ export const ComposerQuotaPill = memo(function ComposerQuotaPill({
       provider,
       busySlotId,
       agentId,
+      projectPinnedSlotId,
       scopeKey,
       presentation.isZeroExhausted,
       activeSlot?.slot_id,
@@ -629,6 +622,10 @@ export const ComposerQuotaPill = memo(function ComposerQuotaPill({
                     {effectiveDraftOverrideSlotId && !agentId ? (
                       <span className="bg-surface-recessed text-ink-secondary shrink-0 rounded-[4px] px-1 py-0.5 text-[10px] leading-none font-medium">
                         {t("accounts.draftOverrideBadge")}
+                      </span>
+                    ) : projectPinnedSlotId && !agentId ? (
+                      <span className="bg-surface-recessed text-ink-secondary shrink-0 rounded-[4px] px-1 py-0.5 text-[10px] leading-none font-medium">
+                        {t("accounts.projectPinnedBadge")}
                       </span>
                     ) : activeSlot?.is_default && signedInCount >= 2 ? (
                       <span className="bg-surface-recessed text-ink-muted shrink-0 rounded-[4px] px-1 py-0.5 text-[10px] leading-none font-medium">

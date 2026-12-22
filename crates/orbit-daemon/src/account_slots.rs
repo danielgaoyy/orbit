@@ -1252,7 +1252,8 @@ impl AccountSlotsManager {
         let pool_cooldowns = self.exhausted_pool_cooldowns.read().await.clone();
         let model_pool = model.and_then(|m| model_quota_pool_key(provider, m));
         let now = Utc::now();
-        let mut best: Option<(bool, f32, bool, String)> = None;
+        // Score tuple: (has_known_quota, weekly_pool_remaining, effective_min_pool_remaining, is_default, slot_id)
+        let mut best: Option<(bool, f32, f32, bool, String)> = None;
         for slot in &effective {
             if matches!(
                 slot.auth_state,
@@ -1278,25 +1279,32 @@ impl AccountSlotsManager {
             }
             let weekly_rem =
                 snap.and_then(|q| quota_snapshot_pool_remaining_for_model(q, model, true));
+            let effective_rem =
+                snap.and_then(|q| quota_snapshot_pool_remaining_for_model(q, model, false));
             let score = (
                 weekly_rem.is_some(),
                 weekly_rem.unwrap_or(-1.0),
+                effective_rem.unwrap_or(-1.0),
                 slot.is_default,
             );
             let is_better = match &best {
                 None => true,
-                Some((b_known, b_rem, b_def, _)) => {
+                Some((b_known, b_rem, b_eff, b_def, _)) => {
                     (score.0 && !*b_known)
                         || (score.0 == *b_known
-                            && (score.1 > *b_rem
-                                || ((score.1 - *b_rem).abs() < f32::EPSILON && score.2 && !*b_def)))
+                            && (score.1 > *b_rem + f32::EPSILON
+                                || ((score.1 - *b_rem).abs() <= f32::EPSILON
+                                    && (score.2 > *b_eff + f32::EPSILON
+                                        || ((score.2 - *b_eff).abs() <= f32::EPSILON
+                                            && score.3
+                                            && !*b_def)))))
                 }
             };
             if is_better {
-                best = Some((score.0, score.1, score.2, slot.slot_id.clone()));
+                best = Some((score.0, score.1, score.2, score.3, slot.slot_id.clone()));
             }
         }
-        best.map(|(_, _, _, sid)| sid)
+        best.map(|(_, _, _, _, sid)| sid)
             .or(self.default_slot_for(provider).await)
     }
 
@@ -3984,5 +3992,113 @@ mod tests {
             Some(QuotaProbeStatus::Ready),
             None,
         )));
+    }
+
+    #[tokio::test]
+    async fn select_slot_for_new_session_breaks_weekly_ties_using_model_pool_5h_headroom() {
+        use orbit_protocol::QuotaWindow;
+
+        let dir = std::env::temp_dir().join(format!("orbit_pool_tiebreak_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let mgr = AccountSlotsManager::open(&dir).expect("open");
+        let (slot_1, _, _) = mgr
+            .create_slot(
+                ProviderKind::Antigravity,
+                "Work".into(),
+                Some(AccountIsolationKind::EnvDir),
+            )
+            .await
+            .expect("slot_1");
+        let (slot_2, _, _) = mgr
+            .create_slot(
+                ProviderKind::Antigravity,
+                "Personal".into(),
+                Some(AccountIsolationKind::EnvDir),
+            )
+            .await
+            .expect("slot_2");
+        mgr.mark_slot_auth_state(
+            ProviderKind::Antigravity,
+            &slot_1.slot_id,
+            AccountSlotAuthState::Ready,
+            None,
+        )
+        .await;
+        mgr.mark_slot_auth_state(
+            ProviderKind::Antigravity,
+            &slot_2.slot_id,
+            AccountSlotAuthState::Ready,
+            None,
+        )
+        .await;
+        mgr.set_default_slot(ProviderKind::Antigravity, &slot_1.slot_id)
+            .await
+            .expect("set default slot_1");
+
+        let mut policy = mgr.get_policy().await;
+        policy.new_session_strategy = AccountSelectionStrategy::LeastUsedWeekly;
+        mgr.set_policy(policy).await.expect("set policy");
+
+        let now = Utc::now();
+        // Both accounts tie at 80% weekly for Claude/GPT pool, but slot_2 has 90% 5h headroom vs 15% on slot_1.
+        mgr.update_cached_quotas(&[
+            ProviderQuotaSnapshot {
+                provider: ProviderKind::Antigravity,
+                status: Some(QuotaProbeStatus::Ready),
+                account_slot_id: Some(slot_1.slot_id.clone()),
+                account_label: Some("work@example.com".into()),
+                windows: vec![
+                    QuotaWindow {
+                        label: "Claude and GPT models · Weekly Quota".into(),
+                        used_percent: 20.0,
+                        resets_at: None,
+                        unknown: false,
+                    },
+                    QuotaWindow {
+                        label: "Claude and GPT models · 5-Hour Window".into(),
+                        used_percent: 85.0,
+                        resets_at: None,
+                        unknown: false,
+                    },
+                ],
+                credits_remaining: None,
+                error: None,
+                updated_at: now,
+            },
+            ProviderQuotaSnapshot {
+                provider: ProviderKind::Antigravity,
+                status: Some(QuotaProbeStatus::Ready),
+                account_slot_id: Some(slot_2.slot_id.clone()),
+                account_label: Some("personal@example.com".into()),
+                windows: vec![
+                    QuotaWindow {
+                        label: "Claude and GPT models · Weekly Quota".into(),
+                        used_percent: 20.0,
+                        resets_at: None,
+                        unknown: false,
+                    },
+                    QuotaWindow {
+                        label: "Claude and GPT models · 5-Hour Window".into(),
+                        used_percent: 10.0,
+                        resets_at: None,
+                        unknown: false,
+                    },
+                ],
+                credits_remaining: None,
+                error: None,
+                updated_at: now,
+            },
+        ])
+        .await;
+
+        assert_eq!(
+            mgr.select_slot_for_new_session(ProviderKind::Antigravity, Some("claude-opus-4-6"))
+                .await
+                .as_deref(),
+            Some(slot_2.slot_id.as_str()),
+            "weekly tie must prefer the account with higher 5h pool headroom"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

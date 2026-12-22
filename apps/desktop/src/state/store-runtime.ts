@@ -131,6 +131,12 @@ export interface OrbitCrossSliceActions {
     opts?: { fromRemote?: boolean; syncLiveDraft?: boolean },
   ): void;
   setDraftAccountSlot(hostId: string, provider: ProviderKind, slotId: string | null): void;
+  setProjectAccountSlot(
+    hostId: string,
+    cwd: string,
+    provider: ProviderKind,
+    slotId: string | null,
+  ): void;
   toggleActiveFastMode(action?: "toggle" | "enable" | "disable" | boolean): void;
   setComposerDraft(text: string, opts?: { fromRemote?: boolean; immediate?: boolean }): void;
   syncComposerDraftScope(scopeKey: string, text: string, immediate?: boolean): void;

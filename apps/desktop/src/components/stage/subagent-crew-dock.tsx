@@ -119,7 +119,6 @@ export const SubagentCrewList = memo(function SubagentCrewList({
   agentId,
   subagents,
 }: {
-  hostId: string;
   agentId: string;
   subagents: readonly SessionSubagentWithAvatar[];
 }) {
@@ -138,6 +137,7 @@ export const SubagentCrewList = memo(function SubagentCrewList({
         const stateText = formatAgentListItemStatusLabel(sa.status, t);
         const effortText = sa.childEffort ? formatEffortLabel(sa.childEffort, t) : null;
         const showModel = Boolean(sa.modelLabel) && depth < 4;
+        const secondaryMeta = sa.remoteHostName && !showModel ? sa.remoteHostName : null;
         const tooltip = buildAgentListItemTooltip({
           title: sa.title,
           lineage: lineageText,
@@ -163,7 +163,7 @@ export const SubagentCrewList = memo(function SubagentCrewList({
             agentLabel={sa.agentLabel}
             preferAgentLabel={!showModel}
             statusLabel={stateText}
-            secondaryMeta={sa.remoteHostName && !showModel ? sa.remoteHostName : null}
+            secondaryMeta={secondaryMeta}
             indentLevel={indentLevels}
             tooltip={tooltip}
             onClick={() => openSubagent(sa.parentAgentId || agentId, sa)}

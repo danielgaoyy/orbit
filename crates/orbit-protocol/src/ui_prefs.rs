@@ -210,6 +210,8 @@ pub struct ClientUiPreferencesView {
     pub default_effort_by_provider: BTreeMap<String, String>,
     #[serde(default)]
     pub default_fast_mode_by_provider: BTreeMap<String, bool>,
+    #[serde(default)]
+    pub project_account_slots: BTreeMap<String, String>,
     pub default_use_worktree: bool,
     pub worktree_branch_prefix: String,
 
@@ -941,6 +943,9 @@ define_ui_prefs! {
             parse = |v: &serde_json::Value| Some(parse_cloud_opt_str(v));
         default_fast_mode_by_provider: bool => mark_general, max = MAX_PROVIDER_PREF_ENTRIES, trim_key = true,
             prefix = "default_fast_mode/", tx = |v| v, seed = |_| true, parse = serde_json::Value::as_bool;
+        project_account_slots: Option<String> => mark_general, max = MAX_UI_PREF_MAP_ENTRIES, trim_key = true,
+            prefix = "project_account_slot/", tx = trim_non_empty_opt, seed = Option::is_some,
+            parse = |v: &serde_json::Value| Some(parse_cloud_opt_str(v));
     ],
     ts_maps: [
         pa_last_visit_ms (pa_last_visit_ms: BTreeMap<String, i64>) => mark_general, max = MAX_UI_PREF_MAP_ENTRIES, prefix = "pa_last_visit/";
@@ -1082,6 +1087,7 @@ impl ClientUiPrefsState {
                 .iter()
                 .map(|(k, v)| (k.clone(), v.value))
                 .collect(),
+            project_account_slots: flatten_opt_string_map(&self.project_account_slots),
             default_use_worktree: timed_copy_or(&self.default_use_worktree, false),
             worktree_branch_prefix: timed_str_or(&self.worktree_branch_prefix, "auto"),
             theme_mode: timed_str_or(&self.theme_mode, "system"),
@@ -1396,6 +1402,10 @@ mod tests {
                     Some("high".into()),
                 )])),
                 default_fast_mode_by_provider: Some(BTreeMap::from([("codex".into(), true)])),
+                project_account_slots: Some(BTreeMap::from([(
+                    "h1::/repo::antigravity".into(),
+                    Some("slot_2".into()),
+                )])),
                 default_use_worktree: Some(true),
                 worktree_branch_prefix: Some("feat/".into()),
                 theme_mode: Some("oled".into()),
@@ -1468,6 +1478,7 @@ mod tests {
         expected_legacy.default_model_by_provider.clear();
         expected_legacy.default_effort_by_provider.clear();
         expected_legacy.default_fast_mode_by_provider.clear();
+        expected_legacy.project_account_slots.clear();
         expected_legacy.pa_last_visit_ms.clear();
         expected_legacy.dismissed_goal_ids.clear();
         assert_eq!(from_legacy, expected_legacy);
@@ -1487,5 +1498,58 @@ mod tests {
             .map(|(k, _, _)| k)
             .collect();
         assert_eq!(sys_keys, vec!["orbit.ui_pref.v2/locale"]);
+    }
+
+    #[test]
+    fn project_account_slots_patch_clear_and_cloud_roundtrip() {
+        let key_a = "host_1::/Users/dev/work::antigravity".to_string();
+        let key_b = "host_1::/Users/dev/personal::codex".to_string();
+        let mut state = ClientUiPrefsState::default();
+        let mask = state.apply_patch(
+            ClientUiPreferencesPatch {
+                project_account_slots: Some(BTreeMap::from([
+                    (key_a.clone(), Some("slot_2".into())),
+                    (key_b.clone(), Some("default".into())),
+                ])),
+                ..Default::default()
+            },
+            5_000,
+            false,
+        );
+        assert!(mask.any_changed);
+        let view = state.to_view(1);
+        assert_eq!(
+            view.project_account_slots.get(&key_a).map(String::as_str),
+            Some("slot_2")
+        );
+        assert_eq!(
+            view.project_account_slots.get(&key_b).map(String::as_str),
+            Some("default")
+        );
+
+        // Clearing key_a via None tombstones it and removes it from the projected map.
+        state.apply_patch(
+            ClientUiPreferencesPatch {
+                project_account_slots: Some(BTreeMap::from([(key_a.clone(), None)])),
+                ..Default::default()
+            },
+            6_000,
+            false,
+        );
+        let view2 = state.to_view(2);
+        assert!(!view2.project_account_slots.contains_key(&key_a));
+        assert_eq!(
+            view2.project_account_slots.get(&key_b).map(String::as_str),
+            Some("default")
+        );
+
+        // Cloud v2 export/import preserves both the tombstone and the remaining pin.
+        let mut synced = ClientUiPrefsState::default();
+        for (k, v, ts) in state.to_cloud_pref_entries() {
+            if k.starts_with(CLOUD_UI_PREF_V2_PREFIX) {
+                synced.merge_cloud_pref_entry(&k, &v, ts);
+            }
+        }
+        assert_eq!(state, synced);
     }
 }

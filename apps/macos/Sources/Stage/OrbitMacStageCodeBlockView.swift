@@ -624,6 +624,15 @@ struct OrbitMacCodeLineNumberGutterView: NSViewRepresentable {
     let minWidth: CGFloat
     let inkColor: NSColor
 
+    final class Coordinator {
+        var cachedKey: (lineCount: Int, fontSize: Int, lineSpacing: Int, minWidth: Int)?
+        var cachedSize: CGSize?
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
     func makeNSView(context: Context) -> NSTextView {
         let storage = NSTextStorage()
         let lm = NSLayoutManager()
@@ -644,12 +653,12 @@ struct OrbitMacCodeLineNumberGutterView: NSViewRepresentable {
         tv.textContainerInset = .zero
         tv.isHorizontallyResizable = false
         tv.isVerticallyResizable = false
-        applyContent(to: tv)
+        applyContent(to: tv, coordinator: context.coordinator)
         return tv
     }
 
     func updateNSView(_ nsView: NSTextView, context: Context) {
-        applyContent(to: nsView)
+        applyContent(to: nsView, coordinator: context.coordinator)
     }
 
     func sizeThatFits(
@@ -657,6 +666,17 @@ struct OrbitMacCodeLineNumberGutterView: NSViewRepresentable {
         nsView: NSTextView,
         context: Context
     ) -> CGSize? {
+        let key = (
+            lineCount: lineCount,
+            fontSize: Int((codeFontSize * 10).rounded()),
+            lineSpacing: Int((lineSpacing * 10).rounded()),
+            minWidth: Int((minWidth * 10).rounded())
+        )
+        if let cached = context.coordinator.cachedSize,
+           let prev = context.coordinator.cachedKey,
+           prev == key {
+            return cached
+        }
         guard let lm = nsView.layoutManager, let tc = nsView.textContainer else {
             return CGSize(width: minWidth, height: ceil(codeFontSize + 2))
         }
@@ -666,10 +686,16 @@ struct OrbitMacCodeLineNumberGutterView: NSViewRepresentable {
         }
         lm.ensureLayout(for: tc)
         let used = lm.usedRect(for: tc)
-        return CGSize(width: max(minWidth, ceil(used.width)), height: max(ceil(codeFontSize + 2), ceil(used.height)))
+        let size = CGSize(
+            width: max(minWidth, ceil(used.width)),
+            height: max(ceil(codeFontSize + 2), ceil(used.height))
+        )
+        context.coordinator.cachedKey = key
+        context.coordinator.cachedSize = size
+        return size
     }
 
-    private func applyContent(to textView: NSTextView) {
+    private func applyContent(to textView: NSTextView, coordinator: Coordinator) {
         let numbers = OrbitStageMarkdownCache.gutterText(lineCount: lineCount)
         let font = OrbitStageMarkdownCache.monospacedFont(size: codeFontSize, bold: false, italic: false)
         let metrics = OrbitTextLineMetrics.resolve(for: font, desiredLineSpacing: lineSpacing)
@@ -689,6 +715,8 @@ struct OrbitMacCodeLineNumberGutterView: NSViewRepresentable {
         if textView.textStorage?.string != numbers
             || textView.textStorage?.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor != inkColor
             || (textView.textStorage?.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)?.pointSize != font.pointSize {
+            coordinator.cachedKey = nil
+            coordinator.cachedSize = nil
             textView.textStorage?.setAttributedString(attributed)
             textView.invalidateIntrinsicContentSize()
             textView.needsDisplay = true

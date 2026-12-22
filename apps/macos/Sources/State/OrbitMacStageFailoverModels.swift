@@ -145,16 +145,49 @@ public struct OrbitStageFailoverState: Identifiable, Codable, Equatable, Hashabl
     }
 }
 
-/// Decoded snapshot of `listAccountSlotsJson` for a host.
+/// Multi-account capability boundary per provider projected from `AccountSlotsSnapshotView`.
+public struct OrbitAccountProviderCapability: Identifiable, Codable, Equatable, Hashable, Sendable {
+    public var id: String { provider }
+    public let provider: String
+    public let supported: Bool
+    public let maxSlots: Int
+    public let isolationKind: String
+    public let reason: String?
+
+    public init(
+        provider: String,
+        supported: Bool,
+        maxSlots: Int = 3,
+        isolationKind: String = "env_dir",
+        reason: String? = nil
+    ) {
+        self.provider = provider
+        self.supported = supported
+        self.maxSlots = maxSlots
+        self.isolationKind = isolationKind
+        self.reason = reason
+    }
+}
+
+/// Decoded snapshot of `AccountSlotsSnapshotView` (`FfiHostDetail.accountSlotsSnapshotJson` / `listAccountSlotsJson`).
 public struct OrbitAccountSlotsSnapshot: Equatable, Sendable {
     public let slots: [OrbitAccountSlotRecord]
+    public let capabilities: [OrbitAccountProviderCapability]
+    public let failoverMode: String
+    public let newSessionStrategy: String
     public let activeFailovers: [OrbitStageFailoverState]
 
     public init(
         slots: [OrbitAccountSlotRecord] = [],
+        capabilities: [OrbitAccountProviderCapability] = [],
+        failoverMode: String = "manual",
+        newSessionStrategy: String = "default_slot",
         activeFailovers: [OrbitStageFailoverState] = []
     ) {
         self.slots = slots
+        self.capabilities = capabilities
+        self.failoverMode = failoverMode
+        self.newSessionStrategy = newSessionStrategy
         self.activeFailovers = activeFailovers
     }
 }
@@ -172,8 +205,23 @@ public enum OrbitStageFailoverLogic {
         let cooldown_until: String?
     }
 
+    private struct WireAccountCapability: Decodable {
+        let provider: String
+        let supported: Bool?
+        let max_slots: Int?
+        let isolation_kind: String?
+        let reason: String?
+    }
+
+    private struct WireFailoverPolicy: Decodable {
+        let mode: String?
+        let new_session_strategy: String?
+    }
+
     private struct WireAccountSlotsSnapshot: Decodable {
         let slots: [WireAccountSlot]?
+        let capabilities: [WireAccountCapability]?
+        let policy: WireFailoverPolicy?
         let active_failovers: [OrbitStageFailoverState]?
     }
 
@@ -196,13 +244,25 @@ public enum OrbitStageFailoverLogic {
                 label: raw.label ?? raw.slot_id,
                 accountEmail: raw.account_email,
                 isDefault: raw.is_default ?? false,
-                isSystemDefault: raw.is_system_default ?? false,
+                isSystemDefault: raw.is_system_default ?? (raw.slot_id == OrbitAccountsQuotaLogic.defaultSlotId),
                 authState: state,
                 cooldownUntilMs: cooldownMs
             )
         }
+        let capabilities: [OrbitAccountProviderCapability] = (wire.capabilities ?? []).map { cap in
+            OrbitAccountProviderCapability(
+                provider: cap.provider,
+                supported: cap.supported ?? false,
+                maxSlots: max(1, cap.max_slots ?? 3),
+                isolationKind: cap.isolation_kind ?? "env_dir",
+                reason: cap.reason
+            )
+        }
         return OrbitAccountSlotsSnapshot(
             slots: slots,
+            capabilities: capabilities,
+            failoverMode: wire.policy?.mode ?? "manual",
+            newSessionStrategy: wire.policy?.new_session_strategy ?? "default_slot",
             activeFailovers: wire.active_failovers ?? []
         )
     }

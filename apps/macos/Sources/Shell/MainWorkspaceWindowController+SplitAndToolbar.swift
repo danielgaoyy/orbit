@@ -48,14 +48,101 @@ extension MainWorkspaceWindowController {
         (window?.inLiveResize == true) || splitViewController.splitView.inLiveResize
     }
 
+    func predictedStageWidth(
+        sidebarCollapsed: Bool,
+        inspectorCollapsed: Bool,
+        targetInspectorWidth: CGFloat? = nil
+    ) -> CGFloat? {
+        let splitView = splitViewController.splitView
+        let totalWidth = splitView.bounds.width
+        guard totalWidth > 0 else { return nil }
+        let panes = splitView.arrangedSubviews
+        let divider = splitView.dividerThickness
+        let resolvedSidebarW: CGFloat = {
+            let live = (!sidebarSplitItem.isCollapsed && panes.count >= 1) ? panes[0].frame.width : 0
+            if live >= Self.minSidebarWidth - 1 {
+                return live
+            }
+            if lastNonCollapsedSidebarWidth >= Self.minSidebarWidth - 1 {
+                return lastNonCollapsedSidebarWidth
+            }
+            return Self.defaultSidebarWidth
+        }()
+        let resolvedInspectorW: CGFloat = {
+            if let explicit = targetInspectorWidth {
+                return explicit
+            }
+            if !inspectorSplitItem.isCollapsed,
+               panes.count >= 3,
+               panes[2].frame.width >= CGFloat(OrbitSidePanelScopeModel.minWidth) - 1 {
+                return panes[2].frame.width
+            }
+            return computeTargetInspectorWidth(assumingSidebarCollapsed: sidebarCollapsed)
+                ?? CGFloat(OrbitSidePanelScopeModel.defaultWidth)
+        }()
+
+        // Compute incrementally from live `panes[1].frame.width` when available so macOS 26/27
+        // Tahoe floating Liquid Glass sidebar insets or divider margins cancel out to 0.0pt!
+        if panes.count >= 3, panes[1].frame.width > 1 {
+            let currentSidebarOccupied: CGFloat = sidebarSplitItem.isCollapsed
+                ? 0
+                : (panes[0].frame.width + divider)
+            let targetSidebarOccupied: CGFloat = sidebarCollapsed
+                ? 0
+                : (resolvedSidebarW + divider)
+            let currentInspectorOccupied: CGFloat = inspectorSplitItem.isCollapsed
+                ? 0
+                : (panes[2].frame.width + divider)
+            let targetInspectorOccupied: CGFloat = inspectorCollapsed
+                ? 0
+                : (resolvedInspectorW + divider)
+            let predicted = panes[1].frame.width
+                + (currentSidebarOccupied - targetSidebarOccupied)
+                + (currentInspectorOccupied - targetInspectorOccupied)
+            return max(Self.minStageWidth, predicted)
+        }
+
+        let sidebarW: CGFloat = sidebarCollapsed ? 0 : resolvedSidebarW
+        let inspectorW: CGFloat = inspectorCollapsed ? 0 : resolvedInspectorW
+        let visibleDividers = (sidebarCollapsed ? 0 : 1) + (inspectorCollapsed ? 0 : 1)
+        let dividerBudget = divider * CGFloat(visibleDividers)
+        return max(Self.minStageWidth, totalWidth - sidebarW - inspectorW - dividerBudget)
+    }
+
     private func setSidebarItemCollapsed(_ collapsed: Bool, animated: Bool) {
+        guard sidebarSplitItem.isCollapsed != collapsed else { return }
+        if collapsed, currentSidebarWidth >= Self.minSidebarWidth - 1 {
+            lastNonCollapsedSidebarWidth = currentSidebarWidth
+        }
         let shouldAnimate = animated
             && !isWindowInLiveResize
             && (window?.isVisible == true)
             && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         if shouldAnimate {
-            sidebarSplitItem.animator().isCollapsed = collapsed
+            let duration: TimeInterval = 0.22
+            let stageGen: UInt64? = predictedStageWidth(
+                sidebarCollapsed: collapsed,
+                inspectorCollapsed: inspectorSplitItem.isCollapsed
+            ).map { targetStageWidth in
+                stageController.beginSplitTransition(
+                    targetStageWidth: targetStageWidth,
+                    duration: duration
+                )
+            }
+            NSAnimationContext.runAnimationGroup({ context in
+                context.duration = duration
+                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                sidebarSplitItem.animator().isCollapsed = collapsed
+            }, completionHandler: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isObservingWindowState else { return }
+                    if let stageGen {
+                        self.stageController.endSplitTransition(generation: stageGen)
+                    }
+                }
+            })
         } else {
+            stageController.endSplitTransition()
             sidebarSplitItem.isCollapsed = collapsed
         }
     }
@@ -83,7 +170,7 @@ extension MainWorkspaceWindowController {
                 }
             }
             if sidebarAutoCollapsedForNarrowWidth && sidebarSplitItem.isCollapsed {
-                let inspectorWidth = inspectorSplitItem.isCollapsed ? 0 : inspectorHostController.view.frame.width
+                let inspectorWidth = inspectorSplitItem.isCollapsed ? 0 : inspectorContainerController.view.frame.width
                 let canRestoreSidebar = (width - inspectorWidth - Self.minSidebarWidth) >= Self.minStageWidth
                 if canRestoreSidebar {
                     sidebarAutoCollapsedForNarrowWidth = false
@@ -110,14 +197,46 @@ extension MainWorkspaceWindowController {
         guard isObservingWindowState,
               !isSyncingInspectorCollapse,
               !isInspectorCollapseAnimating,
+              !isInspectorTransitionAnimating,
               !isApplyingStoredInspectorWidth,
-              !isUpdatingResponsiveSidebar,
-              !inspectorSplitItem.isCollapsed else {
+              !isUpdatingResponsiveSidebar else {
             return
         }
         let splitView = splitViewController.splitView
         let panes = splitView.arrangedSubviews
-        guard panes.count >= 3,
+        if !sidebarSplitItem.isCollapsed,
+           panes.count >= 1,
+           panes[0].frame.width >= Self.minSidebarWidth - 1 {
+            lastNonCollapsedSidebarWidth = panes[0].frame.width
+        }
+
+        // During 120Hz live divider/window dragging (`inLiveResize` or modal `.eventTracking`),
+        // immediately cancel any programmatic split lock, activate coarse TextKit bucketing for
+        // BOTH Sidebar and Inspector divider drags, and flush cleanly once dragging ends.
+        let isTrackingDrag = isWindowInLiveResize || RunLoop.main.currentMode == .eventTracking
+        if isTrackingDrag {
+            if stageController.isSplitTransitionActive {
+                stageController.endSplitTransition()
+            }
+            if inspectorContainerController.isWidthLockedForSlide {
+                inspectorContainerController.unlockWidthAfterSlide()
+            }
+            OrbitMacResizePerformanceState.shared.isDraggingSplitDivider = true
+            if !hasPendingDefaultModeWidthFlush {
+                hasPendingDefaultModeWidthFlush = true
+                RunLoop.main.perform(inModes: [.default]) { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        self.hasPendingDefaultModeWidthFlush = false
+                        OrbitMacResizePerformanceState.shared.isDraggingSplitDivider = false
+                        self.flushBufferedInspectorWidthIfNeeded(persistImmediately: true)
+                    }
+                }
+            }
+        }
+
+        guard !inspectorSplitItem.isCollapsed,
+              panes.count >= 3,
               !splitView.isSubviewCollapsed(panes[2]) else {
             return
         }
@@ -126,21 +245,8 @@ extension MainWorkspaceWindowController {
         let combinedWidth = panes[1].frame.width + currentWidth
         let viewportWidth = Double(max(combinedWidth, currentWidth + Self.minStageWidth))
 
-        // During 120Hz live divider/window dragging (`inLiveResize` or modal `.eventTracking`),
-        // buffer the width locally and flush once in `.default` RunLoop mode as soon as the drag ends.
-        let isTrackingDrag = isWindowInLiveResize || RunLoop.main.currentMode == .eventTracking
         if isTrackingDrag {
             pendingLiveResizeInspectorWidth = (width: Double(currentWidth), viewportWidth: viewportWidth)
-            if !hasPendingDefaultModeWidthFlush {
-                hasPendingDefaultModeWidthFlush = true
-                RunLoop.main.perform(inModes: [.default]) { [weak self] in
-                    MainActor.assumeIsolated {
-                        guard let self else { return }
-                        self.hasPendingDefaultModeWidthFlush = false
-                        self.flushBufferedInspectorWidthIfNeeded(persistImmediately: true)
-                    }
-                }
-            }
             return
         }
 
@@ -154,13 +260,14 @@ extension MainWorkspaceWindowController {
         }
     }
 
-    func computeTargetInspectorWidth() -> CGFloat? {
+    func computeTargetInspectorWidth(assumingSidebarCollapsed: Bool? = nil) -> CGFloat? {
         flushBufferedInspectorWidthIfNeeded(persistImmediately: false)
         let splitView = splitViewController.splitView
         let panes = splitView.arrangedSubviews
         guard panes.count >= 3, splitView.bounds.width > 0 else { return nil }
-        let sidebarWidth: CGFloat = sidebarSplitItem.isCollapsed ? 0 : panes[0].frame.width
-        let dividerBudget = splitView.dividerThickness * (sidebarSplitItem.isCollapsed ? 1 : 2)
+        let effectiveSidebarCollapsed = assumingSidebarCollapsed ?? sidebarSplitItem.isCollapsed
+        let sidebarWidth: CGFloat = effectiveSidebarCollapsed ? 0 : panes[0].frame.width
+        let dividerBudget = splitView.dividerThickness * (effectiveSidebarCollapsed ? 1 : 2)
         let available = max(0, splitView.bounds.width - sidebarWidth - dividerBudget)
         guard available > CGFloat(OrbitSidePanelScopeModel.minWidth) else { return nil }
         let maxAllowed = max(CGFloat(OrbitSidePanelScopeModel.minWidth), available - Self.minStageWidth)
@@ -175,23 +282,26 @@ extension MainWorkspaceWindowController {
 
     /// Pre-sizes the collapsed Inspector pane to the stored target width BEFORE AppKit starts its
     /// uncollapse animation so Divider 1 slides smoothly straight to `targetWidth` with zero post-animation snap!
-    private func preApplyStoredInspectorWidthBeforeExpand() {
+    private func preApplyStoredInspectorWidthBeforeExpand(assumingSidebarCollapsed: Bool? = nil) {
         let splitView = splitViewController.splitView
         let panes = splitView.arrangedSubviews
-        guard panes.count >= 3, let targetWidth = computeTargetInspectorWidth() else { return }
+        guard panes.count >= 3,
+              let targetWidth = computeTargetInspectorWidth(assumingSidebarCollapsed: assumingSidebarCollapsed) else {
+            return
+        }
         let targetHeight = max(1, splitView.bounds.height)
         let needsPaneResize = abs(panes[2].frame.width - targetWidth) >= 1
             || abs(panes[2].frame.height - targetHeight) >= 1
-        let needsHostResize = abs(inspectorHostController.view.frame.width - targetWidth) >= 1
-            || abs(inspectorHostController.view.frame.height - targetHeight) >= 1
-        guard needsPaneResize || needsHostResize else { return }
+        let needsContainerResize = abs(inspectorContainerController.view.frame.width - targetWidth) >= 1
+            || abs(inspectorContainerController.view.frame.height - targetHeight) >= 1
+        guard needsPaneResize || needsContainerResize else { return }
         isApplyingStoredInspectorWidth = true
         defer { isApplyingStoredInspectorWidth = false }
         if needsPaneResize {
             panes[2].setFrameSize(NSSize(width: targetWidth, height: targetHeight))
         }
-        if needsHostResize {
-            inspectorHostController.view.setFrameSize(NSSize(width: targetWidth, height: targetHeight))
+        if needsContainerResize {
+            inspectorContainerController.view.setFrameSize(NSSize(width: targetWidth, height: targetHeight))
         }
     }
 
@@ -240,18 +350,18 @@ extension MainWorkspaceWindowController {
 
     func toggleSidebar() {
         sidebarAutoCollapsedForNarrowWidth = false
-        splitViewController.toggleSidebar(nil)
+        setSidebarItemCollapsed(!sidebarSplitItem.isCollapsed, animated: true)
     }
 
     @objc func toggleSidebar(_ sender: Any?) {
         sidebarAutoCollapsedForNarrowWidth = false
-        splitViewController.toggleSidebar(sender)
+        setSidebarItemCollapsed(!sidebarSplitItem.isCollapsed, animated: true)
     }
 
     func toggleSidebarFilter() {
         if sidebarSplitItem.isCollapsed {
             sidebarAutoCollapsedForNarrowWidth = false
-            splitViewController.toggleSidebar(nil)
+            setSidebarItemCollapsed(false, animated: true)
         }
         if store.ui.isSidebarFilterOpen && !store.ui.sidebarFilterQuery.isEmpty {
             store.ui.sidebarFilterFocusNonce &+= 1
@@ -341,25 +451,58 @@ extension MainWorkspaceWindowController {
         }
 
         let shouldYieldSidebar = !collapsed && shouldYieldLeadingSidebarForInspector()
+        let willSidebarBeCollapsed = shouldYieldSidebar || sidebarSplitItem.isCollapsed
+        let futureInspectorWidth: CGFloat? = collapsed
+            ? 0
+            : computeTargetInspectorWidth(assumingSidebarCollapsed: willSidebarBeCollapsed)
 
         if !collapsed {
             if !shouldAnimate && shouldYieldSidebar {
                 yieldLeadingSidebarForInspectorIfNeeded(animated: false)
             }
             isInspectorCollapseAnimating = false
-            if !inspectorHostState.isVisible {
-                inspectorHostState.isVisible = true
+            if shouldAnimate, inspectorSplitItem.isCollapsed, let targetW = futureInspectorWidth {
+                // Lock Inspector's inner SwiftUI host to its final width BEFORE revealing it so
+                // it builds once at full target width and slides in cleanly without 0→480pt squishing.
+                inspectorContainerController.lockWidthForSlide(targetW)
             }
             if inspectorSplitItem.isCollapsed {
-                preApplyStoredInspectorWidthBeforeExpand()
+                preApplyStoredInspectorWidthBeforeExpand(assumingSidebarCollapsed: willSidebarBeCollapsed)
+            }
+            if !inspectorHostState.isVisible {
+                inspectorHostState.isVisible = true
             }
         }
         if inspectorSplitItem.isCollapsed != collapsed {
             isSyncingInspectorCollapse = true
             if shouldAnimate {
+                inspectorTransitionGeneration &+= 1
+                let inspGen = inspectorTransitionGeneration
+                let duration: TimeInterval = 0.22
+                isInspectorTransitionAnimating = true
                 isInspectorCollapseAnimating = collapsed
+                if collapsed {
+                    let panes = splitViewController.splitView.arrangedSubviews
+                    let currentInspW = (panes.count >= 3 && panes[2].frame.width >= CGFloat(OrbitSidePanelScopeModel.minWidth) - 1)
+                        ? panes[2].frame.width
+                        : CGFloat(OrbitSidePanelScopeModel.clampWidth(store.sidePanel.panelWidth))
+                    inspectorContainerController.lockWidthForSlide(currentInspW)
+                }
+                if shouldYieldSidebar, currentSidebarWidth >= Self.minSidebarWidth - 1 {
+                    lastNonCollapsedSidebarWidth = currentSidebarWidth
+                }
+                let stageGen: UInt64? = predictedStageWidth(
+                    sidebarCollapsed: willSidebarBeCollapsed,
+                    inspectorCollapsed: collapsed,
+                    targetInspectorWidth: collapsed ? 0 : futureInspectorWidth
+                ).map { targetStageWidth in
+                    stageController.beginSplitTransition(
+                        targetStageWidth: targetStageWidth,
+                        duration: duration
+                    )
+                }
                 NSAnimationContext.runAnimationGroup({ context in
-                    context.duration = 0.22
+                    context.duration = duration
                     context.timingFunction = CAMediaTimingFunction(name: .easeOut)
                     if shouldYieldSidebar {
                         // Coordinate sidebar yield & inspector expand inside ONE animation transaction
@@ -373,19 +516,32 @@ extension MainWorkspaceWindowController {
                 }, completionHandler: { [weak self] in
                     Task { @MainActor [weak self] in
                         guard let self, self.isObservingWindowState else { return }
-                        self.isInspectorCollapseAnimating = false
-                        if self.inspectorSplitItem.isCollapsed {
-                            if self.inspectorHostState.isVisible {
-                                self.inspectorHostState.isVisible = false
+                        if self.inspectorTransitionGeneration == inspGen {
+                            self.isInspectorTransitionAnimating = false
+                            self.isInspectorCollapseAnimating = false
+                            self.inspectorContainerController.unlockWidthAfterSlide()
+                            if self.inspectorSplitItem.isCollapsed {
+                                if self.inspectorHostState.isVisible {
+                                    self.inspectorHostState.isVisible = false
+                                }
+                                self.updateResponsiveSidebarCollapseIfNeeded()
+                            } else {
+                                // Settle exact divider position BEFORE unlocking Stage so Stage
+                                // unlocks straight onto its exact final width with 0pt post-settle jump!
+                                self.applyStoredInspectorWidth(animated: false)
                             }
-                            self.updateResponsiveSidebarCollapseIfNeeded()
-                        } else {
-                            self.applyStoredInspectorWidth(animated: false)
+                        }
+                        if let stageGen {
+                            self.stageController.endSplitTransition(generation: stageGen)
                         }
                     }
                 })
             } else {
+                inspectorTransitionGeneration &+= 1
+                isInspectorTransitionAnimating = false
                 isInspectorCollapseAnimating = false
+                stageController.endSplitTransition()
+                inspectorContainerController.unlockWidthAfterSlide()
                 inspectorSplitItem.isCollapsed = collapsed
                 if collapsed {
                     if inspectorHostState.isVisible {
@@ -400,6 +556,9 @@ extension MainWorkspaceWindowController {
                 updateResponsiveSidebarCollapseIfNeeded()
             }
         } else {
+            if !isInspectorTransitionAnimating && inspectorContainerController.isWidthLockedForSlide {
+                inspectorContainerController.unlockWidthAfterSlide()
+            }
             if inspectorHostState.isVisible == collapsed && !isInspectorCollapseAnimating {
                 inspectorHostState.isVisible = !collapsed
             }

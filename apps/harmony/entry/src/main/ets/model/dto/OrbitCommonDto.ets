@@ -300,6 +300,7 @@ export interface ClientUiPreferencesDto {
   default_model_by_provider: Record<string, string>;
   default_effort_by_provider: Record<string, string>;
   default_fast_mode_by_provider: Record<string, boolean>;
+  project_account_slots?: Record<string, string>;
   default_use_worktree: boolean;
   worktree_branch_prefix: string;
   theme_mode: string;

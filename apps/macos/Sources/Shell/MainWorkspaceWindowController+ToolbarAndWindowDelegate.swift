@@ -318,6 +318,9 @@ extension MainWorkspaceWindowController {
     func windowWillClose(_ notification: Notification) {
         pendingInspectorRefreshTask?.cancel()
         pendingInspectorRefreshTask = nil
+        stageController.endSplitTransition()
+        inspectorContainerController.unlockWidthAfterSlide()
+        OrbitMacResizePerformanceState.shared.isDraggingSplitDivider = false
         flushBufferedInspectorWidthIfNeeded(persistImmediately: true)
         isObservingWindowState = false
         splitResizeObserver.invalidate()

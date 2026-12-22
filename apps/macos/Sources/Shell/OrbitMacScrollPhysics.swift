@@ -4,6 +4,50 @@ import QuartzCore
 import SwiftUI
 import WebKit
 
+// MARK: - Shared Split-Transition & Live-Resize Performance Gate
+
+/// Lightweight main-actor coordinator letting TextKit (`OrbitInlineLinkTextView`),
+/// `OrbitMacTurnFrameReporter`, and `OrbitMacScrollViewObserver` distinguish programmatic
+/// split-pane animations and manual divider drags from steady-state layout.
+/// Intentionally NOT `@Observable` so toggling it never invalidates any SwiftUI view body.
+@MainActor
+final class OrbitMacResizePerformanceState {
+    static let shared = OrbitMacResizePerformanceState()
+
+    private var activeSplitTransitionTokens: Set<UInt64> = []
+    private var nextToken: UInt64 = 0
+    var isDraggingSplitDivider: Bool = false
+
+    var isAnimatingSplitTransition: Bool {
+        !activeSplitTransitionTokens.isEmpty
+    }
+
+    func beginSplitTransition() -> UInt64 {
+        nextToken &+= 1
+        let token = nextToken
+        activeSplitTransitionTokens.insert(token)
+        return token
+    }
+
+    func endSplitTransition(token: UInt64) {
+        activeSplitTransitionTokens.remove(token)
+    }
+
+    /// True ONLY during continuous manual mouse dragging (window edge live-resize or split
+    /// divider dragging) where coarser `8pt` TextKit width bucketing reduces per-pixel reflow cost.
+    /// Intentionally FALSE during programmatic split transitions (which lock Stage width once at
+    /// Frame 0) so text always measures at exact `1pt` precision and never re-wraps on settle!
+    func isCoarseTextMeasurementActive(for window: NSWindow?) -> Bool {
+        isDraggingSplitDivider || (window?.inLiveResize == true)
+    }
+
+    /// True during programmatic split transitions, manual divider drags, OR window live-resize
+    /// (used to preserve bottom scroll pinning and avoid polluting persistent turn height caches).
+    func isSplitOrLiveResizeActive(for window: NSWindow?) -> Bool {
+        isAnimatingSplitTransition || isDraggingSplitDivider || (window?.inLiveResize == true)
+    }
+}
+
 // MARK: - Pure Scroll Physics Decision Model (Unit-Testable)
 
 enum OrbitMacScrollPhysicsDecision {

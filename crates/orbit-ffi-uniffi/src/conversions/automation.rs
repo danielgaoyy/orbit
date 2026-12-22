@@ -121,6 +121,15 @@ impl From<HostDetailView> for FfiHostDetail {
             workflow_runs: ffi_vec(v.workflow_runs),
             archived_workspaces,
             workspace_scripts: Some(ffi_map_vecs(v.workspace_scripts)),
+            account_slots_snapshot_json: serde_json::to_string(
+                &orbit_client_core::contract::AccountSlotsSnapshotView {
+                    slots: v.account_slots,
+                    capabilities: v.account_capabilities,
+                    policy: v.account_failover_policy,
+                    active_failovers: v.active_failovers,
+                },
+            )
+            .ok(),
         }
     }
 }

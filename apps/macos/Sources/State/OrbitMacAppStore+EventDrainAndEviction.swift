@@ -790,6 +790,7 @@ extension OrbitMacAppStore {
             await stagePool.applyInvalidation(timelineBatch, core: core, primaryScope: activeScope)
             guard !Task.isCancelled, session != nil else { return }
             syncActiveStageScalarsOnly()
+            markActiveVisibleSessionReadIfNeeded()
         }
     }
 
@@ -828,6 +829,9 @@ extension OrbitMacAppStore {
                 }
             }
             guard !Task.isCancelled, session != nil else { return }
+            if fleetTouched {
+                markActiveVisibleSessionReadIfNeeded()
+            }
 
             if !batch.terminals.isEmpty {
                 var touchedTerminalHosts = Set<String>()

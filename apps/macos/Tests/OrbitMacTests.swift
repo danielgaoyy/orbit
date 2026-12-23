@@ -307,6 +307,56 @@ final class OrbitMacTests: XCTestCase {
         XCTAssertTrue(updater.canCheckForUpdates)
     }
 
+    @MainActor
+    func testUpdaterGitHubReleaseTagParsingAndFallbackCheck() async {
+        XCTAssertEqual(
+            OrbitMacUpdaterController.extractReleaseTag(from: "https://github.com/danielgaoyy/orbit/releases/tag/v0.16.8"),
+            "v0.16.8"
+        )
+        XCTAssertEqual(
+            OrbitMacUpdaterController.extractReleaseTag(from: "https://github.com/danielgaoyy/orbit/releases/tag/v0.16.8/?ref=latest#top"),
+            "v0.16.8"
+        )
+        XCTAssertNil(OrbitMacUpdaterController.extractReleaseTag(from: "https://github.com/danielgaoyy/orbit/releases/latest"))
+        XCTAssertNil(OrbitMacUpdaterController.extractReleaseTag(from: "https://github.com/danielgaoyy/orbit/releases/tag/.."))
+
+        let newerUpdater = OrbitMacUpdaterController(
+            currentVersionOverride: "0.16.7",
+            latestTagResolver: { _, _ in "v0.16.8" }
+        )
+        let newerStatus = await newerUpdater.checkForUpdatesAsync(userInitiated: true)
+        XCTAssertEqual(newerStatus, .updateAvailable("0.16.8"))
+        XCTAssertEqual(newerUpdater.availableUpdateVersion, "0.16.8")
+        XCTAssertEqual(
+            newerUpdater.availableUpdateReleaseNotesURL?.absoluteString,
+            "https://github.com/danielgaoyy/orbit/releases/tag/v0.16.8"
+        )
+        XCTAssertNil(newerUpdater.lastCheckError)
+
+        let upToDateUpdater = OrbitMacUpdaterController(
+            currentVersionOverride: "0.16.8",
+            latestTagResolver: { _, _ in "v0.16.8" }
+        )
+        let upToDateStatus = await upToDateUpdater.checkForUpdatesAsync(userInitiated: true)
+        XCTAssertEqual(upToDateStatus, .upToDate)
+        XCTAssertNil(upToDateUpdater.availableUpdateVersion)
+        XCTAssertNil(upToDateUpdater.availableUpdateReleaseNotesURL)
+
+        let failingUpdater = OrbitMacUpdaterController(
+            currentVersionOverride: "0.16.8",
+            latestTagResolver: { _, _ in
+                throw NSError(
+                    domain: "OrbitTest",
+                    code: -1,
+                    userInfo: [NSLocalizedDescriptionKey: "offline"]
+                )
+            }
+        )
+        let failedStatus = await failingUpdater.checkForUpdatesAsync(userInitiated: false)
+        XCTAssertEqual(failedStatus, .failed("offline"))
+        XCTAssertEqual(failingUpdater.lastCheckError, "offline")
+    }
+
     func testSideBySideDiffBuilderPairsRemovedAndAddedBlocksCleanly() {
         let lines: [FfiDiffLine] = [
             FfiDiffLine(kind: .hunkHeader, oldLine: nil, newLine: nil, content: "@@ -1,3 +1,4 @@"),

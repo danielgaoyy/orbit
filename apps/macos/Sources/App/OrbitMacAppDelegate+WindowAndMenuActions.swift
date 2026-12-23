@@ -141,10 +141,7 @@ extension OrbitMacAppDelegate: NSMenuItemValidation {
     }
 
     @objc func checkForUpdatesAction(_ sender: Any?) {
-        appStore.updater.checkForUpdates()
-        if case let .unavailable(detail) = appStore.updater.status {
-            appStore.showToast(detail)
-        }
+        appStore.checkForUpdatesWithFeedback()
     }
 
     func presentMediaPreview(item: OrbitMacMediaPreviewItem) {

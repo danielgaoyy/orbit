@@ -144,6 +144,7 @@ public final class OrbitMacUpdaterController: NSObject {
     public enum Status: Equatable, Sendable {
         case idle
         case checking
+        case updateAvailable(String)
         case upgradingRemoteFleet(currentHost: String, completed: Int, total: Int)
         case pausedWithFailures(failedHostIds: [String], summary: String)
         case readyToRelaunch
@@ -152,8 +153,12 @@ public final class OrbitMacUpdaterController: NSObject {
         case failed(String)
     }
 
+    public static let defaultGitHubRepo = "danielgaoyy/orbit"
+
     public private(set) var channel: OrbitMacUpdateChannel
     public private(set) var feedURLString: String
+    public private(set) var githubRepo: String
+    public private(set) var currentVersion: String
     public private(set) var status: Status = .idle
     public private(set) var lastCheckedAt: Date?
     public private(set) var isSparkleLinked: Bool
@@ -179,7 +184,11 @@ public final class OrbitMacUpdaterController: NSObject {
     @ObservationIgnored
     private var activePreflightTask: Task<[String], Never>?
     @ObservationIgnored
+    private var activeReleaseCheckTask: Task<Status, Never>?
+    @ObservationIgnored
     private var didFinishCycleAsUpToDate: Bool = false
+    @ObservationIgnored
+    private let latestTagResolver: @Sendable (String, String) async throws -> String
 
     #if canImport(Sparkle)
     @ObservationIgnored
@@ -192,7 +201,11 @@ public final class OrbitMacUpdaterController: NSObject {
     private static let slowReconnectPollNs: UInt64 = 2_000_000_000
     private static let reconnectNudgeCooldownNs: UInt64 = 10_000_000_000
 
-    public init(bundle: Bundle = .main) {
+    public init(
+        bundle: Bundle = .main,
+        currentVersionOverride: String? = nil,
+        latestTagResolver: (@Sendable (String, String) async throws -> String)? = nil
+    ) {
         let rawChannel = (bundle.object(forInfoDictionaryKey: "OrbitUpdateChannel") as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
@@ -201,6 +214,17 @@ public final class OrbitMacUpdaterController: NSObject {
         let infoFeed = (bundle.object(forInfoDictionaryKey: "SUFeedURL") as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         self.feedURLString = (infoFeed?.isEmpty == false ? infoFeed : nil) ?? resolvedChannel.defaultFeedURLString
+        let infoRepo = (bundle.object(forInfoDictionaryKey: "OrbitGitHubRepo") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.githubRepo = (infoRepo?.isEmpty == false ? infoRepo : nil) ?? Self.defaultGitHubRepo
+        let bundleVersion = (bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.currentVersion = (currentVersionOverride?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap {
+            $0.isEmpty ? nil : $0
+        } ?? (bundleVersion?.isEmpty == false ? bundleVersion! : "")
+        self.latestTagResolver = latestTagResolver ?? { repo, appVersion in
+            try await Self.fetchLatestReleaseTagFromGitHub(repo: repo, userAgentVersion: appVersion)
+        }
 
         #if canImport(Sparkle)
         self.isSparkleLinked = true
@@ -222,6 +246,7 @@ public final class OrbitMacUpdaterController: NSObject {
     deinit {
         ambientPollTask?.cancel()
         activePreflightTask?.cancel()
+        activeReleaseCheckTask?.cancel()
     }
 
     public var canCheckForUpdates: Bool {
@@ -232,42 +257,188 @@ public final class OrbitMacUpdaterController: NSObject {
     }
 
     /// Triggers an explicit user check-for-updates flow. When Sparkle 2 is linked in signed Beta/GA
-    /// builds, delegates directly to `SPUStandardUpdaterController`; in ad-hoc local builds without
-    /// Sparkle, reports channel/appcast readiness cleanly without crashing.
+    /// builds, delegates directly to `SPUStandardUpdaterController`; otherwise checks GitHub Releases
+    /// via redirect (matching `apps/desktop/src-tauri/src/updater.rs` without `api.github.com` limits).
     public func checkForUpdates() {
+        Task { @MainActor [weak self] in
+            _ = await self?.checkForUpdatesAsync(userInitiated: true)
+        }
+    }
+
+    /// Performs a single-flight update check and returns the settled `Status` for UI callers.
+    /// Returns `nil` when a check or fleet upgrade is already in progress.
+    @discardableResult
+    public func checkForUpdatesAsync(userInitiated: Bool) async -> Status? {
+        guard canCheckForUpdates else { return nil }
         lastCheckedAt = Date()
         lastCheckError = nil
         didFinishCycleAsUpToDate = false
         #if canImport(Sparkle)
         isCheckingForUpdates = true
         status = .checking
-        sparkleController?.checkForUpdates(nil)
-        OrbitMacLogger.shared.log(category: "updater", level: .info, message: "Started user-initiated Sparkle update check (\(channel.rawValue))")
+        if userInitiated {
+            sparkleController?.checkForUpdates(nil)
+            OrbitMacLogger.shared.log(category: "updater", level: .info, message: "Started user-initiated Sparkle update check (\(channel.rawValue))")
+        } else {
+            sparkleController?.updater.checkForUpdatesInBackground()
+            OrbitMacLogger.shared.log(category: "updater", level: .debug, message: "Started quiet background Sparkle update check")
+        }
+        return status
         #else
-        isCheckingForUpdates = false
-        isInstallingUpdate = false
-        status = .unavailable(
-            "Sparkle 2 Beta appcast configured (\(feedURLString)); signed release packaging links Sparkle.framework."
-        )
-        OrbitMacLogger.shared.log(category: "updater", level: .info, message: "Update check requested without Sparkle linked (\(feedURLString))")
+        if let activeReleaseCheckTask {
+            return await activeReleaseCheckTask.value
+        }
+        isCheckingForUpdates = true
+        status = .checking
+        let repo = githubRepo
+        let installedVersion = currentVersion
+        let resolver = latestTagResolver
+        let task = Task<Status, Never> { @MainActor [weak self] in
+            guard let self else { return .idle }
+            defer {
+                self.isCheckingForUpdates = false
+                self.isInstallingUpdate = false
+                self.activeReleaseCheckTask = nil
+            }
+            do {
+                let tag = try await resolver(repo, installedVersion)
+                let latestVersion = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "vV"))
+                let isNewer = installedVersion.isEmpty
+                    || OrbitMacFleetUpgradePlanner.compareSemver(latestVersion, installedVersion) > 0
+                if isNewer {
+                    self.availableUpdateVersion = latestVersion
+                    self.availableUpdateReleaseNotesURL = URL(string: "https://github.com/\(repo)/releases/tag/\(tag)")
+                    self.lastCheckError = nil
+                    self.status = .updateAvailable(latestVersion)
+                    OrbitMacLogger.shared.log(
+                        category: "updater",
+                        level: .info,
+                        message: "GitHub Releases found newer Orbit version v\(latestVersion) (current=\(installedVersion.isEmpty ? "unknown" : installedVersion))"
+                    )
+                } else {
+                    self.availableUpdateVersion = nil
+                    self.availableUpdateReleaseNotesURL = nil
+                    self.lastCheckError = nil
+                    self.status = .upToDate
+                    OrbitMacLogger.shared.log(
+                        category: "updater",
+                        level: userInitiated ? .info : .debug,
+                        message: "GitHub Releases check reported Orbit is up to date (v\(installedVersion))"
+                    )
+                }
+            } catch {
+                let message = error.localizedDescription
+                self.lastCheckError = message
+                self.status = .failed(message)
+                OrbitMacLogger.shared.log(
+                    category: "updater",
+                    level: userInitiated ? .warning : .debug,
+                    message: "GitHub Releases update check failed: \(message)"
+                )
+            }
+            return self.status
+        }
+        activeReleaseCheckTask = task
+        return await task.value
         #endif
     }
 
     /// Runs an ambient background update check without stealing window focus or showing
-    /// "You're up to date" alerts (`UPD-02`). Populates `availableUpdateVersion` via `SPUUpdaterDelegate`.
+    /// "You're up to date" alerts (`UPD-02`). Populates `availableUpdateVersion`.
     public func checkForUpdatesQuietly() {
-        guard canCheckForUpdates else { return }
-        lastCheckedAt = Date()
-        lastCheckError = nil
-        didFinishCycleAsUpToDate = false
-        #if canImport(Sparkle)
-        isCheckingForUpdates = true
-        status = .checking
-        sparkleController?.updater.checkForUpdatesInBackground()
-        OrbitMacLogger.shared.log(category: "updater", level: .debug, message: "Started quiet background Sparkle update check")
-        #else
-        isCheckingForUpdates = false
-        #endif
+        Task { @MainActor [weak self] in
+            _ = await self?.checkForUpdatesAsync(userInitiated: false)
+        }
+    }
+
+    public static func extractReleaseTag(from urlString: String) -> String? {
+        let base = urlString.split(whereSeparator: { $0 == "?" || $0 == "#" }).first
+            .map(String.init)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmed = base.hasSuffix("/") ? String(base.dropLast()) : base
+        guard let range = trimmed.range(of: "/releases/tag/", options: .backwards) else {
+            return nil
+        }
+        let afterTag = String(trimmed[range.upperBound...])
+        let tag = afterTag.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
+            .first
+            .map(String.init)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !tag.isEmpty, tag != ".", tag != "..", !tag.contains("..") else {
+            return nil
+        }
+        return tag
+    }
+
+    private final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            completionHandler(nil)
+        }
+    }
+
+    private static func fetchLatestReleaseTagFromGitHub(repo: String, userAgentVersion: String) async throws -> String {
+        guard let latestURL = URL(string: "https://github.com/\(repo)/releases/latest") else {
+            throw NSError(
+                domain: "OrbitMacUpdater",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Invalid GitHub releases URL for \(repo)"]
+            )
+        }
+        let session = URLSession(
+            configuration: .ephemeral,
+            delegate: NoRedirectSessionDelegate(),
+            delegateQueue: nil
+        )
+        defer { session.finishTasksAndInvalidate() }
+
+        let userAgent = userAgentVersion.isEmpty ? "Orbit-macOS" : "Orbit-macOS/\(userAgentVersion)"
+        var lastError: Error?
+
+        // Prefer HEAD (0 body bytes, never consumes `api.github.com` 60 req/hr quota); fall back to GET.
+        for method in ["HEAD", "GET"] {
+            var request = URLRequest(url: latestURL)
+            request.httpMethod = method
+            request.timeoutInterval = 12
+            request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+            do {
+                let (_, response) = try await session.data(for: request)
+                if let http = response as? HTTPURLResponse {
+                    if (300...399).contains(http.statusCode),
+                       let location = http.value(forHTTPHeaderField: "Location"),
+                       let tag = extractReleaseTag(from: location) {
+                        return tag
+                    }
+                    if let finalURL = http.url?.absoluteString,
+                       let tag = extractReleaseTag(from: finalURL) {
+                        return tag
+                    }
+                    if method == "GET" {
+                        throw NSError(
+                            domain: "OrbitMacUpdater",
+                            code: http.statusCode,
+                            userInfo: [NSLocalizedDescriptionKey: "GitHub Releases redirect did not include a version tag (HTTP \(http.statusCode))"]
+                        )
+                    }
+                }
+            } catch {
+                lastError = error
+                if method == "GET" {
+                    throw error
+                }
+            }
+        }
+        throw lastError ?? NSError(
+            domain: "OrbitMacUpdater",
+            code: 2,
+            userInfo: [NSLocalizedDescriptionKey: "Unable to resolve latest release tag from GitHub Releases"]
+        )
     }
 
     /// Starts periodic ambient background revalidation (default every 6 hours, matching `desktop-design-system.md`).
@@ -491,8 +662,12 @@ public final class OrbitMacUpdaterController: NSObject {
             return errors
         }
 
-        isInstallingUpdate = true
-        checkForUpdates()
+        if isSparkleLinked {
+            isInstallingUpdate = true
+            checkForUpdates()
+        } else {
+            isInstallingUpdate = false
+        }
         return []
     }
 

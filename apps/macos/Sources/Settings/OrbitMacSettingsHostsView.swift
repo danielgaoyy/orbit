@@ -213,10 +213,7 @@ struct OrbitMacSettingsHostsView: View {
                 }
                 Spacer()
                 Button(OrbitL10n.tr("Check for Updates")) {
-                    store.updater.checkForUpdates()
-                    if case let .unavailable(detail) = store.updater.status {
-                        store.showToast(detail, style: .info)
-                    }
+                    store.checkForUpdatesWithFeedback()
                 }
                 .controlSize(.small)
                 .disabled(!store.updater.canCheckForUpdates)
@@ -423,6 +420,7 @@ struct OrbitMacSettingsHostsView: View {
         case let .upgradingRemoteFleet(_, done, total): return "\(done)/\(total)"
         case let .pausedWithFailures(ids, _): return "\(ids.count) \(OrbitL10n.tr("Failed"))"
         case .readyToRelaunch: return OrbitL10n.tr("Update Ready")
+        case let .updateAvailable(version): return "v\(version)"
         case .upToDate: return OrbitL10n.tr("Up to Date")
         case .unavailable: return OrbitL10n.tr("Dev Build")
         case .failed: return OrbitL10n.tr("Error")
@@ -432,7 +430,7 @@ struct OrbitMacSettingsHostsView: View {
     private var updaterStatusBadgeTone: OrbitSettingsBadgeTone {
         switch store.updater.status {
         case .upToDate, .readyToRelaunch: return .success
-        case .checking, .upgradingRemoteFleet: return .info
+        case .checking, .updateAvailable, .upgradingRemoteFleet: return .info
         case .pausedWithFailures: return .warning
         case .failed: return .danger
         case .idle, .unavailable: return .neutral

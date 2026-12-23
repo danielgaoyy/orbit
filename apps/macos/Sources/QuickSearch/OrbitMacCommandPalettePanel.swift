@@ -812,10 +812,7 @@ struct OrbitMacCommandPaletteContentView: View {
 
         case .checkForUpdates:
             onDismiss()
-            store.updater.checkForUpdates()
-            if case let .unavailable(detail) = store.updater.status {
-                store.showToast(detail, style: .info)
-            }
+            store.checkForUpdatesWithFeedback()
 
         case .undoLastArchive:
             onDismiss()

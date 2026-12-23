@@ -2728,14 +2728,22 @@ mod tests {
         ]);
         let lookup = |k: &str| env_map.get(k).cloned();
 
-        let default_oh = PathBuf::from("/home/alice/.orbit");
+        #[cfg(windows)]
+        let (default_oh, custom_oh) = (
+            PathBuf::from(r"C:\Users\alice\.orbit"),
+            PathBuf::from(r"C:\Temp\orbit-isolated-test-home"),
+        );
+        #[cfg(not(windows))]
+        let (default_oh, custom_oh) = (
+            PathBuf::from("/home/alice/.orbit"),
+            PathBuf::from("/tmp/orbit-isolated-test-home"),
+        );
         let root_default = orbit_managed_tools_root_with(Some(&default_oh), &lookup);
         assert!(
             !root_default.starts_with(&default_oh),
             "default managed tools root must live outside ~/.orbit for sandbox safety: {root_default:?}"
         );
 
-        let custom_oh = PathBuf::from("/tmp/orbit-isolated-test-home");
         let root_custom = orbit_managed_tools_root_with(Some(&custom_oh), &lookup);
         assert_eq!(root_custom, custom_oh.join("tools"));
     }

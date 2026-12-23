@@ -1623,7 +1623,7 @@ private struct OrbitStageEmptyStateView: View {
                                 .orbitPointingHandCursor()
 
                                 Button(OrbitL10n.tr("Add Remote Host")) {
-                                    onOpenSettings()
+                                    store.onOpenSettingsRequested?(.hosts)
                                 }
                                 .controlSize(.small)
                                 .orbitPointingHandCursor()

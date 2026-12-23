@@ -1759,8 +1759,12 @@ impl DaemonRuntime {
                 false
             }
         };
-        let binaries_changed =
-            self.provider_catalogs_binaries.read().await.as_ref() != Some(&next_bins);
+        let binaries_changed = self
+            .provider_catalogs_binaries
+            .read()
+            .await
+            .as_ref()
+            .is_some_and(|prev| prev != &next_bins);
 
         if providers_changed || binaries_changed || force {
             tracing::info!(
@@ -1771,6 +1775,9 @@ impl DaemonRuntime {
                 force,
                 "Refreshed live host CLI capabilities"
             );
+            if providers_changed || binaries_changed {
+                self.invalidate_provider_catalog_cache().await;
+            }
             let _ = self
                 .orchestrator
                 .broadcast_tx
@@ -1781,7 +1788,10 @@ impl DaemonRuntime {
                 });
 
             if providers_changed || binaries_changed {
-                let _ = self.get_or_probe_provider_catalogs(true).await;
+                let rt_bg = Arc::clone(self);
+                tokio::spawn(async move {
+                    let _ = rt_bg.get_or_probe_provider_catalogs(false).await;
+                });
             }
             if providers_changed || force {
                 let _ = self

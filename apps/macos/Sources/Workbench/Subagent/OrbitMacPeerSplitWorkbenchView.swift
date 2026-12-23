@@ -102,7 +102,6 @@ struct OrbitMacPeerSplitWorkbenchView: View {
                         store: store,
                         preferences: preferences,
                         scope: scope,
-                        placeholder: OrbitL10n.fmt("Message %@…", peerCard?.handle.map { "@\($0)" } ?? OrbitL10n.tr("peer")),
                         isBusy: isBusy,
                         palette: palette
                     )

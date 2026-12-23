@@ -1401,6 +1401,10 @@ impl AccountSlotsManager {
             .collect()
     }
 
+    pub async fn has_detected_default(&self, provider: ProviderKind) -> bool {
+        self.detected_defaults.read().await.contains_key(&provider)
+    }
+
     pub async fn default_slot_for(&self, provider: ProviderKind) -> Option<String> {
         let data = self.store_data.read().await;
         if let Some(explicit) = data

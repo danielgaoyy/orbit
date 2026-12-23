@@ -67,7 +67,7 @@ xattr -dr com.apple.quarantine /Applications/Orbit.app
 
 ## 2. iOS TestFlight Distribution
 
-[`.github/workflows/testflight.yml`](../../.github/workflows/testflight.yml) handles cloud-side signing and TestFlight upload via the App Store Connect API — no local `.p12` or provisioning profile export is required.
+[`.github/workflows/testflight.yml`](../../.github/workflows/testflight.yml) handles manual (`workflow_dispatch`) cloud-side signing and TestFlight upload via the App Store Connect API — no local `.p12` or provisioning profile export is required. On `v*` release tags, `build-ios-ipa` in [`.github/workflows/release.yml`](../../.github/workflows/release.yml) automatically reuses its built `OrbitCoreFFI.xcframework` to upload to TestFlight in the same macOS job whenever these secrets are configured.
 
 1. Register a unique **App ID** (for example `com.yourname.orbit`) in Apple Developer Identifiers and create the matching iOS app in App Store Connect.
 2. Create an **App Store Connect API** `.p8` key (Admin or App Manager role) and note its **Issuer ID** and **Key ID**.
@@ -87,13 +87,13 @@ gh variable set IOS_BUNDLE_ID --repo <OWNER>/orbit --body "com.yourname.orbit"
 gh workflow run testflight.yml --repo <OWNER>/orbit -f bundle_id="com.yourname.orbit"
 ```
 
-Subsequent `v*` release tags trigger TestFlight uploads automatically whenever these secrets are configured.
+Subsequent `v*` release tags trigger TestFlight uploads automatically inside `release.yml`'s `build-ios-ipa` job (reusing the built XCFramework with no extra macOS runner) whenever these secrets are configured.
 
 ---
 
 ## 3. HarmonyOS HAP Signing
 
-The `build-harmony-hap` job in [`.github/workflows/release.yml`](../../.github/workflows/release.yml) builds `Orbit-HarmonyOS.hap` for HarmonyOS 7+ (API 26):
+The `build-harmony` job in [`.github/workflows/release.yml`](../../.github/workflows/release.yml) builds dual-ABI `.so` libraries and `Orbit-HarmonyOS.hap` for HarmonyOS 7+ (API 26):
 
 1. Before building, CI runs [`apps/harmony/scripts/strip-signing.py`](../../apps/harmony/scripts/strip-signing.py) to strip any local machine signing paths from `build-profile.json5`.
 2. When signing secrets are absent, CI publishes an unsigned `Orbit-HarmonyOS.hap`.
@@ -128,7 +128,7 @@ hdc install Orbit-HarmonyOS-signed.hap
 
 ## 4. Windows Authenticode & Azure Trusted Signing
 
-The `build-windows-cli` and `build-windows-desktop` jobs in [`.github/workflows/release.yml`](../../.github/workflows/release.yml) integrate optional Authenticode code signing and RFC 3161 timestamping for both `x64` (`x86_64-pc-windows-msvc`) and `arm64` (`aarch64-pc-windows-msvc`) artifacts via [`scripts/windows-sign.ps1`](../../scripts/windows-sign.ps1) and Tauri v2's `bundle.windows.signCommand`.
+The `build-windows` job in [`.github/workflows/release.yml`](../../.github/workflows/release.yml) integrates optional Authenticode code signing and RFC 3161 timestamping for both `x64` (`x86_64-pc-windows-msvc`) and `arm64` (`aarch64-pc-windows-msvc`) artifacts via [`scripts/windows-sign.ps1`](../../scripts/windows-sign.ps1) and Tauri v2's `bundle.windows.signCommand`.
 
 When enabled, CI signs and verifies (`signtool verify /pa /v` + `Get-AuthenticodeSignature` timestamp validation):
 - Standalone CLI binaries: `orbit-windows-x86_64.exe`, `orbit-windows-aarch64.exe`

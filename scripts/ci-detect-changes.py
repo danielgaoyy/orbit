@@ -35,6 +35,10 @@ VERSION_BUMP_FILES = {
     "apps/macos/project.yml",
 }
 
+RELEASE_NOTES_FILES = {
+    "CHANGELOG.md",
+}
+
 SENSITIVE_VERSION_FILES = {
     "Cargo.toml",
     "apps/desktop/src-tauri/Cargo.toml",
@@ -123,9 +127,13 @@ def pr_files_via_api(repo: str, pr_number: str) -> tuple[list[str], dict[str, st
 
 
 def is_pure_version_bump(files: list[str], patches: dict[str, str]) -> bool:
-    if not files or not all(f in VERSION_BUMP_FILES for f in files):
+    allowed = VERSION_BUMP_FILES | RELEASE_NOTES_FILES
+    if not files or not all(f in allowed for f in files):
         return False
-    # Guard against sneaking non-version code changes inside the 6 code/manifest files.
+    # Require at least one actual version-bump file so CHANGELOG-only PRs stay `docs_only`.
+    if not any(f in VERSION_BUMP_FILES for f in files):
+        return False
+    # Guard against sneaking non-version code changes inside the sensitive code/manifest files.
     for f in files:
         if f not in SENSITIVE_VERSION_FILES:
             continue
@@ -271,6 +279,9 @@ def main() -> int:
                 {
                     ".github/workflows/ci.yml",
                     "scripts/ci-detect-changes.py",
+                    "scripts/prune-gh-caches.py",
+                    "scripts/verify-release-gate.py",
+                    "scripts/test-ci-scripts.py",
                 },
             )
             rust_core = ci_touched or matches_any(
@@ -369,6 +380,9 @@ def main() -> int:
                     "scripts/package-macos-native.sh",
                     "scripts/check-mobile-guards.mjs",
                     ".github/workflows/release.yml",
+                    "scripts/prune-gh-caches.py",
+                    "scripts/verify-release-gate.py",
+                    "scripts/test-ci-scripts.py",
                 },
             )
             android = ci_touched or matches_any(

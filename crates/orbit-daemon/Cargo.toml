@@ -47,7 +47,7 @@ notify.workspace = true
 cap-std = "4.0"
 cap-fs-ext = "4.0"
 serde-saphyr = { version = "2.2", default-features = false, features = ["serialize", "deserialize"] }
-wasmi = { version = "2.0.2", default-features = false, features = ["std", "validate", "portable-dispatch", "extra-checks"] }
+wasmi = { version = "2.0.6", default-features = false, features = ["std", "validate", "portable-dispatch", "extra-checks"] }
 globset = "0.4"
 regex = "1"
 rustc_lexer = "0.1"

@@ -42,10 +42,10 @@ This document defines the mandatory code-integration and release process for Orb
 
 ## 3. Release Checklist (Two-Stage Gate)
 
-### Stage A — Bump All 17 Version Files via Pull Request
+### Stage A — Bump All 18 Version Files via Pull Request
 
 1. Branch off latest `origin/main`: `git checkout -b chore/release-vX.Y.Z origin/main`.
-2. Run the atomic version-bump script (updates all 17 files, refreshes lockfiles, computes Android/HarmonyOS/iOS/macOS integer build codes as `MAJOR * 1_000_000 + MINOR * 1000 + PATCH`, and runs `node scripts/check-version-sync.mjs`):
+2. Run the atomic version-bump script (updates all 18 files, refreshes lockfiles, computes Android/HarmonyOS/iOS/macOS integer build codes as `MAJOR * 1_000_000 + MINOR * 1000 + PATCH`, and runs `node scripts/check-version-sync.mjs`):
    ```bash
    node scripts/bump-version.mjs X.Y.Z
    ```
@@ -74,7 +74,7 @@ This document defines the mandatory code-integration and release process for Orb
    git tag -a vX.Y.Z -m "Release vX.Y.Z"
    git push origin vX.Y.Z
    ```
-3. Monitor [`.github/workflows/release.yml`](../../.github/workflows/release.yml) (and [`.github/workflows/testflight.yml`](../../.github/workflows/testflight.yml) if Apple secrets are configured) through asset verification and `SHA256SUMS.txt` publication. See [`release-signing.md`](release-signing.md) for optional signing credentials.
+3. Monitor [`.github/workflows/release.yml`](../../.github/workflows/release.yml) through asset verification and `SHA256SUMS.txt` publication. When Apple TestFlight secrets are configured, `build-ios-ipa` reuses its already-built `OrbitCoreFFI.xcframework` to cloud-sign and upload to TestFlight in the same macOS job (no extra runner); [`.github/workflows/testflight.yml`](../../.github/workflows/testflight.yml) remains available for manual `workflow_dispatch` uploads. See [`release-signing.md`](release-signing.md) for optional signing credentials.
 4. **Dual-Track macOS Release & Cutover Sequencing** (see [`apple-native-client-rfc.md`](../architecture/apple-native-client-rfc.md)):
    - Every `v*` release publishes **both** `Orbit-macOS-AppleSilicon.dmg` (Tauri v2, `dev.orbit.desktop`, macOS 11+, carrying the Bridge `LSMinimumSystemVersion >= 14.0` + Team-ID pin gate) and `Orbit-macOS-Native-AppleSilicon.dmg` (Native AppKit/SwiftUI, `dev.orbit.desktop.beta`, macOS 14+, isolated `~/.orbit/macos-client.sqlite`) in parallel via `build-macos-desktop` and `build-macos-native-desktop`.
    - Once Developer ID Provisioning Profiles and Sparkle 2 EdDSA keys are ready and at least one Bridge Tauri release has shipped, `build-macos-desktop` can be switched to [`scripts/package-macos-native.sh`](../../scripts/package-macos-native.sh) (`--channel ga`).

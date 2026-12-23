@@ -1852,6 +1852,12 @@ fn emit_sbpl_provider_dir_write_rules(
     }
     if let Some(prov_str) = prov_canon.to_str() {
         let escaped_prov = sbpl_escape_regex(prov_str)?;
+        // Keep new top-level configuration files out of the provider root.
+        // Existing runtime subdirectories retain their scoped write access.
+        let _ = writeln!(
+            p,
+            "(deny file-write-create (regex \"^{escaped_prov}/[^/]+$\"))"
+        );
         let _ = writeln!(
             p,
             "(deny file-write* (regex \"^{escaped_prov}/(.*/)?settings[^/]*\\\\.json$\"))"
@@ -2430,7 +2436,9 @@ mod tests {
             &spec,
             SideSandboxTier::KernelReadOnly,
         )?;
-        let ro_out = ro_cmd.command().output().await?;
+        // Mirror the runtime launcher. sandbox-exec inherits its caller's
+        // cwd, whereas bubblewrap explicitly changes into the worktree.
+        let ro_out = ro_cmd.command().current_dir(&spec.cwd).output().await?;
         assert!(
             ro_out.status.success(),
             "KernelReadOnly live test failed: stderr={}",
@@ -2464,7 +2472,7 @@ mod tests {
                 &spec,
                 SideSandboxTier::KernelOverlay,
             )?;
-            let ov_out = ov_cmd.command().output().await?;
+            let ov_out = ov_cmd.command().current_dir(&spec.cwd).output().await?;
             assert!(
                 ov_out.status.success(),
                 "KernelOverlay live test failed: stderr={}",
@@ -2664,7 +2672,9 @@ mod tests {
             &spec,
             SideSandboxTier::KernelReadOnly,
         )?;
-        let ro_out = ro_cmd.command().output().await?;
+        // Mirror the runtime launcher. sandbox-exec inherits its caller's
+        // cwd, whereas bubblewrap explicitly changes into the worktree.
+        let ro_out = ro_cmd.command().current_dir(&spec.cwd).output().await?;
         assert!(
             ro_out.status.success(),
             "KernelReadOnly active-slot live test failed: stderr={}",
@@ -2703,7 +2713,7 @@ mod tests {
                 &spec,
                 SideSandboxTier::KernelOverlay,
             )?;
-            let ov_out = ov_cmd.command().output().await?;
+            let ov_out = ov_cmd.command().current_dir(&spec.cwd).output().await?;
             assert!(
                 ov_out.status.success(),
                 "KernelOverlay active-slot live test failed: stderr={}",

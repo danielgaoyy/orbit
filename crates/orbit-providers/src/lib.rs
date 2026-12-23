@@ -1,6 +1,6 @@
-//! First-class native Rust drivers for 13 coding agent CLIs (Antigravity, Codex, Claude Code,
+//! First-class native Rust drivers for 14 coding agent CLIs (Antigravity, Codex, Claude Code,
 //! OpenCode, Gemini CLI, Cursor Agent, GitHub Copilot, Goose, Pi, Kimi CLI, Cline, Mistral Vibe,
-//! Augment) plus Universal ACP (`acp_generic` + curated 34-agent ACP Registry).
+//! Augment, DeepSeek Harness) plus Universal ACP (`acp_generic` + curated 35-agent ACP Registry).
 
 pub(crate) mod acp;
 pub mod acp_callbacks;
@@ -1838,7 +1838,8 @@ pub async fn spawn_provider_session(
         | ProviderKind::Kimi
         | ProviderKind::Cline
         | ProviderKind::MistralVibe
-        | ProviderKind::Augment => acp_providers::spawn_acp_provider_session(cfg).await,
+        | ProviderKind::Augment
+        | ProviderKind::Dsh => acp_providers::spawn_acp_provider_session(cfg).await,
         ProviderKind::Acp => acp_generic::spawn_acp_session(cfg).await,
     }
 }
@@ -2675,7 +2676,7 @@ mod discovery_tests {
         }
 
         let discovered = discover_installed_providers();
-        assert_eq!(discovered.len(), 13);
+        assert_eq!(discovered.len(), ProviderKind::native_all().len());
         for &kind in ProviderKind::native_all() {
             let found = discovered
                 .iter()
@@ -2761,9 +2762,9 @@ mod discovery_tests {
     }
 
     #[tokio::test]
-    async fn fallback_all_provider_models_covers_all_13_providers() {
+    async fn fallback_all_provider_models_covers_all_native_providers() {
         let catalogs = fallback_all_provider_models().await;
-        assert_eq!(catalogs.len(), 13);
+        assert_eq!(catalogs.len(), ProviderKind::native_all().len());
         for &kind in ProviderKind::native_all() {
             let cat = catalogs
                 .iter()

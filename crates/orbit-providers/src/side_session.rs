@@ -347,7 +347,8 @@ pub async fn spawn_warm_side_session(
         | ProviderKind::Kimi
         | ProviderKind::Cline
         | ProviderKind::MistralVibe
-        | ProviderKind::Augment => acp::spawn_acp_warm_side_session(cfg).await,
+        | ProviderKind::Augment
+        | ProviderKind::Dsh => acp::spawn_acp_warm_side_session(cfg).await,
     }
 }
 

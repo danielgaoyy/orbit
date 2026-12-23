@@ -2744,6 +2744,7 @@ done
                 "options": [{"optionId": "allow", "kind": "allow_once"}]
             }
         });
+        let mut tool_raw_cache = crate::driver::ToolCallCache::new(2);
         crate::acp::handle_acp_permission_request(
             "perm_",
             &req_val,
@@ -2753,6 +2754,7 @@ done
             &Some("turn_q".into()),
             Some(1),
             &shim,
+            &tool_raw_cache,
             &mut pending_perms,
             &mut pending_order,
             &resolved,
@@ -2789,6 +2791,7 @@ done
                 &mut config_options,
                 &mut seg_state,
                 &mut tool_cache,
+                &mut tool_raw_cache,
                 &evt_tx,
             )
             .await;
@@ -2808,6 +2811,7 @@ done
             &mut config_options,
             &mut seg_state,
             &mut tool_cache,
+            &mut tool_raw_cache,
             &evt_tx,
         )
         .await;

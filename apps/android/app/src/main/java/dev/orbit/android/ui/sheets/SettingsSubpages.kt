@@ -4861,6 +4861,7 @@ private fun formatRawProviderSlug(raw: String): String =
         "cline" -> "Cline"
         "mistral_vibe" -> "Mistral Vibe"
         "augment" -> "Augment"
+        "dsh" -> "DSH"
         "acp" -> "ACP"
         else -> raw.ifBlank { "Provider" }
     }

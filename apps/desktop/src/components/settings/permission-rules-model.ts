@@ -138,6 +138,8 @@ export function formatProviderShortLabel(provider: ProviderKind | null | undefin
       return "Mistral Vibe";
     case "augment":
       return "Augment";
+    case "dsh":
+      return "DSH";
     case "acp":
       return "ACP";
     default:

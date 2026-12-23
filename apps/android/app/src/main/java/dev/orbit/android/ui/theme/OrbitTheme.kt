@@ -898,6 +898,7 @@ private object OrbitProviderBrandPalette {
     private val ClineColor = Color(0xFF8B5CF6)
     private val MistralVibeColor = Color(0xFFF97316)
     private val AugmentColor = Color(0xFF3B82F6)
+    private val DshColor = Color(0xFF4D6BFE)
     private val DefaultColor = Color(0xFF64748B)
 
     fun fallbackColor(provider: FfiProviderKind): Color = when (provider) {
@@ -911,6 +912,7 @@ private object OrbitProviderBrandPalette {
         FfiProviderKind.CLINE -> ClineColor
         FfiProviderKind.MISTRAL_VIBE -> MistralVibeColor
         FfiProviderKind.AUGMENT -> AugmentColor
+        FfiProviderKind.DSH -> DshColor
         FfiProviderKind.ACP -> DefaultColor
         else -> DefaultColor
     }

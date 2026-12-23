@@ -121,6 +121,7 @@ internal fun providerKindSlug(kind: FfiProviderKind): String =
         FfiProviderKind.CLINE -> "cline"
         FfiProviderKind.MISTRAL_VIBE -> "mistral_vibe"
         FfiProviderKind.AUGMENT -> "augment"
+        FfiProviderKind.DSH -> "dsh"
         FfiProviderKind.ACP -> "acp"
     }
 
@@ -139,6 +140,7 @@ internal fun providerKindFromSlug(raw: String): FfiProviderKind =
         "cline" -> FfiProviderKind.CLINE
         "mistral_vibe" -> FfiProviderKind.MISTRAL_VIBE
         "augment" -> FfiProviderKind.AUGMENT
+        "dsh" -> FfiProviderKind.DSH
         else -> FfiProviderKind.ACP
     }
 

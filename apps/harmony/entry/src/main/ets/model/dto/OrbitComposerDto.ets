@@ -183,7 +183,8 @@ export function modelSupportsFastMode(
     cleanProvider === 'kimi' ||
     cleanProvider === 'cline' ||
     cleanProvider === 'mistral_vibe' ||
-    cleanProvider === 'augment'
+    cleanProvider === 'augment' ||
+    cleanProvider === 'dsh'
   ) {
     return false;
   }

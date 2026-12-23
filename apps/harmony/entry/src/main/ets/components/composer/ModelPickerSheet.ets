@@ -90,6 +90,14 @@ function resolveProviderMonogram(provider: string): string {
   ) {
     return 'AU';
   }
+  if (
+    clean === 'dsh' ||
+    clean === 'deepseek' ||
+    clean === 'deepseek-harness' ||
+    clean === 'deepseek_harness'
+  ) {
+    return 'DS';
+  }
   if (clean === 'acp') {
     return 'AC';
   }

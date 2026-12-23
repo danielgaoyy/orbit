@@ -31966,6 +31966,7 @@ public enum FfiProviderKind: Equatable, Hashable {
     case cline
     case mistralVibe
     case augment
+    case dsh
     case acp
 
 
@@ -32014,7 +32015,9 @@ public struct FfiConverterTypeFfiProviderKind: FfiConverterRustBuffer {
         
         case 13: return .augment
         
-        case 14: return .acp
+        case 14: return .dsh
+        
+        case 15: return .acp
         
         default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -32076,8 +32079,12 @@ public struct FfiConverterTypeFfiProviderKind: FfiConverterRustBuffer {
             writeInt(&buf, Int32(13))
         
         
-        case .acp:
+        case .dsh:
             writeInt(&buf, Int32(14))
+        
+        
+        case .acp:
+            writeInt(&buf, Int32(15))
         
         }
     }
@@ -36828,6 +36835,7 @@ public enum ProviderKind: Equatable, Hashable {
     case cline
     case mistralVibe
     case augment
+    case dsh
     case acp
 
 
@@ -36876,7 +36884,9 @@ public struct FfiConverterTypeProviderKind: FfiConverterRustBuffer {
         
         case 13: return .augment
         
-        case 14: return .acp
+        case 14: return .dsh
+        
+        case 15: return .acp
         
         default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -36938,8 +36948,12 @@ public struct FfiConverterTypeProviderKind: FfiConverterRustBuffer {
             writeInt(&buf, Int32(13))
         
         
-        case .acp:
+        case .dsh:
             writeInt(&buf, Int32(14))
+        
+        
+        case .acp:
+            writeInt(&buf, Int32(15))
         
         }
     }

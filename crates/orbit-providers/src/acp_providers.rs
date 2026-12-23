@@ -1,5 +1,5 @@
 //! Dedicated native Rust ACP (Agent Client Protocol) JSON-RPC 2.0 stdio driver adapter
-//! powering all 9 ACP-speaking first-class Orbit providers inside `orbit shim` UDS:
+//! powering all 10 ACP-speaking first-class Orbit providers inside `orbit shim` UDS:
 //! - OpenCode (`opencode acp`)
 //! - Gemini CLI (`gemini --experimental-acp` / `--acp`)
 //! - Cursor Agent (`cursor-agent acp`)
@@ -9,6 +9,7 @@
 //! - Cline (`cline --acp`)
 //! - Mistral Vibe (`vibe-acp` / `vibe --acp`)
 //! - Augment (`auggie --acp`)
+//! - DeepSeek Harness (`dsh --profile acp`)
 //!
 //! Delegates protocol execution, streaming updates, permissions/questions, runtime settings, and
 //! reattach reconciliation to the unified ACP engine in [`crate::acp`].
@@ -56,6 +57,7 @@ pub fn acp_spawn_args(provider: ProviderKind, executable: &Path) -> Vec<String> 
             }
         }
         ProviderKind::Augment => vec!["--acp".to_string()],
+        ProviderKind::Dsh => vec!["--profile".to_string(), "acp".to_string()],
         _ => vec!["acp".to_string()],
     }
 }
@@ -265,6 +267,31 @@ pub fn fallback_acp_provider_models(provider: ProviderKind) -> ProviderModelCata
                 ),
             ],
         },
+        ProviderKind::Dsh => ProviderModelCatalog {
+            provider,
+            configured_default_model: Some("default".into()),
+            configured_default_effort: None,
+            models: vec![
+                spec(
+                    "default",
+                    "DeepSeek Harness Default",
+                    "Active model configured in DSH ACP profile",
+                    true,
+                ),
+                spec(
+                    "deepseek-v4-flash",
+                    "DeepSeek V4 Flash",
+                    "Fast agentic reasoning & coding in DSH",
+                    false,
+                ),
+                spec(
+                    "deepseek-v4-pro",
+                    "DeepSeek V4 Pro",
+                    "Deep reasoning & software engineering in DSH",
+                    false,
+                ),
+            ],
+        },
         other => ProviderModelCatalog {
             provider: other,
             configured_default_model: Some("default".into()),
@@ -330,6 +357,17 @@ async fn try_build_acp_spawn_spec(
     env.insert("NO_COLOR".into(), "1".into());
     crate::shell_snapshot::merge_login_shell_env_into_map_async(&mut env).await;
     crate::system_proxy::apply_system_proxy_to_map(&mut env).await;
+    if cfg.provider == ProviderKind::Dsh && !cfg.extra_env.contains_key("DSH_PERMISSION_MODE") {
+        let perm_mode = match cfg.mode {
+            orbit_protocol::SessionMode::FullAccess => "danger-full-access",
+            orbit_protocol::SessionMode::Plan => "read-only",
+            orbit_protocol::SessionMode::Default
+            | orbit_protocol::SessionMode::Auto
+            | orbit_protocol::SessionMode::AcceptEdits
+            | orbit_protocol::SessionMode::Custom(_) => "workspace-write",
+        };
+        env.insert("DSH_PERMISSION_MODE".into(), perm_mode.into());
+    }
 
     let launch = crate::resolve_executable_for_launch(&cfg.executable);
     let final_args = launch.build_checked_args(&args)?;
@@ -460,6 +498,7 @@ async fn handle_acp_session_update(
     evt_tx: &mpsc::Sender<DriverEvent>,
 ) {
     let mut config_options = Vec::new();
+    let mut tool_raw_cache = crate::driver::ToolCallCache::default();
     crate::acp::handle_acp_session_update(
         provider_slug,
         false,
@@ -468,6 +507,7 @@ async fn handle_acp_session_update(
         &mut config_options,
         seg_state,
         tool_cache,
+        &mut tool_raw_cache,
         evt_tx,
     )
     .await;
@@ -532,6 +572,10 @@ mod tests {
         assert_eq!(
             acp_spawn_args(ProviderKind::Augment, Path::new("/usr/local/bin/auggie")),
             vec!["--acp"]
+        );
+        assert_eq!(
+            acp_spawn_args(ProviderKind::Dsh, Path::new("/usr/local/bin/dsh")),
+            vec!["--profile", "acp"]
         );
     }
 
@@ -1873,6 +1917,7 @@ done
         let mut config_options: Vec<crate::acp::AcpConfigOptionMeta> = Vec::new();
         let mut seg_state = AcpStreamSegmentState::default();
         let mut tool_cache = crate::driver::ToolCallCache::default();
+        let mut tool_raw_cache = crate::driver::ToolCallCache::default();
         let (evt_tx, _evt_rx) = mpsc::channel(8);
 
         let update = json!({
@@ -1891,6 +1936,7 @@ done
             &mut config_options,
             &mut seg_state,
             &mut tool_cache,
+            &mut tool_raw_cache,
             &evt_tx,
         )
         .await;
@@ -1913,5 +1959,362 @@ done
             ),
             "401 auth errors must not be misclassified as missing session in built-in ACP"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dsh_acp_actor_supports_session_resume_config_options_system_prompt_and_close() {
+        let tmp = std::env::temp_dir().join(format!(
+            "orbit_dsh_acp_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+        let log_path = tmp.join("wire.log");
+        let script = tmp.join("mock-dsh.py");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, sys
+
+LOG = {log_path:?}
+MODEL_A = '["deepseek-spark","DeepSeek-V4.1-Flash-1214"]'
+MODEL_B = '["deepseek-official","deepseek-v4-pro"]'
+cur_model = MODEL_A
+cur_effort = "high"
+
+def config_opts():
+    return [
+        {{
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": cur_model,
+            "options": [
+                {{
+                    "group": "deepseek-spark",
+                    "name": "Spark",
+                    "options": [
+                        {{"value": MODEL_A, "name": "DeepSeek-V4.1-Flash-1214"}},
+                        {{"value": MODEL_B, "name": "DeepSeek V4 Pro"}}
+                    ]
+                }}
+            ]
+        }},
+        {{
+            "id": "reasoning_effort",
+            "name": "Reasoning effort",
+            "category": "thought_level",
+            "type": "select",
+            "currentValue": cur_effort,
+            "options": [
+                {{"value": "off", "name": "Off"}},
+                {{"value": "low", "name": "Low"}},
+                {{"value": "medium", "name": "Medium"}},
+                {{"value": "high", "name": "High"}},
+                {{"value": "max", "name": "Max"}}
+            ]
+        }}
+    ]
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    with open(LOG, "a") as f:
+        f.write(raw + "\n")
+    msg = json.loads(raw)
+    rid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {{}}
+    if method == "initialize":
+        resp = {{
+            "jsonrpc": "2.0", "id": rid,
+            "result": {{
+                "protocolVersion": 1,
+                "agentInfo": {{"name": "deepseek-harness-acp", "version": "0.0.1"}},
+                "agentCapabilities": {{
+                    "mcpCapabilities": {{"http": True}},
+                    "promptCapabilities": {{"image": True, "audio": False, "embeddedContext": False}},
+                    "sessionCapabilities": {{"close": {{}}, "list": {{}}, "resume": {{}}}}
+                }},
+                "authMethods": []
+            }}
+        }}
+    elif method == "session/new":
+        resp = {{"jsonrpc": "2.0", "id": rid, "result": {{"sessionId": "dsh-sid-42", "configOptions": config_opts()}}}}
+    elif method == "session/resume":
+        resp = {{"jsonrpc": "2.0", "id": rid, "result": {{"configOptions": config_opts()}}}}
+    elif method == "session/set_model":
+        resp = {{"jsonrpc": "2.0", "id": rid, "error": {{"code": -32601, "message": "Method not found: session/set_model"}}}}
+    elif method == "session/set_config_option":
+        cid = params.get("configId")
+        val = params.get("value")
+        if cid == "model":
+            cur_model = val
+        elif cid == "reasoning_effort":
+            cur_effort = val
+        resp = {{"jsonrpc": "2.0", "id": rid, "result": {{"configOptions": config_opts()}}}}
+    elif method == "session/prompt":
+        text = "".join(b.get("text", "") for b in params.get("prompt", []) if b.get("type") == "text")
+        sys.stdout.write(json.dumps({{
+            "jsonrpc": "2.0", "method": "session/update",
+            "params": {{"sessionId": params.get("sessionId"), "update": {{"sessionUpdate": "usage_update", "used": 4096, "size": 1048576}}}}
+        }}) + "\n")
+        sys.stdout.write(json.dumps({{
+            "jsonrpc": "2.0", "method": "session/update",
+            "params": {{"sessionId": params.get("sessionId"), "update": {{"sessionUpdate": "agent_message_chunk", "messageId": "m1", "content": {{"type": "text", "text": "ECHO:" + text[:60]}}}}}}
+        }}) + "\n")
+        sys.stdout.flush()
+        resp = {{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}}
+    elif method == "session/close":
+        resp = {{"jsonrpc": "2.0", "id": rid, "result": {{}}}}
+    else:
+        continue
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+                log_path = log_path.to_string_lossy()
+            ),
+        )
+        .expect("write mock dsh");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let make_cfg = |resume_sid: Option<String>, sock_path: &Path| {
+            let mut cfg = make_acp_cfg(
+                ProviderKind::Dsh,
+                "ag_dsh_test",
+                &script,
+                sock_path,
+                &tmp,
+                Arc::new(AtomicU64::new(0)),
+            );
+            cfg.model = Some("DeepSeek-V4.1-Flash-1214".into());
+            cfg.effort = Some(orbit_protocol::ReasoningEffort::Low);
+            cfg.resume_session_id = resume_sid;
+            cfg.system_prompt_append = Some("Follow Orbit protocol.".into());
+            cfg.mcp_spec = None;
+            cfg
+        };
+
+        // 1. Fresh DSH session: boot, prompt with prepended [System Instructions], runtime SetConfig, Shutdown (session/close)
+        let sock1 = tmp.join("s1.sock");
+        let cfg1 = make_cfg(None, &sock1);
+        let spec1 = build_acp_spawn_spec(&cfg1, None).await;
+        let (shim_task1, shim1) = start_inprocess_shim(sock1, spec1).await;
+        let (cmd_tx1, cmd_rx1) = mpsc::channel(16);
+        let (evt_tx1, mut evt_rx1) = mpsc::channel(64);
+        let actor1 = tokio::spawn(run_acp_actor(cfg1, shim1, false, cmd_rx1, evt_tx1));
+
+        let mut init_sid = None;
+        let mut saw_models = false;
+        let mut saw_idle = false;
+        while !saw_idle {
+            match tokio::time::timeout(Duration::from_secs(5), evt_rx1.recv())
+                .await
+                .expect("boot timeout")
+                .expect("boot event")
+            {
+                DriverEvent::SessionInitialized {
+                    persistence_ref, ..
+                } => init_sid = Some(persistence_ref),
+                DriverEvent::SessionModelsUpdated { models } => {
+                    assert_eq!(models.len(), 2);
+                    assert_eq!(models[0].thinking_options.len(), 5);
+                    saw_models = true;
+                }
+                DriverEvent::StatusChanged(AgentStatus::Idle) => saw_idle = true,
+                _ => {}
+            }
+        }
+        assert_eq!(init_sid.as_deref(), Some("dsh-sid-42"));
+        assert!(saw_models);
+
+        // Runtime model + effort change must use `session/set_config_option` (not `session/set_model`)
+        let (ack_tx, mut ack_handle) = crate::driver::ControlCommandReceipt::new();
+        cmd_tx1
+            .send(DriverCommand::SetConfig {
+                model: Some("deepseek-v4-pro".into()),
+                effort: Some(orbit_protocol::ReasoningEffort::Max),
+                fast_mode: None,
+                ack: Some(ack_tx),
+            })
+            .await
+            .expect("send SetConfig");
+        let outcome = tokio::time::timeout(Duration::from_secs(5), &mut ack_handle.rx)
+            .await
+            .expect("ack timeout")
+            .expect("ack result");
+        assert!(
+            matches!(
+                outcome,
+                crate::driver::ControlCommandOutcome::Applied { .. }
+            ),
+            "SetConfig via session/set_config_option must apply: {outcome:?}"
+        );
+
+        // Prompt must prepend `[System Instructions]` on first turn and emit ContextTelemetry
+        cmd_tx1
+            .send(DriverCommand::SendPrompt {
+                turn_id: "t1".into(),
+                prompt: "Hello DSH".into(),
+                behavior: ActiveTurnBehavior::Queue,
+                origin: PromptOrigin::Human,
+                message_ids: vec![],
+                message_id: None,
+                delivery_receipt: None,
+            })
+            .await
+            .expect("send prompt");
+        let mut saw_telemetry = false;
+        let mut saw_sys_echo = false;
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), evt_rx1.recv())
+                .await
+                .expect("prompt timeout")
+                .expect("prompt event")
+            {
+                DriverEvent::ContextTelemetry {
+                    prompt_tokens,
+                    context_window_tokens,
+                } => {
+                    assert_eq!(prompt_tokens, 4096);
+                    assert_eq!(context_window_tokens, Some(1_048_576));
+                    saw_telemetry = true;
+                }
+                DriverEvent::AssistantText { text, .. }
+                    if text.contains("[System Instructions]") =>
+                {
+                    saw_sys_echo = true;
+                }
+                DriverEvent::StatusChanged(AgentStatus::Idle) => break,
+                _ => {}
+            }
+        }
+        assert!(saw_telemetry, "expected ContextTelemetry from usage_update");
+        assert!(
+            saw_sys_echo,
+            "expected [System Instructions] prepended on first DSH prompt"
+        );
+
+        cmd_tx1
+            .send(DriverCommand::Shutdown)
+            .await
+            .expect("shutdown");
+        let _ = tokio::time::timeout(Duration::from_secs(5), actor1).await;
+        shim_task1.abort();
+
+        // 2. Resumed DSH session must call `session/resume` (NOT `session/load` / `session/new`)
+        let sock2 = tmp.join("s2.sock");
+        let cfg2 = make_cfg(Some("dsh-sid-42".into()), &sock2);
+        let spec2 = build_acp_spawn_spec(&cfg2, None).await;
+        let (shim_task2, shim2) = start_inprocess_shim(sock2, spec2).await;
+        let (cmd_tx2, cmd_rx2) = mpsc::channel(16);
+        let (evt_tx2, mut evt_rx2) = mpsc::channel(64);
+        let actor2 = tokio::spawn(run_acp_actor(cfg2, shim2, false, cmd_rx2, evt_tx2));
+
+        let mut resumed_sid = None;
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), evt_rx2.recv())
+                .await
+                .expect("resume boot timeout")
+                .expect("resume boot event")
+            {
+                DriverEvent::SessionInitialized {
+                    persistence_ref, ..
+                } => resumed_sid = Some(persistence_ref),
+                DriverEvent::StatusChanged(AgentStatus::Idle) => break,
+                _ => {}
+            }
+        }
+        assert_eq!(resumed_sid.as_deref(), Some("dsh-sid-42"));
+        cmd_tx2
+            .send(DriverCommand::Shutdown)
+            .await
+            .expect("shutdown 2");
+        let _ = tokio::time::timeout(Duration::from_secs(5), actor2).await;
+        shim_task2.abort();
+
+        let wire_log = std::fs::read_to_string(&log_path).expect("read wire log");
+        assert!(
+            !wire_log.contains("\"method\":\"session/set_model\""),
+            "DSH actor must never emit unsupported session/set_model: {wire_log}"
+        );
+        assert!(
+            wire_log.contains("\"method\":\"session/set_config_option\""),
+            "DSH actor must use session/set_config_option: {wire_log}"
+        );
+        assert!(
+            wire_log.contains("\"method\":\"session/close\""),
+            "DSH actor must send session/close on clean shutdown: {wire_log}"
+        );
+        assert!(
+            wire_log.contains("\"method\":\"session/resume\""),
+            "DSH actor must use session/resume when sessionCapabilities.resume is advertised: {wire_log}"
+        );
+        assert!(
+            !wire_log.contains("\"method\":\"session/load\""),
+            "DSH actor must not call session/load when loadSession is absent: {wire_log}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn dsh_spawn_spec_maps_session_mode_to_dsh_permission_mode_and_honors_override() {
+        let tmp = std::env::temp_dir().join(format!(
+            "orbit_dsh_mode_spec_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+        let seq = Arc::new(AtomicU64::new(0));
+        let sock = tmp.join("s.sock");
+
+        let make = |mode: SessionMode, explicit: Option<&str>| {
+            let mut cfg = make_acp_cfg(
+                ProviderKind::Dsh,
+                "ag_dsh_mode",
+                Path::new("/usr/bin/dsh"),
+                &sock,
+                &tmp,
+                Arc::clone(&seq),
+            );
+            cfg.mode = mode;
+            if let Some(val) = explicit {
+                cfg.extra_env
+                    .insert("DSH_PERMISSION_MODE".into(), val.into());
+            }
+            cfg
+        };
+
+        let full = build_acp_spawn_spec(&make(SessionMode::FullAccess, None), None).await;
+        assert_eq!(
+            full.env.get("DSH_PERMISSION_MODE").map(String::as_str),
+            Some("danger-full-access")
+        );
+        assert_eq!(full.args, vec!["--profile", "acp"]);
+
+        let plan = build_acp_spawn_spec(&make(SessionMode::Plan, None), None).await;
+        assert_eq!(
+            plan.env.get("DSH_PERMISSION_MODE").map(String::as_str),
+            Some("read-only")
+        );
+
+        let def = build_acp_spawn_spec(&make(SessionMode::Default, None), None).await;
+        assert_eq!(
+            def.env.get("DSH_PERMISSION_MODE").map(String::as_str),
+            Some("workspace-write")
+        );
+
+        let custom =
+            build_acp_spawn_spec(&make(SessionMode::FullAccess, Some("custom-mode")), None).await;
+        assert_eq!(
+            custom.env.get("DSH_PERMISSION_MODE").map(String::as_str),
+            Some("custom-mode")
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

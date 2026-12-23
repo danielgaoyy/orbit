@@ -786,6 +786,7 @@ object OrbitFormatters {
         FfiProviderKind.CLINE -> "Cline"
         FfiProviderKind.MISTRAL_VIBE -> "Mistral Vibe"
         FfiProviderKind.AUGMENT -> "Augment"
+        FfiProviderKind.DSH -> "DeepSeek Harness"
         FfiProviderKind.ACP -> "ACP Agent"
     }
 
@@ -803,6 +804,7 @@ object OrbitFormatters {
         FfiProviderKind.CLINE -> "Cline"
         FfiProviderKind.MISTRAL_VIBE -> "Mistral"
         FfiProviderKind.AUGMENT -> "Augment"
+        FfiProviderKind.DSH -> "DSH"
         FfiProviderKind.ACP -> "ACP"
     }
 
@@ -5974,6 +5976,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         FfiProviderKind.CLINE -> "cline"
         FfiProviderKind.MISTRAL_VIBE -> "mistral_vibe"
         FfiProviderKind.AUGMENT -> "augment"
+        FfiProviderKind.DSH -> "dsh"
         FfiProviderKind.ACP -> "acp"
     }
 

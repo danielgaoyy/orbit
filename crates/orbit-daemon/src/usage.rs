@@ -224,12 +224,17 @@ pub fn pricing_for_model(provider: &str, model: &str) -> ModelPricing {
 
     // DeepSeek family
     if m.contains("deepseek") {
+        let context_window_tokens = if m.contains("v4") || m.contains("1214") {
+            1_048_576
+        } else {
+            128_000
+        };
         return ModelPricing {
             input_per_mtok: 0.27,
             output_per_mtok: 1.10,
             cache_read_per_mtok: 0.07,
             cache_write_per_mtok: 0.27,
-            context_window_tokens: 128_000,
+            context_window_tokens,
         };
     }
 
@@ -291,6 +296,13 @@ pub fn pricing_for_model(provider: &str, model: &str) -> ModelPricing {
             cache_read_per_mtok: 0.15,
             cache_write_per_mtok: 0.60,
             context_window_tokens: 256_000,
+        },
+        "dsh" | "deepseek" => ModelPricing {
+            input_per_mtok: 0.27,
+            output_per_mtok: 1.10,
+            cache_read_per_mtok: 0.07,
+            cache_write_per_mtok: 0.27,
+            context_window_tokens: 1_048_576,
         },
         _ => ModelPricing {
             input_per_mtok: 2.0,

@@ -63,7 +63,7 @@ pub(crate) fn probe_provider_readiness_with(
         let executable = exec_lookup(kind);
         let installed = executable.is_some();
         let auth_status = if installed {
-            probe_provider_auth_status(kind, home, env_lookup)
+            probe_provider_auth_status(kind, executable.as_deref(), home, env_lookup)
         } else {
             ProviderAuthStatus::Unknown
         };
@@ -604,6 +604,7 @@ fn probe_copilot_auth(
 
 fn probe_provider_auth_status(
     kind: ProviderKind,
+    executable: Option<&Path>,
     home: Option<&Path>,
     env_lookup: &dyn Fn(&str) -> Option<String>,
 ) -> ProviderAuthStatus {
@@ -695,6 +696,33 @@ fn probe_provider_auth_status(
                 ProviderAuthStatus::Unauthenticated
             }
         }
+        ProviderKind::Dsh => {
+            let (wrapper_dsh_home, wrapper_has_api_key) = executable
+                .and_then(detect_dsh_wrapper_env)
+                .unwrap_or((None, false));
+            let dsh_home = env_lookup("DSH_HOME")
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+                .or(wrapper_dsh_home)
+                .or_else(|| home.map(|h| h.join(".dsh")));
+            if has_non_empty_env(env_lookup, auth_keys(ProviderKind::Dsh))
+                || wrapper_has_api_key
+                || dsh_home.as_deref().is_some_and(|dir| {
+                    file_is_non_empty(&dir.join(".credentials.yaml"))
+                        || file_is_non_empty(&dir.join("cordis.patch.yml"))
+                        || file_is_non_empty(
+                            &dir.join("profiles").join("acp").join("cordis.patch.yml"),
+                        )
+                        || file_is_non_empty(
+                            &dir.join("profiles").join("web").join("cordis.patch.yml"),
+                        )
+                })
+            {
+                ProviderAuthStatus::Authenticated
+            } else {
+                ProviderAuthStatus::Unknown
+            }
+        }
         ProviderKind::Acp => ProviderAuthStatus::Unknown,
     }
 }
@@ -755,6 +783,7 @@ pub fn provider_hints_for_os(kind: ProviderKind, os: HintTargetOs) -> (&'static 
             ProviderKind::Cline => ("npm install -g cline", "cline auth"),
             ProviderKind::MistralVibe => ("uv tool install mistral-vibe", "vibe"),
             ProviderKind::Augment => ("npm install -g @augmentcode/auggie", "auggie login"),
+            ProviderKind::Dsh => ("npm install -g @deepseek-ai/dsh", "dsh"),
             ProviderKind::Acp => ("", ""),
         },
         HintTargetOs::MacOs => match kind {
@@ -777,6 +806,7 @@ pub fn provider_hints_for_os(kind: ProviderKind, os: HintTargetOs) -> (&'static 
             ProviderKind::Cline => ("npm install -g cline", "cline auth"),
             ProviderKind::MistralVibe => ("uv tool install mistral-vibe", "vibe"),
             ProviderKind::Augment => ("npm install -g @augmentcode/auggie", "auggie login"),
+            ProviderKind::Dsh => ("npm install -g @deepseek-ai/dsh", "dsh"),
             ProviderKind::Acp => ("", ""),
         },
         HintTargetOs::Linux => match kind {
@@ -808,6 +838,7 @@ pub fn provider_hints_for_os(kind: ProviderKind, os: HintTargetOs) -> (&'static 
             ProviderKind::Cline => ("npm install -g cline", "cline auth"),
             ProviderKind::MistralVibe => ("uv tool install mistral-vibe", "vibe"),
             ProviderKind::Augment => ("npm install -g @augmentcode/auggie", "auggie login"),
+            ProviderKind::Dsh => ("npm install -g @deepseek-ai/dsh", "dsh"),
             ProviderKind::Acp => ("", ""),
         },
     }
@@ -979,6 +1010,70 @@ pub fn detect_pi_wrapper_override(executable: &Path) -> Option<String> {
     None
 }
 
+/// Inspect a `dsh` POSIX shell wrapper (`#!`) for exported `DSH_HOME` or DeepSeek/local API key
+/// configuration so readiness probing recognizes wrapper-configured installations without
+/// spawning the CLI or leaking credential values.
+pub(crate) fn detect_dsh_wrapper_env(executable: &Path) -> Option<(Option<PathBuf>, bool)> {
+    let file = std::fs::File::open(executable).ok()?;
+    let mut buf = Vec::new();
+    file.take(16 * 1024).read_to_end(&mut buf).ok()?;
+    let raw_text = std::str::from_utf8(&buf).ok()?;
+    let text = raw_text.strip_prefix('\u{feff}').unwrap_or(raw_text);
+    if !text.starts_with("#!") {
+        return None;
+    }
+    let mut dsh_home: Option<PathBuf> = None;
+    let mut has_api_key = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let assign = trimmed
+            .strip_prefix("export ")
+            .map(str::trim_start)
+            .unwrap_or(trimmed);
+        if let Some(raw_val) = assign.strip_prefix("DSH_HOME=") {
+            let mut clean = raw_val
+                .split('#')
+                .next()
+                .unwrap_or(raw_val)
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .trim();
+            if let Some(inner) = clean
+                .strip_prefix("${DSH_HOME:-")
+                .and_then(|s| s.strip_suffix('}'))
+            {
+                clean = inner.trim().trim_matches('"').trim_matches('\'');
+            }
+            if !clean.is_empty() && !clean.contains('$') {
+                let p = PathBuf::from(clean);
+                if p.is_absolute() {
+                    dsh_home = Some(p);
+                }
+            }
+        } else if let Some(raw_val) = assign
+            .strip_prefix("DEEPSEEK_API_KEY=")
+            .or_else(|| assign.strip_prefix("DSH_LOCAL_API_KEY="))
+        {
+            let clean = raw_val
+                .split('#')
+                .next()
+                .unwrap_or(raw_val)
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .trim();
+            if !clean.is_empty() {
+                has_api_key = true;
+            }
+        }
+    }
+    Some((dsh_home, has_api_key))
+}
+
 /// Convenience helper for resolving provider executable against an explicit search path in tests.
 #[cfg(test)]
 fn resolve_exec_in_dirs(kind: ProviderKind, dirs: &[PathBuf]) -> Option<PathBuf> {
@@ -1027,6 +1122,7 @@ fn auth_keys(kind: ProviderKind) -> &'static [&'static str] {
         ProviderKind::Cline => &["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"],
         ProviderKind::MistralVibe => &["MISTRAL_API_KEY"],
         ProviderKind::Augment => &["AUGMENT_API_TOKEN", "AUGMENT_SESSION_AUTH"],
+        ProviderKind::Dsh => &["DEEPSEEK_API_KEY", "DSH_LOCAL_API_KEY"],
         ProviderKind::Acp => &[],
     }
 }
@@ -1190,7 +1286,7 @@ fn launch_matches_readiness_for_every_provider() {
             };
             let lookup = |k: &str| (k == key).then(|| value.to_string());
             assert_eq!(
-                probe_provider_auth_status(kind, None, &lookup),
+                probe_provider_auth_status(kind, None, None, &lookup),
                 ProviderAuthStatus::Authenticated
             );
             let mut target = std::collections::HashMap::new();
@@ -1505,7 +1601,7 @@ mod tests {
 
         let empty_env = |_k: &str| -> Option<String> { None };
         assert_eq!(
-            probe_provider_auth_status(ProviderKind::Pi, Some(&home_dir), &empty_env),
+            probe_provider_auth_status(ProviderKind::Pi, None, Some(&home_dir), &empty_env),
             ProviderAuthStatus::Unauthenticated
         );
 
@@ -1518,7 +1614,7 @@ mod tests {
             (k == "PI_CODING_AGENT_DIR").then(|| slot_dir.to_string_lossy().to_string())
         };
         assert_eq!(
-            probe_provider_auth_status(ProviderKind::Pi, Some(&home_dir), &slot_env),
+            probe_provider_auth_status(ProviderKind::Pi, None, Some(&home_dir), &slot_env),
             ProviderAuthStatus::Authenticated
         );
 
@@ -1842,4 +1938,73 @@ fn isolated_account_slots_satisfy_local_provider_readiness() {
     assert_eq!(agy_api.auth_status, ProviderAuthStatus::Authenticated);
 
     let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn dsh_readiness_detects_wrapper_env_and_local_config() {
+    let tmp = std::env::temp_dir().join(format!("orbit_dsh_readiness_{}", uuid::Uuid::new_v4()));
+    let home = tmp.join("home");
+    let custom_dsh_home = tmp.join("custom-dsh-home");
+    std::fs::create_dir_all(&home).expect("mkdir home");
+    std::fs::create_dir_all(custom_dsh_home.join("profiles/acp")).expect("mkdir custom acp");
+    std::fs::write(
+        custom_dsh_home.join("profiles/acp/cordis.patch.yml"),
+        "- name: local-v4\n",
+    )
+    .expect("write cordis.patch.yml");
+
+    // 1. Shell wrapper setting DSH_HOME + DSH_LOCAL_API_KEY -> Authenticated.
+    let wrapper = tmp.join("dsh");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nexport DSH_HOME={}\nexport DSH_LOCAL_API_KEY=\"${{DSH_LOCAL_API_KEY:-local}}\"\nexec node bin.js \"$@\"\n",
+            custom_dsh_home.display()
+        ),
+    )
+    .expect("write wrapper");
+    let env_none = |_k: &str| None;
+    let exec_wrapper = |k: ProviderKind| (k == ProviderKind::Dsh).then(|| wrapper.clone());
+    let infos = probe_provider_readiness_with(Some(&home), &env_none, &exec_wrapper);
+    let dsh = infos
+        .iter()
+        .find(|i| i.kind == ProviderKind::Dsh)
+        .expect("dsh present");
+    assert_eq!(dsh.auth_status, ProviderAuthStatus::Authenticated);
+
+    // 2. Non-wrapper binary without env or ~/.dsh config -> Unknown.
+    let plain_bin = tmp.join("dsh-plain");
+    std::fs::write(&plain_bin, b"\x7fELF").expect("write plain");
+    let exec_plain = |k: ProviderKind| (k == ProviderKind::Dsh).then(|| plain_bin.clone());
+    let infos_plain = probe_provider_readiness_with(Some(&home), &env_none, &exec_plain);
+    let dsh_plain = infos_plain
+        .iter()
+        .find(|i| i.kind == ProviderKind::Dsh)
+        .expect("dsh plain present");
+    assert_eq!(dsh_plain.auth_status, ProviderAuthStatus::Unknown);
+
+    // 3. DEEPSEEK_API_KEY in env -> Authenticated.
+    let env_key = |k: &str| (k == "DEEPSEEK_API_KEY").then(|| "sk-test".to_string());
+    let infos_env = probe_provider_readiness_with(Some(&home), &env_key, &exec_plain);
+    let dsh_env = infos_env
+        .iter()
+        .find(|i| i.kind == ProviderKind::Dsh)
+        .expect("dsh env present");
+    assert_eq!(dsh_env.auth_status, ProviderAuthStatus::Authenticated);
+
+    // 4. Default ~/.dsh/profiles/acp/cordis.patch.yml -> Authenticated.
+    std::fs::create_dir_all(home.join(".dsh/profiles/acp")).expect("mkdir ~/.dsh");
+    std::fs::write(
+        home.join(".dsh/profiles/acp/cordis.patch.yml"),
+        "- name: local\n",
+    )
+    .expect("write home cordis.patch.yml");
+    let infos_home = probe_provider_readiness_with(Some(&home), &env_none, &exec_plain);
+    let dsh_home = infos_home
+        .iter()
+        .find(|i| i.kind == ProviderKind::Dsh)
+        .expect("dsh home present");
+    assert_eq!(dsh_home.auth_status, ProviderAuthStatus::Authenticated);
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

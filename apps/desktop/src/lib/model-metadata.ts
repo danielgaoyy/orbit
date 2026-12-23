@@ -21,6 +21,7 @@ export const PROVIDER_DISPLAY_LABELS: Readonly<Record<ProviderKind, string>> = {
   cline: "Cline",
   mistral_vibe: "Mistral Vibe",
   augment: "Augment",
+  dsh: "DeepSeek Harness",
   acp: "ACP Agent",
 };
 
@@ -46,8 +47,23 @@ export function stripAgyEffortSuffix(modelId: string): {
 }
 
 export function prettifyModelSlug(rawId: string, provider?: ProviderKind): string {
-  let cleaned = rawId
-    .trim()
+  let baseRaw = rawId.trim();
+  if (baseRaw.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(baseRaw);
+      if (
+        Array.isArray(parsed) &&
+        parsed.length === 2 &&
+        typeof parsed[1] === "string" &&
+        parsed[1].trim().length > 0
+      ) {
+        baseRaw = parsed[1].trim();
+      }
+    } catch {
+      // Keep raw string if not a JSON tuple
+    }
+  }
+  let cleaned = baseRaw
     .replace(/-\d{8}$/, "")
     .replace(/-\d{4}-\d{2}-\d{2}$/, "")
     .replace(/-(?:latest|preview(?:-[a-z0-9-]+)?|exp(?:-[a-z0-9-]+)?)$/i, "");
@@ -107,6 +123,29 @@ export function resolveActiveModelSpec(
     const stripped = stripAgyEffortSuffix(rawModelId).baseId.toLowerCase();
     const byBase = catalog.models.find((m) => m.id.toLowerCase() === stripped);
     if (byBase) return byBase;
+  }
+
+  if (catalog.provider === "dsh") {
+    const byTuple = catalog.models.find((m) => {
+      if (!m.id.startsWith("[")) return false;
+      try {
+        const parsed = JSON.parse(m.id);
+        if (
+          Array.isArray(parsed) &&
+          parsed.length === 2 &&
+          typeof parsed[0] === "string" &&
+          typeof parsed[1] === "string"
+        ) {
+          const prov = parsed[0].toLowerCase();
+          const mod = parsed[1].toLowerCase();
+          return mod === lowered || `${prov}/${mod}` === lowered || `${prov}:${mod}` === lowered;
+        }
+      } catch {
+        return false;
+      }
+      return false;
+    });
+    if (byTuple) return byTuple;
   }
 
   // Claude short alias compatibility (`opus` -> `claude-opus-...`, `sonnet` -> `claude-sonnet-...`)

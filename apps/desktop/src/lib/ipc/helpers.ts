@@ -43,6 +43,7 @@ export const PROVIDER_LIST: readonly ProviderMeta[] = [
   { id: "cline", label: "Cline", shortLabel: "Cline", bin: "cline" },
   { id: "mistral_vibe", label: "Mistral Vibe", shortLabel: "Vibe", bin: "vibe-acp" },
   { id: "augment", label: "Augment", shortLabel: "Augment", bin: "auggie" },
+  { id: "dsh", label: "DeepSeek Harness", shortLabel: "DSH", bin: "dsh" },
 ] as const;
 
 export const ACP_PROVIDER_META: ProviderMeta = {

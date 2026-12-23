@@ -66,6 +66,7 @@ pub enum FfiProviderKind {
     Cline,
     MistralVibe,
     Augment,
+    Dsh,
     Acp,
 }
 

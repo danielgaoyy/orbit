@@ -85,9 +85,10 @@ impl AcpDialect {
     }
 
     /// Built-in ACP providers pass `system_prompt_append` via `_meta.systemPrompt.append` on
-    /// `session/new`/`session/load`; Generic ACP prepends `[System Instructions]` on first prompt.
+    /// `session/new`/`session/load`; Generic ACP and DeepSeek Harness (`dsh`, whose ACP bridge
+    /// ignores `_meta.systemPrompt`) prepend `[System Instructions]` on first prompt.
     pub(crate) fn system_prompt_via_session_meta(&self) -> bool {
-        matches!(self, Self::Builtin(_))
+        matches!(self, Self::Builtin(kind) if *kind != ProviderKind::Dsh)
     }
 
     /// Built-in ACP skips `"default"`/`"auto"` and matching boot models; Generic ACP sends
@@ -96,11 +97,17 @@ impl AcpDialect {
         matches!(self, Self::Builtin(_))
     }
 
-    /// Generic ACP falls back to `configId = "reasoning_effort"` on runtime effort changes even
-    /// when not explicitly advertised; built-in ACP only sends `session/set_config_option` when
-    /// an effort option is advertised.
+    /// Generic ACP and DeepSeek Harness (`dsh`) fall back to `configId = "reasoning_effort"` on
+    /// runtime effort changes even when `config_options` has not been hydrated (e.g. after cold
+    /// shim reattach); other built-in ACP providers only send it when explicitly advertised.
     pub(crate) fn fallback_effort_config_id(&self) -> bool {
-        matches!(self, Self::Generic(_))
+        matches!(self, Self::Generic(_) | Self::Builtin(ProviderKind::Dsh))
+    }
+
+    /// DeepSeek Harness (`dsh`) configures models exclusively via `session/set_config_option`
+    /// (`configId = "model"`) rather than `session/set_model`.
+    pub(crate) fn prefers_model_config_option(&self) -> bool {
+        matches!(self, Self::Builtin(ProviderKind::Dsh))
     }
 
     pub(crate) async fn spawn_fresh_shim(
@@ -269,11 +276,25 @@ pub(crate) struct SuspendedAcpLiveTurn {
     pub(crate) turn_usage: AcpTurnUsageAccumulator,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AcpConfigOptionValueMeta {
+    pub(crate) value: String,
+    pub(crate) name: String,
+    pub(crate) description: String,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct AcpConfigOptionMeta {
     pub(crate) id: String,
     pub(crate) category: Option<String>,
     pub(crate) option_values: Vec<String>,
+    pub(crate) options: Vec<AcpConfigOptionValueMeta>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AcpResumeMethod {
+    Load,
+    Resume,
 }
 
 pub(crate) struct OpenedAcpSession {
@@ -282,6 +303,7 @@ pub(crate) struct OpenedAcpSession {
     pub(crate) available_modes: Vec<String>,
     pub(crate) config_options: Vec<AcpConfigOptionMeta>,
     pub(crate) available_models: Vec<orbit_protocol::ProviderModelSpec>,
+    pub(crate) has_native_models_object: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -372,15 +394,164 @@ pub(crate) fn prepend_handoff_context(ctx: Option<String>, prompt: &str) -> Stri
     format!("{ctx}\n\n{prompt}")
 }
 
+fn push_flattened_select_options(opts: &[Value], out: &mut Vec<AcpConfigOptionValueMeta>) {
+    for opt in opts {
+        if let Some(nested) = opt.get("options").and_then(Value::as_array) {
+            push_flattened_select_options(nested, out);
+            continue;
+        }
+        let Some(value) = opt
+            .get("value")
+            .or_else(|| opt.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let name = opt
+            .get("name")
+            .or_else(|| opt.get("label"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(value)
+            .to_string();
+        let description = opt
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        out.push(AcpConfigOptionValueMeta {
+            value: value.to_string(),
+            name,
+            description,
+        });
+    }
+}
+
+fn flatten_acp_config_select_options(item: &Value) -> Vec<AcpConfigOptionValueMeta> {
+    let mut out = Vec::new();
+    if let Some(opts) = item.get("options").and_then(Value::as_array) {
+        push_flattened_select_options(opts, &mut out);
+    }
+    out
+}
+
+pub(crate) fn parse_acp_effort_slug(raw: &str) -> Option<ReasoningEffort> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" => Some(ReasoningEffort::Off),
+        "low" => Some(ReasoningEffort::Low),
+        "medium" | "med" => Some(ReasoningEffort::Medium),
+        "high" => Some(ReasoningEffort::High),
+        "xhigh" | "very_high" => Some(ReasoningEffort::Xhigh),
+        "max" => Some(ReasoningEffort::Max),
+        "ultra" => Some(ReasoningEffort::Ultra),
+        _ => None,
+    }
+}
+
+fn is_model_config_option(category: Option<&str>, id: &str) -> bool {
+    category.is_some_and(|c| c.eq_ignore_ascii_case("model")) || id.eq_ignore_ascii_case("model")
+}
+
+fn is_effort_config_option(category: Option<&str>, id: &str) -> bool {
+    category.is_some_and(|c| c.eq_ignore_ascii_case("thought_level"))
+        || matches!(
+            id.to_ascii_lowercase().as_str(),
+            "reasoning_effort" | "reasoning-effort" | "thought_level" | "thinking" | "effort"
+        )
+}
+
+pub(crate) fn extract_current_model_from_session(val: &Value) -> Option<String> {
+    if let Some(cur) = val
+        .pointer("/models/currentModelId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(cur.to_string());
+    }
+    val.get("configOptions")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter().find_map(|item| {
+                let id = item.get("id").and_then(Value::as_str).unwrap_or("");
+                let cat = item.get("category").and_then(Value::as_str);
+                if !is_model_config_option(cat, id) {
+                    return None;
+                }
+                item.get("currentValue")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            })
+        })
+}
+
+fn extract_config_option_thinking_options(
+    val: &Value,
+) -> (
+    Option<ReasoningEffort>,
+    Vec<orbit_protocol::ThinkingOptionSpec>,
+) {
+    let Some(arr) = val.get("configOptions").and_then(Value::as_array) else {
+        return (None, Vec::new());
+    };
+    for item in arr {
+        let id = item.get("id").and_then(Value::as_str).unwrap_or("");
+        let cat = item.get("category").and_then(Value::as_str);
+        if !is_effort_config_option(cat, id) {
+            continue;
+        }
+        let default_effort = item
+            .get("currentValue")
+            .and_then(Value::as_str)
+            .and_then(parse_acp_effort_slug);
+        let mut thinking_options: Vec<orbit_protocol::ThinkingOptionSpec> = Vec::new();
+        for opt in flatten_acp_config_select_options(item) {
+            if let Some(eff) = parse_acp_effort_slug(&opt.value)
+                && !thinking_options
+                    .iter()
+                    .any(|existing| existing.effort == eff)
+            {
+                let label = if opt.name.trim().is_empty() {
+                    eff.display_label().to_string()
+                } else {
+                    opt.name
+                };
+                let description = (!opt.description.trim().is_empty()).then_some(opt.description);
+                thinking_options.push(orbit_protocol::ThinkingOptionSpec {
+                    effort: eff,
+                    label,
+                    description,
+                    is_default: default_effort == Some(eff),
+                });
+            }
+        }
+        return (default_effort, thinking_options);
+    }
+    (None, Vec::new())
+}
+
 /// Parse ACP session-discovered models from `result.models.availableModels` (used by Hermes ACP
 /// and standard ACP servers) with fallback to `result.configOptions` entries carrying
-/// `category == "model"`.
+/// `category == "model"` (supporting both flat options and grouped `SessionConfigSelectGroup`
+/// arrays such as DeepSeek Harness `dsh`).
 pub(crate) fn parse_available_models(
     val: &Value,
     current_model: Option<&str>,
 ) -> Vec<orbit_protocol::ProviderModelSpec> {
     let mut out: Vec<orbit_protocol::ProviderModelSpec> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let effective_current = current_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| extract_current_model_from_session(val));
+    let (default_effort, thinking_options) = extract_config_option_thinking_options(val);
 
     if let Some(arr) = val
         .pointer("/models/availableModels")
@@ -417,9 +588,9 @@ pub(crate) fn parse_available_models(
                 id: id.to_string(),
                 label,
                 description,
-                is_default: current_model.is_some_and(|cur| cur == id),
-                default_effort: None,
-                thinking_options: Vec::new(),
+                is_default: effective_current.as_deref().is_some_and(|cur| cur == id),
+                default_effort,
+                thinking_options: thinking_options.clone(),
                 supports_fast_mode: false,
             });
         }
@@ -429,55 +600,27 @@ pub(crate) fn parse_available_models(
         && let Some(arr) = val.get("configOptions").and_then(Value::as_array)
     {
         for item in arr {
-            let is_model_opt = item
-                .get("category")
-                .and_then(Value::as_str)
-                .is_some_and(|c| c.eq_ignore_ascii_case("model"))
-                || item
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .is_some_and(|id| id.eq_ignore_ascii_case("model"));
-            if !is_model_opt {
+            let id = item.get("id").and_then(Value::as_str).unwrap_or("");
+            let cat = item.get("category").and_then(Value::as_str);
+            if !is_model_config_option(cat, id) {
                 continue;
             }
-            if let Some(opts) = item.get("options").and_then(Value::as_array) {
-                for opt in opts {
-                    let Some(id) = opt
-                        .get("value")
-                        .or_else(|| opt.get("id"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    else {
-                        continue;
-                    };
-                    if !seen.insert(id.to_string()) {
-                        continue;
-                    }
-                    let label = opt
-                        .get("name")
-                        .or_else(|| opt.get("label"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(id)
-                        .to_string();
-                    let description = opt
-                        .get("description")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .unwrap_or("")
-                        .to_string();
-                    out.push(orbit_protocol::ProviderModelSpec {
-                        id: id.to_string(),
-                        label,
-                        description,
-                        is_default: current_model.is_some_and(|cur| cur == id),
-                        default_effort: None,
-                        thinking_options: Vec::new(),
-                        supports_fast_mode: false,
-                    });
+            for opt in flatten_acp_config_select_options(item) {
+                if !seen.insert(opt.value.clone()) {
+                    continue;
                 }
+                let is_default = effective_current
+                    .as_deref()
+                    .is_some_and(|cur| cur == opt.value);
+                out.push(orbit_protocol::ProviderModelSpec {
+                    id: opt.value,
+                    label: opt.name,
+                    description: opt.description,
+                    is_default,
+                    default_effort,
+                    thinking_options: thinking_options.clone(),
+                    supports_fast_mode: false,
+                });
             }
         }
     }
@@ -501,29 +644,87 @@ pub(crate) fn parse_config_options(val: &Value) -> Vec<AcpConfigOptionMeta> {
                         .get("category")
                         .and_then(Value::as_str)
                         .map(ToOwned::to_owned);
-                    let option_values = item
-                        .get("options")
-                        .and_then(Value::as_array)
-                        .map(|opts| {
-                            opts.iter()
-                                .filter_map(|o| {
-                                    o.get("value")
-                                        .or_else(|| o.get("id"))
-                                        .and_then(Value::as_str)
-                                        .map(ToOwned::to_owned)
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
+                    let options = flatten_acp_config_select_options(item);
+                    let option_values = options.iter().map(|o| o.value.clone()).collect();
                     Some(AcpConfigOptionMeta {
                         id,
                         category,
                         option_values,
+                        options,
                     })
                 })
                 .collect()
         })
         .unwrap_or_default()
+}
+
+pub(crate) fn find_model_config_option(
+    config_options: &[AcpConfigOptionMeta],
+    requested: &str,
+) -> Option<(String, String)> {
+    let desired = requested.trim();
+    if desired.is_empty() {
+        return None;
+    }
+    let target = config_options
+        .iter()
+        .find(|opt| is_model_config_option(opt.category.as_deref(), &opt.id))?;
+    if target.options.is_empty() {
+        return Some((target.id.clone(), desired.to_string()));
+    }
+    if let Some(exact) = target.options.iter().find(|o| o.value == desired) {
+        return Some((target.id.clone(), exact.value.clone()));
+    }
+    if let Some(ci) = target
+        .options
+        .iter()
+        .find(|o| o.value.eq_ignore_ascii_case(desired))
+    {
+        return Some((target.id.clone(), ci.value.clone()));
+    }
+    // Match JSON-encoded `[provider, model]` opaque tuple selectors (used by DeepSeek Harness)
+    // when callers pass either the bare model ID (`DeepSeek-V4.1-Flash-1214`) or
+    // `provider/model` (`deepseek-spark/DeepSeek-V4.1-Flash-1214`).
+    if let Some(tuple_hit) = target.options.iter().find(|o| {
+        serde_json::from_str::<[String; 2]>(&o.value)
+            .ok()
+            .is_some_and(|[prov, model]| {
+                model.eq_ignore_ascii_case(desired)
+                    || format!("{prov}/{model}").eq_ignore_ascii_case(desired)
+                    || format!("{prov}:{model}").eq_ignore_ascii_case(desired)
+            })
+    }) {
+        return Some((target.id.clone(), tuple_hit.value.clone()));
+    }
+    if let Some(by_name) = target
+        .options
+        .iter()
+        .find(|o| o.name.eq_ignore_ascii_case(desired))
+    {
+        return Some((target.id.clone(), by_name.value.clone()));
+    }
+    None
+}
+
+pub(crate) fn has_model_config_option(config_options: &[AcpConfigOptionMeta]) -> bool {
+    config_options
+        .iter()
+        .any(|opt| is_model_config_option(opt.category.as_deref(), &opt.id))
+}
+
+pub(crate) fn model_config_matches_current(
+    config_options: &[AcpConfigOptionMeta],
+    current: Option<&str>,
+    requested: &str,
+) -> bool {
+    let Some(cur) = current.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let req = requested.trim();
+    if cur == req {
+        return true;
+    }
+    find_model_config_option(config_options, req).is_some_and(|(_, resolved)| resolved == cur)
 }
 
 pub(crate) fn effort_wire_slug(effort: ReasoningEffort) -> &'static str {
@@ -541,15 +742,9 @@ pub(crate) fn find_effort_config_option(
     config_options: &[AcpConfigOptionMeta],
     effort: ReasoningEffort,
 ) -> Option<(String, String)> {
-    let target = config_options.iter().find(|opt| {
-        opt.category
-            .as_deref()
-            .is_some_and(|c| c.eq_ignore_ascii_case("thought_level"))
-            || matches!(
-                opt.id.to_ascii_lowercase().as_str(),
-                "reasoning_effort" | "reasoning-effort" | "thought_level" | "thinking" | "effort"
-            )
-    })?;
+    let target = config_options
+        .iter()
+        .find(|opt| is_effort_config_option(opt.category.as_deref(), &opt.id))?;
     let desired = effort_wire_slug(effort);
     if target.option_values.is_empty() {
         return Some((target.id.clone(), desired.to_string()));
@@ -890,18 +1085,20 @@ pub(crate) async fn open_acp_session(
     next_rpc_id: &mut i64,
     rpc_registry: &mut SessionRpcRegistry,
     pending_rpcs: &mut HashMap<String, oneshot::Sender<Result<Value, Value>>>,
-    resume_id: Option<&str>,
+    resume_target: Option<(&str, AcpResumeMethod)>,
     requested_model: Option<&str>,
     requested_effort: Option<ReasoningEffort>,
     mode: &SessionMode,
 ) -> Result<OpenedAcpSession, BootRpcError> {
-    let is_resume = resume_id.is_some();
+    let resume_id = resume_target.map(|(sid, _)| sid);
+    let is_resume = resume_target.is_some();
+    let is_load_resume = matches!(resume_target, Some((_, AcpResumeMethod::Load)));
     let provider_name = dialect.display_name();
     let provider_kind = dialect.provider_kind();
-    let method = if is_resume {
-        "session/load"
-    } else {
-        "session/new"
+    let method = match resume_target {
+        Some((_, AcpResumeMethod::Load)) => "session/load",
+        Some((_, AcpResumeMethod::Resume)) => "session/resume",
+        None => "session/new",
     };
 
     let make_params = |mcp_val: Value| {
@@ -1020,8 +1217,9 @@ pub(crate) async fn open_acp_session(
     };
 
     // Drain replay notifications on `session/load` until 50ms of quiet (max 3s).
+    // `session/resume` does not replay historical turns per ACP spec.
     // Reply `-32601` to any unexpected server->client request and abort immediately on shim exit.
-    if is_resume {
+    if is_load_resume {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         while tokio::time::Instant::now() < deadline {
             match tokio::time::timeout(Duration::from_millis(50), shim.rx.recv()).await {
@@ -1074,13 +1272,10 @@ pub(crate) async fn open_acp_session(
         })
         .unwrap_or_default();
 
-    let config_options = parse_config_options(&sess_val);
+    let mut config_options = parse_config_options(&sess_val);
+    let has_native_models_object = sess_val.get("models").is_some_and(Value::is_object);
 
-    let server_current_model = sess_val
-        .pointer("/models/currentModelId")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(ToOwned::to_owned);
+    let server_current_model = extract_current_model_from_session(&sess_val);
     let mut current_model = server_current_model
         .clone()
         .or_else(|| requested_model.map(ToOwned::to_owned));
@@ -1089,49 +1284,128 @@ pub(crate) async fn open_acp_session(
 
     // Apply requested model if supplied (R35-02: MUST reserve + persist `shim_rpc_bindings` BEFORE
     // writing to shim stdin; propagate persistence/transport failures immediately!)
-    // Skip redundant `session/set_model` ONLY when the server explicitly reported `currentModelId`
-    // matching `requested_model` (avoids Hermes cold network re-validation while preserving startup
-    // `session/set_model` for ACP peers that omit `models.currentModelId` from `session/new`).
+    // Skip redundant model switch ONLY when the server explicitly reported a matching current
+    // model (either via `/models/currentModelId` or `configOptions[category="model"].currentValue`).
     let boot_req_model = requested_model.map(str::trim).filter(|s| {
         !s.is_empty()
-            && server_current_model.as_deref() != Some(*s)
+            && !model_config_matches_current(&config_options, server_current_model.as_deref(), s)
             && (!dialect.skip_default_auto_model()
                 || (!s.eq_ignore_ascii_case("default") && !s.eq_ignore_ascii_case("auto")))
     });
     if let Some(req_model) = boot_req_model {
-        let rx = send_acp_control_req(
-            shim,
-            next_rpc_id,
-            rpc_registry,
-            pending_rpcs,
-            "session/set_model",
-            json!({
-                "sessionId": session_id,
-                "modelId": req_model
-            }),
-        )
-        .await?;
-        match wait_rpc_during_boot(
-            provider_name,
-            shim,
-            rpc_registry,
-            pending_rpcs,
-            rx,
-            &cfg.shim_seq_tracker,
-        )
-        .await
-        {
-            Ok(v) => {
-                current_model = v
-                    .pointer("/models/currentModelId")
-                    .or_else(|| v.get("modelId"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .map(ToOwned::to_owned)
-                    .or_else(|| Some(req_model.to_string()));
+        let use_config_option =
+            !has_native_models_object && has_model_config_option(&config_options);
+        if use_config_option {
+            if let Some((opt_id, opt_val)) = find_model_config_option(&config_options, req_model) {
+                let rx = send_acp_control_req(
+                    shim,
+                    next_rpc_id,
+                    rpc_registry,
+                    pending_rpcs,
+                    "session/set_config_option",
+                    json!({
+                        "sessionId": session_id,
+                        "configId": opt_id,
+                        "value": opt_val
+                    }),
+                )
+                .await?;
+                match wait_rpc_during_boot(
+                    provider_name,
+                    shim,
+                    rpc_registry,
+                    pending_rpcs,
+                    rx,
+                    &cfg.shim_seq_tracker,
+                )
+                .await
+                {
+                    Ok(v) => {
+                        let updated = parse_config_options(&v);
+                        if !updated.is_empty() {
+                            config_options = updated;
+                        }
+                        current_model = extract_current_model_from_session(&v).or(Some(opt_val));
+                    }
+                    Err(e) if e.is_shim_dead() => return Err(e),
+                    Err(_) => {}
+                }
             }
-            Err(e) if e.is_shim_dead() => return Err(e),
-            Err(_) => {}
+        } else {
+            let rx = send_acp_control_req(
+                shim,
+                next_rpc_id,
+                rpc_registry,
+                pending_rpcs,
+                "session/set_model",
+                json!({
+                    "sessionId": session_id,
+                    "modelId": req_model
+                }),
+            )
+            .await?;
+            match wait_rpc_during_boot(
+                provider_name,
+                shim,
+                rpc_registry,
+                pending_rpcs,
+                rx,
+                &cfg.shim_seq_tracker,
+            )
+            .await
+            {
+                Ok(v) => {
+                    current_model = v
+                        .pointer("/models/currentModelId")
+                        .or_else(|| v.get("modelId"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(ToOwned::to_owned)
+                        .or_else(|| Some(req_model.to_string()));
+                }
+                Err(e) if e.is_shim_dead() => return Err(e),
+                Err(e)
+                    if e.rpc_code() == Some(-32601)
+                        && let Some((opt_id, opt_val)) =
+                            find_model_config_option(&config_options, req_model) =>
+                {
+                    let fb_rx = send_acp_control_req(
+                        shim,
+                        next_rpc_id,
+                        rpc_registry,
+                        pending_rpcs,
+                        "session/set_config_option",
+                        json!({
+                            "sessionId": session_id,
+                            "configId": opt_id,
+                            "value": opt_val
+                        }),
+                    )
+                    .await?;
+                    match wait_rpc_during_boot(
+                        provider_name,
+                        shim,
+                        rpc_registry,
+                        pending_rpcs,
+                        fb_rx,
+                        &cfg.shim_seq_tracker,
+                    )
+                    .await
+                    {
+                        Ok(v) => {
+                            let updated = parse_config_options(&v);
+                            if !updated.is_empty() {
+                                config_options = updated;
+                            }
+                            current_model =
+                                extract_current_model_from_session(&v).or(Some(opt_val));
+                        }
+                        Err(e2) if e2.is_shim_dead() => return Err(e2),
+                        Err(_) => {}
+                    }
+                }
+                Err(_) => {}
+            }
         }
     }
 
@@ -1152,7 +1426,7 @@ pub(crate) async fn open_acp_session(
             }),
         )
         .await?;
-        if let Err(e) = wait_rpc_during_boot(
+        match wait_rpc_during_boot(
             provider_name,
             shim,
             rpc_registry,
@@ -1161,9 +1435,15 @@ pub(crate) async fn open_acp_session(
             &cfg.shim_seq_tracker,
         )
         .await
-            && e.is_shim_dead()
         {
-            return Err(e);
+            Ok(v) => {
+                let updated = parse_config_options(&v);
+                if !updated.is_empty() {
+                    config_options = updated;
+                }
+            }
+            Err(e) if e.is_shim_dead() => return Err(e),
+            Err(_) => {}
         }
     }
 
@@ -1204,6 +1484,7 @@ pub(crate) async fn open_acp_session(
         available_modes,
         config_options,
         available_models,
+        has_native_models_object,
     })
 }
 

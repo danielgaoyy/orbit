@@ -119,6 +119,8 @@ public enum OrbitFormatters {
             return "Mistral Vibe"
         case .augment:
             return "Augment"
+        case .dsh:
+            return "DeepSeek Harness"
         case .acp:
             return "ACP Agent"
         }
@@ -152,6 +154,8 @@ public enum OrbitFormatters {
             return "Mistral"
         case .augment:
             return "Augment"
+        case .dsh:
+            return "DSH"
         case .acp:
             return "ACP"
         }

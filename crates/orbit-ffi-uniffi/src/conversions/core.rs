@@ -28,7 +28,7 @@ ffi_from_struct!(ExtractedCodeBlock => FfiExtractedCodeBlock {
 });
 ffi_bi_enum!(ProviderKind <=> FfiProviderKind {
     Antigravity, Codex, ClaudeCode, OpenCode, GeminiCli, CursorAgent,
-    Copilot, Goose, Pi, Kimi, Cline, MistralVibe, Augment, Acp
+    Copilot, Goose, Pi, Kimi, Cline, MistralVibe, Augment, Dsh, Acp
 });
 ffi_bi_enum!(AcpAgentSource <=> FfiAcpAgentSource { BuiltinCatalog, RemoteRegistry, Custom });
 ffi_bi_struct!(AcpAgentSpec <=> FfiAcpAgentSpec {

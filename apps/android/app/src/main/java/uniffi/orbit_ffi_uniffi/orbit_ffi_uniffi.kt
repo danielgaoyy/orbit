@@ -29630,6 +29630,7 @@ enum class FfiProviderKind {
     CLINE,
     MISTRAL_VIBE,
     AUGMENT,
+    DSH,
     ACP;
 
     
@@ -33429,6 +33430,7 @@ enum class ProviderKind {
     CLINE,
     MISTRAL_VIBE,
     AUGMENT,
+    DSH,
     ACP;
 
     

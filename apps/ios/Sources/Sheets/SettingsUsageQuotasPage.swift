@@ -599,6 +599,7 @@ struct OrbitSettingsUsageQuotasPage: View {
         case .cline: return "cline"
         case .mistralVibe: return "mistral_vibe"
         case .augment: return "augment"
+        case .dsh: return "dsh"
         case .acp: return "acp"
         }
     }
@@ -618,6 +619,7 @@ struct OrbitSettingsUsageQuotasPage: View {
         case "cline": return .cline
         case "mistral_vibe": return .mistralVibe
         case "augment": return .augment
+        case "dsh": return .dsh
         default: return .acp
         }
     }

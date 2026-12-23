@@ -76,6 +76,9 @@ fn acp_side_child_env(cfg: &WarmSideLaunchConfig) -> std::collections::HashMap<S
     if cfg.provider == ProviderKind::Antigravity {
         env.remove("ORBIT_AGY_GEMINI_DIR");
     }
+    if cfg.provider == ProviderKind::Dsh {
+        env.insert("DSH_PERMISSION_MODE".to_string(), "read-only".to_string());
+    }
     env
 }
 
@@ -251,30 +254,85 @@ pub(super) async fn spawn_acp_warm_side_session(
         let _ = wait_acp_rpc_response(&mut proc.stdout_lines, mid).await;
     }
 
+    let mut config_options = crate::acp::protocol::parse_config_options(&sess_val);
+    let has_native_models = sess_val.get("models").is_some_and(Value::is_object);
+    let server_current_model = crate::acp::protocol::extract_current_model_from_session(&sess_val);
+
     if let Some(ref model) = cfg.model
         && !model.trim().is_empty()
+        && !crate::acp::protocol::model_config_matches_current(
+            &config_options,
+            server_current_model.as_deref(),
+            model,
+        )
+        && !(model.trim().eq_ignore_ascii_case("default")
+            || model.trim().eq_ignore_ascii_case("auto"))
     {
         let mid = next_rpc_id;
         next_rpc_id += 1;
-        let set_model = json!({
+        let use_cfg = (!has_native_models
+            && crate::acp::protocol::has_model_config_option(&config_options))
+            || cfg.provider == ProviderKind::Dsh;
+        if use_cfg {
+            if let Some((cfg_id, cfg_val)) =
+                crate::acp::protocol::find_model_config_option(&config_options, model)
+            {
+                let set_cfg = json!({
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "method": "session/set_config_option",
+                    "params": {
+                        "sessionId": session_id,
+                        "configId": cfg_id,
+                        "value": cfg_val
+                    }
+                })
+                .to_string();
+                let _ = write_ndjson_line(&mut proc.stdin, &set_cfg).await;
+                if let Ok(resp) = wait_acp_rpc_response(&mut proc.stdout_lines, mid).await {
+                    let updated = crate::acp::protocol::parse_config_options(&resp);
+                    if !updated.is_empty() {
+                        config_options = updated;
+                    }
+                }
+            }
+        } else {
+            let set_model = json!({
+                "jsonrpc": "2.0",
+                "id": mid,
+                "method": "session/set_model",
+                "params": { "sessionId": session_id, "modelId": model }
+            })
+            .to_string();
+            let _ = write_ndjson_line(&mut proc.stdin, &set_model).await;
+            let _ = wait_acp_rpc_response(&mut proc.stdout_lines, mid).await;
+        }
+    }
+
+    if let Some(eff) = cfg.effort
+        && let Some((opt_id, opt_val)) =
+            crate::acp::protocol::find_effort_config_option(&config_options, eff)
+    {
+        let eid = next_rpc_id;
+        next_rpc_id += 1;
+        let set_effort = json!({
             "jsonrpc": "2.0",
-            "id": mid,
-            "method": "session/set_model",
-            "params": { "sessionId": session_id, "modelId": model }
+            "id": eid,
+            "method": "session/set_config_option",
+            "params": {
+                "sessionId": session_id,
+                "configId": opt_id,
+                "value": opt_val
+            }
         })
         .to_string();
-        let _ = write_ndjson_line(&mut proc.stdin, &set_model).await;
-        let _ = wait_acp_rpc_response(&mut proc.stdout_lines, mid).await;
+        let _ = write_ndjson_line(&mut proc.stdin, &set_effort).await;
+        let _ = wait_acp_rpc_response(&mut proc.stdout_lines, eid).await;
     }
 
     drop(_agy_guard);
 
-    let effective_model = cfg.model.clone().or_else(|| {
-        sess_val
-            .pointer("/models/currentModelId")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned)
-    });
+    let effective_model = cfg.model.clone().or(server_current_model);
 
     let meta = WarmSideMetadata {
         strategy,
@@ -484,6 +542,8 @@ async fn run_acp_single_turn(
 ) -> Result<SideTurnOutcome, String> {
     let mut accumulated = String::new();
     let mut seen_step_ids = HashSet::new();
+    let mut tool_calls_by_id: std::collections::HashMap<String, Value> =
+        std::collections::HashMap::new();
     let mut clock = SideTurnClock::start(timeouts);
 
     loop {
@@ -572,7 +632,13 @@ async fn run_acp_single_turn(
                         }
                         "session/request_permission" => {
                             handle_acp_side_permission(
-                                stdin, req_id, params, cwd, policy, event_tx,
+                                stdin,
+                                req_id,
+                                params,
+                                &tool_calls_by_id,
+                                cwd,
+                                policy,
+                                event_tx,
                             )
                             .await;
                         }
@@ -633,12 +699,6 @@ async fn run_acp_single_turn(
                                 .and_then(Value::as_str)
                                 .unwrap_or("acp_tool")
                                 .to_string();
-                            let title = update
-                                .get("title")
-                                .or_else(|| update.get("kind"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("Tool");
-                            let raw_input = update.get("rawInput").unwrap_or(&Value::Null);
                             let status = match update
                                 .get("status")
                                 .and_then(Value::as_str)
@@ -648,6 +708,36 @@ async fn run_acp_single_turn(
                                 "failed" => SideQuestionStepStatus::Failed,
                                 _ => SideQuestionStepStatus::Running,
                             };
+                            if matches!(status, SideQuestionStepStatus::Running) {
+                                let mut merged = tool_calls_by_id
+                                    .get(&step_id)
+                                    .and_then(Value::as_object)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                if let Some(obj) = update.as_object() {
+                                    for key in ["toolCallId", "title", "kind", "rawInput", "locations"] {
+                                        if let Some(val) = obj.get(key)
+                                            && !val.is_null()
+                                        {
+                                            merged.insert(key.to_string(), val.clone());
+                                        }
+                                    }
+                                }
+                                tool_calls_by_id.insert(step_id.clone(), Value::Object(merged));
+                            } else {
+                                tool_calls_by_id.remove(&step_id);
+                            }
+                            let cached = tool_calls_by_id.get(&step_id);
+                            let title = update
+                                .get("title")
+                                .or_else(|| cached.and_then(|c| c.get("title")))
+                                .or_else(|| update.get("kind"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("Tool");
+                            let raw_input = update
+                                .get("rawInput")
+                                .or_else(|| cached.and_then(|c| c.get("rawInput")))
+                                .unwrap_or(&Value::Null);
                             let step =
                                 classify_side_step(title, raw_input, step_id, status);
                             upsert_side_step(&mut seen_step_ids, step, false, event_tx);
@@ -683,53 +773,72 @@ pub fn map_acp_side_permission_tool(params: &Value) -> (String, Value) {
         .cloned()
         .unwrap_or_else(|| json!({}));
 
-    let mapped_name = match tool_key.to_ascii_lowercase().as_str() {
-        "read" | "read_file" | "file_read" | "view_file" | "view_file_outline"
-        | "view_code_item" => "Read".to_string(),
-        "search" | "grep" | "grep_search" | "glob" | "find_by_name" | "ls" | "list_dir" => {
-            "Grep".to_string()
-        }
-        "fetch" | "webfetch" | "web_fetch" | "read_url_content" | "search_web" | "web_search" => {
-            "WebFetch".to_string()
-        }
-        "execute" | "shell" | "bash" | "run_command" | "execute_command" | "terminal" => {
-            "Bash".to_string()
-        }
-        "command_status" => "command_status".to_string(),
-        "edit"
-        | "write"
-        | "write_file"
-        | "write_to_file"
-        | "replace_file_content"
-        | "multi_replace_file_content"
-        | "delete"
-        | "delete_file"
-        | "move"
-        | "move_file"
-        | "apply_patch" => "Edit".to_string(),
-        other => {
-            // Check if the title itself indicates a known tool when `kind` is generic (e.g. "other").
-            if let Some(t) = title_raw {
-                let tl = t.to_ascii_lowercase();
-                if matches!(
-                    tl.as_str(),
-                    "run_command" | "execute_command" | "bash" | "shell"
-                ) {
-                    "Bash".to_string()
-                } else if matches!(tl.as_str(), "read_file" | "view_file" | "view_file_outline") {
-                    "Read".to_string()
-                } else if matches!(tl.as_str(), "grep_search" | "find_by_name" | "list_dir") {
-                    "Grep".to_string()
-                } else if matches!(tl.as_str(), "write_to_file" | "replace_file_content") {
-                    "Edit".to_string()
+    let mapped_name =
+        match tool_key.to_ascii_lowercase().as_str() {
+            "read" | "read_file" | "file_read" | "read_image" | "view_file"
+            | "view_file_outline" | "view_code_item" => "Read".to_string(),
+            "search" | "grep" | "grep_search" | "glob" | "find_by_name" | "ls" | "list_dir" => {
+                "Grep".to_string()
+            }
+            "fetch" | "webfetch" | "web_fetch" | "read_url_content" | "search_web"
+            | "web_search" => "WebFetch".to_string(),
+            "execute" | "shell" | "bash" | "pwsh" | "run_command" | "execute_command"
+            | "terminal" => "Bash".to_string(),
+            "command_status" => "command_status".to_string(),
+            "edit"
+            | "write"
+            | "write_file"
+            | "write_to_file"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+            | "str_replace_editor"
+            | "delete"
+            | "delete_file"
+            | "move"
+            | "move_file"
+            | "apply_patch" => "Edit".to_string(),
+            other => {
+                // Check if the title itself indicates a known tool when `kind` is generic (e.g. "other").
+                if let Some(t) = title_raw {
+                    let tl = t.to_ascii_lowercase();
+                    if matches!(
+                        tl.as_str(),
+                        "run_command" | "execute_command" | "bash" | "pwsh" | "shell"
+                    ) {
+                        "Bash".to_string()
+                    } else if matches!(
+                        tl.as_str(),
+                        "read" | "read_file" | "read_image" | "view_file" | "view_file_outline"
+                    ) {
+                        "Read".to_string()
+                    } else if matches!(
+                        tl.as_str(),
+                        "grep" | "glob" | "grep_search" | "find_by_name" | "list_dir"
+                    ) {
+                        "Grep".to_string()
+                    } else if matches!(
+                        tl.as_str(),
+                        "web_search" | "web_fetch" | "webfetch" | "search_web" | "read_url_content"
+                    ) {
+                        "WebFetch".to_string()
+                    } else if matches!(
+                        tl.as_str(),
+                        "edit"
+                            | "write"
+                            | "apply_patch"
+                            | "str_replace_editor"
+                            | "write_to_file"
+                            | "replace_file_content"
+                    ) {
+                        "Edit".to_string()
+                    } else {
+                        other.to_string()
+                    }
                 } else {
                     other.to_string()
                 }
-            } else {
-                other.to_string()
             }
-        }
-    };
+        };
 
     if mapped_name == "Bash" {
         let has_cmd = raw_input.as_object().is_some_and(|obj| {
@@ -759,11 +868,31 @@ async fn handle_acp_side_permission(
     stdin: &mut ChildStdin,
     req_id: &Value,
     params: &Value,
+    tool_calls_by_id: &std::collections::HashMap<String, Value>,
     cwd: &Path,
     policy: &Arc<dyn SideReadOnlyPolicy>,
     event_tx: &mpsc::UnboundedSender<SideTurnEvent>,
 ) {
-    let (mapped_name, raw_input) = map_acp_side_permission_tool(params);
+    let enriched_params = if let Some(call_id) = params
+        .pointer("/toolCall/toolCallId")
+        .and_then(Value::as_str)
+        && let Some(cached) = tool_calls_by_id.get(call_id)
+        && let Some(mut merged_tc) = cached.as_object().cloned()
+    {
+        if let Some(tc_obj) = params.get("toolCall").and_then(Value::as_object) {
+            for (k, v) in tc_obj {
+                if !v.is_null() {
+                    merged_tc.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        let mut out = params.as_object().cloned().unwrap_or_default();
+        out.insert("toolCall".to_string(), Value::Object(merged_tc));
+        Value::Object(out)
+    } else {
+        params.clone()
+    };
+    let (mapped_name, raw_input) = map_acp_side_permission_tool(&enriched_params);
     let mapped_name = mapped_name.as_str();
 
     let options = params
@@ -1138,6 +1267,112 @@ done
             .await
             .expect("finish Antigravity isolated-slot side turn");
         assert_eq!(outcome.full_text, "ok from slot_2");
+
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn dsh_side_worker_enriches_minimal_permission_requests_and_uses_set_config_option() {
+        let dir = std::env::temp_dir().join(format!("orbit_side_dsh_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let executable = dir.join("mock-dsh-side.py");
+        std::fs::write(
+            &executable,
+            r#"#!/usr/bin/env python3
+import json, sys
+
+MODEL = '["deepseek-spark","DeepSeek-V4.1-Flash-1214"]'
+config_opts = [
+    {
+        "id": "model",
+        "category": "model",
+        "type": "select",
+        "currentValue": MODEL,
+        "options": [{"group": "deepseek-spark", "name": "Spark", "options": [{"value": MODEL, "name": "DSH Local"}]}]
+    },
+    {
+        "id": "reasoning_effort",
+        "category": "thought_level",
+        "type": "select",
+        "currentValue": "high",
+        "options": [{"value": "low", "name": "Low"}, {"value": "high", "name": "High"}]
+    }
+]
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    rid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"sessionCapabilities": {"resume": {}}}}})
+    elif method == "session/new":
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "dsh-side-1", "configOptions": config_opts}})
+    elif method == "session/set_config_option":
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"configOptions": config_opts}})
+    elif method == "session/prompt":
+        # 1) Emit DSH-style read tool_call then minimal toolCallId permission request (must be ALLOWED)
+        emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "dsh-side-1", "update": {"sessionUpdate": "tool_call", "toolCallId": "tc_read", "title": "read", "kind": "other", "status": "in_progress", "rawInput": {"path": "README.md"}}}})
+        emit({"jsonrpc": "2.0", "id": 9001, "method": "session/request_permission", "params": {"sessionId": "dsh-side-1", "toolCall": {"toolCallId": "tc_read"}, "options": [{"optionId": "allow-once", "kind": "allow_once"}, {"optionId": "reject-once", "kind": "reject_once"}]}})
+        r1 = json.loads(sys.stdin.readline())
+        read_ok = r1["result"]["outcome"].get("optionId") == "allow-once"
+        # 2) Emit DSH-style edit tool_call then minimal toolCallId permission request (must be BLOCKED)
+        emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "dsh-side-1", "update": {"sessionUpdate": "tool_call", "toolCallId": "tc_edit", "title": "edit", "kind": "other", "status": "in_progress", "rawInput": {"path": "README.md"}}}})
+        emit({"jsonrpc": "2.0", "id": 9002, "method": "session/request_permission", "params": {"sessionId": "dsh-side-1", "toolCall": {"toolCallId": "tc_edit"}, "options": [{"optionId": "allow-once", "kind": "allow_once"}, {"optionId": "reject-once", "kind": "reject_once"}]}})
+        r2 = json.loads(sys.stdin.readline())
+        edit_blocked = r2["result"]["outcome"].get("optionId") == "reject-once"
+        emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "dsh-side-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"read={read_ok},edit_blocked={edit_blocked}"}}}})
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+"#,
+        )
+        .expect("write mock dsh side");
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+
+        let mut cfg = sample_cfg(None);
+        cfg.provider = ProviderKind::Dsh;
+        cfg.executable = executable;
+        cfg.cwd = dir.clone();
+        cfg.model = Some("DeepSeek-V4.1-Flash-1214".into());
+        cfg.effort = Some(orbit_protocol::ReasoningEffort::Low);
+
+        let handle =
+            tokio::time::timeout(Duration::from_secs(5), spawn_warm_side_session(cfg, None))
+                .await
+                .expect("dsh side boot")
+                .expect("spawn dsh side");
+        let (event_tx, mut events) = mpsc::unbounded_channel();
+        let outcome = handle
+            .run_turn(
+                WarmSideTurnRequest {
+                    prompt: "check read and edit".into(),
+                    attachment_paths: Vec::new(),
+                    model: None,
+                    effort: None,
+                    timeouts: SideTurnTimeouts::new(
+                        Duration::from_secs(5),
+                        Duration::from_secs(10),
+                    ),
+                },
+                event_tx,
+            )
+            .await
+            .expect("finish dsh side turn");
+        assert_eq!(outcome.full_text, "read=True,edit_blocked=True");
+        let mut saw_write_blocked = false;
+        while let Ok(ev) = events.try_recv() {
+            if matches!(ev, SideTurnEvent::WriteBlocked(ref w) if w.tool_name == "Edit") {
+                saw_write_blocked = true;
+            }
+        }
+        assert!(saw_write_blocked, "expected WriteBlocked(Edit) event");
 
         handle.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);

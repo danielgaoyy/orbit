@@ -286,6 +286,7 @@ extension OrbitIosStore {
         case .cline: return "cline"
         case .mistralVibe: return "mistral_vibe"
         case .augment: return "augment"
+        case .dsh: return "dsh"
         case .acp: return "acp"
         }
     }
@@ -317,6 +318,7 @@ extension OrbitIosStore {
         case "cline": return .cline
         case "mistral_vibe", "mistral-vibe": return .mistralVibe
         case "augment": return .augment
+        case "dsh", "deepseek", "deepseek-harness", "deepseek_harness": return .dsh
         case "acp": return .acp
         default: return nil
         }

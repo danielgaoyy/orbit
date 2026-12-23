@@ -281,6 +281,23 @@ export const ProviderIcon = memo(function ProviderIcon({
         </svg>
       );
 
+    case "dsh":
+      return (
+        <svg
+          viewBox="0 0 24 24"
+          xmlns="http://www.w3.org/2000/svg"
+          aria-hidden="true"
+          className={cn("size-3.5 shrink-0", className)}
+        >
+          <path
+            fill="#4D6BFE"
+            fillRule="evenodd"
+            clipRule="evenodd"
+            d="M4.2 5.2A1.8 1.8 0 0 1 6 3.4h5.6c4.8 0 8.2 3.6 8.2 8.6s-3.4 8.6-8.2 8.6H6a1.8 1.8 0 0 1-1.8-1.8V5.2Zm3.6 1.8v10h3.6c2.8 0 4.6-2 4.6-5s-1.8-5-4.6-5H7.8Z"
+          />
+        </svg>
+      );
+
     case "acp":
       return (
         <svg

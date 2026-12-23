@@ -19,6 +19,7 @@ extension OrbitMacComposerLogic {
         case .cline: return "cline"
         case .mistralVibe: return "mistral_vibe"
         case .augment: return "augment"
+        case .dsh: return "dsh"
         case .acp: return "acp"
         }
     }
@@ -38,6 +39,7 @@ extension OrbitMacComposerLogic {
         case .cline: return "Cline"
         case .mistralVibe: return "Mistral Vibe"
         case .augment: return "Augment"
+        case .dsh: return "DeepSeek Harness"
         case .acp: return "Custom Agents"
         }
     }
@@ -57,6 +59,7 @@ extension OrbitMacComposerLogic {
         case .cline: return "Cline"
         case .mistralVibe: return "Vibe"
         case .augment: return "Augment"
+        case .dsh: return "DSH"
         case .acp: return "Custom"
         }
     }

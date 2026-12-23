@@ -19,8 +19,8 @@ final class OrbitAppleDesignTests: XCTestCase {
         }
     }
 
-    func testPureCoreGraphicsProviderIconRendererCoversAll14Brands() {
-        XCTAssertEqual(OrbitProviderBrand.allCases.count, 14)
+    func testPureCoreGraphicsProviderIconRendererCoversAll15Brands() {
+        XCTAssertEqual(OrbitProviderBrand.allCases.count, 15)
         for brand in OrbitProviderBrand.allCases {
             let light = OrbitProviderIconRenderer.cgImage(for: brand, size: 18, displayScale: 2.0, isDark: false)
             let dark = OrbitProviderIconRenderer.cgImage(for: brand, size: 18, displayScale: 2.0, isDark: true)

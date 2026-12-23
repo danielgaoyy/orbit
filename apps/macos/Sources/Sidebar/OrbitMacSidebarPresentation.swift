@@ -113,6 +113,7 @@ public enum OrbitMacSidebarPresentation {
         case .cline: return "cline"
         case .mistralVibe: return "mistral"
         case .augment: return "augment"
+        case .dsh: return "dsh"
         case .acp: return "acp"
         }
     }

@@ -375,6 +375,7 @@ public enum OrbitModelMetadataLogic {
         "cline": "Cline",
         "mistral_vibe": "Mistral Vibe",
         "augment": "Augment",
+        "dsh": "DeepSeek Harness",
         "acp": "ACP Agent",
     ]
 
@@ -613,13 +614,15 @@ public enum OrbitModelMetadataLogic {
         if m.contains("gpt-4.1") { return "1M" }
         if m.contains("gpt-4o") { return "128K" }
         if m.contains("gemini") { return "1M" }
-        if m.contains("deepseek") { return "128K" }
+        if m.contains("deepseek") {
+            return (m.contains("v4") || m.contains("1214")) ? "1M" : "128K"
+        }
         if m.contains("kimi") || m.contains("moonshot") || m.contains("qwen") { return "256K" }
 
         switch provider {
         case "claude_code": return "200K"
         case "codex": return "272K"
-        case "antigravity", "gemini_cli": return "1M"
+        case "antigravity", "gemini_cli", "dsh": return "1M"
         case "kimi": return "256K"
         default: return nil
         }

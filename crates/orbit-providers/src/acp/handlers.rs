@@ -20,7 +20,8 @@ use crate::driver::{
 
 use super::protocol::{
     AcpConfigOptionMeta, AcpDialect, AcpStreamSegmentState, AcpTurnUsageAccumulator,
-    PendingAcpPerm, effort_wire_slug, find_effort_config_option, parse_config_options,
+    PendingAcpPerm, effort_wire_slug, find_effort_config_option, find_model_config_option,
+    has_model_config_option, parse_config_options,
 };
 
 pub(crate) enum AcpSettingEffect {
@@ -39,6 +40,7 @@ pub(crate) async fn start_acp_runtime_settings(
     session_id: &str,
     available_modes: &[String],
     config_options: &[AcpConfigOptionMeta],
+    has_native_models_object: bool,
     next_rpc_id: &mut i64,
     rpc_registry: &mut SessionRpcRegistry,
     mode: &mut SessionMode,
@@ -103,18 +105,46 @@ pub(crate) async fn start_acp_runtime_settings(
         })
         .map(ToOwned::to_owned)
     {
-        planned.push(PlannedControlStep {
-            method: "session/set_model".to_string(),
-            target_field: "model",
-            target_value: m.clone(),
-            payload_template: json!({
-                "jsonrpc": "2.0",
-                "method": "session/set_model",
-                "params": { "sessionId": session_id, "modelId": m },
-            })
-            .to_string(),
-            effect: AcpSettingEffect::Model(m),
-        });
+        let use_model_config_opt = (!has_native_models_object
+            && has_model_config_option(config_options))
+            || dialect.prefers_model_config_option();
+        if use_model_config_opt {
+            let resolved = find_model_config_option(config_options, &m).or_else(|| {
+                (dialect.prefers_model_config_option() && config_options.is_empty())
+                    .then(|| ("model".to_string(), m.clone()))
+            });
+            if let Some((opt_id, opt_val)) = resolved {
+                planned.push(PlannedControlStep {
+                    method: "session/set_config_option".to_string(),
+                    target_field: "model",
+                    target_value: opt_val.clone(),
+                    payload_template: json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/set_config_option",
+                        "params": {
+                            "sessionId": session_id,
+                            "configId": opt_id,
+                            "value": opt_val,
+                        },
+                    })
+                    .to_string(),
+                    effect: AcpSettingEffect::Model(opt_val),
+                });
+            }
+        } else {
+            planned.push(PlannedControlStep {
+                method: "session/set_model".to_string(),
+                target_field: "model",
+                target_value: m.clone(),
+                payload_template: json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/set_model",
+                    "params": { "sessionId": session_id, "modelId": m },
+                })
+                .to_string(),
+                effect: AcpSettingEffect::Model(m),
+            });
+        }
     }
 
     if let Some(eff) = effort {
@@ -191,6 +221,7 @@ pub(crate) async fn handle_acp_session_update(
     config_options: &mut Vec<AcpConfigOptionMeta>,
     seg_state: &mut AcpStreamSegmentState,
     tool_cache: &mut ToolCallCache<ToolCallDetail>,
+    tool_raw_cache: &mut ToolCallCache<Value>,
     evt_tx: &mpsc::Sender<DriverEvent>,
 ) {
     let Some(kind) = update.get("sessionUpdate").and_then(Value::as_str) else {
@@ -327,8 +358,11 @@ pub(crate) async fn handle_acp_session_update(
             );
             let detail = if is_terminal {
                 let prev = tool_cache.complete(&call_id);
+                let _ = tool_raw_cache.complete(&call_id);
                 map_acp_tool_detail(update, prev.as_ref())
             } else {
+                let merged_raw = merge_acp_raw_tool_call(tool_raw_cache.get(&call_id), update);
+                tool_raw_cache.insert(call_id.clone(), merged_raw);
                 let mapped = map_acp_tool_detail(update, tool_cache.get(&call_id));
                 tool_cache.insert(call_id.clone(), mapped.clone());
                 mapped
@@ -429,6 +463,53 @@ fn extract_acp_tool_content_text(update: &Value) -> Option<String> {
     (!combined.trim().is_empty()).then(|| truncate_preview(&combined, 800))
 }
 
+fn merge_acp_raw_tool_call(prev: Option<&Value>, incoming: &Value) -> Value {
+    let mut obj = prev.and_then(Value::as_object).cloned().unwrap_or_default();
+    if let Some(inc) = incoming.as_object() {
+        for key in ["toolCallId", "title", "kind", "rawInput", "locations"] {
+            if let Some(v) = inc.get(key)
+                && !v.is_null()
+            {
+                let empty_str = v.as_str().is_some_and(|s| s.trim().is_empty());
+                if !empty_str {
+                    obj.insert(key.to_string(), v.clone());
+                }
+            }
+        }
+    }
+    Value::Object(obj)
+}
+
+fn infer_acp_kind_from_title(title: &str, raw_in: Option<&Value>) -> &'static str {
+    let lower = title.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "bash" | "pwsh" | "shell" | "run_command" | "execute_command" | "terminal" => "execute",
+        "str_replace_editor" => {
+            if raw_in
+                .and_then(|i| i.get("command").and_then(Value::as_str))
+                .is_some_and(|c| c.eq_ignore_ascii_case("view"))
+            {
+                "read"
+            } else {
+                "edit"
+            }
+        }
+        "edit"
+        | "write"
+        | "apply_patch"
+        | "write_file"
+        | "write_to_file"
+        | "replace_file_content"
+        | "multi_replace_file_content"
+        | "delete_file"
+        | "move_file" => "edit",
+        "read" | "read_file" | "read_image" | "view_file" | "view_file_outline" => "read",
+        "grep" | "glob" | "grep_search" | "find_by_name" | "web_search" | "web_fetch"
+        | "search_web" | "read_url_content" => "search",
+        _ => "",
+    }
+}
+
 fn infer_acp_kind_from_prev(prev: Option<&ToolCallDetail>) -> &'static str {
     match prev {
         Some(ToolCallDetail::Shell { .. }) => "execute",
@@ -448,17 +529,22 @@ pub(crate) fn map_acp_tool_detail(update: &Value, prev: Option<&ToolCallDetail>)
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("");
-    let kind = if raw_kind.is_empty() {
-        infer_acp_kind_from_prev(prev)
-    } else {
-        raw_kind
-    };
     let title = update
         .get("title")
         .and_then(Value::as_str)
         .unwrap_or("tool");
     let raw_in = update.get("rawInput");
     let raw_out = update.get("rawOutput");
+    let kind = if raw_kind.is_empty() || raw_kind.eq_ignore_ascii_case("other") {
+        let from_title = infer_acp_kind_from_title(title, raw_in);
+        if !from_title.is_empty() {
+            from_title
+        } else {
+            infer_acp_kind_from_prev(prev)
+        }
+    } else {
+        raw_kind
+    };
 
     if crate::managed_dispatch::is_launch_call_with_prev(title, raw_in, prev)
         || matches!(prev, Some(ToolCallDetail::Subagent { .. }))
@@ -489,13 +575,16 @@ pub(crate) fn map_acp_tool_detail(update: &Value, prev: Option<&ToolCallDetail>)
         .or_else(|| extract_acp_tool_content_text(update));
 
     if kind == "execute"
-        || raw_in
+        || (!matches!(
+            kind,
+            "edit" | "write" | "delete" | "move" | "read" | "search" | "fetch"
+        ) && raw_in
             .and_then(|i| {
                 i.get("command")
                     .or_else(|| i.get("CommandLine"))
                     .or_else(|| i.get("cmd"))
             })
-            .is_some()
+            .is_some())
     {
         let (prev_cmd, prev_cwd, prev_exit, prev_out) = match prev {
             Some(ToolCallDetail::Shell {
@@ -542,14 +631,35 @@ pub(crate) fn map_acp_tool_detail(update: &Value, prev: Option<&ToolCallDetail>)
             }
             _ => (None, None),
         };
+        let raw_patch_input = raw_in
+            .and_then(|i| i.get("input").or_else(|| i.get("patch")))
+            .and_then(Value::as_str)
+            .filter(|s| {
+                s.contains("*** Begin Patch")
+                    || s.contains("*** Update File:")
+                    || s.contains("*** Add File:")
+                    || s.contains("*** Delete File:")
+                    || s.contains("\n@@ ")
+            });
+        let patch_path = raw_patch_input.and_then(|patch| {
+            patch.lines().find_map(|line| {
+                line.strip_prefix("*** Update File:")
+                    .or_else(|| line.strip_prefix("*** Add File:"))
+                    .or_else(|| line.strip_prefix("*** Delete File:"))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+        });
         let path = raw_in
             .and_then(|i| {
                 i.get("path")
                     .or_else(|| i.get("Path"))
                     .or_else(|| i.get("file_path"))
+                    .or_else(|| i.get("filePath"))
                     .or_else(|| i.get("TargetFile"))
             })
             .and_then(Value::as_str)
+            .or(patch_path)
             .or_else(|| update.pointer("/locations/0/path").and_then(Value::as_str))
             .map(ToOwned::to_owned)
             .or(prev_path)
@@ -568,6 +678,28 @@ pub(crate) fn map_acp_tool_detail(update: &Value, prev: Option<&ToolCallDetail>)
                         None
                     }
                 })
+            })
+            .or_else(|| {
+                let raw_in = raw_in?;
+                let old_t = raw_in
+                    .get("old_string")
+                    .or_else(|| raw_in.get("oldString"))
+                    .or_else(|| raw_in.get("old_text"))
+                    .or_else(|| raw_in.get("oldText"))
+                    .or_else(|| raw_in.get("old_str"))
+                    .and_then(Value::as_str);
+                let new_t = raw_in
+                    .get("new_string")
+                    .or_else(|| raw_in.get("newString"))
+                    .or_else(|| raw_in.get("new_text"))
+                    .or_else(|| raw_in.get("newText"))
+                    .or_else(|| raw_in.get("new_str"))
+                    .and_then(Value::as_str);
+                if let (Some(o), Some(n)) = (old_t, new_t) {
+                    return crate::build_compact_unified_diff(&path, o, n);
+                }
+                raw_patch_input
+                    .map(|patch| crate::compact_unified_diff(patch, crate::MAX_UNIFIED_DIFF_BYTES))
             })
             .or(prev_diff);
 
@@ -591,6 +723,7 @@ pub(crate) fn map_acp_tool_detail(update: &Value, prev: Option<&ToolCallDetail>)
                 i.get("path")
                     .or_else(|| i.get("Path"))
                     .or_else(|| i.get("file_path"))
+                    .or_else(|| i.get("filePath"))
                     .or_else(|| i.get("AbsolutePath"))
             })
             .and_then(Value::as_str)
@@ -599,7 +732,11 @@ pub(crate) fn map_acp_tool_detail(update: &Value, prev: Option<&ToolCallDetail>)
             .or(prev_path)
             .unwrap_or_else(|| title.to_string());
         let start_line = raw_in
-            .and_then(|i| i.get("startLine").or_else(|| i.get("start_line")))
+            .and_then(|i| {
+                i.get("startLine")
+                    .or_else(|| i.get("start_line"))
+                    .or_else(|| i.get("offset"))
+            })
             .and_then(Value::as_u64)
             .and_then(|n| u32::try_from(n).ok())
             .or(prev_start);
@@ -607,6 +744,13 @@ pub(crate) fn map_acp_tool_detail(update: &Value, prev: Option<&ToolCallDetail>)
             .and_then(|i| i.get("endLine").or_else(|| i.get("end_line")))
             .and_then(Value::as_u64)
             .and_then(|n| u32::try_from(n).ok())
+            .or_else(|| {
+                let lim = raw_in
+                    .and_then(|i| i.get("limit"))
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u32::try_from(n).ok())?;
+                start_line.map(|s| s.saturating_add(lim.saturating_sub(1)))
+            })
             .or(prev_end);
         return ToolCallDetail::FileRead {
             path,
@@ -737,6 +881,7 @@ pub(crate) async fn handle_acp_permission_request(
     active_turn_id: &Option<String>,
     frame_seq: Option<u64>,
     shim: &ShimClient,
+    tool_raw_cache: &ToolCallCache<Value>,
     pending_perms: &mut HashMap<String, PendingAcpPerm>,
     pending_perm_order: &mut VecDeque<String>,
     resolved_perms: &ResolvedPermissionTracker,
@@ -754,7 +899,16 @@ pub(crate) async fn handle_acp_permission_request(
         return;
     }
     let params = &val["params"];
-    let tool_call = &params["toolCall"];
+    let raw_tool_call = &params["toolCall"];
+    let cached_tool_call = raw_tool_call
+        .get("toolCallId")
+        .and_then(Value::as_str)
+        .and_then(|id| tool_raw_cache.get(id));
+    let enriched_tool_call = match cached_tool_call {
+        Some(prev) => merge_acp_raw_tool_call(Some(prev), raw_tool_call),
+        None => raw_tool_call.clone(),
+    };
+    let tool_call = &enriched_tool_call;
     let options = params["options"].as_array().cloned().unwrap_or_default();
 
     let perm_options = crate::AcpPermissionOptions::parse(&options);
@@ -800,7 +954,13 @@ pub(crate) async fn handle_acp_permission_request(
         return;
     }
 
-    let kind_str = tool_call.get("kind").and_then(Value::as_str).unwrap_or("");
+    let raw_kind_str = tool_call.get("kind").and_then(Value::as_str).unwrap_or("");
+    let kind_str = if raw_kind_str.is_empty() || raw_kind_str.eq_ignore_ascii_case("other") {
+        let title_hint = tool_call.get("title").and_then(Value::as_str).unwrap_or("");
+        infer_acp_kind_from_title(title_hint, tool_call.get("rawInput"))
+    } else {
+        raw_kind_str
+    };
     let is_attachment_read = kind_str == "read"
         && attachments_dir.is_some_and(|dir| {
             tool_call
@@ -808,6 +968,8 @@ pub(crate) async fn handle_acp_permission_request(
                 .and_then(|i| {
                     i.get("path")
                         .or_else(|| i.get("Path"))
+                        .or_else(|| i.get("file_path"))
+                        .or_else(|| i.get("filePath"))
                         .or_else(|| i.get("AbsolutePath"))
                 })
                 .and_then(Value::as_str)
@@ -1230,5 +1392,346 @@ mod tests {
                     && arguments_json.contains("ag_acp_split_1")
                     && arguments_json.contains("Follow up ACP")
         ));
+    }
+
+    #[test]
+    fn dsh_grouped_config_options_parse_models_efforts_and_tuple_resolution() {
+        let sess_val = json!({
+            "sessionId": "dsh_sess_1",
+            "configOptions": [
+                {
+                    "id": "model",
+                    "name": "Model",
+                    "category": "model",
+                    "type": "select",
+                    "currentValue": "[\"deepseek-spark\",\"DeepSeek-V4.1-Flash-1214\"]",
+                    "options": [
+                        {
+                            "group": "deepseek-spark",
+                            "name": "Local Spark",
+                            "options": [
+                                {
+                                    "value": "[\"deepseek-spark\",\"DeepSeek-V4.1-Flash-1214\"]",
+                                    "name": "DeepSeek-V4.1-Flash-1214 Local"
+                                },
+                                {
+                                    "value": "[\"deepseek-official\",\"deepseek-v4-pro\"]",
+                                    "name": "DeepSeek V4 Pro",
+                                    "description": "Cloud flagship"
+                                }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "id": "reasoning_effort",
+                    "name": "Reasoning effort",
+                    "category": "thought_level",
+                    "type": "select",
+                    "currentValue": "high",
+                    "options": [
+                        { "value": "off", "name": "Off" },
+                        { "value": "low", "name": "Low" },
+                        { "value": "medium", "name": "Medium" },
+                        { "value": "high", "name": "High" },
+                        { "value": "max", "name": "Max" }
+                    ]
+                }
+            ]
+        });
+
+        let current = crate::acp::protocol::extract_current_model_from_session(&sess_val);
+        assert_eq!(
+            current.as_deref(),
+            Some("[\"deepseek-spark\",\"DeepSeek-V4.1-Flash-1214\"]")
+        );
+
+        let models = crate::acp::protocol::parse_available_models(&sess_val, current.as_deref());
+        assert_eq!(models.len(), 2);
+        assert_eq!(
+            models[0].id,
+            "[\"deepseek-spark\",\"DeepSeek-V4.1-Flash-1214\"]"
+        );
+        assert_eq!(models[0].label, "DeepSeek-V4.1-Flash-1214 Local");
+        assert!(models[0].is_default);
+        assert_eq!(models[0].default_effort, Some(ReasoningEffort::High));
+        assert_eq!(models[0].thinking_options.len(), 5);
+        assert!(!models[1].is_default);
+        assert_eq!(models[1].description, "Cloud flagship");
+
+        let opts = crate::acp::protocol::parse_config_options(&sess_val);
+        assert_eq!(
+            crate::acp::protocol::find_model_config_option(&opts, "DeepSeek-V4.1-Flash-1214"),
+            Some((
+                "model".to_string(),
+                "[\"deepseek-spark\",\"DeepSeek-V4.1-Flash-1214\"]".to_string()
+            ))
+        );
+        assert_eq!(
+            crate::acp::protocol::find_model_config_option(
+                &opts,
+                "deepseek-official/deepseek-v4-pro"
+            ),
+            Some((
+                "model".to_string(),
+                "[\"deepseek-official\",\"deepseek-v4-pro\"]".to_string()
+            ))
+        );
+        assert!(crate::acp::protocol::model_config_matches_current(
+            &opts,
+            current.as_deref(),
+            "DeepSeek-V4.1-Flash-1214"
+        ));
+        assert_eq!(
+            crate::acp::protocol::find_effort_config_option(&opts, ReasoningEffort::Max),
+            Some(("reasoning_effort".to_string(), "max".to_string()))
+        );
+    }
+
+    #[test]
+    fn dsh_kind_other_tools_map_to_rich_native_tool_details() {
+        let bash = map_acp_tool_detail(
+            &json!({
+                "toolCallId": "c_bash",
+                "title": "bash",
+                "kind": "other",
+                "rawInput": { "command": "cargo test" }
+            }),
+            None,
+        );
+        assert!(
+            matches!(bash, ToolCallDetail::Shell { ref command, .. } if command == "cargo test")
+        );
+
+        let read = map_acp_tool_detail(
+            &json!({
+                "toolCallId": "c_read",
+                "title": "read",
+                "kind": "other",
+                "rawInput": { "path": "/repo/src/main.rs", "offset": 10, "limit": 20 }
+            }),
+            None,
+        );
+        assert!(matches!(
+            read,
+            ToolCallDetail::FileRead {
+                ref path,
+                start_line: Some(10),
+                end_line: Some(29),
+            } if path == "/repo/src/main.rs"
+        ));
+
+        let edit = map_acp_tool_detail(
+            &json!({
+                "toolCallId": "c_edit",
+                "title": "str_replace_editor",
+                "kind": "other",
+                "rawInput": { "command": "str_replace", "path": "/repo/Cargo.toml" }
+            }),
+            None,
+        );
+        assert!(
+            matches!(edit, ToolCallDetail::FileEdit { ref path, .. } if path == "/repo/Cargo.toml")
+        );
+
+        let dsh_edit = map_acp_tool_detail(
+            &json!({
+                "toolCallId": "c_dsh_edit",
+                "title": "edit",
+                "kind": "other",
+                "rawInput": {
+                    "file_path": "/repo/src/lib.rs",
+                    "old_string": "let x = 1;",
+                    "new_string": "let x = 2;"
+                }
+            }),
+            None,
+        );
+        match dsh_edit {
+            ToolCallDetail::FileEdit { path, unified_diff } => {
+                assert_eq!(path, "/repo/src/lib.rs");
+                let diff = unified_diff.expect("DSH edit must synthesize unified_diff");
+                assert!(diff.contains("-let x = 1;"), "diff={diff}");
+                assert!(diff.contains("+let x = 2;"), "diff={diff}");
+            }
+            other => panic!("expected FileEdit, got {other:?}"),
+        }
+
+        let dsh_patch = map_acp_tool_detail(
+            &json!({
+                "toolCallId": "c_dsh_patch",
+                "title": "apply_patch",
+                "kind": "other",
+                "rawInput": {
+                    "input": "*** Begin Patch\n*** Update File: /repo/sample.txt\n@@\n-ALPHA=1\n+ALPHA=2\n*** End Patch\n"
+                }
+            }),
+            None,
+        );
+        match dsh_patch {
+            ToolCallDetail::FileEdit { path, unified_diff } => {
+                assert_eq!(path, "/repo/sample.txt");
+                let diff = unified_diff.expect("DSH apply_patch must populate unified_diff");
+                assert!(diff.contains("-ALPHA=1"), "diff={diff}");
+                assert!(diff.contains("+ALPHA=2"), "diff={diff}");
+            }
+            other => panic!("expected FileEdit, got {other:?}"),
+        }
+
+        let view = map_acp_tool_detail(
+            &json!({
+                "toolCallId": "c_view",
+                "title": "str_replace_editor",
+                "kind": "other",
+                "rawInput": { "command": "view", "path": "/repo/README.md" }
+            }),
+            None,
+        );
+        assert!(
+            matches!(view, ToolCallDetail::FileRead { ref path, .. } if path == "/repo/README.md")
+        );
+
+        let grep = map_acp_tool_detail(
+            &json!({
+                "toolCallId": "c_grep",
+                "title": "grep",
+                "kind": "other",
+                "rawInput": { "pattern": "ProviderKind::Dsh", "path": "crates" }
+            }),
+            None,
+        );
+        assert!(matches!(
+            grep,
+            ToolCallDetail::Search {
+                ref query,
+                scope: Some(ref scope),
+            } if query == "ProviderKind::Dsh" && scope == "crates"
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dsh_minimal_permission_request_enriches_from_cached_tool_call() {
+        let mut mode = SessionMode::Default;
+        let mut config_options = Vec::new();
+        let mut seg_state = AcpStreamSegmentState::default();
+        let mut tool_cache = ToolCallCache::default();
+        let mut tool_raw_cache = ToolCallCache::default();
+        let (evt_tx, mut evt_rx) = mpsc::channel(16);
+
+        let start = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_dsh_edit_1",
+            "title": "edit",
+            "kind": "other",
+            "status": "in_progress",
+            "rawInput": { "path": "/tmp/demo.rs", "old_text": "a", "new_text": "b" }
+        });
+        handle_acp_session_update(
+            "dsh",
+            false,
+            &start,
+            &mut mode,
+            &mut config_options,
+            &mut seg_state,
+            &mut tool_cache,
+            &mut tool_raw_cache,
+            &evt_tx,
+        )
+        .await;
+        let _ = evt_rx.recv().await;
+
+        let (shim, _rx_frames) = orbit_shim::ShimClient::from_offline_replay_stream(
+            0,
+            0,
+            Vec::new(),
+            Vec::new(),
+            Some("inst_dsh_perm".into()),
+        );
+        let mut pending_perms = HashMap::new();
+        let mut pending_order = VecDeque::new();
+        let resolved = ResolvedPermissionTracker::default();
+        let perm_req = json!({
+            "jsonrpc": "2.0",
+            "id": 42,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "s1",
+                "toolCall": { "toolCallId": "call_dsh_edit_1" },
+                "options": [
+                    { "optionId": "allow-once", "name": "Allow once", "kind": "allow_once" },
+                    { "optionId": "reject-once", "name": "Reject", "kind": "reject_once" }
+                ]
+            }
+        });
+
+        // In Default mode, minimal toolCallId enriches into FileEdit detail with authoritative identity.
+        handle_acp_permission_request(
+            "acp_perm_",
+            &perm_req,
+            &SessionMode::Default,
+            Path::new("/tmp"),
+            None,
+            &Some("turn_1".into()),
+            Some(10),
+            &shim,
+            &tool_raw_cache,
+            &mut pending_perms,
+            &mut pending_order,
+            &resolved,
+            &evt_tx,
+        )
+        .await;
+        let mut saw_file_edit_perm = false;
+        while let Ok(evt) = evt_rx.try_recv() {
+            if let DriverEvent::PermissionRequest { title, detail, .. } = evt {
+                assert_eq!(title, "edit");
+                assert!(
+                    matches!(detail, ToolCallDetail::FileEdit { ref path, .. } if path == "/tmp/demo.rs")
+                );
+                saw_file_edit_perm = true;
+            }
+        }
+        assert!(
+            saw_file_edit_perm,
+            "expected enriched FileEdit permission request"
+        );
+
+        // In AcceptEdits mode, cached DSH `edit` auto-approves without queueing a pending prompt.
+        let perm_req_2 = json!({
+            "jsonrpc": "2.0",
+            "id": 43,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "s1",
+                "toolCall": { "toolCallId": "call_dsh_edit_1" },
+                "options": [
+                    { "optionId": "allow-once", "name": "Allow once", "kind": "allow_once" },
+                    { "optionId": "reject-once", "name": "Reject", "kind": "reject_once" }
+                ]
+            }
+        });
+        let before_pending = pending_perms.len();
+        handle_acp_permission_request(
+            "acp_perm_",
+            &perm_req_2,
+            &SessionMode::AcceptEdits,
+            Path::new("/tmp"),
+            None,
+            &Some("turn_1".into()),
+            Some(11),
+            &shim,
+            &tool_raw_cache,
+            &mut pending_perms,
+            &mut pending_order,
+            &resolved,
+            &evt_tx,
+        )
+        .await;
+        assert_eq!(
+            pending_perms.len(),
+            before_pending,
+            "AcceptEdits must auto-approve cached DSH edit instead of queueing a permission prompt"
+        );
     }
 }

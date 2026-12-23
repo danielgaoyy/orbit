@@ -141,6 +141,7 @@ enum OrbitAutomationsProviderCatalog {
             ("cline", "Cline", .cline),
             ("mistral_vibe", "Mistral Vibe", .mistralVibe),
             ("augment", "Augment", .augment),
+            ("dsh", "DSH", .dsh),
         ]
     }
 
@@ -169,6 +170,7 @@ enum OrbitAutomationsProviderCatalog {
         case .cline: return "cline"
         case .mistralVibe: return "mistral_vibe"
         case .augment: return "augment"
+        case .dsh: return "dsh"
         case .acp: return "acp"
         }
     }

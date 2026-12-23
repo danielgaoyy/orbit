@@ -17,6 +17,7 @@ public enum OrbitProviderBrand: String, CaseIterable, Equatable, Hashable, Senda
     case cline
     case mistralVibe
     case augment
+    case dsh
     case acp
 }
 
@@ -57,7 +58,7 @@ public enum OrbitProviderIconRenderer {
 
     public static func isMultiColorBrandMark(_ brand: OrbitProviderBrand) -> Bool {
         switch brand {
-        case .codex, .claudeCode, .antigravity, .geminiCli, .mistralVibe:
+        case .codex, .claudeCode, .antigravity, .geminiCli, .mistralVibe, .dsh:
             return true
         case .openCode, .cursorAgent, .copilot, .goose, .pi, .kimi, .cline, .augment, .acp:
             return false
@@ -291,6 +292,13 @@ public enum OrbitProviderIconRenderer {
             cg.fillPath(using: .evenOdd)
             cg.restoreGState()
 
+        case .dsh:
+            cg.saveGState()
+            cg.setFillColor(OrbitCGColor.fromHex("#4D6BFE"))
+            cg.addPath(dshCGPath)
+            cg.fillPath(using: .evenOdd)
+            cg.restoreGState()
+
         case .acp:
             cg.saveGState()
             let acpInk = OrbitCGColor.withAlpha(inkColor, 0.85)
@@ -419,6 +427,10 @@ public enum OrbitProviderIconRenderer {
 
     private static let augmentCGPath: CGPath = OrbitSvgPathCompiler.compile(
         "M12 3.2 20.2 19.5h-3.4l-1.8-3.7H9l-1.8 3.7H3.8L12 3.2Zm0 5.5-1.9 4.3h3.8L12 8.7Z"
+    )
+
+    private static let dshCGPath: CGPath = OrbitSvgPathCompiler.compile(
+        "M4.2 5.2A1.8 1.8 0 0 1 6 3.4h5.6c4.8 0 8.2 3.6 8.2 8.6s-3.4 8.6-8.2 8.6H6a1.8 1.8 0 0 1-1.8-1.8V5.2Zm3.6 1.8v10h3.6c2.8 0 4.6-2 4.6-5s-1.8-5-4.6-5H7.8Z"
     )
 
     private static let acpHexCGPath: CGPath = OrbitSvgPathCompiler.compile(

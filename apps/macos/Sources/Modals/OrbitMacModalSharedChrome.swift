@@ -49,6 +49,7 @@ enum OrbitMacModalFormat {
         case "cline": return .cline
         case "mistral_vibe", "mistral-vibe", "vibe": return .mistralVibe
         case "augment": return .augment
+        case "dsh", "deepseek", "deepseek-harness", "deepseek_harness": return .dsh
         case "acp": return .acp
         default: return nil
         }

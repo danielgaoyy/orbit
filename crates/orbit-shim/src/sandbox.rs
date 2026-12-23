@@ -938,13 +938,30 @@ impl SideSandboxCommand {
                 return Ok(cmd);
             };
             let use_overlay = requested_tier == SideSandboxTier::KernelOverlay;
-            let scratch_dir = if use_overlay {
+            let dsh_home_seed = if spec.provider == ProviderKind::Dsh {
+                resolve_dsh_home_for_side_sandbox(program)
+            } else {
+                None
+            };
+            let scratch_dir = if use_overlay || dsh_home_seed.is_some() {
                 Some(create_side_scratch_dir(Some(&spec.scratch_base_dir()))?)
             } else {
                 None
             };
-            let mut prefix =
-                side_bubblewrap_args(spec, port, scratch_dir.as_ref().map(|d| d.path()))?;
+            let dsh_bind = match (dsh_home_seed.as_deref(), scratch_dir.as_ref()) {
+                (Some(src_dsh_home), Some(scratch)) => {
+                    seed_ephemeral_dsh_home(src_dsh_home, scratch.path()).ok()
+                }
+                _ => None,
+            };
+            let mut prefix = side_bubblewrap_args(
+                spec,
+                port,
+                use_overlay
+                    .then(|| scratch_dir.as_ref().map(|d| d.path()))
+                    .flatten(),
+                dsh_bind.as_ref().map(|(s, d)| (s.as_path(), d.as_path())),
+            )?;
             prefix.push(cmd.program);
             prefix.append(&mut cmd.args);
             cmd.program = bin.into();
@@ -1093,6 +1110,9 @@ fn populate_side_env_scrubbing(
     ) {
         remove_keys.extend(["GEMINI_API_KEY", "GOOGLE_API_KEY"]);
     }
+    if provider != ProviderKind::Dsh {
+        remove_keys.extend(["DEEPSEEK_API_KEY", "DSH_LOCAL_API_KEY"]);
+    }
     for k in remove_keys {
         cmd.remove.push(OsString::from(k));
     }
@@ -1218,6 +1238,9 @@ const PROVIDER_CONFIG_POISON_ENTRIES: &[&str] = &[
     "antigravity-cli/builtin",
     "antigravity-cli/mcp",
     "antigravity-cli/bin",
+    "cordis.patch.yml",
+    "profiles/acp/cordis.patch.yml",
+    "profiles/web/cordis.patch.yml",
 ];
 
 /// Safe runtime-data subdirectories inside an active provider directory that may be bound writable
@@ -1377,6 +1400,9 @@ fn side_denied_credential_paths(
     if spec.provider != ProviderKind::Pi || isolated_slot_active {
         raw_paths.push(home.join(".pi/agent/auth.json"));
     }
+    if spec.provider != ProviderKind::Dsh || isolated_slot_active {
+        raw_paths.push(home.join(".dsh/.credentials.yaml"));
+    }
 
     let mut out = BTreeSet::new();
     for path in raw_paths {
@@ -1391,12 +1417,143 @@ fn side_denied_credential_paths(
     Ok(out)
 }
 
+#[cfg(target_os = "linux")]
+fn parse_shell_wrapper_dsh_home(executable: &Path) -> Option<PathBuf> {
+    use std::io::Read;
+    let file = fs::File::open(executable).ok()?;
+    let mut buf = Vec::new();
+    file.take(16 * 1024).read_to_end(&mut buf).ok()?;
+    let text = std::str::from_utf8(&buf).ok()?;
+    if !text.starts_with("#!") {
+        return None;
+    }
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let assign = trimmed
+            .strip_prefix("export ")
+            .map(str::trim_start)
+            .unwrap_or(trimmed);
+        let Some(raw_val) = assign.strip_prefix("DSH_HOME=") else {
+            continue;
+        };
+        let mut clean = raw_val
+            .split('#')
+            .next()
+            .unwrap_or(raw_val)
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .trim();
+        if let Some(inner) = clean
+            .strip_prefix("${DSH_HOME:-")
+            .and_then(|s| s.strip_suffix('}'))
+        {
+            clean = inner.trim().trim_matches('"').trim_matches('\'');
+        }
+        if !clean.is_empty() && !clean.contains('$') {
+            let p = PathBuf::from(clean);
+            if p.is_absolute() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_dsh_home_for_side_sandbox(program: &std::ffi::OsStr) -> Option<PathBuf> {
+    let prog_path = Path::new(program);
+    let resolved_prog = if prog_path.components().count() > 1 {
+        Some(prog_path.to_path_buf())
+    } else {
+        env::var_os("PATH").and_then(|path_env| {
+            env::split_paths(&path_env)
+                .map(|dir| dir.join(prog_path))
+                .find(|candidate| candidate.is_file())
+        })
+    };
+    if let Some(ref p) = resolved_prog
+        && let Some(wrapper_home) = parse_shell_wrapper_dsh_home(p)
+        && wrapper_home.is_dir()
+    {
+        return Some(wrapper_home);
+    }
+    if let Some(env_home) = env::var_os("DSH_HOME").filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(env_home);
+        if p.is_absolute() && p.is_dir() {
+            return Some(p);
+        }
+    }
+    let home = env::var_os("HOME").map(PathBuf::from)?;
+    let default_dsh = home.join(".dsh");
+    default_dsh.is_dir().then_some(default_dsh)
+}
+
+/// Seed a private ephemeral copy of `$DSH_HOME` containing only static profile & credential
+/// config files (never copying `sessions/`, `attachments/`, `logs/`, or `cache/`) so `/btw`
+/// `dsh --profile acp` can compose `profiles/acp/cordis.yml` and open an ephemeral session
+/// inside `bwrap (KernelReadOnly)` without mutating the real host `$DSH_HOME`.
+#[cfg(target_os = "linux")]
+fn seed_ephemeral_dsh_home(
+    src_dsh_home: &Path,
+    scratch_root: &Path,
+) -> io::Result<(PathBuf, PathBuf)> {
+    let src_canon =
+        canonicalize_with_ancestor(src_dsh_home).unwrap_or_else(|| src_dsh_home.to_path_buf());
+    let dst = scratch_root.join("dsh-home");
+    fs::create_dir_all(&dst)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o700));
+    }
+
+    for top_file in [".credentials.yaml", "cordis.patch.yml"] {
+        let src_file = src_canon.join(top_file);
+        if src_file.is_file() {
+            let dst_file = dst.join(top_file);
+            fs::copy(&src_file, &dst_file)?;
+            #[cfg(unix)]
+            if top_file == ".credentials.yaml" {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&dst_file, fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+
+    let src_acp_profile = src_canon.join("profiles").join("acp");
+    if src_acp_profile.is_dir() {
+        let dst_acp_profile = dst.join("profiles").join("acp");
+        fs::create_dir_all(&dst_acp_profile)?;
+        for name in [
+            "package.json",
+            "cordis.yml",
+            "cordis.patch.yml",
+            "pnpm-workspace.yaml",
+        ] {
+            let sf = src_acp_profile.join(name);
+            if sf.is_file() {
+                fs::copy(&sf, dst_acp_profile.join(name))?;
+            }
+        }
+    }
+
+    Ok((dst, src_canon))
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos", all(test, unix)))]
 fn active_provider_runtime_dir(provider: ProviderKind, home: &Path) -> Option<PathBuf> {
     match provider {
         ProviderKind::ClaudeCode => Some(home.join(".claude")),
         ProviderKind::Antigravity | ProviderKind::GeminiCli => Some(home.join(".gemini")),
         ProviderKind::Pi => Some(home.join(".pi")),
+        ProviderKind::Dsh => env::var_os("DSH_HOME")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| Some(home.join(".dsh"))),
         _ => None,
     }
 }
@@ -1472,6 +1629,7 @@ fn side_bubblewrap_args(
     spec: &SideSandboxSpec,
     port: Option<u16>,
     scratch_root: Option<&Path>,
+    ephemeral_provider_home_bind: Option<(&Path, &Path)>,
 ) -> io::Result<Vec<OsString>> {
     let home = PathBuf::from(env::var_os("HOME").ok_or_else(|| invalid("user home unavailable"))?);
     let home_canon = canonicalize_with_ancestor(&home).unwrap_or_else(|| home.clone());
@@ -1654,6 +1812,20 @@ fn side_bubblewrap_args(
         && let Some(prov_dir) = active_provider_runtime_dir(spec.provider, &home_canon)
     {
         bind_provider_ro_writable_subdirs(&mut args, spec.provider, &prov_dir, &cwd_canon);
+    }
+
+    // Bind ephemeral seeded provider home (e.g. DeepSeek Harness `$DSH_HOME`) over the real host
+    // path inside `bwrap (KernelReadOnly)` so `dsh --profile acp` can compose `cordis.yml` and
+    // run read-only `/btw` turns without ever touching the host `$DSH_HOME` or workspace.
+    if let Some((ephemeral_src, target_dest)) = ephemeral_provider_home_bind
+        && !cwd_canon.starts_with(target_dest)
+        && !target_dest.starts_with(&orbit_home_canon)
+    {
+        args.extend([
+            "--bind".into(),
+            ephemeral_src.as_os_str().into(),
+            target_dest.as_os_str().into(),
+        ]);
     }
 
     // 4. Hide expanded credential paths (canonicalized & deduplicated so `bwrap` never tries to
@@ -2340,7 +2512,7 @@ mod tests {
             bridge_socket: None,
             bridge_exe: None,
         };
-        let args = side_bubblewrap_args(&spec, None, None)?;
+        let args = side_bubblewrap_args(&spec, None, None, None)?;
         let chdir_pos = args
             .iter()
             .position(|a| a == "--chdir")
@@ -2573,7 +2745,7 @@ mod tests {
         // Verify Linux bwrap args expose ONLY slot_2 (never slot_3 or claude_slot_1).
         let slot_2_canon = fs::canonicalize(&agy_slot_2)?;
         let slot_3_canon = fs::canonicalize(&agy_slot_3)?;
-        let bwrap_ro = side_bubblewrap_args(&valid, None, None)?;
+        let bwrap_ro = side_bubblewrap_args(&valid, None, None, None)?;
         assert!(bwrap_ro.contains(&slot_2_canon.as_os_str().to_os_string()));
         assert!(!bwrap_ro.contains(&slot_3_canon.as_os_str().to_os_string()));
         assert!(
@@ -2801,6 +2973,134 @@ mod tests {
             sbpl.contains("antigravity-oauth-token-unified"),
             "macOS SBPL must deny host default antigravity-oauth-token-unified"
         );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn dsh_side_sandbox_seeds_ephemeral_home_and_keeps_host_dsh_home_immutable()
+    -> io::Result<()> {
+        let _guard = crate::tests::SHIM_TEST_LOCK.lock().await;
+        // Place fixture under `/var/tmp` so `wrapper_a` and `real_dsh_home` stay visible across
+        // bwrap's `--tmpfs /tmp` (matching real installs under `$HOME/.local/bin` / `/srv`).
+        let tmp = if Path::new("/var/tmp").is_dir() {
+            tempfile::Builder::new()
+                .prefix("orbit-dsh-sbx-")
+                .tempdir_in("/var/tmp")?
+        } else {
+            tempfile::tempdir()?
+        };
+        let ws = tmp.path().join("ws");
+        let orbit_home = tmp.path().join(".orbit");
+        let real_dsh_home = tmp.path().join("dsh-home");
+        let acp_profile = real_dsh_home.join("profiles/acp");
+        let sessions_dir = real_dsh_home.join("sessions");
+        fs::create_dir_all(&ws)?;
+        fs::create_dir_all(&orbit_home)?;
+        fs::create_dir_all(&acp_profile)?;
+        fs::create_dir_all(&sessions_dir)?;
+        fs::write(real_dsh_home.join(".credentials.yaml"), b"providers: {}\n")?;
+        fs::write(acp_profile.join("cordis.yml"), b"[]\n")?;
+        fs::write(acp_profile.join("cordis.patch.yml"), b"- name: test\n")?;
+        fs::write(acp_profile.join("package.json"), b"{\"name\":\"acp\"}\n")?;
+        fs::write(sessions_dir.join("private.json"), b"{\"secret\":true}\n")?;
+
+        let wrapper_a = tmp.path().join("dsh-wrapper-a");
+        fs::write(
+            &wrapper_a,
+            format!(
+                "#!/bin/sh\nexport DSH_HOME={}\nexec /bin/sh \"$@\"\n",
+                real_dsh_home.display()
+            ),
+        )?;
+        let wrapper_b = tmp.path().join("dsh-wrapper-b");
+        fs::write(
+            &wrapper_b,
+            format!(
+                "#!/bin/sh\nexport DSH_HOME=\"${{DSH_HOME:-{}}}\"\n",
+                real_dsh_home.display()
+            ),
+        )?;
+        assert_eq!(
+            parse_shell_wrapper_dsh_home(&wrapper_a).as_deref(),
+            Some(real_dsh_home.as_path())
+        );
+        assert_eq!(
+            parse_shell_wrapper_dsh_home(&wrapper_b).as_deref(),
+            Some(real_dsh_home.as_path())
+        );
+
+        let scratch = tmp.path().join("scratch");
+        fs::create_dir_all(&scratch)?;
+        let (ephemeral_dir, target_canon) = seed_ephemeral_dsh_home(&real_dsh_home, &scratch)?;
+        assert_eq!(target_canon, fs::canonicalize(&real_dsh_home)?);
+        assert!(ephemeral_dir.join(".credentials.yaml").is_file());
+        assert!(
+            ephemeral_dir
+                .join("profiles/acp/cordis.patch.yml")
+                .is_file()
+        );
+        assert!(
+            !ephemeral_dir.join("sessions").exists(),
+            "ephemeral DSH home must never copy host sessions history"
+        );
+
+        // If kernel bwrap is available on this host, verify live KernelReadOnly execution:
+        // writing profiles/acp/cordis.yml inside sandbox succeeds, while real host cordis.yml
+        // stays byte-identical and workspace writes remain blocked with EROFS.
+        let probe = probe_side_sandbox_support_uncached(false, None);
+        if !probe.kernel_enforced {
+            return Ok(());
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&wrapper_a, fs::Permissions::from_mode(0o755))?;
+        }
+        let spec = SideSandboxSpec {
+            provider: ProviderKind::Dsh,
+            cwd: ws.clone(),
+            extra_dirs: Vec::new(),
+            orbit_home: orbit_home.clone(),
+            active_account_slot_dir: None,
+            ro_expose_files: Vec::new(),
+            allow_network: true,
+            extra_denied_read_paths: Vec::new(),
+            proxy_url: None,
+            bridge_socket: None,
+            bridge_exe: None,
+        };
+        let cmd = SideSandboxCommand::prepare_with_tier(
+            wrapper_a.as_os_str(),
+            vec![
+                "-c".into(),
+                format!(
+                    "set -e; \
+                     test -f \"$DSH_HOME/profiles/acp/cordis.patch.yml\"; \
+                     test ! -e \"$DSH_HOME/sessions/private.json\"; \
+                     echo 'ephemeral-write' > \"$DSH_HOME/profiles/acp/cordis.yml\"; \
+                     test \"$(cat \"$DSH_HOME/profiles/acp/cordis.yml\")\" = 'ephemeral-write'; \
+                     ! touch '{}/ws_mutated' 2>/dev/null",
+                    ws.display(),
+                )
+                .into(),
+            ],
+            &spec,
+            SideSandboxTier::KernelReadOnly,
+        )?;
+        let out = cmd.command().output().await?;
+        assert!(
+            out.status.success(),
+            "DSH KernelReadOnly sandbox live test failed: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(acp_profile.join("cordis.yml"))?,
+            "[]\n",
+            "host $DSH_HOME/profiles/acp/cordis.yml must remain untouched"
+        );
+        assert!(!ws.join("ws_mutated").exists());
         Ok(())
     }
 }

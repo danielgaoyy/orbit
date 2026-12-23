@@ -85,7 +85,7 @@ public enum OrbitComposerFastModePolicy {
         case .claudeCode, .codex:
             return true
         case .antigravity, .openCode, .geminiCli, .cursorAgent, .copilot,
-             .goose, .pi, .kimi, .cline, .mistralVibe, .augment, .acp:
+             .goose, .pi, .kimi, .cline, .mistralVibe, .augment, .dsh, .acp:
             return false
         }
     }

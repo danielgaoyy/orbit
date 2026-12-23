@@ -858,6 +858,7 @@ object OrbitFfiTypeBridge {
         FfiProviderKind.CLINE -> ProviderKind.CLINE
         FfiProviderKind.MISTRAL_VIBE -> ProviderKind.MISTRAL_VIBE
         FfiProviderKind.AUGMENT -> ProviderKind.AUGMENT
+        FfiProviderKind.DSH -> ProviderKind.DSH
         FfiProviderKind.ACP -> ProviderKind.ACP
     }
 
@@ -875,6 +876,7 @@ object OrbitFfiTypeBridge {
         ProviderKind.CLINE -> FfiProviderKind.CLINE
         ProviderKind.MISTRAL_VIBE -> FfiProviderKind.MISTRAL_VIBE
         ProviderKind.AUGMENT -> FfiProviderKind.AUGMENT
+        ProviderKind.DSH -> FfiProviderKind.DSH
         ProviderKind.ACP -> FfiProviderKind.ACP
     }
 

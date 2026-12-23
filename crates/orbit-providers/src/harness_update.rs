@@ -1,4 +1,4 @@
-//! Safe, server-resolved CLI harness version probing and one-click updating for all 13 native
+//! Safe, server-resolved CLI harness version probing and one-click updating for all 14 native
 //! coding agent CLIs, Hermes and safely allowlisted package-manager ACP Registry agents.
 //!
 //! Security boundary:
@@ -300,6 +300,7 @@ pub fn resolve_native_update_plan(
         ProviderKind::Cline => npm_plan(find_tool, "cline"),
         ProviderKind::MistralVibe => uv_plan(find_tool, "mistral-vibe"),
         ProviderKind::Augment => npm_plan(find_tool, "@augmentcode/auggie"),
+        ProviderKind::Dsh => npm_plan(find_tool, "@deepseek-ai/dsh"),
         ProviderKind::Acp => None,
     }
 }
@@ -1495,6 +1496,15 @@ mod tests {
         .expect("kimi uv");
         assert_eq!(kimi.method, CliUpdateMethod::UvTool);
         assert_eq!(kimi.preview, "uv tool upgrade kimi-cli");
+
+        let dsh = resolve_native_update_plan(
+            ProviderKind::Dsh,
+            Path::new("/home/user/.local/bin/dsh"),
+            &tools,
+        )
+        .expect("dsh npm");
+        assert_eq!(dsh.method, CliUpdateMethod::Npm);
+        assert_eq!(dsh.preview, "npm install -g @deepseek-ai/dsh@latest");
     }
 
     #[test]

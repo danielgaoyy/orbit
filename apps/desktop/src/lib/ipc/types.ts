@@ -53,6 +53,7 @@ export type ProviderKind =
   | "cline"
   | "mistral_vibe"
   | "augment"
+  | "dsh"
   | "acp";
 
 export interface ProviderMeta {

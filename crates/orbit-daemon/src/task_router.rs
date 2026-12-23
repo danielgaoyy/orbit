@@ -568,6 +568,7 @@ pub fn provider_model_family(provider: ProviderKind, model: Option<&str>) -> &'s
         ProviderKind::Antigravity | ProviderKind::GeminiCli => "google",
         ProviderKind::MistralVibe => "mistral",
         ProviderKind::Kimi => "moonshot",
+        ProviderKind::Dsh => "deepseek",
         ProviderKind::Copilot => "openai",
         ProviderKind::CursorAgent
         | ProviderKind::OpenCode

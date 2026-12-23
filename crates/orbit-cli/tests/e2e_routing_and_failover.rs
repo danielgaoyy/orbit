@@ -574,7 +574,7 @@ async fn e2e_cli_harnesses_live_models_and_recommended_routing_over_websocket() 
         );
     }
 
-    // 3. ListCliHarnesses returns all 13 native coding CLI harnesses cleanly over WS.
+    // 3. ListCliHarnesses returns all 14 native coding CLI harnesses cleanly over WS.
     let req_list = Uuid::new_v4();
     let list_resp = client
         .request(
@@ -591,11 +591,16 @@ async fn e2e_cli_harnesses_live_models_and_recommended_routing_over_websocket() 
         panic!("expected CliHarnessesSnapshot");
     };
     let native_count = harnesses.iter().filter(|h| h.provider.is_some()).count();
-    assert_eq!(native_count, 13, "expected all 13 native CLI harnesses");
+    assert_eq!(
+        native_count,
+        ProviderKind::native_all().len(),
+        "expected all native CLI harnesses"
+    );
     assert!(harnesses.iter().any(|h| h.harness_id == "claude_code"));
     assert!(harnesses.iter().any(|h| h.harness_id == "codex"));
     assert!(harnesses.iter().any(|h| h.harness_id == "antigravity"));
     assert!(harnesses.iter().any(|h| h.harness_id == "pi"));
+    assert!(harnesses.iter().any(|h| h.harness_id == "dsh"));
 
     // 4. UpdateCliHarnesses with an unknown target returns a structured report without failing.
     let req_upd = Uuid::new_v4();

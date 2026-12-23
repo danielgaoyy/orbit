@@ -604,6 +604,10 @@ fn resolve_install_recipe(orbit_home: &Path, harness_id: &str) -> Option<(String
                 package: "@augmentcode/auggie".into(),
                 binary_name: "auggie".into(),
             },
+            ProviderKind::Dsh => InstallRecipe::NpmPackage {
+                package: "@deepseek-ai/dsh".into(),
+                binary_name: "dsh".into(),
+            },
             ProviderKind::Kimi => InstallRecipe::UvToolPackage {
                 package: "kimi-cli".into(),
                 binary_name: "kimi".into(),

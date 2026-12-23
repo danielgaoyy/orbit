@@ -17,18 +17,25 @@ struct OrbitMacContextOccupancyRingButton: View {
     let latestSeq: UInt64
     let isForegroundRunning: Bool
 
+    private static let runningRefreshIntervalNs: UInt64 = 10_000_000_000
+
     @Environment(\.orbitPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var breakdown: FfiContextOccupancyBreakdown? = nil
     @State private var isPopoverPresented: Bool = false
     @State private var isHovered: Bool = false
     @State private var hoveredCategory: String? = nil
+    @State private var lastFetchedCompactionSeq: UInt64 = 0
+
+    private var latestCompactionSeq: UInt64 {
+        store.latestCompactionSeqByScopeKey["\(hostId)::\(agentId)"] ?? 0
+    }
 
     private var refreshKey: String {
-        // Skip `latestSeq` during active streaming (exact Tauri parity) so bursty streaming
-        // tokens never cancel and starve `.task(id:)` before `getContextOccupancy` completes.
+        // Skip `latestSeq` during active streaming so bursty streaming tokens never cancel and
+        // starve `.task(id:)`; still key on `latestCompactionSeq` so auto-compaction updates immediately.
         let effectiveSeq = isForegroundRunning ? 0 : latestSeq
-        return "\(hostId)::\(agentId)::\(model ?? "")::\(effectiveSeq)::\(isForegroundRunning)"
+        return "\(hostId)::\(agentId)::\(model ?? "")::\(effectiveSeq)::\(isForegroundRunning)::\(latestCompactionSeq)"
     }
 
     var body: some View {
@@ -109,16 +116,32 @@ struct OrbitMacContextOccupancyRingButton: View {
             }
         }
         .task(id: refreshKey) {
-            let needsImmediate = (breakdown == nil || breakdown?.agentId != agentId)
-            await fetchOccupancy(immediate: needsImmediate)
+            let compactionSeq = latestCompactionSeq
+            let needsImmediate = breakdown == nil
+                || breakdown?.agentId != agentId
+                || compactionSeq != lastFetchedCompactionSeq
+            await fetchOccupancy(immediate: needsImmediate, observedCompactionSeq: compactionSeq)
+        }
+        .task(id: "\(hostId)::\(agentId)::\(isForegroundRunning)") {
+            guard isForegroundRunning, !hostId.isEmpty, !agentId.isEmpty, !agentId.hasPrefix("opt_") else {
+                return
+            }
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: Self.runningRefreshIntervalNs)
+                guard !Task.isCancelled else { return }
+                if OrbitMacAppVisibilityState.shared.isVisible {
+                    await fetchOccupancy(immediate: true)
+                }
+            }
         }
         .onChange(of: "\(hostId)::\(agentId)") { _, _ in
             breakdown = nil
             hoveredCategory = nil
+            lastFetchedCompactionSeq = 0
         }
     }
 
-    private func fetchOccupancy(immediate: Bool) async {
+    private func fetchOccupancy(immediate: Bool, observedCompactionSeq: UInt64? = nil) async {
         guard !hostId.isEmpty,
               !agentId.isEmpty,
               !agentId.hasPrefix("opt_"),
@@ -142,6 +165,9 @@ struct OrbitMacContextOccupancyRingButton: View {
         guard !Task.isCancelled else { return }
         switch fetched {
         case let .success(value):
+            if let observedCompactionSeq {
+                lastFetchedCompactionSeq = observedCompactionSeq
+            }
             if value.contextWindowTokens > 0 {
                 breakdown = value
             } else {

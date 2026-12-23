@@ -127,22 +127,32 @@ export const ContextOccupancyPill = memo(function ContextOccupancyPill({
       s.fleet.hosts.find((h) => h.host_id === s.selectedHostId)?.connection_state;
     const hostOnline =
       connState === "online_direct" || connState === "online_relay" ? "1" : "0";
-    // Skip `s.stages` during active streaming so `TOPIC_BIT.stage` does not wake the context ring on every frame.
+    // Skip `s.stages` seq during active streaming so `TOPIC_BIT.stage` does not wake the context ring on every frame,
+    // while tracking the latest completed compaction seq so mid-turn auto-compaction refreshes immediately.
+    const stage = s.stages[`${s.selectedHostId}::${s.selectedAgentId}`];
+    let latestCompactionSeq = 0;
+    if (stage?.turns?.length) {
+      for (let i = stage.turns.length - 1; i >= 0; i -= 1) {
+        const comps = stage.turns[i].compactions;
+        if (comps && comps.length > 0) {
+          latestCompactionSeq = comps[comps.length - 1].seq ?? 0;
+          break;
+        }
+      }
+    }
     const effectiveSeq =
       phase === "running"
         ? 0
-        : Math.max(
-            ag.latest_seq ?? 0,
-            s.stages[`${s.selectedHostId}::${s.selectedAgentId}`]?.latest_seq ?? 0,
-          );
-    return `${phase}\0${ag.model ?? ""}\0${effectiveSeq}\0${hostOnline}`;
+        : Math.max(ag.latest_seq ?? 0, stage?.latest_seq ?? 0);
+    return `${phase}\0${ag.model ?? ""}\0${effectiveSeq}\0${hostOnline}\0${latestCompactionSeq}`;
   });
 
-  const [agentPhaseRaw, activeModelRaw, latestSeqRaw, hostOnlineRaw] =
+  const [agentPhaseRaw, activeModelRaw, latestSeqRaw, hostOnlineRaw, compactionSeqRaw] =
     agentContextKey.split("\0");
   const agentPhase = (agentPhaseRaw || "none") as SettledPhase;
   const latestSeq = Number(latestSeqRaw) || 0;
   const hostOnline = hostOnlineRaw === "1";
+  const compactionSeq = Number(compactionSeqRaw) || 0;
   const currentScopeKey = !isDraft && hostId && agentId ? `${hostId}::${agentId}` : null;
 
   const [internalOpen, setInternalOpen] = useState(false);
@@ -174,6 +184,7 @@ export const ContextOccupancyPill = memo(function ContextOccupancyPill({
   const prevModelRef = useRef<string>(activeModelRaw ?? "");
   const prevSeqRef = useRef<number>(latestSeq);
   const prevOnlineRef = useRef<boolean>(hostOnline);
+  const prevCompactionSeqRef = useRef<number>(compactionSeq);
 
   const fetchBreakdown = useCallback(
     async (targetHostId: string | null, targetAgentId: string | null) => {
@@ -222,6 +233,7 @@ export const ContextOccupancyPill = memo(function ContextOccupancyPill({
     prevModelRef.current = activeModelRaw ?? "";
     prevSeqRef.current = latestSeq;
     prevOnlineRef.current = hostOnline;
+    prevCompactionSeqRef.current = compactionSeq;
     if (isDraft || !hostId || !agentId) {
       return;
     }
@@ -232,16 +244,18 @@ export const ContextOccupancyPill = memo(function ContextOccupancyPill({
   }, [isDraft, hostId, agentId, fetchBreakdown]);
 
   // Refresh quietly when an agent settles after a turn, advances settled/stage seq (e.g. `/compact`),
-  // switches models mid-session, OR when its host reconnects.
+  // completes a mid-turn auto-compaction, switches models mid-session, OR when its host reconnects.
   useEffect(() => {
     const prevPhase = prevPhaseRef.current;
     const prevModel = prevModelRef.current;
     const prevSeq = prevSeqRef.current;
     const prevOnline = prevOnlineRef.current;
+    const prevCompactionSeq = prevCompactionSeqRef.current;
     prevPhaseRef.current = agentPhase;
     prevModelRef.current = activeModelRaw ?? "";
     prevSeqRef.current = latestSeq;
     prevOnlineRef.current = hostOnline;
+    prevCompactionSeqRef.current = compactionSeq;
     if (isDraft || !hostId || !agentId) return;
     const isSettled =
       agentPhase === "idle" ||
@@ -250,7 +264,8 @@ export const ContextOccupancyPill = memo(function ContextOccupancyPill({
     const modelChanged = prevModel !== (activeModelRaw ?? "");
     const reconnected = !prevOnline && hostOnline;
     const settledAdvanced = isSettled && (prevPhase !== agentPhase || prevSeq !== latestSeq);
-    if (settledAdvanced || modelChanged || reconnected) {
+    const compactionAdvanced = compactionSeq > 0 && prevCompactionSeq !== compactionSeq;
+    if (settledAdvanced || modelChanged || reconnected || compactionAdvanced) {
       void fetchBreakdown(hostId, agentId);
     }
   }, [
@@ -258,6 +273,7 @@ export const ContextOccupancyPill = memo(function ContextOccupancyPill({
     activeModelRaw,
     latestSeq,
     hostOnline,
+    compactionSeq,
     isDraft,
     hostId,
     agentId,

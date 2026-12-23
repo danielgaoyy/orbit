@@ -2283,16 +2283,17 @@ async fn try_connect_relay_candidates(
     mesh_id: Option<&str>,
     app_in_background: Option<Arc<AtomicBool>>,
 ) -> Result<HostSessionHandle, ClientCoreError> {
-    let error = match try_configured_relays(
+    let configured = build_relay_candidates(profile.relay_url.as_deref(), fallback_relays);
+    let error = match dial_relay_candidates(
         profile,
-        fallback_relays,
+        configured,
         replica.clone(),
         mesh_id,
         app_in_background.clone(),
     )
     .await
     {
-        Ok(handle) => return Ok(handle),
+        Ok((handle, _)) => return Ok(handle),
         Err(e)
             if e.is_auth_error() || matches!(e, ClientCoreError::HostIdentityMismatch { .. }) =>
         {
@@ -2300,45 +2301,35 @@ async fn try_connect_relay_candidates(
         }
         Err(e) => e,
     };
-    let Some(next) = crate::relay_discovery::discover_paired(profile).await else {
+    let Some(candidates) = crate::relay_discovery::discover_paired(profile).await else {
         return Err(error);
     };
-    let mut session = connect_via_relay_with_mesh(
-        &profile.host_id,
-        &next,
-        &profile.daemon_pubkey_b64,
-        &profile.pairing_secret,
-        replica,
-        mesh_id,
-        app_in_background,
-    )
-    .await?;
+    let (mut session, next) =
+        dial_relay_candidates(profile, candidates, replica, mesh_id, app_in_background).await?;
     session.recovered_relay = Some(next);
     Ok(session)
 }
 
-async fn try_configured_relays(
+async fn dial_relay_candidates(
     profile: &SavedHostProfile,
-    fallback_relays: &[String],
+    mut candidates: Vec<String>,
     replica: Option<Arc<OrbitStore>>,
     mesh_id: Option<&str>,
     app_in_background: Option<Arc<AtomicBool>>,
-) -> Result<HostSessionHandle, ClientCoreError> {
-    let candidates = build_relay_candidates(profile.relay_url.as_deref(), fallback_relays);
-    if candidates.is_empty() {
-        return Err(ClientCoreError::Unreachable);
-    }
-    if candidates.len() == 1 {
-        return connect_via_relay_with_mesh(
+) -> Result<(HostSessionHandle, String), ClientCoreError> {
+    if candidates.len() <= 1 {
+        let url = candidates.pop().ok_or(ClientCoreError::Unreachable)?;
+        let session = connect_via_relay_with_mesh(
             &profile.host_id,
-            &candidates[0],
+            &url,
             &profile.daemon_pubkey_b64,
             &profile.pairing_secret,
             replica,
             mesh_id,
             app_in_background,
         )
-        .await;
+        .await?;
+        return Ok((session, url));
     }
 
     // Staggered parallel relay race (250ms head-start per candidate) so a dead primary
@@ -2366,6 +2357,7 @@ async fn try_configured_relays(
                 bg,
             )
             .await
+            .map(|session| (session, relay_url))
         });
     }
 

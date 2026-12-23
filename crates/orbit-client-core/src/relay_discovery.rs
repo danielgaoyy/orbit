@@ -161,7 +161,15 @@ pub async fn discover_successor(current: &str) -> Option<String> {
     successor(old, token, lookup(&directory()?, &key).await?)
 }
 
-pub(crate) async fn discover_paired(profile: &SavedHostProfile) -> Option<String> {
+// The daemon and supervisor publish independently. During consecutive
+// rotations one of them may still point to the previous, expired tunnel.
+fn recovery_candidates(paired: Option<String>, rotated: Option<String>) -> Option<Vec<String>> {
+    let mut candidates: Vec<_> = paired.into_iter().chain(rotated).collect();
+    candidates.dedup();
+    (!candidates.is_empty()).then_some(candidates)
+}
+
+pub(crate) async fn discover_paired(profile: &SavedHostProfile) -> Option<Vec<String>> {
     if !matches!(
         profile.route_mode,
         HostRouteMode::Auto | HostRouteMode::RelayOnly
@@ -174,7 +182,7 @@ pub(crate) async fn discover_paired(profile: &SavedHostProfile) -> Option<String
     let base = directory()?;
     // The predecessor slot also works before a remote daemon is upgraded.
     let (paired, rotated) = tokio::join!(lookup(&base, &key), discover_successor(current));
-    paired.and_then(|h| successor(old, token, h)).or(rotated)
+    recovery_candidates(paired.and_then(|h| successor(old, token, h)), rotated)
 }
 
 #[cfg(test)]
@@ -215,6 +223,29 @@ mod tests {
             successor(OLD, &token, NEW.into()),
             Some(format!("wss://{NEW}?ft={token}"))
         );
+    }
+
+    #[test]
+    fn consecutive_rotations_keep_both_distinct_hints_and_deduplicate_matches() {
+        let first = || Some("previous".to_owned());
+        let next = || Some("newest".to_owned());
+        assert_eq!(
+            recovery_candidates(first(), next()),
+            Some(vec!["previous".into(), "newest".into()])
+        );
+        assert_eq!(
+            recovery_candidates(next(), next()),
+            Some(vec!["newest".into()])
+        );
+        assert_eq!(
+            recovery_candidates(None, next()),
+            Some(vec!["newest".into()])
+        );
+        assert_eq!(
+            recovery_candidates(first(), None),
+            Some(vec!["previous".into()])
+        );
+        assert_eq!(recovery_candidates(None, None), None);
     }
 
     async fn serve_once(

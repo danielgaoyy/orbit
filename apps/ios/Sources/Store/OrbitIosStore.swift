@@ -776,7 +776,7 @@ public final class OrbitIosStore: ObservableObject {
     // MARK: - App Short Version (Release Version Sync Anchor)
 
     public var appShortVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.16.10"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.16.11"
     }
 
     // MARK: - Native Diagram Rendering Unified onto OrbitDiagramDiskCache

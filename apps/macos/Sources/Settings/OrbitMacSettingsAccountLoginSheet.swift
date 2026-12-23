@@ -697,15 +697,29 @@ public struct OrbitAccountLoginSheet: View {
             isSwitchingAfterLogin = true
             defer { isSwitchingAfterLogin = false }
             do {
-                _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                    try core.switchConversationAccountJson(
+                let isPausedPartial = store.accountSlotsSnapshot(forHostId: hostId)
+                    .activeFailovers
+                    .first(where: { $0.agentId == switchAgentId })?
+                    .status == .pausedPartialTurn
+                let rawJson: String = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
+                    try core.switchConversationAccountWithTimingJson(
                         hostId: hostId,
                         agentId: switchAgentId,
                         targetSlotId: session.slot_id,
-                        resumePartialTurn: false
+                        resumePartialTurn: isPausedPartial,
+                        timing: "defer_if_busy"
                     )
                 }
-                store.showToast(OrbitL10n.tr("Signed in and switched conversation account"), style: .success)
+                let decoded = OrbitStageFailoverLogic.decodeSwitchResult(fromJson: rawJson)
+                if decoded?.deferred == true {
+                    let displayLabel = session.account_email ?? session.slot_id
+                    store.showToast(
+                        OrbitL10n.fmt("Signed in — will switch to %@ after this turn", displayLabel),
+                        style: .info
+                    )
+                } else {
+                    store.showToast(OrbitL10n.tr("Signed in and switched conversation account"), style: .success)
+                }
                 onDismiss()
                 return
             } catch {

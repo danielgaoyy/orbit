@@ -864,3 +864,64 @@ fn codex_startup_mutex_buckets_by_canonical_codex_home_and_rollout_transfer_sani
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn transfer_codex_rollout_detects_mid_tool_loop_and_corrupted_lines() {
+    let root =
+        std::env::temp_dir().join(format!("orbit-codex-midloop-test-{}", uuid::Uuid::new_v4()));
+    let home_a = root.join("home_a");
+    let home_b = root.join("home_b");
+    let sess_dir = home_a.join("sessions").join("2026").join("12").join("23");
+    std::fs::create_dir_all(&sess_dir).expect("mkdir");
+    std::fs::create_dir_all(&home_b).expect("mkdir b");
+
+    // 1. Complete paired function_call + function_call_output -> mid_tool_loop == false
+    let ok_path = sess_dir.join("rollout-thr_ok.jsonl");
+    let ok_lines = [
+        serde_json::json!({"ordinal": 0, "type": "session_meta", "id": "thr_ok"}),
+        serde_json::json!({"ordinal": 1, "type": "response_item", "payload": {"type": "function_call", "call_id": "call_1", "name": "shell"}}),
+        serde_json::json!({"ordinal": 2, "type": "response_item", "payload": {"type": "function_call_output", "call_id": "call_1", "output": "ok"}}),
+    ];
+    std::fs::write(
+        &ok_path,
+        ok_lines
+            .iter()
+            .map(|v| serde_json::to_string(v).expect("json"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .expect("write ok");
+    let report_ok = transfer_codex_rollout(&home_a, &home_b, "thr_ok").expect("ok transfer");
+    assert!(!report_ok.mid_tool_loop);
+
+    // 2. Unpaired function_call -> mid_tool_loop == true
+    let mid_path = sess_dir.join("rollout-thr_mid.jsonl");
+    let mid_lines = [
+        serde_json::json!({"ordinal": 0, "type": "session_meta", "id": "thr_mid"}),
+        serde_json::json!({"ordinal": 1, "type": "response_item", "payload": {"type": "function_call", "call_id": "call_open", "name": "shell"}}),
+    ];
+    std::fs::write(
+        &mid_path,
+        mid_lines
+            .iter()
+            .map(|v| serde_json::to_string(v).expect("json"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .expect("write mid");
+    let report_mid = transfer_codex_rollout(&home_a, &home_b, "thr_mid").expect("mid transfer");
+    assert!(report_mid.mid_tool_loop);
+
+    // 3. Corrupted trailing JSONL line -> mid_tool_loop == true
+    let bad_path = sess_dir.join("rollout-thr_corrupt.jsonl");
+    std::fs::write(
+        &bad_path,
+        "{\"ordinal\":0,\"type\":\"session_meta\",\"id\":\"thr_corrupt\"}\n{\"truncated\":",
+    )
+    .expect("write corrupt");
+    let report_bad =
+        transfer_codex_rollout(&home_a, &home_b, "thr_corrupt").expect("corrupt transfer");
+    assert!(report_bad.mid_tool_loop);
+
+    let _ = std::fs::remove_dir_all(&root);
+}

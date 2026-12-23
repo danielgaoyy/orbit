@@ -187,6 +187,33 @@ impl OrbitMobileCore {
         ))?)
     }
 
+    pub fn switch_conversation_account_with_timing_json(
+        &self,
+        host_id: String,
+        agent_id: String,
+        target_slot_id: Option<String>,
+        resume_partial_turn: bool,
+        timing: Option<String>,
+    ) -> Result<String, FfiOrbitError> {
+        let host_id = harmony_parity::normalize_required_id(&host_id, "host_id")?;
+        let agent_id = harmony_parity::normalize_required_id(&agent_id, "agent_id")?;
+        let parsed_timing: Option<orbit_protocol::AccountSwitchTiming> = opt_trimmed(timing)
+            .map(|raw| {
+                serde_json::from_value(serde_json::Value::String(raw.clone()))
+                    .map_err(|e| ffi_err(format!("invalid switch timing `{raw}`: {e}")))
+            })
+            .transpose()?;
+        ffi_to_json!(self.rpc_raw(
+            self.inner.switch_conversation_account_with_timing_on_host(
+                &host_id,
+                &agent_id,
+                opt_trimmed(target_slot_id),
+                resume_partial_turn,
+                parsed_timing,
+            )
+        )?)
+    }
+
     pub fn reconcile_conversation_failover_json(
         &self,
         host_id: String,

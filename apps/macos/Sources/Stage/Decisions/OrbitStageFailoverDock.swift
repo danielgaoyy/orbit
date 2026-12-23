@@ -146,8 +146,10 @@ public struct OrbitMacStageFailoverDock: View {
     }
 
     private var activeFailover: OrbitStageFailoverState? {
-        guard let found = snapshot?.activeFailovers.first(where: { $0.agentId == agentId }),
-              found.status.isActive else {
+        let liveFound = store.accountSlotsSnapshot(forHostId: hostId).activeFailovers.first(where: { $0.agentId == agentId })
+        let localFound = snapshot?.activeFailovers.first(where: { $0.agentId == agentId })
+        guard let found = liveFound ?? localFound,
+              found.status.isActive || (found.pendingSwitchSlotId?.isEmpty == false) else {
             return nil
         }
         return found
@@ -158,7 +160,10 @@ public struct OrbitMacStageFailoverDock: View {
         quotas: [OrbitQuotaSnapshotRecord],
         nowMs: Int64
     ) -> [OrbitAccountSlotRecord] {
-        let allSlots = snapshot?.slots ?? []
+        let allSlots: [OrbitAccountSlotRecord] = {
+            if let local = snapshot?.slots, !local.isEmpty { return local }
+            return store.accountSlotsSnapshot(forHostId: hostId).slots
+        }()
         let matching = allSlots.filter {
             $0.provider.lowercased() == failover.provider.lowercased()
                 && $0.authState != .unauthenticated
@@ -245,7 +250,10 @@ public struct OrbitMacStageFailoverDock: View {
     private func failoverCard(for failover: OrbitStageFailoverState, palette: OrbitPalette) -> some View {
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         let quotas = OrbitStageFailoverLogic.convertQuotas(hostDetail?.quotas ?? [])
-        let allSlots = snapshot?.slots ?? []
+        let allSlots: [OrbitAccountSlotRecord] = {
+            if let local = snapshot?.slots, !local.isEmpty { return local }
+            return store.accountSlotsSnapshot(forHostId: hostId).slots
+        }()
         let sortedSlots = computeProviderSlots(for: failover, quotas: quotas, nowMs: nowMs)
         let effectiveCandidates = OrbitStageFailoverLogic.resolveEffectiveCandidates(
             failover: failover,
@@ -271,6 +279,64 @@ public struct OrbitMacStageFailoverDock: View {
             : (failover.status == .switching ? palette.accentSky : palette.warning)
         let isBusy = busyActionKey != nil
         let isPausedPartial = failover.status == .pausedPartialTurn
+        if failover.status == .idle,
+           let pendingSlotId = failover.pendingSwitchSlotId,
+           !pendingSlotId.isEmpty {
+            let pendingSlot = allSlots.first(where: { $0.slotId == pendingSlotId })
+            let pendingLabel = pendingSlot.map {
+                OrbitAccountsQuotaLogic.formatAccountShortLabel($0, defaultLabel: OrbitL10n.tr("Default"))
+            } ?? pendingSlotId
+            HStack(spacing: 10) {
+                Image(systemName: "clock.arrow.circlepath")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(palette.accentSky)
+                Text(OrbitL10n.fmt("Will switch to %@ after this turn", pendingLabel))
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(palette.fgPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
+                Button {
+                    guard busyActionKey == nil, let slot = pendingSlot else { return }
+                    busyActionKey = "pending:now"
+                    Task { @MainActor in
+                        defer { busyActionKey = nil }
+                        _ = await store.switchConversationAccountSlot(
+                            hostId: hostId,
+                            agentId: agentId,
+                            targetSlot: slot,
+                            resumePartialTurn: false,
+                            timing: "interrupt_now"
+                        )
+                    }
+                } label: {
+                    Text(OrbitL10n.tr("Switch now"))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(isBusy || pendingSlot == nil)
+                Button {
+                    guard busyActionKey == nil else { return }
+                    busyActionKey = "pending:cancel"
+                    Task { @MainActor in
+                        defer { busyActionKey = nil }
+                        _ = await store.cancelPendingAccountSwitch(hostId: hostId, agentId: agentId)
+                    }
+                } label: {
+                    Text(OrbitL10n.tr("Cancel"))
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(palette.fgSecondary)
+                .disabled(isBusy)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .orbitLiquidGlassSurface(cornerRadius: 16)
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(palette.accentSky.opacity(palette.isDark ? 0.34 : 0.28), lineWidth: 0.75)
+            )
+        } else {
 
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 10) {
@@ -326,6 +392,7 @@ public struct OrbitMacStageFailoverDock: View {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .strokeBorder(tintColor.opacity(palette.isDark ? 0.34 : 0.28), lineWidth: 0.75)
         )
+        }
     }
 
     @ViewBuilder

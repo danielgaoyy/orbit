@@ -564,6 +564,33 @@ impl OrbitStore {
         preserve_updated_at: bool,
         clear_error_status: bool,
     ) -> Result<Option<AgentSummary>, StoreError> {
+        self.update_agent_account_slot_with_options_ex(
+            agent_id,
+            slot_id,
+            generation,
+            clear_persistence_ref,
+            preserve_updated_at,
+            clear_error_status,
+            false,
+            None,
+        )
+    }
+
+    /// Extended account-slot update supporting atomic interruption settlement (clearing transient
+    /// busy statuses back to `Idle` and updating `orbit.account_slot_pinned` in the same SQLite
+    /// transaction so subscribers never observe a dead shim stuck in `Running`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_agent_account_slot_with_options_ex(
+        &self,
+        agent_id: &str,
+        slot_id: &str,
+        generation: u64,
+        clear_persistence_ref: bool,
+        preserve_updated_at: bool,
+        clear_error_status: bool,
+        clear_transient_status: bool,
+        pin_override: Option<bool>,
+    ) -> Result<Option<AgentSummary>, StoreError> {
         {
             let mut conn = self.write_conn()?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -587,16 +614,41 @@ impl OrbitStore {
                 orbit_protocol::LABEL_ACCOUNT_GENERATION.to_string(),
                 generation.to_string(),
             );
+            if let Some(pinned) = pin_override {
+                if pinned {
+                    labels.insert(
+                        orbit_protocol::LABEL_ACCOUNT_SLOT_PINNED.to_string(),
+                        "1".to_string(),
+                    );
+                } else {
+                    labels.remove(orbit_protocol::LABEL_ACCOUNT_SLOT_PINNED);
+                }
+            }
             let next_labels_json = serde_json::to_string(&labels)?;
+            let parsed_status = serde_json::from_str::<AgentStatus>(&raw_status).ok();
             let should_clear_error = clear_error_status
-                && serde_json::from_str::<AgentStatus>(&raw_status)
-                    .is_ok_and(|st| matches!(st, AgentStatus::Error { .. }));
-            let next_status_json = if should_clear_error {
+                && parsed_status
+                    .as_ref()
+                    .is_some_and(|st| matches!(st, AgentStatus::Error { .. }));
+            let should_clear_transient = clear_transient_status
+                && parsed_status.as_ref().is_some_and(|st| {
+                    matches!(
+                        st,
+                        AgentStatus::Running { .. }
+                            | AgentStatus::Initializing
+                            | AgentStatus::AwaitingPermission { .. }
+                            | AgentStatus::AutonomousWakeup { .. }
+                            | AgentStatus::Waiting { .. }
+                    )
+                });
+            let next_status_json = if should_clear_error || should_clear_transient {
                 serde_json::to_string(&AgentStatus::Idle)?
             } else {
                 raw_status
             };
-            let next_attention = if should_clear_error && raw_attention == "error" {
+            let next_attention = if (should_clear_error && raw_attention == "error")
+                || (should_clear_transient && raw_attention == "permission")
+            {
                 "none".to_string()
             } else {
                 raw_attention
@@ -635,6 +687,12 @@ impl OrbitStore {
                         params![next_labels_json, next_status_json, next_attention, now, agent_id],
                     )?;
                 }
+            }
+            if should_clear_transient {
+                tx.execute(
+                    "DELETE FROM pending_permission_requests WHERE agent_id = ?1",
+                    params![agent_id],
+                )?;
             }
             tx.commit()?;
         }

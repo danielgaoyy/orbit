@@ -732,14 +732,8 @@ private extension View {
     func orbitSettingsSearchHitCapsule(isActive: Bool, palette: OrbitPalette) -> some View {
         if isActive {
             self.background(Capsule().fill(palette.primary))
-        } else if #available(macOS 26.0, *) {
-            self.glassEffect(.regular.interactive(), in: Capsule())
         } else {
-            self
-                .background(Capsule().fill(Color(nsColor: .quaternarySystemFill)))
-                .overlay(
-                    Capsule().strokeBorder(Color(nsColor: .separatorColor).opacity(0.65), lineWidth: 0.5)
-                )
+            self.orbitLiquidGlassCapsule(interactive: true)
         }
     }
 }

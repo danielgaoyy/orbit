@@ -320,14 +320,6 @@ struct OrbitScopedAgentComposerDock: View {
             .disabled(isStagingAttachment)
             .help(OrbitL10n.tr("Attach files or clipboard image"))
 
-            OrbitMacComposerPermissionModeMenu(
-                activeMode: activeMode,
-                effectiveProvider: effectiveProvider,
-                onSelectMode: { mode in
-                    store.selectComposerMode(mode, targetScope: scope)
-                }
-            )
-        } toolbarRight: {
             HStack(spacing: 2) {
                 OrbitMacUnifiedModelEffortButton(
                     store: store,
@@ -344,7 +336,16 @@ struct OrbitScopedAgentComposerDock: View {
                     latestSeq: scopedAgent?.latestSeq ?? 0,
                     isForegroundRunning: isForegroundRunning
                 )
+                .fixedSize()
             }
+        } toolbarRight: {
+            OrbitMacComposerPermissionModeMenu(
+                activeMode: activeMode,
+                effectiveProvider: effectiveProvider,
+                onSelectMode: { mode in
+                    store.selectComposerMode(mode, targetScope: scope)
+                }
+            )
 
             OrbitMacComposerActionCircleButton(
                 state: actionState,

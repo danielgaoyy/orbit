@@ -79,8 +79,17 @@ struct OrbitMacStageConversationView: View {
                 }
                 store?.openStageLink(target, in: explicitScope, cwd: resolvedCwd)
             },
-            onOpenMedia: { [weak store] pathOrUrl, alt, mediaKind in
-                store?.openMediaPreview(pathOrUrl: pathOrUrl, alt: alt, mediaKind: mediaKind)
+            onOpenMedia: { [weak store, explicitScope] pathOrUrl, alt, mediaKind in
+                let resolvedCwd = explicitScope.flatMap { sc in
+                    store?.resolvedConversationCwd(hostId: sc.hostId, agentId: sc.agentId)
+                }
+                store?.openMediaPreview(
+                    pathOrUrl: pathOrUrl,
+                    alt: alt,
+                    mediaKind: mediaKind,
+                    hostId: explicitScope?.hostId,
+                    cwd: resolvedCwd
+                )
             },
             onResolveMediaURL: { [weak store] pathOrUrl in
                 await store?.resolveMediaURLAsync(pathOrUrl: pathOrUrl)

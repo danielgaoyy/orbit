@@ -384,6 +384,9 @@ extension OrbitMacCodeEditorView {
             allowLocalSymlinkResolution: sc.isLocalHost
         )
         let resolvedPath = relPath.isEmpty ? targetPath : relPath
+        if store.openImagePreviewIfImage(path: resolvedPath, hostId: sc.hostId, cwd: sc.effectiveCwd) {
+            return
+        }
         sc.openInspectorTab(
             .fileViewer,
             title: OrbitPathLogic.basename(resolvedPath),

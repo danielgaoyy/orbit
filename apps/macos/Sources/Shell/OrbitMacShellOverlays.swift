@@ -165,7 +165,7 @@ public struct OrbitMacContextBanner: View {
         .padding(.leading, 12)
         .padding(.trailing, hasTrailingControl ? 7 : 12)
         .padding(.vertical, 6)
-        .orbitLiquidGlassCapsule(interactive: true)
+        .orbitLiquidGlassCapsule(interactive: false)
         .help(tooltipText)
     }
 
@@ -476,7 +476,7 @@ public struct OrbitMacZoomHUD: View {
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
-                .orbitLiquidGlassSurface(cornerRadius: 16, interactive: true)
+                .orbitLiquidGlassSurface(cornerRadius: 16, interactive: false)
                 .offset(x: boundaryOffsetX)
                 .transition(.opacity.combined(with: .scale(scale: 0.94)))
                 .onHover { hovering in
@@ -894,7 +894,7 @@ public struct OrbitMacToastBannerView: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
-                .orbitLiquidGlassSurface(cornerRadius: 14, interactive: true)
+                .orbitLiquidGlassSurface(cornerRadius: 14, interactive: false)
                 .onHover { hovering in
                     store.setToastHoverPaused(hovering)
                 }

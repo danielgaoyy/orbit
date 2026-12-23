@@ -10937,6 +10937,70 @@ async fn build_handoff_context_retains_tail_tools_and_chronological_budget() {
         "giant turn handoff must remain chronological"
     );
 
+    // Third check: streaming partial assistant output is preserved with an explicit marker.
+    store
+        .append_timeline_event(
+            &ag2.agent_id,
+            1,
+            Some("tg_partial"),
+            TimelinePayload::AssistantMessage {
+                item_id: "ag_partial".into(),
+                text: "Partial streamed draft before switch".into(),
+                streaming: true,
+            },
+        )
+        .expect("partial assistant");
+    let ctx3 = AgentOrchestrator::build_handoff_context_from_store(&store, &ag2.agent_id)
+        .expect("handoff3");
+    assert!(
+        ctx3.contains(
+            "Assistant (interrupted partial output): Partial streamed draft before switch"
+        )
+    );
+
+    // Fourth check: finalized partial output immediately before an interrupted-switch notice keeps
+    // the `(interrupted partial output)` label even after `streaming` flips to `false`.
+    store
+        .append_timeline_event(
+            &ag2.agent_id,
+            1,
+            Some("tg_fin_partial"),
+            TimelinePayload::UserPrompt {
+                message_id: "u_fp".into(),
+                text: "Finish report".into(),
+                badges: Vec::new(),
+            },
+        )
+        .expect("user fp");
+    store
+        .append_timeline_event(
+            &ag2.agent_id,
+            1,
+            Some("tg_fin_partial"),
+            TimelinePayload::AssistantMessage {
+                item_id: "a_fp".into(),
+                text: "Half-finished report".into(),
+                streaming: false,
+            },
+        )
+        .expect("assistant fp");
+    store
+        .append_timeline_event(
+            &ag2.agent_id,
+            1,
+            None,
+            TimelinePayload::Notice {
+                level: "info".into(),
+                message:
+                    "Interrupted current turn and switched to Codex · Backup (context restored)"
+                        .into(),
+            },
+        )
+        .expect("notice fp");
+    let ctx4 = AgentOrchestrator::build_handoff_context_from_store(&store, &ag2.agent_id)
+        .expect("handoff4");
+    assert!(ctx4.contains("Assistant (interrupted partial output): Half-finished report"));
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -28,3 +28,13 @@ test("ComposerQuotaPill supports per-draft account overrides and active session 
   assert.ok(source.includes("setDraftAccountSlot(hostId, provider, slot.slot_id)"));
   assert.ok(source.includes("switchConversationAccount("));
 });
+
+test("ComposerQuotaPill guards busy sessions with defer vs interrupt confirmation and pending switch controls", () => {
+  assert.ok(source.includes("isAgentBusy"));
+  assert.ok(!source.includes("const agentActivity = useOrbitSelector"));
+  assert.ok(source.includes('"defer_if_busy"'));
+  assert.ok(source.includes('"interrupt_now"'));
+  assert.ok(source.includes('"cancel_pending"'));
+  assert.ok(source.includes('"no_pending_switch"'));
+  assert.ok(source.includes("pending_switch_slot_id"));
+});

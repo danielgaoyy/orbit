@@ -408,10 +408,10 @@ struct OrbitMacInspectorToolbarTabStripView: View {
             if unpinOnConfirm && tab.isPinned {
                 store.sidePanel.setTabPinned(false, id: tab.id)
             }
-            store.sidePanel.closeTab(id: tab.id, keepOpenWhenEmpty: true)
+            let scopeKey = store.activeInspectorScope?.storageKey ?? "__draft__"
+            store.sidePanel.closeTab(id: tab.id, keepOpenWhenEmpty: false)
             if store.sidePanel.tabs.isEmpty {
-                let scopeKey = store.activeInspectorScope?.storageKey ?? "__draft__"
-                store.workbench.isLaunchpadActiveByScopeKey[scopeKey] = true
+                store.workbench.isLaunchpadActiveByScopeKey[scopeKey] = false
             }
         }
     }

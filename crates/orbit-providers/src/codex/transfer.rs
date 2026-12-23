@@ -12,6 +12,8 @@ pub struct CodexTransferReport {
     pub kept_records: usize,
     pub stripped_reasoning_items: usize,
     pub synthesized_event_msgs: usize,
+    /// True when the rollout contains unresolved tool calls or a truncated/corrupted JSONL line.
+    pub mid_tool_loop: bool,
 }
 
 fn find_codex_rollout_file(root: &Path, thread_id: &str) -> Option<(PathBuf, PathBuf)> {
@@ -117,6 +119,9 @@ pub fn transfer_codex_rollout(
     let mut parsed_records: Vec<Value> = Vec::new();
     let mut existing_event_msgs: std::collections::HashSet<String> =
         std::collections::HashSet::new();
+    let mut pending_tool_calls: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut saw_corrupted_line = false;
     let mut stripped_reasoning_items = 0usize;
 
     for line in raw.lines() {
@@ -125,6 +130,7 @@ pub fn transfer_codex_rollout(
             continue;
         }
         let Ok(mut val) = serde_json::from_str::<Value>(trimmed) else {
+            saw_corrupted_line = true;
             continue;
         };
         let top_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
@@ -141,6 +147,33 @@ pub fn transfer_codex_rollout(
         if top_type == "reasoning" || payload_type == "reasoning" || payload_id.starts_with("rs_") {
             stripped_reasoning_items += 1;
             continue;
+        }
+
+        let call_id = val
+            .pointer("/payload/call_id")
+            .and_then(|v| v.as_str())
+            .or_else(|| val.get("call_id").and_then(|v| v.as_str()))
+            .or_else(|| (!payload_id.is_empty()).then_some(payload_id));
+        let eff_kind = if !payload_type.is_empty() {
+            payload_type
+        } else {
+            top_type
+        };
+        match eff_kind {
+            "function_call" | "custom_tool_call" | "local_shell_call" | "mcp_tool_call" => {
+                if let Some(cid) = call_id.filter(|s| !s.is_empty()) {
+                    pending_tool_calls.insert(cid.to_string());
+                }
+            }
+            "function_call_output"
+            | "custom_tool_call_output"
+            | "local_shell_call_output"
+            | "mcp_tool_call_output" => {
+                if let Some(cid) = call_id.filter(|s| !s.is_empty()) {
+                    pending_tool_calls.remove(cid);
+                }
+            }
+            _ => {}
         }
 
         if (top_type == "event_msg" || payload_type == "agent_message")
@@ -224,5 +257,6 @@ pub fn transfer_codex_rollout(
         kept_records: final_records.len(),
         stripped_reasoning_items,
         synthesized_event_msgs,
+        mid_tool_loop: saw_corrupted_line || !pending_tool_calls.is_empty(),
     })
 }

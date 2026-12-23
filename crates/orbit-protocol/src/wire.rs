@@ -3387,6 +3387,8 @@ pub enum WireMessage {
         target_slot_id: Option<String>,
         #[serde(default)]
         resume_partial_turn: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timing: Option<AccountSwitchTiming>,
     },
     ConversationAccountSwitched {
         request_id: Uuid,
@@ -3396,6 +3398,8 @@ pub enum WireMessage {
         to_slot_id: String,
         generation: u64,
         transfer_tier: String,
+        #[serde(default)]
+        deferred: bool,
         state: Box<ConversationFailoverState>,
     },
     ReconcileConversationFailover {

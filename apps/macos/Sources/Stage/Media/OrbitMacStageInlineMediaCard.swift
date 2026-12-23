@@ -70,7 +70,7 @@ struct OrbitMacStageInlineMediaCard: View {
                                         .foregroundStyle(palette.fgPrimary)
                                         .frame(width: 24, height: 24)
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(OrbitMacTactilePlainButtonStyle())
                                 .help(OrbitL10n.tr("Expand"))
                             }
                             .padding(3)

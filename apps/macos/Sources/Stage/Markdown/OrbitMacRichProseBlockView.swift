@@ -142,7 +142,6 @@ enum OrbitStageProseDocumentBuilder {
         baseFontSize: CGFloat,
         codeFontSize: CGFloat,
         bodyLineSpacing: CGFloat,
-        listLineSpacing: CGFloat,
         compact: Bool,
         isBubble: Bool,
         isMutedTrace: Bool,
@@ -173,7 +172,6 @@ enum OrbitStageProseDocumentBuilder {
             baseSize: baseFontSize,
             codeSize: codeFontSize,
             bodyLineSpacing: bodyLineSpacing,
-            listLineSpacing: listLineSpacing,
             inkTag: inkTag,
             isDark: palette.isDark,
             highlightQuery: highlightQuery,
@@ -305,7 +303,7 @@ enum OrbitStageProseDocumentBuilder {
                 case let .listItem(ordered, index, checked, depth, spans):
                     let listMetrics = OrbitTextLineMetrics.resolve(
                         for: NSFont.systemFont(ofSize: baseFontSize, weight: .regular),
-                        desiredLineSpacing: listLineSpacing
+                        desiredLineSpacing: bodyLineSpacing
                     )
                     currentBlockExtraLeading = listMetrics.extraLeading
                     let indent = CGFloat(min(depth, 4)) * 18.0
@@ -358,7 +356,7 @@ enum OrbitStageProseDocumentBuilder {
                         baseSize: baseFontSize,
                         baseWeight: .regular,
                         codeSize: codeFontSize,
-                        lineSpacing: listLineSpacing,
+                        lineSpacing: bodyLineSpacing,
                         textAlignment: .leading,
                         baseInkNSColor: proseInkColor,
                         inkTag: proseInkColor.hashValue,
@@ -378,7 +376,7 @@ enum OrbitStageProseDocumentBuilder {
                 case let .blockQuote(spans):
                     let quoteMetrics = OrbitTextLineMetrics.resolve(
                         for: NSFont.systemFont(ofSize: baseFontSize, weight: .regular),
-                        desiredLineSpacing: listLineSpacing
+                        desiredLineSpacing: bodyLineSpacing
                     )
                     currentBlockExtraLeading = quoteMetrics.extraLeading
                     let para = NSMutableParagraphStyle()
@@ -396,7 +394,7 @@ enum OrbitStageProseDocumentBuilder {
                         baseSize: baseFontSize,
                         baseWeight: .regular,
                         codeSize: codeFontSize,
-                        lineSpacing: listLineSpacing,
+                        lineSpacing: bodyLineSpacing,
                         textAlignment: .leading,
                         baseInkNSColor: secondaryInkColor,
                         inkTag: secondaryInkColor.hashValue,
@@ -440,7 +438,6 @@ struct OrbitMacRichProseBlockView: View, Equatable {
     let baseFontSize: CGFloat
     let codeFontSize: CGFloat
     let bodyLineSpacing: CGFloat
-    let listLineSpacing: CGFloat
     let compact: Bool
     let isBubble: Bool
     let isMutedTrace: Bool
@@ -461,7 +458,6 @@ struct OrbitMacRichProseBlockView: View, Equatable {
             && lhs.baseFontSize == rhs.baseFontSize
             && lhs.codeFontSize == rhs.codeFontSize
             && lhs.bodyLineSpacing == rhs.bodyLineSpacing
-            && lhs.listLineSpacing == rhs.listLineSpacing
             && lhs.palette.isDark == rhs.palette.isDark
             && lhs.highlightQuery == rhs.highlightQuery
             && lhs.subagentKeyTag == rhs.subagentKeyTag
@@ -474,7 +470,6 @@ struct OrbitMacRichProseBlockView: View, Equatable {
         baseFontSize: CGFloat,
         codeFontSize: CGFloat,
         bodyLineSpacing: CGFloat,
-        listLineSpacing: CGFloat,
         compact: Bool,
         isBubble: Bool,
         isMutedTrace: Bool,
@@ -488,7 +483,6 @@ struct OrbitMacRichProseBlockView: View, Equatable {
         h.combine(baseFontSize)
         h.combine(codeFontSize)
         h.combine(bodyLineSpacing)
-        h.combine(listLineSpacing)
         h.combine(compact)
         h.combine(isBubble)
         h.combine(isMutedTrace)
@@ -504,7 +498,6 @@ struct OrbitMacRichProseBlockView: View, Equatable {
             baseFontSize: baseFontSize,
             codeFontSize: codeFontSize,
             bodyLineSpacing: bodyLineSpacing,
-            listLineSpacing: listLineSpacing,
             compact: compact,
             isBubble: isBubble,
             isMutedTrace: isMutedTrace,
@@ -520,7 +513,6 @@ struct OrbitMacRichProseBlockView: View, Equatable {
                 baseFontSize: baseFontSize,
                 codeFontSize: codeFontSize,
                 bodyLineSpacing: bodyLineSpacing,
-                listLineSpacing: listLineSpacing,
                 compact: compact,
                 isBubble: isBubble,
                 isMutedTrace: isMutedTrace,

@@ -973,8 +973,20 @@ export const orbitIpc = {
     invokeNullable("rename_account_slot", { hostId, provider, slotId, label }),
   setAccountFailoverPolicy: (hostId: string, policy: T.AccountFailoverPolicy): Promise<T.AccountSlotsSnapshotView | null> =>
     invokeNullable("set_account_failover_policy", { hostId, policy }),
-  switchConversationAccount: (hostId: string, agentId: string, targetSlotId?: string | null, resumePartialTurn = false): Promise<T.ConversationAccountSwitchedView | null> =>
-    invokeNullable("switch_conversation_account", { hostId, agentId, targetSlotId: targetSlotId ?? null, resumePartialTurn }),
+  switchConversationAccount: (
+    hostId: string,
+    agentId: string,
+    targetSlotId?: string | null,
+    resumePartialTurn = false,
+    timing?: T.AccountSwitchTiming,
+  ): Promise<T.ConversationAccountSwitchedView | null> =>
+    invokeNullable("switch_conversation_account", {
+      hostId,
+      agentId,
+      targetSlotId: targetSlotId ?? null,
+      resumePartialTurn,
+      ...(timing ? { timing } : {}),
+    }),
   reconcileConversationFailover: (hostId: string, agentId: string, action: T.FailoverReconcileAction): Promise<T.ConversationFailoverState | null> =>
     invokeNullable("reconcile_conversation_failover", { hostId, agentId, action }),
   startAccountSlotLogin: (

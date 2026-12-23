@@ -454,7 +454,7 @@ struct OrbitMacSidebarUpdatePill: View {
         .padding(.trailing, canDismiss ? 6 : 10)
         .frame(maxWidth: .infinity)
         .frame(height: 32)
-        .orbitLiquidGlassCapsule(interactive: true)
+        .orbitLiquidGlassCapsule(interactive: false)
         .help(tooltipText)
     }
 

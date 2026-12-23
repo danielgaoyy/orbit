@@ -281,7 +281,7 @@ struct OrbitMacStepItemRow: View, Equatable {
                                 highlightQuery: highlightQuery
                             )
                         )
-                        .lineSpacing(4)
+                        .lineSpacing(OrbitMacStageMarkdownView.bodyLineSpacing(compact: true))
                         .foregroundStyle(OrbitStageTraceHierarchy.stepDetailBodyForeground(in: palette))
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.trailing, 26)
@@ -516,6 +516,9 @@ struct OrbitMacStepItemRow: View, Equatable {
                 cwd: cwd
             )
         let isError = step.isFailed || step.isDenied
+        let isImageOpenPath = step.openPath.map {
+            OrbitMacMediaModality.classify(mediaKind: "", mimeType: "", pathOrUrl: $0) == .image
+        } ?? false
         let canOpenFileRead = step.kind == .fileRead && step.openPath != nil
         let canOpenFileDiff = (step.kind == .fileEdit || step.kind == .fileCreate) && step.openPath != nil
         let open = effectiveIsExpanded && step.hasExpandableDetail
@@ -554,7 +557,9 @@ struct OrbitMacStepItemRow: View, Equatable {
                     if step.hasExpandableDetail {
                         toggleRowExpansion()
                     } else if let path = step.openPath {
-                        if canOpenFileDiff {
+                        if isImageOpenPath {
+                            router.onOpenFile(path)
+                        } else if canOpenFileDiff {
                             router.onOpenDiff(path)
                         } else if canOpenFileRead {
                             router.onOpenFile(path)
@@ -692,21 +697,25 @@ struct OrbitMacStepItemRow: View, Equatable {
 
                 if let path = step.openPath, (canOpenFileRead || canOpenFileDiff) {
                     Button {
-                        if canOpenFileDiff {
+                        if isImageOpenPath {
+                            router.onOpenFile(path)
+                        } else if canOpenFileDiff {
                             router.onOpenDiff(path)
                         } else {
                             router.onOpenFile(path)
                         }
                     } label: {
-                        Image(systemName: "arrow.up.right.square")
+                        Image(systemName: isImageOpenPath ? "photo" : "arrow.up.right.square")
                             .font(.system(size: 11, weight: .regular))
                             .foregroundStyle(palette.fgMuted)
                     }
                     .buttonStyle(.plain)
                     .help(
-                        canOpenFileDiff
-                            ? OrbitL10n.tr("stage.openDiffReview", defaultValue: "Open in Diff Review")
-                            : OrbitL10n.tr("stage.openFileInPanel", defaultValue: "Open File in Side Panel")
+                        isImageOpenPath
+                            ? OrbitL10n.fmt("Preview %@", OrbitPathLogic.basename(path))
+                            : (canOpenFileDiff
+                                ? OrbitL10n.tr("stage.openDiffReview", defaultValue: "Open in Diff Review")
+                                : OrbitL10n.tr("stage.openFileInPanel", defaultValue: "Open File in Side Panel"))
                     )
                 } else if let subagentTarget {
                     Button {

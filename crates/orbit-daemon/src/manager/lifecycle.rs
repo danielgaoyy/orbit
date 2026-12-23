@@ -4152,17 +4152,56 @@ impl AgentOrchestrator {
         String,
         u64,
         String,
+        bool,
         orbit_protocol::ConversationFailoverState,
     )> {
-        self.switch_conversation_account_with_options(
+        self.switch_conversation_account_with_timing(
             agent_id,
-            None,
             target_slot_id,
             resume_partial_turn,
-            false,
-            Some(true),
+            orbit_protocol::AccountSwitchTiming::DeferIfBusy,
         )
         .await
+    }
+
+    pub async fn switch_conversation_account_with_timing(
+        self: &Arc<Self>,
+        agent_id: &str,
+        target_slot_id: Option<String>,
+        resume_partial_turn: bool,
+        timing: orbit_protocol::AccountSwitchTiming,
+    ) -> anyhow::Result<(
+        Option<String>,
+        String,
+        u64,
+        String,
+        bool,
+        orbit_protocol::ConversationFailoverState,
+    )> {
+        let lock = {
+            let slot = self.slots.get_or_create(agent_id);
+            Arc::clone(&slot.account_switch_lock)
+        };
+        let guard = lock.lock().await;
+        self.slots.with_state_mut(agent_id, |st| {
+            st.account_switch_in_flight = true;
+        });
+        let res = self
+            .switch_conversation_account_locked(
+                &guard,
+                agent_id,
+                None,
+                target_slot_id,
+                resume_partial_turn,
+                false,
+                Some(true),
+                timing,
+            )
+            .await;
+        self.slots.with_existing_state_mut(agent_id, |st| {
+            st.account_switch_in_flight = false;
+        });
+        res
     }
 
     pub(crate) async fn switch_conversation_account_with_options(
@@ -4178,6 +4217,52 @@ impl AgentOrchestrator {
         String,
         u64,
         String,
+        bool,
+        orbit_protocol::ConversationFailoverState,
+    )> {
+        let lock = {
+            let slot = self.slots.get_or_create(agent_id);
+            Arc::clone(&slot.account_switch_lock)
+        };
+        let guard = lock.lock().await;
+        self.slots.with_state_mut(agent_id, |st| {
+            st.account_switch_in_flight = true;
+        });
+        let res = self
+            .switch_conversation_account_locked(
+                &guard,
+                agent_id,
+                from_slot_override,
+                target_slot_id,
+                resume_partial_turn,
+                allow_partial_slot_only_switch,
+                pin_override,
+                orbit_protocol::AccountSwitchTiming::InterruptNow,
+            )
+            .await;
+        self.slots.with_existing_state_mut(agent_id, |st| {
+            st.account_switch_in_flight = false;
+        });
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn switch_conversation_account_locked(
+        self: &Arc<Self>,
+        _switch_guard: &tokio::sync::MutexGuard<'_, ()>,
+        agent_id: &str,
+        from_slot_override: Option<String>,
+        target_slot_id: Option<String>,
+        resume_partial_turn: bool,
+        allow_partial_slot_only_switch: bool,
+        pin_override: Option<bool>,
+        timing: orbit_protocol::AccountSwitchTiming,
+    ) -> anyhow::Result<(
+        Option<String>,
+        String,
+        u64,
+        String,
+        bool,
         orbit_protocol::ConversationFailoverState,
     )> {
         let mgr = self
@@ -4198,12 +4283,7 @@ impl AgentOrchestrator {
             .or_else(|| summary.account_slot_id().map(ToOwned::to_owned))
             .or(mgr.default_slot_for(summary.provider).await);
 
-        let lock_key = format!(
-            "{}:{}:{}",
-            summary.provider.slug(),
-            agent_id,
-            from_slot_id.as_deref().unwrap_or("default")
-        );
+        let lock_key = format!("{}:{agent_id}", summary.provider.slug());
         if !mgr.try_begin_single_flight(&lock_key).await {
             anyhow::bail!("account failover switch is already in progress for `{agent_id}`");
         }
@@ -4217,6 +4297,7 @@ impl AgentOrchestrator {
                 resume_partial_turn,
                 allow_partial_slot_only_switch,
                 pin_override,
+                timing,
             )
             .await;
         mgr.finish_single_flight(&lock_key).await;
@@ -4260,7 +4341,13 @@ impl AgentOrchestrator {
         match provider {
             ProviderKind::Codex => {
                 match orbit_providers::transfer_codex_rollout(&src_dir, &dst_dir, session_ref) {
-                    Ok(_) => ("tier1_codex_rollout".to_string(), false),
+                    Ok(report) if !report.mid_tool_loop || resume_partial_turn => {
+                        ("tier1_codex_rollout".to_string(), false)
+                    }
+                    Ok(report) => {
+                        let _ = std::fs::remove_file(&report.target_rollout_path);
+                        ("tier2_tail_handoff".to_string(), true)
+                    }
                     Err(_) => ("tier2_tail_handoff".to_string(), true),
                 }
             }
@@ -4298,16 +4385,56 @@ impl AgentOrchestrator {
         resume_partial_turn: bool,
         allow_partial_slot_only_switch: bool,
         pin_override: Option<bool>,
+        timing: orbit_protocol::AccountSwitchTiming,
     ) -> anyhow::Result<(
         Option<String>,
         String,
         u64,
         String,
+        bool,
         orbit_protocol::ConversationFailoverState,
     )> {
         let agent_id = &summary.agent_id;
+        if timing == orbit_protocol::AccountSwitchTiming::CancelPending {
+            let had_mem_pending = self
+                .slots
+                .with_existing_state_mut(agent_id, |st| st.pending_account_slot_switch.take())
+                .flatten()
+                .is_some();
+            let had_state_pending = mgr
+                .get_failover_state(agent_id)
+                .await
+                .is_some_and(|s| s.pending_switch_slot_id.is_some());
+            let state = mgr
+                .set_pending_switch_slot(
+                    agent_id,
+                    summary.provider,
+                    from_slot_id.as_deref(),
+                    None,
+                    summary.account_generation(),
+                )
+                .await;
+            let _ = self
+                .broadcast_tx
+                .send(DaemonBroadcast::ConversationFailoverUpdated(state.clone()));
+            let tier = if had_mem_pending || had_state_pending {
+                "cancelled_pending"
+            } else {
+                "no_pending_switch"
+            };
+            return Ok((
+                from_slot_id.clone(),
+                from_slot_id.unwrap_or_default(),
+                summary.account_generation(),
+                tier.to_string(),
+                false,
+                state,
+            ));
+        }
+
         let mut skip_blocked_replay = false;
-        if let Some(state) = mgr.get_failover_state(agent_id).await
+        let failover_state = mgr.get_failover_state(agent_id).await;
+        if let Some(ref state) = failover_state
             && state.status == orbit_protocol::ConversationFailoverStatus::PausedPartialTurn
             && !resume_partial_turn
         {
@@ -4357,12 +4484,92 @@ impl AgentOrchestrator {
             && from_slot_id
                 .as_deref()
                 .is_none_or(|s| s == orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID);
+        let had_pending_switch = self
+            .slots
+            .with_existing_state(agent_id, |st| st.pending_account_slot_switch.is_some())
+            .unwrap_or(false);
         if !is_default_credential_reload && from_slot_id.as_deref() == Some(to_slot_id.as_str()) {
+            if had_pending_switch {
+                self.slots.with_existing_state_mut(agent_id, |st| {
+                    st.pending_account_slot_switch = None;
+                });
+                let state = mgr
+                    .set_pending_switch_slot(
+                        agent_id,
+                        summary.provider,
+                        from_slot_id.as_deref(),
+                        None,
+                        summary.account_generation(),
+                    )
+                    .await;
+                let _ = self
+                    .broadcast_tx
+                    .send(DaemonBroadcast::ConversationFailoverUpdated(state.clone()));
+                return Ok((
+                    from_slot_id,
+                    to_slot_id,
+                    summary.account_generation(),
+                    "cancelled_pending".to_string(),
+                    false,
+                    state,
+                ));
+            }
             anyhow::bail!("conversation is already running on `{to_slot_id}`");
         }
 
+        let is_quota_blocked = failover_state
+            .as_ref()
+            .is_some_and(|s| s.status.is_quota_blocked());
+        let is_errored = matches!(summary.status, AgentStatus::Error { .. });
+        let is_actively_running_healthy = !is_quota_blocked
+            && !is_errored
+            && (summary.status.is_foreground_busy()
+                || matches!(summary.status, AgentStatus::AwaitingPermission { .. })
+                || summary.status.is_waiting());
+
+        if timing == orbit_protocol::AccountSwitchTiming::DeferIfBusy && is_actively_running_healthy
+        {
+            self.slots.with_state_mut(agent_id, |st| {
+                st.pending_account_slot_switch = Some(super::slots::PendingAccountSlotSwitch {
+                    target_slot_id: to_slot_id.clone(),
+                    pin_override,
+                });
+            });
+            let state = mgr
+                .set_pending_switch_slot(
+                    agent_id,
+                    summary.provider,
+                    from_slot_id.as_deref(),
+                    Some(&to_slot_id),
+                    summary.account_generation(),
+                )
+                .await;
+            let _ = self
+                .broadcast_tx
+                .send(DaemonBroadcast::ConversationFailoverUpdated(state.clone()));
+            return Ok((
+                from_slot_id,
+                to_slot_id,
+                summary.account_generation(),
+                "deferred".to_string(),
+                true,
+                state,
+            ));
+        }
+
         // 1. Stop ONLY this agent's shim so source SQLite locks flush without evicting siblings.
-        let _stopped_gen = self.stop_and_wait_driver(agent_id).await;
+        //    When interrupting a healthy busy/awaiting/waiting session, resolve pending human
+        //    gates in the timeline instead of leaving orphaned approval cards behind.
+        let _stopped_gen = if is_actively_running_healthy {
+            self.stop_and_wait_driver_with_cleanup(agent_id, PendingGateCleanup::ResolveInTimeline)
+                .await
+        } else {
+            self.stop_and_wait_driver(agent_id).await
+        };
+        if is_actively_running_healthy {
+            self.cancel_deferred_finish(agent_id);
+            self.sync_async_work_cache(agent_id, false, None);
+        }
         self.slots.with_state_mut(agent_id, |st| {
             st.turn_hit_quota = false;
             st.turn_last_assistant_text = None;
@@ -4395,25 +4602,58 @@ impl AgentOrchestrator {
         let slot_label = target_slot.label.clone();
         let divider_msg = if is_default_credential_reload {
             format!("Reloaded {prov_name} credentials · {slot_label}")
+        } else if is_actively_running_healthy && transfer_tier == "tier2_tail_handoff" {
+            format!(
+                "Interrupted current turn and switched to {prov_name} · {slot_label} (context restored)"
+            )
+        } else if is_actively_running_healthy {
+            format!("Interrupted current turn and switched to {prov_name} · {slot_label}")
+        } else if transfer_tier == "tier2_tail_handoff" {
+            format!("Switched to {prov_name} · {slot_label} (context restored)")
         } else {
             format!("Switched to {prov_name} · {slot_label}")
         };
-        let (updated_agent, divider_ev) = self
+        let settle_busy = is_actively_running_healthy;
+        let (updated_agent, divider_ev, finalized_msgs, settled_subs, parent_fallback) = self
             .try_store(move |s| -> anyhow::Result<_> {
-                let mut updated = s.update_agent_account_slot_with_options(
+                let mut finalized_msgs = Vec::new();
+                let mut settled_subs = Vec::new();
+                let mut parent_fallback = None;
+                if settle_busy {
+                    if let Ok(fin) = s.finalize_open_streaming_assistant_messages(&aid_upd, None) {
+                        finalized_msgs = fin;
+                    }
+                    if let Ok(stale_bg) = s.list_running_background_tool_calls(&aid_upd)
+                        && !stale_bg.is_empty()
+                    {
+                        let settlements: Vec<(String, ToolCallStatus)> = stale_bg
+                            .into_iter()
+                            .map(|(cid, _, _)| (cid, ToolCallStatus::Failed))
+                            .collect();
+                        let _ = s.settle_timeline_tool_calls_in_place(&aid_upd, &settlements);
+                    }
+                    settled_subs = s
+                        .settle_running_provider_subagents_for_agent(
+                            &aid_upd,
+                            orbit_protocol::ProviderSubagentStatus::Failed,
+                        )
+                        .unwrap_or_default();
+                    parent_fallback = s
+                        .get_agent(&aid_upd)
+                        .ok()
+                        .flatten()
+                        .and_then(|a| a.parent_agent_id);
+                }
+                let updated = s.update_agent_account_slot_with_options_ex(
                     &aid_upd,
                     &to_slot_db,
                     next_generation,
                     clear_persistence_ref,
                     false,
                     true,
+                    settle_busy,
+                    pin_override,
                 )?;
-                if let Some(pinned) = pin_override
-                    && let Some(pinned_updated) =
-                        s.set_agent_account_slot_pinned(&aid_upd, pinned)?
-                {
-                    updated = Some(pinned_updated);
-                }
                 let ev = s
                     .append_timeline_event(
                         &aid_upd,
@@ -4425,17 +4665,41 @@ impl AgentOrchestrator {
                         },
                     )
                     .ok();
-                Ok((updated, ev))
+                Ok((updated, ev, finalized_msgs, settled_subs, parent_fallback))
             })
             .await?;
 
+        for fin_ev in finalized_msgs {
+            let _ = self
+                .broadcast_tx
+                .send(DaemonBroadcast::TimelineLive(fin_ev));
+        }
+        let had_settled_subs = !settled_subs.is_empty();
+        if had_settled_subs {
+            self.broadcast_settled_provider_subagents(agent_id, settled_subs)
+                .await;
+        }
         if let Some(ev) = divider_ev {
             let _ = self.broadcast_tx.send(DaemonBroadcast::TimelineLive(ev));
         }
-        if let Some(updated) = updated_agent {
+        if let Some(ref updated) = updated_agent {
             let _ = self
                 .broadcast_tx
-                .send(DaemonBroadcast::AgentUpdated(updated));
+                .send(DaemonBroadcast::AgentUpdated(updated.clone()));
+            if settle_busy && let Some(timers) = self.conditional_timers().await {
+                if let Some(ref pid) = updated.parent_agent_id {
+                    let all_settled = self.are_all_subagents_settled_async(pid).await;
+                    timers.notify_subagent_settled(pid, all_settled).await;
+                }
+                timers
+                    .notify_workspace_peer_settled(&updated.workspace_id, agent_id)
+                    .await;
+            }
+            if settle_busy && let Some(ref pid) = updated.parent_agent_id {
+                self.notify_ancestors_async_dependency_settled(pid).await;
+            }
+        } else if had_settled_subs && let Some(ref pid) = parent_fallback {
+            self.notify_ancestors_async_dependency_settled(pid).await;
         }
 
         let state = mgr
@@ -4499,11 +4763,28 @@ impl AgentOrchestrator {
                 .await;
         }
 
+        // When interrupting a running turn directly (`InterruptNow` or quota-escalated deferred
+        // switch), SQLite transitions straight to `Idle` without going through `ingest`'s
+        // status-change hook — wake the queued prompt drain explicitly so follow-ups never stall.
+        if settle_busy && !replayed_blocked_prompt {
+            let aid_q = agent_id.to_string();
+            let peeked_qid = self
+                .try_store(move |s| s.peek_next_queued_prompt(&aid_q))
+                .await
+                .ok()
+                .flatten()
+                .map(|item| item.queue_id);
+            if let Some(qid) = peeked_qid {
+                self.spawn_queued_prompt_drain(agent_id.to_string(), qid);
+            }
+        }
+
         Ok((
             from_slot_id,
             to_slot_id,
             next_generation,
             transfer_tier,
+            false,
             state,
         ))
     }
@@ -4586,9 +4867,9 @@ impl AgentOrchestrator {
             .unwrap_or(false)
     }
 
-    /// Apply any deferred host-wide account switch queued for `agent_id` once its healthy turn has
-    /// settled. Serialized per agent via `account_switch_lock` so concurrent prompt dispatch or
-    /// goal continuations never race onto the old shim.
+    /// Apply any deferred manual or host-wide account switch queued for `agent_id` once its
+    /// healthy turn has settled. Serialized per agent via `account_switch_lock` so concurrent
+    /// prompt dispatch or goal continuations never race onto the old shim.
     pub(super) async fn apply_pending_account_slot_switch_if_any(
         self: &Arc<Self>,
         agent_id: &str,
@@ -4600,8 +4881,31 @@ impl AgentOrchestrator {
             let slot = self.slots.get_or_create(agent_id);
             Arc::clone(&slot.account_switch_lock)
         };
-        let _guard = lock.lock().await;
-        let pending_target = self
+        let guard = lock.lock().await;
+        self.apply_pending_account_slot_switch_locked(agent_id, &guard)
+            .await
+    }
+
+    pub(super) async fn apply_pending_account_slot_switch_locked(
+        self: &Arc<Self>,
+        agent_id: &str,
+        guard: &tokio::sync::MutexGuard<'_, ()>,
+    ) -> bool {
+        let aid_check = agent_id.to_string();
+        let still_healthy_busy = self
+            .try_store(move |s| s.get_agent(&aid_check))
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|ag| {
+                ag.status.is_foreground_busy()
+                    || matches!(ag.status, AgentStatus::AwaitingPermission { .. })
+                    || ag.status.is_waiting()
+            });
+        if still_healthy_busy {
+            return false;
+        }
+        let pending = self
             .slots
             .with_existing_state_mut(agent_id, |st| {
                 let target = st.pending_account_slot_switch.take();
@@ -4611,17 +4915,19 @@ impl AgentOrchestrator {
                 target
             })
             .flatten();
-        let Some(target_slot_id) = pending_target else {
+        let Some(pending) = pending else {
             return false;
         };
         let res = self
-            .switch_conversation_account_with_options(
+            .switch_conversation_account_locked(
+                guard,
                 agent_id,
                 None,
-                Some(target_slot_id.clone()),
+                Some(pending.target_slot_id.clone()),
                 false,
                 true,
-                Some(false),
+                pending.pin_override,
+                orbit_protocol::AccountSwitchTiming::InterruptNow,
             )
             .await;
         self.slots.with_existing_state_mut(agent_id, |st| {
@@ -4630,11 +4936,27 @@ impl AgentOrchestrator {
         match res {
             Ok(_) => true,
             Err(err) => {
+                if let Some(mgr) = self.account_slots().await
+                    && let Some(prev) = mgr.get_failover_state(agent_id).await
+                {
+                    let cleared = mgr
+                        .set_pending_switch_slot(
+                            agent_id,
+                            prev.provider,
+                            prev.current_slot_id.as_deref(),
+                            None,
+                            prev.generation,
+                        )
+                        .await;
+                    let _ = self
+                        .broadcast_tx
+                        .send(DaemonBroadcast::ConversationFailoverUpdated(cleared));
+                }
                 tracing::warn!(
                     agent_id = %agent_id,
-                    target_slot_id = %target_slot_id,
+                    target_slot_id = %pending.target_slot_id,
                     error = %err,
-                    "deferred host-wide account switch failed"
+                    "deferred account switch failed"
                 );
                 false
             }
@@ -4733,9 +5055,25 @@ impl AgentOrchestrator {
                     || ag.status.is_waiting());
 
             if is_same_slot && !is_default_reload {
-                self.slots.with_existing_state_mut(&aid, |st| {
-                    st.pending_account_slot_switch = None;
-                });
+                let had_pending = self
+                    .slots
+                    .with_existing_state_mut(&aid, |st| st.pending_account_slot_switch.take())
+                    .flatten()
+                    .is_some();
+                if had_pending {
+                    let cleared = mgr
+                        .set_pending_switch_slot(
+                            &aid,
+                            ag.provider,
+                            effective_current.as_deref(),
+                            None,
+                            ag.account_generation(),
+                        )
+                        .await;
+                    let _ = self
+                        .broadcast_tx
+                        .send(DaemonBroadcast::ConversationFailoverUpdated(cleared));
+                }
                 continue;
             }
             if is_default_reload
@@ -4744,9 +5082,25 @@ impl AgentOrchestrator {
                 && !is_errored
                 && !has_auto_paused_goal
             {
-                self.slots.with_existing_state_mut(&aid, |st| {
-                    st.pending_account_slot_switch = None;
-                });
+                let had_pending = self
+                    .slots
+                    .with_existing_state_mut(&aid, |st| st.pending_account_slot_switch.take())
+                    .flatten()
+                    .is_some();
+                if had_pending {
+                    let cleared = mgr
+                        .set_pending_switch_slot(
+                            &aid,
+                            ag.provider,
+                            effective_current.as_deref(),
+                            None,
+                            ag.account_generation(),
+                        )
+                        .await;
+                    let _ = self
+                        .broadcast_tx
+                        .send(DaemonBroadcast::ConversationFailoverUpdated(cleared));
+                }
                 continue;
             }
 
@@ -4763,8 +5117,23 @@ impl AgentOrchestrator {
 
             if is_actively_running_healthy {
                 self.slots.with_state_mut(&aid, |st| {
-                    st.pending_account_slot_switch = Some(target_slot_id.to_string());
+                    st.pending_account_slot_switch = Some(super::slots::PendingAccountSlotSwitch {
+                        target_slot_id: target_slot_id.to_string(),
+                        pin_override: Some(false),
+                    });
                 });
+                let pending_state = mgr
+                    .set_pending_switch_slot(
+                        &aid,
+                        ag.provider,
+                        effective_current.as_deref(),
+                        Some(target_slot_id),
+                        ag.account_generation(),
+                    )
+                    .await;
+                let _ = self
+                    .broadcast_tx
+                    .send(DaemonBroadcast::ConversationFailoverUpdated(pending_state));
                 continue;
             }
 
@@ -4830,19 +5199,21 @@ impl AgentOrchestrator {
                         let slot = orch.slots.get_or_create(&aid);
                         Arc::clone(&slot.account_switch_lock)
                     };
-                    let _guard = lock.lock().await;
+                    let guard = lock.lock().await;
                     orch.slots.with_state_mut(&aid, |st| {
                         st.account_switch_in_flight = true;
                         st.pending_account_slot_switch = None;
                     });
                     let res = orch
-                        .switch_conversation_account_with_options(
+                        .switch_conversation_account_locked(
+                            &guard,
                             &aid,
                             from_slot,
                             Some(target_owned.clone()),
                             false,
                             true,
                             Some(false),
+                            orbit_protocol::AccountSwitchTiming::InterruptNow,
                         )
                         .await;
                     orch.slots.with_existing_state_mut(&aid, |st| {
@@ -4889,7 +5260,11 @@ impl AgentOrchestrator {
                 .with_existing_state(&ag.agent_id, |st| st.started_account_slot_id.clone())
                 .flatten();
             self.slots.with_existing_state_mut(&ag.agent_id, |st| {
-                if st.pending_account_slot_switch.as_deref() == Some(deleted) {
+                if st
+                    .pending_account_slot_switch
+                    .as_ref()
+                    .is_some_and(|p| p.target_slot_id == deleted)
+                {
                     st.pending_account_slot_switch = None;
                 }
             });
@@ -4928,7 +5303,11 @@ impl AgentOrchestrator {
                 let _ = self.stop_and_wait_driver(&ag.agent_id).await;
                 self.slots.with_existing_state_mut(&ag.agent_id, |st| {
                     st.started_account_slot_id = None;
-                    if st.pending_account_slot_switch.as_deref() == Some(deleted) {
+                    if st
+                        .pending_account_slot_switch
+                        .as_ref()
+                        .is_some_and(|p| p.target_slot_id == deleted)
+                    {
                         st.pending_account_slot_switch = None;
                     }
                 });
@@ -4971,7 +5350,11 @@ impl AgentOrchestrator {
                 let _ = self.stop_and_wait_driver(&updated.agent_id).await;
                 self.slots.with_existing_state_mut(&updated.agent_id, |st| {
                     st.started_account_slot_id = None;
-                    if st.pending_account_slot_switch.as_deref() == Some(deleted) {
+                    if st
+                        .pending_account_slot_switch
+                        .as_ref()
+                        .is_some_and(|p| p.target_slot_id == deleted)
+                    {
                         st.pending_account_slot_switch = None;
                     }
                 });

@@ -169,7 +169,7 @@ public enum OrbitStageRichTextBuilder {
                         text: clean,
                         font: .systemFont(ofSize: style.readingFontSize, weight: .medium),
                         color: style.primaryTextColor,
-                        lineSpacing: 4
+                        lineSpacing: OrbitMacStageMarkdownView.bodyLineSpacing(compact: false)
                     )
                     entries.append(
                         OrbitStageRenderEntry(
@@ -190,7 +190,7 @@ public enum OrbitStageRichTextBuilder {
                         text: resolved,
                         font: .systemFont(ofSize: style.readingFontSize, weight: .medium),
                         color: style.primaryTextColor,
-                        lineSpacing: 4
+                        lineSpacing: OrbitMacStageMarkdownView.bodyLineSpacing(compact: false)
                     )
                     entries.append(
                         OrbitStageRenderEntry(
@@ -291,7 +291,7 @@ public enum OrbitStageRichTextBuilder {
                                         text: clean,
                                         font: style.readingFont,
                                         color: style.primaryTextColor,
-                                        lineSpacing: 5
+                                        lineSpacing: OrbitMacStageMarkdownView.bodyLineSpacing(compact: false)
                                     ),
                                     plainText: clean,
                                     markdownText: clean
@@ -355,7 +355,13 @@ public enum OrbitStageRichTextBuilder {
             )
 
         case let .paragraph(spans):
-            let (attr, plain, md) = attributedSpans(spans, baseFont: style.readingFont, baseColor: style.primaryTextColor, lineSpacing: 5, style: style)
+            let (attr, plain, md) = attributedSpans(
+                spans,
+                baseFont: style.readingFont,
+                baseColor: style.primaryTextColor,
+                lineSpacing: OrbitMacStageMarkdownView.bodyLineSpacing(compact: false),
+                style: style
+            )
             guard !plain.isEmpty else { return nil }
             return OrbitStageRenderEntry(
                 blockKey: blockKey,
@@ -395,7 +401,7 @@ public enum OrbitStageRichTextBuilder {
                 spans,
                 baseFont: style.readingFont,
                 baseColor: style.primaryTextColor,
-                lineSpacing: 4.5,
+                lineSpacing: OrbitMacStageMarkdownView.bodyLineSpacing(compact: false),
                 style: style
             )
             let combined = NSMutableAttributedString(
@@ -420,7 +426,7 @@ public enum OrbitStageRichTextBuilder {
                 spans,
                 baseFont: style.readingFont,
                 baseColor: style.secondaryTextColor,
-                lineSpacing: 4.5,
+                lineSpacing: OrbitMacStageMarkdownView.bodyLineSpacing(compact: false),
                 style: style
             )
             guard !plain.isEmpty else { return nil }

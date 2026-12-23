@@ -258,11 +258,11 @@ extension MainWorkspaceWindowController {
         onOpenCommandPalette()
     }
 
-    @objc private func handleToggleOverviewToolbar(_ sender: Any?) {
+    @objc func handleToggleOverviewToolbar(_ sender: Any?) {
         toggleOverviewPanel()
     }
 
-    @objc private func handleToggleInspectorToolbar(_ sender: Any?) {
+    @objc func handleToggleInspectorToolbar(_ sender: Any?) {
         toggleInspector()
     }
 

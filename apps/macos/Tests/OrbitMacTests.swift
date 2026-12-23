@@ -17124,6 +17124,119 @@ final class OrbitMacTests: XCTestCase {
             "1m"
         )
     }
+
+    @MainActor
+    func testToolbarToggleDotBadgePreservesNativeSymbolScaleAndGeometry() throws {
+        let suite = "dev.orbit.macos.tests.toolbar.dot.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = OrbitMacAppStore()
+        let prefs = OrbitMacWindowPreferences(defaults: defaults)
+        prefs.isOverviewPanelOpen = false
+        let controller = MainWorkspaceWindowController(
+            store: store,
+            preferences: prefs,
+            isPrimaryWindow: false,
+            onOpenCommandPalette: {},
+            onOpenSettings: {}
+        )
+        defer { controller.close() }
+
+        let window = try XCTUnwrap(controller.window)
+        window.layoutIfNeeded()
+
+        let overviewItem = try XCTUnwrap(controller.overviewToolbarItem)
+        let inspectorItem = try XCTUnwrap(controller.inspectorToolbarItem)
+
+        func findButton(in root: NSView, target: AnyObject, action: Selector) -> NSButton? {
+            if let button = root as? NSButton, button.target === target, button.action == action {
+                return button
+            }
+            for subview in root.subviews {
+                if let match = findButton(in: subview, target: target, action: action) {
+                    return match
+                }
+            }
+            return nil
+        }
+
+        let rootView = try XCTUnwrap(window.contentView?.superview)
+        let overviewButton = try XCTUnwrap(
+            findButton(in: rootView, target: controller, action: #selector(MainWorkspaceWindowController.handleToggleOverviewToolbar(_:)))
+        )
+        let inspectorButton = try XCTUnwrap(
+            findButton(in: rootView, target: controller, action: #selector(MainWorkspaceWindowController.handleToggleInspectorToolbar(_:)))
+        )
+
+        // Baseline without dots.
+        store.cachedHiddenOverviewIndicatorTone = .none
+        controller.refreshNativeToolbarToggleAppearance()
+        window.layoutIfNeeded()
+
+        let baselineOverviewImage = try XCTUnwrap(overviewItem.image)
+        let baselineOverviewSize = baselineOverviewImage.size
+        let baselineOverviewAlign = baselineOverviewImage.alignmentRect
+        let baselineOverviewBtnFrame = overviewButton.frame
+        let baselineOverviewImgRect = try XCTUnwrap(overviewButton.cell?.imageRect(forBounds: overviewButton.bounds))
+        XCTAssertTrue(baselineOverviewImage.isTemplate)
+        XCTAssertTrue(controller.overviewDotBadgeView == nil || controller.overviewDotBadgeView?.isHidden == true)
+
+        let baselineInspectorImage = try XCTUnwrap(inspectorItem.image)
+        let baselineInspectorSize = baselineInspectorImage.size
+        let baselineInspectorBtnFrame = inspectorButton.frame
+        let baselineInspectorImgRect = try XCTUnwrap(inspectorButton.cell?.imageRect(forBounds: inspectorButton.bounds))
+        XCTAssertTrue(baselineInspectorImage.isTemplate)
+        XCTAssertTrue(controller.inspectorDotBadgeView == nil || controller.inspectorDotBadgeView?.isHidden == true)
+
+        // Show green running dot on Overview and unseen blue dot on Inspector.
+        store.cachedHiddenOverviewIndicatorTone = .running
+        store.sidePanel.setActiveScope(hostId: "host_dot", agentId: "ag_dot")
+        store.sidePanel.openTab(OrbitSidePanelTab(id: "review", kind: .review, title: "Review"))
+        store.sidePanel.setOpen(false)
+        store.sidePanel.openTab(
+            OrbitSidePanelTab(id: "files", kind: .files, title: "Files"),
+            source: .auto,
+            activate: false
+        )
+        XCTAssertFalse(store.sidePanel.unseenTabIDs.isEmpty)
+        controller.refreshNativeToolbarToggleAppearance()
+        window.layoutIfNeeded()
+
+        let badgedOverviewImage = try XCTUnwrap(overviewItem.image)
+        XCTAssertTrue(badgedOverviewImage.isTemplate)
+        XCTAssertTrue(badgedOverviewImage === baselineOverviewImage)
+        XCTAssertEqual(badgedOverviewImage.size, baselineOverviewSize)
+        XCTAssertEqual(badgedOverviewImage.alignmentRect, baselineOverviewAlign)
+        XCTAssertEqual(overviewButton.frame, baselineOverviewBtnFrame)
+        XCTAssertEqual(overviewButton.cell?.imageRect(forBounds: overviewButton.bounds), baselineOverviewImgRect)
+
+        let overviewDot = try XCTUnwrap(controller.overviewDotBadgeView)
+        XCTAssertFalse(overviewDot.isHidden)
+        XCTAssertTrue(overviewDot.superview === overviewButton)
+        XCTAssertEqual(overviewDot.bounds.size, NSSize(width: 6, height: 6))
+        XCTAssertNil(overviewDot.hitTest(NSPoint(x: 3, y: 3)))
+
+        let badgedInspectorImage = try XCTUnwrap(inspectorItem.image)
+        XCTAssertTrue(badgedInspectorImage.isTemplate)
+        XCTAssertTrue(badgedInspectorImage === baselineInspectorImage)
+        XCTAssertEqual(badgedInspectorImage.size, baselineInspectorSize)
+        XCTAssertEqual(inspectorButton.frame, baselineInspectorBtnFrame)
+        XCTAssertEqual(inspectorButton.cell?.imageRect(forBounds: inspectorButton.bounds), baselineInspectorImgRect)
+
+        let inspectorDot = try XCTUnwrap(controller.inspectorDotBadgeView)
+        XCTAssertFalse(inspectorDot.isHidden)
+        XCTAssertTrue(inspectorDot.superview === inspectorButton)
+
+        // Clearing dots hides overlays without touching the template SF Symbol.
+        store.cachedHiddenOverviewIndicatorTone = .none
+        store.sidePanel.markAllTabsSeen()
+        controller.refreshNativeToolbarToggleAppearance()
+        XCTAssertTrue(overviewDot.isHidden)
+        XCTAssertTrue(inspectorDot.isHidden)
+        XCTAssertTrue(overviewItem.image === baselineOverviewImage)
+        XCTAssertTrue(inspectorItem.image === baselineInspectorImage)
+    }
 }
 
 private final class OrbitMockLinkURLProtocol: URLProtocol {

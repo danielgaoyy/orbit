@@ -126,23 +126,31 @@ impl SideSessionManager {
             != ProviderKind::Acp
             && let Some(mgr) = self.orchestrator.account_slots().await
         {
-            let inherited = if same_provider_as_parent {
-                let live_slot = match parent.as_ref() {
+            let (live_slot, persisted_slot) = if same_provider_as_parent {
+                let live = match parent.as_ref() {
                     Some(p) => self.orchestrator.live_account_slot_id(&p.agent_id).await,
                     None => None,
                 };
-                live_slot.or_else(|| {
-                    parent
-                        .as_ref()
-                        .and_then(|p| p.account_slot_id())
-                        .map(ToOwned::to_owned)
-                })
+                let persisted = parent
+                    .as_ref()
+                    .and_then(|p| p.account_slot_id())
+                    .map(ToOwned::to_owned);
+                (live, persisted)
             } else {
-                None
+                (None, None)
             };
-            let raw_slot = match inherited {
-                Some(s) => Some(s),
-                None => mgr.default_slot_for(effective_provider).await,
+            let raw_slot = match (live_slot, persisted_slot) {
+                (Some(s), _) => Some(s),
+                (None, Some(s))
+                    if s == orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID
+                        && !mgr.has_detected_default(effective_provider).await =>
+                {
+                    // Stale cold label `"default"` while the host default CLI is signed out:
+                    // fall back to the configured default slot instead of spawning unauthenticated.
+                    mgr.default_slot_for(effective_provider).await
+                }
+                (None, Some(s)) => Some(s),
+                (None, None) => mgr.default_slot_for(effective_provider).await,
             };
             let mut norm_slot = normalize_account_slot_id(raw_slot.as_deref());
             if let Some(ref sid) = norm_slot
@@ -582,6 +590,47 @@ mod tests {
         assert_eq!(
             resolved_api.account_slot_dir, None,
             "ApiKey isolation passes GEMINI_API_KEY via env and must not expose slot dir on disk"
+        );
+
+        // 5. Cold parent with stale `"default"` label while host default CLI is unauthenticated
+        //    and slot_1 is the configured default -> /btw MUST fall back to slot_1 instead of
+        //    spawning unauthenticated against the host default dir.
+        let mut stale_default_labels = HashMap::new();
+        stale_default_labels.insert(
+            LABEL_ACCOUNT_SLOT_ID.to_string(),
+            DEFAULT_ACCOUNT_SLOT_ID.to_string(),
+        );
+        seed_agent(
+            &store,
+            "ag_cold_stale_default",
+            &cwd,
+            ProviderKind::Antigravity,
+            stale_default_labels,
+        );
+        let resolved_stale_def = side_mgr
+            .resolve_target_context(
+                Some("ag_cold_stale_default"),
+                &cwd,
+                None,
+                ProviderKind::Antigravity,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(
+            resolved_stale_def.account_slot_id.as_deref(),
+            Some(slot_1.slot_id.as_str())
+        );
+        assert_eq!(
+            resolved_stale_def.account_slot_dir,
+            Some(slots.slot_dir(ProviderKind::Antigravity, &slot_1.slot_id))
+        );
+        assert!(
+            resolved_stale_def
+                .account_env
+                .contains_key("ORBIT_AGY_GEMINI_DIR")
         );
     }
 }

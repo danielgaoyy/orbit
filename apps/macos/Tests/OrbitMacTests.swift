@@ -17124,6 +17124,315 @@ final class OrbitMacTests: XCTestCase {
             "1m"
         )
     }
+
+    @MainActor
+    func testToolbarToggleDotBadgePreservesNativeSymbolScaleAndGeometry() throws {
+        let suite = "dev.orbit.macos.tests.toolbar.dot.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = OrbitMacAppStore()
+        let prefs = OrbitMacWindowPreferences(defaults: defaults)
+        prefs.isOverviewPanelOpen = false
+        let controller = MainWorkspaceWindowController(
+            store: store,
+            preferences: prefs,
+            isPrimaryWindow: false,
+            onOpenCommandPalette: {},
+            onOpenSettings: {}
+        )
+        defer { controller.close() }
+
+        let window = try XCTUnwrap(controller.window)
+        window.layoutIfNeeded()
+
+        let overviewItem = try XCTUnwrap(controller.overviewToolbarItem)
+        let inspectorItem = try XCTUnwrap(controller.inspectorToolbarItem)
+
+        func findButton(in root: NSView, target: AnyObject, action: Selector) -> NSButton? {
+            if let button = root as? NSButton, button.target === target, button.action == action {
+                return button
+            }
+            for subview in root.subviews {
+                if let match = findButton(in: subview, target: target, action: action) {
+                    return match
+                }
+            }
+            return nil
+        }
+
+        let rootView = try XCTUnwrap(window.contentView?.superview)
+        let overviewButton = try XCTUnwrap(
+            findButton(in: rootView, target: controller, action: #selector(MainWorkspaceWindowController.handleToggleOverviewToolbar(_:)))
+        )
+        let inspectorButton = try XCTUnwrap(
+            findButton(in: rootView, target: controller, action: #selector(MainWorkspaceWindowController.handleToggleInspectorToolbar(_:)))
+        )
+
+        // Baseline without dots.
+        store.cachedHiddenOverviewIndicatorTone = .none
+        controller.refreshNativeToolbarToggleAppearance()
+        window.layoutIfNeeded()
+
+        let baselineOverviewImage = try XCTUnwrap(overviewItem.image)
+        let baselineOverviewSize = baselineOverviewImage.size
+        let baselineOverviewAlign = baselineOverviewImage.alignmentRect
+        let baselineOverviewBtnFrame = overviewButton.frame
+        let baselineOverviewImgRect = try XCTUnwrap(overviewButton.cell?.imageRect(forBounds: overviewButton.bounds))
+        XCTAssertTrue(baselineOverviewImage.isTemplate)
+        XCTAssertTrue(controller.overviewDotBadgeView == nil || controller.overviewDotBadgeView?.isHidden == true)
+
+        let baselineInspectorImage = try XCTUnwrap(inspectorItem.image)
+        let baselineInspectorSize = baselineInspectorImage.size
+        let baselineInspectorBtnFrame = inspectorButton.frame
+        let baselineInspectorImgRect = try XCTUnwrap(inspectorButton.cell?.imageRect(forBounds: inspectorButton.bounds))
+        XCTAssertTrue(baselineInspectorImage.isTemplate)
+        XCTAssertTrue(controller.inspectorDotBadgeView == nil || controller.inspectorDotBadgeView?.isHidden == true)
+
+        // Show green running dot on Overview and unseen blue dot on Inspector.
+        store.cachedHiddenOverviewIndicatorTone = .running
+        store.sidePanel.setActiveScope(hostId: "host_dot", agentId: "ag_dot")
+        store.sidePanel.openTab(OrbitSidePanelTab(id: "review", kind: .review, title: "Review"))
+        store.sidePanel.setOpen(false)
+        store.sidePanel.openTab(
+            OrbitSidePanelTab(id: "files", kind: .files, title: "Files"),
+            source: .auto,
+            activate: false
+        )
+        XCTAssertFalse(store.sidePanel.unseenTabIDs.isEmpty)
+        controller.refreshNativeToolbarToggleAppearance()
+        window.layoutIfNeeded()
+
+        let badgedOverviewImage = try XCTUnwrap(overviewItem.image)
+        XCTAssertTrue(badgedOverviewImage.isTemplate)
+        XCTAssertTrue(badgedOverviewImage === baselineOverviewImage)
+        XCTAssertEqual(badgedOverviewImage.size, baselineOverviewSize)
+        XCTAssertEqual(badgedOverviewImage.alignmentRect, baselineOverviewAlign)
+        XCTAssertEqual(overviewButton.frame, baselineOverviewBtnFrame)
+        XCTAssertEqual(overviewButton.cell?.imageRect(forBounds: overviewButton.bounds), baselineOverviewImgRect)
+
+        let overviewDot = try XCTUnwrap(controller.overviewDotBadgeView)
+        XCTAssertFalse(overviewDot.isHidden)
+        XCTAssertTrue(overviewDot.superview === overviewButton)
+        XCTAssertEqual(overviewDot.bounds.size, NSSize(width: 6, height: 6))
+        XCTAssertNil(overviewDot.hitTest(NSPoint(x: 3, y: 3)))
+
+        let badgedInspectorImage = try XCTUnwrap(inspectorItem.image)
+        XCTAssertTrue(badgedInspectorImage.isTemplate)
+        XCTAssertTrue(badgedInspectorImage === baselineInspectorImage)
+        XCTAssertEqual(badgedInspectorImage.size, baselineInspectorSize)
+        XCTAssertEqual(inspectorButton.frame, baselineInspectorBtnFrame)
+        XCTAssertEqual(inspectorButton.cell?.imageRect(forBounds: inspectorButton.bounds), baselineInspectorImgRect)
+
+        let inspectorDot = try XCTUnwrap(controller.inspectorDotBadgeView)
+        XCTAssertFalse(inspectorDot.isHidden)
+        XCTAssertTrue(inspectorDot.superview === inspectorButton)
+
+        // Clearing dots hides overlays without touching the template SF Symbol.
+        store.cachedHiddenOverviewIndicatorTone = .none
+        store.sidePanel.markAllTabsSeen()
+        controller.refreshNativeToolbarToggleAppearance()
+        XCTAssertTrue(overviewDot.isHidden)
+        XCTAssertTrue(inspectorDot.isHidden)
+        XCTAssertTrue(overviewItem.image === baselineOverviewImage)
+        XCTAssertTrue(inspectorItem.image === baselineInspectorImage)
+    }
+
+    @MainActor
+    func testUnifiedLiveSwapDragMathSidebarBlocksAndInlineBridge() throws {
+        // 1. Variable-size Plan-A live-swap math (e.g. expanded projects & variable-width tabs).
+        let varSlots = OrbitLiveSwapMath.variableSlots(
+            [("pA", 100), ("pB", 300), ("pC", 50)],
+            spacing: 4
+        )
+        XCTAssertEqual(varSlots[0].origin, 0)
+        XCTAssertEqual(varSlots[1].origin, 104)
+        XCTAssertEqual(varSlots[2].origin, 408)
+        XCTAssertEqual(OrbitLiveSwapMath.targetIndex(fromIndex: 0, delta: 154, slots: varSlots), 1)
+        XCTAssertEqual(OrbitLiveSwapMath.neighborOffset(index: 1, fromIndex: 0, overIndex: 1, slots: varSlots), -104)
+        XCTAssertEqual(OrbitLiveSwapMath.settleDelta(fromIndex: 0, targetIndex: 1, slots: varSlots), 304)
+        XCTAssertEqual(OrbitLiveSwapMath.targetIndex(fromIndex: 1, delta: -52, slots: varSlots), 0)
+        XCTAssertEqual(OrbitLiveSwapMath.neighborOffset(index: 0, fromIndex: 1, overIndex: 0, slots: varSlots), 304)
+        XCTAssertEqual(OrbitLiveSwapMath.settleDelta(fromIndex: 1, targetIndex: 0, slots: varSlots), -104)
+        XCTAssertEqual(OrbitLiveSwapMath.neighborOffset(index: 1, fromIndex: 2, overIndex: 1, slots: varSlots), 54)
+        XCTAssertEqual(OrbitLiveSwapMath.settleDelta(fromIndex: 2, targetIndex: 1, slots: varSlots), -304)
+        XCTAssertEqual(OrbitLiveSwapMath.clampDelta(-500, fromIndex: 0, slots: varSlots), 0)
+        XCTAssertEqual(OrbitLiveSwapMath.clampDelta(999, fromIndex: 2, slots: varSlots), 0)
+
+        // 2. Sidebar project block grouping, cross-scope hit test & optimistic reorder.
+        let sizing = OrbitMacNativeSidebarSizing.resolve(
+            rowSizeStyle: .medium,
+            systemRowHeight: 32,
+            isLiquidGlassMacOS: true
+        )
+        func makeProj(_ id: String, key: String) -> OrbitSidebarProjectHeaderModel {
+            OrbitSidebarProjectHeaderModel(
+                projectId: id,
+                hostId: "h1",
+                name: id,
+                primaryCwd: "/\(id)",
+                pinnedProjectId: nil,
+                hostDisplayName: nil,
+                hostConnectionState: nil,
+                showHostName: false,
+                isHostDisconnected: false,
+                isCollapsed: false,
+                collapsedHasSelectedChild: false,
+                collapsedBadge: .none,
+                isLocalHost: true,
+                sshAlias: nil,
+                isGitRepo: false,
+                isOrganizing: false,
+                organizeStatusMessage: nil,
+                unclassifiedAgentIds: [],
+                activeConversationCount: 1,
+                runningConversationCount: 0,
+                sortOrderKey: key,
+                canReorder: true
+            )
+        }
+        func makeWs(_ pid: String, _ wid: String) -> OrbitSidebarWorkspaceHeaderModel {
+            OrbitSidebarWorkspaceHeaderModel(
+                projectId: pid,
+                workspaceId: wid,
+                title: wid,
+                peerCount: 1,
+                leadingIndent: 0,
+                isCollapsed: false,
+                collapsedHasSelectedMember: false,
+                hostId: "h1",
+                cwd: "/\(pid)/\(wid)",
+                gitBranch: nil,
+                isWorktree: false,
+                isCurated: false,
+                isLocalHost: true,
+                sshAlias: nil,
+                hasConflict: false,
+                signal: .idle,
+                soleMemberSubtitle: nil,
+                activeMemberCount: 1,
+                runningMemberCount: 0,
+                primaryAgentId: "aw1",
+                isProjectGitRepo: false,
+                scopeKey: "ws:\(wid)"
+            )
+        }
+        func makeConv(_ tid: String, _ aid: String, section: OrbitSidebarConversationRowModel.SectionKind, pid: String, wid: String?, scope: String) -> OrbitSidebarConversationRowModel {
+            OrbitSidebarConversationRowModel(
+                threadKey: tid,
+                hostId: "h1",
+                agentId: aid,
+                title: aid,
+                contextLabel: nil,
+                isPinned: section == .pinned,
+                isSelected: false,
+                isUnread: false,
+                isRunning: false,
+                isAlertOrActive: false,
+                canQuickArchive: false,
+                leftGlyph: .none,
+                worktreeBranch: nil,
+                updatedEpochSec: nil,
+                leadingIndent: 0,
+                projectId: pid,
+                workspaceId: wid,
+                scopeKey: scope,
+                sectionKind: section,
+                cwd: "/\(pid)",
+                isWorktree: false,
+                isProjectGitRepo: false,
+                isSubagent: false,
+                isRoutedConversation: false,
+                isForegroundRunning: false,
+                hasUnsentDraft: false,
+                isKeyboardFocused: false,
+                isGroupedChild: wid != nil,
+                matchedTitleIndices: nil,
+                tooltip: ""
+            )
+        }
+
+        let rows: [OrbitSidebarFlatRow] = [
+            .pinnedHeader(count: 2),
+            .conversation(makeConv("pin_1", "a1", section: .pinned, pid: "p1", wid: nil, scope: "pin")),
+            .conversation(makeConv("pin_2", "a2", section: .pinned, pid: "p1", wid: nil, scope: "pin")),
+            .projectsHeader(projectCount: 2, hasFilterActive: false, anyProjectExpanded: true),
+            .projectHeader(makeProj("p1", key: "k1")),
+            .workspaceHeader(makeWs("p1", "w1")),
+            .conversation(makeConv("t_ws", "aw1", section: .workspace, pid: "p1", wid: "w1", scope: "ws:w1")),
+            .conversation(makeConv("t_u1", "au1", section: .unclassified, pid: "p1", wid: nil, scope: "proj:p1")),
+            .projectHeader(makeProj("p2", key: "k2")),
+            .conversation(makeConv("t_p2", "ap2", section: .unclassified, pid: "p2", wid: nil, scope: "proj:p2")),
+        ]
+        let blocks = OrbitMacSidebarDragGeometry.projectBlockSlots(rows: rows, sizing: sizing)
+        XCTAssertEqual(blocks.slots.map(\.id), ["p1", "p2"])
+        XCTAssertEqual(blocks.rowIdsByProjectId["p1"]?.count, 4)
+        XCTAssertEqual(blocks.rowIdsByProjectId["p2"]?.count, 2)
+        XCTAssertGreaterThan(blocks.slots[0].size, blocks.slots[1].size)
+
+        // Cross-scope target: unclassified conversation hovered over workspace header highlights workspace.
+        let allSlots = OrbitMacSidebarDragGeometry.rowSlots(rows: rows, sizing: sizing)
+        let wsSlot = allSlots[5]
+        let unclassifiedSource = makeConv("t_u1", "au1", section: .unclassified, pid: "p1", wid: nil, scope: "proj:p1")
+        let crossToWs = try XCTUnwrap(OrbitMacSidebarDragGeometry.resolveCrossScopeTarget(
+            source: unclassifiedSource,
+            pointerY: wsSlot.mid,
+            rows: rows,
+            allSlots: allSlots
+        ))
+        XCTAssertEqual(crossToWs.kind, OrbitSidebarCrossScopeTarget.Kind.workspace(workspaceId: "w1"))
+        XCTAssertEqual(crossToWs.highlightRowId, rows[5].id)
+
+        // Optimistic pinned & project reorder preserves contiguous blocks without dropping rows.
+        let optimistic = OrbitMacSidebarDragGeometry.applyOptimisticOrder(
+            rows: rows,
+            pinnedThreadKeys: ["pin_2", "pin_1"],
+            projectIds: ["p2", "p1"]
+        )
+        XCTAssertEqual(optimistic[1].id, "pin_2")
+        XCTAssertEqual(optimistic[2].id, "pin_1")
+        XCTAssertEqual(optimistic[4].id, "__orbit_proj__::p2")
+        XCTAssertEqual(optimistic[6].id, "__orbit_proj__::p1")
+        XCTAssertEqual(optimistic.count, rows.count)
+
+        // 3. Inline drag bridge tracks window-Y delta cleanly, skips onSelect after drag, and respects cancel.
+        let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 240), styleMask: [.titled], backing: .buffered, defer: false)
+        win.isReleasedWhenClosed = false
+        defer { win.close() }
+        let bridgeView = OrbitMacSidebarClickDragNSView(frame: NSRect(x: 0, y: 0, width: 240, height: 32))
+        bridgeView.isEnabled = true
+        bridgeView.canDrag = true
+        bridgeView.usesInlineDrag = true
+        win.contentView?.addSubview(bridgeView)
+
+        var selected = 0
+        var changedDeltas: [CGFloat] = []
+        var endedDeltas: [CGFloat] = []
+        var legacyPayloadCount = 0
+        bridgeView.onSelect = { selected += 1 }
+        bridgeView.onBeginDragPayload = { legacyPayloadCount += 1; return "legacy" }
+        bridgeView.onInlineDragChanged = { delta, _ in changedDeltas.append(delta) }
+        bridgeView.onInlineDragEnded = { delta in endedDeltas.append(delta) }
+
+        let down = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: NSPoint(x: 100, y: 20), modifierFlags: [], timestamp: 1, windowNumber: win.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+        let moveDown = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDragged, location: NSPoint(x: 100, y: 2), modifierFlags: [], timestamp: 1.02, windowNumber: win.windowNumber, context: nil, eventNumber: 2, clickCount: 1, pressure: 1))
+        let up = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseUp, location: NSPoint(x: 100, y: -12), modifierFlags: [], timestamp: 1.04, windowNumber: win.windowNumber, context: nil, eventNumber: 3, clickCount: 1, pressure: 0))
+
+        bridgeView.mouseDown(with: down)
+        bridgeView.mouseDragged(with: moveDown)
+        bridgeView.mouseUp(with: up)
+        XCTAssertEqual(legacyPayloadCount, 0, "Inline live-swap drag must not launch AppKit ghost-pill NSDraggingSession")
+        XCTAssertEqual(selected, 0, "Dragging past 4pt threshold must not fire onSelect on mouseUp")
+        XCTAssertEqual(changedDeltas, [18])
+        XCTAssertEqual(endedDeltas, [32])
+
+        // Cancelling mid-drag suppresses subsequent mouseUp commit.
+        bridgeView.mouseDown(with: down)
+        bridgeView.mouseDragged(with: moveDown)
+        bridgeView.cancelActiveInlineDragFromExternal()
+        bridgeView.mouseUp(with: up)
+        XCTAssertEqual(endedDeltas.count, 1)
+    }
 }
 
 private final class OrbitMockLinkURLProtocol: URLProtocol {

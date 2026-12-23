@@ -442,6 +442,9 @@ pub(super) async fn handle_codex_notification(
                             message: message.into(),
                         })
                         .await;
+                    if is_done {
+                        let _ = evt_tx.send(usage_tracker.reset_context()).await;
+                    }
                 }
                 _ => {}
             }

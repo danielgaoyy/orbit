@@ -53,7 +53,6 @@ struct OrbitScopedAgentComposerDock: View {
     @Bindable var store: OrbitMacAppStore
     @Bindable var preferences: OrbitMacWindowPreferences
     let scope: OrbitSessionScopeKey
-    let placeholder: String
     let isBusy: Bool
     let palette: OrbitPalette
 
@@ -72,14 +71,12 @@ struct OrbitScopedAgentComposerDock: View {
         store: OrbitMacAppStore,
         preferences: OrbitMacWindowPreferences,
         scope: OrbitSessionScopeKey,
-        placeholder: String,
         isBusy: Bool,
         palette: OrbitPalette
     ) {
         self.store = store
         self.preferences = preferences
         self.scope = scope
-        self.placeholder = placeholder
         self.isBusy = isBusy
         self.palette = palette
         self._draftStore = State(initialValue: OrbitMacScopedComposerDraftStore(scopeKey: scope.storageKey))
@@ -112,6 +109,16 @@ struct OrbitScopedAgentComposerDock: View {
         let queuedPrompts = scopedAgent?.queuedPrompts ?? []
         let hasPayload = draftStore.hasNonWhitespaceText || !stagedAttachments.isEmpty
         let isSameShelfScope = (scope.storageKey == lastShelfScopeKey)
+        let placeholderText = OrbitMacComposerLogic.resolveDynamicPlaceholder(
+            slashDirectiveRaw: nil,
+            isPersonalAgentSession: false,
+            isForegroundRunning: isForegroundRunning,
+            isAwaitingPermission: isAwaitingPermission,
+            activeTurnSendBehavior: activeTurnBehavior,
+            hasCurrentAgent: scopedAgent != nil,
+            isDraft: false,
+            sendOnEnter: preferences.sendOnEnter
+        )
 
         let actionState = OrbitMacComposerLogic.resolveActionButtonState(
             hasPayload: hasPayload,
@@ -145,6 +152,17 @@ struct OrbitScopedAgentComposerDock: View {
                             bottomSpacing: 8
                         )
                         .id(stageStore.scope.storageKey)
+                    }
+
+                    if !scope.hostId.isEmpty, !scope.agentId.isEmpty {
+                        OrbitMacComposerGoalShelfView(
+                            store: store,
+                            preferences: preferences,
+                            hostId: scope.hostId,
+                            agentId: scope.agentId,
+                            bottomSpacing: 8
+                        )
+                        .id("goal::\(scope.storageKey)")
                     }
 
                     if !queuedPrompts.isEmpty {
@@ -226,7 +244,7 @@ struct OrbitScopedAgentComposerDock: View {
         } editorRow: {
             OrbitMacScopedComposerEditorHost(
                 draftStore: draftStore,
-                placeholderText: placeholder,
+                placeholderText: placeholderText,
                 readingFontSize: preferences.density.readingFontSize,
                 contentFontFamily: preferences.fontFamilies.contentFontFamily,
                 sendOnEnter: preferences.sendOnEnter,

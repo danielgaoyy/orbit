@@ -12,21 +12,14 @@ struct OrbitSideQuestionRichComposerView: View {
     @Bindable var preferences: OrbitMacWindowPreferences
     let palette: OrbitPalette
     let hostId: String
-    let scopeMatchesActiveHost: Bool
+    let sessionScope: OrbitSessionScopeKey?
     let validCwd: String?
     let storageKey: String
     let recentSessionFiles: [FfiSessionTouchedFile]
     let isBusy: Bool
     let focusNonce: Int
-    var behindEvents: UInt64 = 0
-    var hasMessages: Bool = false
-    var isRefreshingSnapshot: Bool = false
     let onSubmit: (String) -> Void
     let onStop: () -> Void
-    var onSyncContext: (() -> Void)? = nil
-    var onPromote: ((Bool) -> Void)? = nil
-    var onNewThread: (() -> Void)? = nil
-    var onResetThread: (() -> Void)? = nil
 
     @State private var draftStore: OrbitMacScopedComposerDraftStore
     @State private var hydratedStorageKey: String
@@ -44,41 +37,27 @@ struct OrbitSideQuestionRichComposerView: View {
         preferences: OrbitMacWindowPreferences,
         palette: OrbitPalette,
         hostId: String,
-        scopeMatchesActiveHost: Bool,
+        sessionScope: OrbitSessionScopeKey?,
         validCwd: String?,
         storageKey: String,
         recentSessionFiles: [FfiSessionTouchedFile],
         isBusy: Bool,
         focusNonce: Int,
-        behindEvents: UInt64 = 0,
-        hasMessages: Bool = false,
-        isRefreshingSnapshot: Bool = false,
         onSubmit: @escaping (String) -> Void,
-        onStop: @escaping () -> Void,
-        onSyncContext: (() -> Void)? = nil,
-        onPromote: ((Bool) -> Void)? = nil,
-        onNewThread: (() -> Void)? = nil,
-        onResetThread: (() -> Void)? = nil
+        onStop: @escaping () -> Void
     ) {
         self.store = store
         self.preferences = preferences
         self.palette = palette
         self.hostId = hostId
-        self.scopeMatchesActiveHost = scopeMatchesActiveHost
+        self.sessionScope = sessionScope
         self.validCwd = validCwd
         self.storageKey = storageKey
         self.recentSessionFiles = recentSessionFiles
         self.isBusy = isBusy
         self.focusNonce = focusNonce
-        self.behindEvents = behindEvents
-        self.hasMessages = hasMessages
-        self.isRefreshingSnapshot = isRefreshingSnapshot
         self.onSubmit = onSubmit
         self.onStop = onStop
-        self.onSyncContext = onSyncContext
-        self.onPromote = onPromote
-        self.onNewThread = onNewThread
-        self.onResetThread = onResetThread
         let initialDraft = store.workbench.sideQuestionDraftByThreadKey[storageKey] ?? ""
         self._draftStore = State(
             initialValue: OrbitMacScopedComposerDraftStore(scopeKey: storageKey, initialText: initialDraft)
@@ -107,53 +86,35 @@ struct OrbitSideQuestionRichComposerView: View {
         store.workbench.sideQuestionPendingAttachmentsByThreadKey[storageKey] ?? []
     }
 
-    private var activeOverride: OrbitSideQuestionModelOverride? {
-        store.workbench.sideQuestionModelOverrideByThreadKey[storageKey]
-    }
-
-    private var availableCatalogs: [FfiProviderModelCatalog] {
-        if !hostId.isEmpty,
-           let hostCatalogs = store.fleet.hostDetailsById[hostId]?.providerCatalogs,
-           !hostCatalogs.isEmpty
+    private var scopedAgent: FfiAgentCard? {
+        guard let sessionScope else { return nil }
+        if let stageCard = store.stagePool.existingStore(for: sessionScope)?.agentCard,
+           stageCard.agentId == sessionScope.agentId
         {
-            return hostCatalogs
+            return stageCard
         }
-        if scopeMatchesActiveHost {
-            if let activeHostCatalogs = store.fleet.activeHostDetail?.providerCatalogs, !activeHostCatalogs.isEmpty {
-                return activeHostCatalogs
-            }
-            if !store.activeProviderCatalogs.isEmpty {
-                return store.activeProviderCatalogs
-            }
-        }
-        let standard: [FfiProviderKind] = [.claudeCode, .codex, .geminiCli, .antigravity]
-        return standard.map { fallbackProviderCatalog(provider: $0) }
-    }
-
-    private var overrideProviderKind: FfiProviderKind? {
-        guard let override = activeOverride, !override.isInherit,
-              let slug = override.provider?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !slug.isEmpty else {
-            return nil
-        }
-        return OrbitStageFailoverLogic.parseProviderKind(from: slug)
-    }
-
-    private var overridePillLabel: String {
-        guard let override = activeOverride, !override.isInherit else {
-            return OrbitL10n.tr("Inherit session")
-        }
-        let prov = override.provider.map { OrbitStageFailoverLogic.displayProviderLabel(for: $0) } ?? ""
-        if let model = override.model, !model.isEmpty {
-            return prov.isEmpty ? model : "\(prov) · \(model)"
-        }
-        return prov.isEmpty ? OrbitL10n.tr("Inherit session") : prov
+        return store.fleet.hostDetailsById[sessionScope.hostId]?.agents
+            .first(where: { $0.agentId == sessionScope.agentId })
     }
 
     var body: some View {
         let quotes = combinedQuotes
         let attachments = pendingAttachments
         let hasPayload = draftStore.hasNonWhitespaceText || !attachments.isEmpty
+        let targetAgent = scopedAgent ?? store.activeAgent
+        let activeMode = OrbitMacComposerLogic.normalizePermissionMode(targetAgent?.mode ?? store.draftMode)
+        let effectiveProvider = targetAgent?.provider ?? store.draftProvider
+        let isForegroundRunning = isBusy || (scopedAgent?.isForegroundRunning == true)
+        let placeholderText = OrbitMacComposerLogic.resolveDynamicPlaceholder(
+            slashDirectiveRaw: nil,
+            isPersonalAgentSession: false,
+            isForegroundRunning: isBusy,
+            isAwaitingPermission: false,
+            activeTurnSendBehavior: .queue,
+            hasCurrentAgent: targetAgent != nil,
+            isDraft: false,
+            sendOnEnter: preferences.sendOnEnter
+        )
         let actionState = OrbitMacComposerLogic.resolveActionButtonState(
             hasPayload: hasPayload,
             isForegroundRunning: isBusy,
@@ -246,7 +207,7 @@ struct OrbitSideQuestionRichComposerView: View {
         } editorRow: {
             OrbitMacScopedComposerEditorHost(
                 draftStore: draftStore,
-                placeholderText: OrbitL10n.tr("Ask /btw without interrupting the active turn…"),
+                placeholderText: placeholderText,
                 readingFontSize: preferences.density.readingFontSize,
                 contentFontFamily: preferences.fontFamilies.contentFontFamily,
                 sendOnEnter: preferences.sendOnEnter,
@@ -355,138 +316,39 @@ struct OrbitSideQuestionRichComposerView: View {
                 workspaceFilePickerPopover
             }
 
-            Menu {
-                Button {
-                    store.workbench.sideQuestionModelOverrideByThreadKey.removeValue(forKey: storageKey)
-                } label: {
-                    HStack {
-                        Text(OrbitL10n.tr("Inherit session"))
-                        if activeOverride == nil || activeOverride?.isInherit == true {
-                            Image(systemName: "checkmark")
-                        }
-                    }
+            HStack(spacing: 2) {
+                OrbitMacUnifiedModelEffortButton(
+                    store: store,
+                    preferences: preferences,
+                    explicitScope: sessionScope
+                )
+                .layoutPriority(-1)
+
+                if let sessionScope {
+                    OrbitMacContextOccupancyRingButton(
+                        store: store,
+                        hostId: sessionScope.hostId,
+                        agentId: sessionScope.agentId,
+                        model: scopedAgent?.model,
+                        latestSeq: scopedAgent?.latestSeq ?? 0,
+                        isForegroundRunning: isForegroundRunning
+                    )
+                    .fixedSize()
                 }
-
-                Divider()
-
-                ForEach(availableCatalogs, id: \.provider) { catalog in
-                    let provSlug = OrbitStageFailoverLogic.wireProviderSlug(for: catalog.provider)
-                    let provTitle = OrbitMacComposerLogic.providerDisplayName(catalog.provider)
-                    Menu(provTitle) {
-                        Button {
-                            store.workbench.sideQuestionModelOverrideByThreadKey[storageKey] =
-                                OrbitSideQuestionModelOverride(provider: provSlug, model: nil)
-                        } label: {
-                            Text(OrbitL10n.tr("Provider Default"))
-                        }
-                        if !catalog.models.isEmpty {
-                            Divider()
-                            ForEach(catalog.models, id: \.id) { spec in
-                                Button {
-                                    store.workbench.sideQuestionModelOverrideByThreadKey[storageKey] =
-                                        OrbitSideQuestionModelOverride(provider: provSlug, model: spec.id)
-                                } label: {
-                                    Text(spec.label.isEmpty ? spec.id : spec.label)
-                                }
-                            }
-                        }
-                    }
-                }
-            } label: {
-                OrbitMacComposerMenuPill {
-                    if let kind = overrideProviderKind {
-                        OrbitProviderIcon(provider: kind, size: 13)
-                    } else {
-                        Image(systemName: "cpu")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(palette.fgMuted)
-                    }
-                    Text(overridePillLabel)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(
-                            (activeOverride == nil || activeOverride?.isInherit == true)
-                                ? palette.fgSecondary
-                                : palette.fgPrimary
-                        )
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(palette.fgMuted)
-                }
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .frame(maxWidth: 210, alignment: .leading)
-            .help(OrbitL10n.tr("Override provider or model for this /btw thread"))
-
-            if onSyncContext != nil || onPromote != nil || onNewThread != nil || onResetThread != nil {
-                Menu {
-                    if let onSyncContext {
-                        Button {
-                            onSyncContext()
-                        } label: {
-                            let label = behindEvents > 0
-                                ? OrbitL10n.fmt("Sync Latest Main Context (%llu new)", behindEvents)
-                                : OrbitL10n.tr("Sync Latest Main Context")
-                            Label(label, systemImage: "arrow.triangle.2.circlepath")
-                        }
-                        .disabled(isRefreshingSnapshot || isBusy || hostId.isEmpty)
-                    }
-
-                    if let onPromote, hasMessages {
-                        Section(OrbitL10n.tr("Promote")) {
-                            Button {
-                                onPromote(false)
-                            } label: {
-                                Label(OrbitL10n.tr("Promote in Same Directory"), systemImage: "folder")
-                            }
-                            Button {
-                                onPromote(true)
-                            } label: {
-                                Label(OrbitL10n.tr("Promote to New Git Worktree"), systemImage: "arrow.triangle.branch")
-                            }
-                        }
-                    }
-
-                    if let onNewThread {
-                        Button {
-                            onNewThread()
-                        } label: {
-                            Label(OrbitL10n.tr("New /btw Tab"), systemImage: "plus.bubble")
-                        }
-                    }
-
-                    if let onResetThread {
-                        Divider()
-                        Button(role: .destructive) {
-                            onResetThread()
-                        } label: {
-                            Label(OrbitL10n.tr("Reset Thread"), systemImage: "trash")
-                        }
-                        .disabled(!hasMessages || isBusy)
-                    }
-                } label: {
-                    ZStack(alignment: .topTrailing) {
-                        OrbitMacComposerMenuPill {
-                            Image(systemName: "ellipsis")
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(palette.fgMuted)
-                        }
-                        if behindEvents > 0 {
-                            Circle()
-                                .fill(palette.warning)
-                                .frame(width: 5, height: 5)
-                                .offset(x: -3, y: 4)
-                        }
-                    }
-                }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .help(OrbitL10n.tr("Side Question Options"))
             }
         } toolbarRight: {
+            OrbitMacComposerPermissionModeMenu(
+                activeMode: activeMode,
+                effectiveProvider: effectiveProvider,
+                onSelectMode: { mode in
+                    if let sessionScope {
+                        store.selectComposerMode(mode, targetScope: sessionScope)
+                    } else {
+                        store.selectComposerMode(mode)
+                    }
+                }
+            )
+
             OrbitMacComposerActionCircleButton(
                 state: actionState,
                 isVoiceRecording: false,

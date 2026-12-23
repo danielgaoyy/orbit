@@ -11,6 +11,9 @@ final class OrbitMacSidebarActionRouter {
     weak var store: OrbitMacAppStore?
     weak var preferences: OrbitMacWindowPreferences?
     var structuralIndex: OrbitMacSidebarStructuralIndex?
+    var inlineDragController: OrbitMacSidebarInlineDragController?
+    var currentFlatRows: [OrbitSidebarFlatRow] = []
+    var currentSizing: OrbitMacNativeSidebarSizing = OrbitMacNativeSidebarMetrics.shared.sizing
     var onNewSession: (_ hostId: String?, _ cwd: String?) -> Void = { _, _ in }
 
     /// Lazily recorded when an active `.draggable` session starts so hover drop indicators can

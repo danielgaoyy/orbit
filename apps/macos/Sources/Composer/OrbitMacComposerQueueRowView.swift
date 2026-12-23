@@ -265,26 +265,14 @@ struct OrbitMacQueuedPromptRowView: View {
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .fill(
-                    isDragged
-                        ? palette.elevated
-                        : ((isHovered && !isAnyDragging) ? palette.subtleFill.opacity(0.85) : Color.clear)
+                    (!isDragged && isHovered && !isAnyDragging) ? palette.subtleFill.opacity(0.85) : Color.clear
                 )
         )
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(
-                    isDragged ? palette.borderDefault : Color.clear,
-                    lineWidth: 0.5
-                )
-        )
-        .scaleEffect(isDragged && !isSettling ? 1.01 : 1.0)
-        .shadow(
-            color: isDragged
-                ? Color.black.opacity(palette.isDark ? 0.34 : 0.14)
-                : Color.clear,
-            radius: isDragged ? 8 : 0,
-            x: 0,
-            y: isDragged ? 3 : 0
+        .orbitLiveSwapLiftSurface(
+            isDragged: isDragged,
+            isSettling: isSettling,
+            cornerRadius: 8,
+            palette: palette
         )
         .contentShape(Rectangle())
         .onHover { isHovered = $0 }

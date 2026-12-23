@@ -266,7 +266,6 @@ struct OrbitMacSubagentWorkbenchView: View {
                         store: store,
                         preferences: preferences,
                         scope: scope,
-                        placeholder: OrbitL10n.tr("Message or steer subagent…"),
                         isBusy: isRunning,
                         palette: palette
                     )
@@ -481,18 +480,7 @@ private struct OrbitProviderNativeSubagentTranscriptView: View {
                 )
             }
         } bottomDock: {
-            HStack(spacing: 6) {
-                Image(systemName: "lock.fill")
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(palette.fgMuted)
-                Text(OrbitL10n.tr("Provider-managed subagent transcript (read-only)"))
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(palette.fgMuted)
-                    .lineLimit(1)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .orbitLiquidGlassCapsule(interactive: false)
+            EmptyView()
         }
         .onChange(of: subagentKey) { _, nextKey in
             if nextKey != loadedKey {

@@ -72,6 +72,7 @@ public final class OrbitMacAppStore {
     public internal(set) var cachedActiveSubagentSummaries: [OrbitActiveSubagentMiniSummary] = []
     public internal(set) var cachedTotalArchivedCount: Int = 0
     public internal(set) var cachedOrganizeStatusByProjectKey: [String: FfiWorkspaceOrganizeStatus] = [:]
+    public internal(set) var latestCompactionSeqByScopeKey: [String: UInt64] = [:]
     public internal(set) var cachedHiddenOverviewIndicatorTone: OrbitOverviewIndicatorTone = .none
     public internal(set) var bootState: BootState = .idle
     public internal(set) var localDaemonSyncResult: FfiLocalDaemonSyncResult?
@@ -501,6 +502,9 @@ public final class OrbitMacAppStore {
             dispatchNewApprovalNotificationsIfNeeded()
         }
         lastObservedActiveStagePermissionCount = permCount
+        if let activeScope = activeStageStore?.scope {
+            recordLatestCompactionSeq(for: activeScope)
+        }
         let activeAuxRev = activeStageStore?.auxRevision ?? 0
         let activeScopeKey = activeStageStore?.scope.storageKey ?? ""
         if activeScopeKey != lastObservedActiveStageScopeKey

@@ -21,9 +21,12 @@ public enum OrbitMacQueuedReorderMath {
         guard count > 1, fromIndex >= 0, fromIndex < count, rowPitch > 0 else {
             return 0
         }
-        let minDelta = -CGFloat(fromIndex) * rowPitch
-        let maxDelta = CGFloat(count - 1 - fromIndex) * rowPitch
-        return min(max(delta, minDelta), maxDelta)
+        let slots = OrbitLiveSwapMath.uniformSlots(
+            ids: (0..<count).map(String.init),
+            itemSize: max(1, rowPitch - rowSpacing),
+            spacing: rowSpacing
+        )
+        return OrbitLiveSwapMath.clampDelta(delta, fromIndex: fromIndex, slots: slots)
     }
 
     public static func targetIndex(
@@ -35,9 +38,12 @@ public enum OrbitMacQueuedReorderMath {
         guard count > 1, fromIndex >= 0, fromIndex < count, rowPitch > 0 else {
             return max(0, min(fromIndex, max(0, count - 1)))
         }
-        let clamped = clampDelta(translationY, fromIndex: fromIndex, count: count, rowPitch: rowPitch)
-        let slotShift = Int((clamped / rowPitch).rounded())
-        return min(max(0, fromIndex + slotShift), count - 1)
+        let slots = OrbitLiveSwapMath.uniformSlots(
+            ids: (0..<count).map(String.init),
+            itemSize: max(1, rowPitch - rowSpacing),
+            spacing: rowSpacing
+        )
+        return OrbitLiveSwapMath.targetIndex(fromIndex: fromIndex, delta: translationY, slots: slots)
     }
 
     public static func neighborOffset(
@@ -57,15 +63,7 @@ public enum OrbitMacQueuedReorderMath {
     }
 
     public static func reordered<T>(_ items: [T], fromIndex: Int, toIndex: Int) -> [T] {
-        guard fromIndex != toIndex,
-              items.indices.contains(fromIndex),
-              items.indices.contains(toIndex) else {
-            return items
-        }
-        var copy = items
-        let moved = copy.remove(at: fromIndex)
-        copy.insert(moved, at: toIndex)
-        return copy
+        OrbitLiveSwapMath.reordered(items, fromIndex: fromIndex, toIndex: toIndex)
     }
 }
 
@@ -75,54 +73,6 @@ private struct OrbitQueuedDragSession: Equatable {
     var overIndex: Int
     var translationY: CGFloat
     var isSettling: Bool = false
-}
-
-/// Manages local `Escape` key and window/application resign rollback monitors strictly while a
-/// queue row drag gesture is active, guaranteeing zero dangling `NSEvent` monitors on teardown.
-@MainActor
-private final class OrbitQueuedDragInterruptMonitor {
-    private var keyMonitor: Any?
-    private var notificationTokens: [NSObjectProtocol] = []
-
-    func activate(onRollback: @escaping @MainActor () -> Void) {
-        deactivate()
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            if event.keyCode == 53 {
-                MainActor.assumeIsolated {
-                    onRollback()
-                }
-                return nil
-            }
-            return event
-        }
-        let nc = NotificationCenter.default
-        notificationTokens.append(
-            nc.addObserver(forName: NSWindow.didResignKeyNotification, object: nil, queue: .main) { _ in
-                MainActor.assumeIsolated {
-                    onRollback()
-                }
-            }
-        )
-        notificationTokens.append(
-            nc.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { _ in
-                MainActor.assumeIsolated {
-                    onRollback()
-                }
-            }
-        )
-    }
-
-    func deactivate() {
-        if let keyMonitor {
-            NSEvent.removeMonitor(keyMonitor)
-            self.keyMonitor = nil
-        }
-        let nc = NotificationCenter.default
-        for token in notificationTokens {
-            nc.removeObserver(token)
-        }
-        notificationTokens.removeAll()
-    }
 }
 
 public struct OrbitMacComposerQueueStripView: View {
@@ -142,7 +92,7 @@ public struct OrbitMacComposerQueueStripView: View {
     @State private var pendingSettleOrder: [FfiQueuedPrompt]? = nil
     @State private var hasRevealedEntrance: Bool = false
     @State private var settleReconcileTask: Task<Void, Never>? = nil
-    @State private var dragInterruptMonitor = OrbitQueuedDragInterruptMonitor()
+    @State private var dragInterruptMonitor = OrbitLiveSwapInterruptMonitor()
 
     private static let dragCoordinateSpaceName = "orbitQueueShelfSpace"
 
@@ -254,7 +204,7 @@ public struct OrbitMacComposerQueueStripView: View {
                             isDragged
                                 ? nil
                                 : OrbitMotion.resolve(
-                                    .interactiveSpring(response: 0.20, dampingFraction: 0.86),
+                                    OrbitLiveSwapMath.neighborSpring,
                                     reduceMotion: reduceMotion
                                 ),
                             value: dragSession?.overIndex
@@ -340,7 +290,7 @@ public struct OrbitMacComposerQueueStripView: View {
         rolledBack.translationY = 0
         rolledBack.isSettling = true
         let epoch = dragEpoch
-        withAnimation(.easeOut(duration: 0.12), completionCriteria: .removed) {
+        withAnimation(.easeOut(duration: OrbitLiveSwapMath.rollbackDuration), completionCriteria: .removed) {
             dragSession = rolledBack
         } completion: {
             MainActor.assumeIsolated {
@@ -493,7 +443,7 @@ public struct OrbitMacComposerQueueStripView: View {
             }
 
             pendingSettleOrder = reorderedItems
-            withAnimation(.easeOut(duration: 0.13), completionCriteria: .removed) {
+            withAnimation(.easeOut(duration: OrbitLiveSwapMath.settleDuration), completionCriteria: .removed) {
                 session.translationY = settleDelta
                 session.isSettling = true
                 dragSession = session
@@ -525,7 +475,7 @@ public struct OrbitMacComposerQueueStripView: View {
                 dragSession = nil
                 return
             }
-            withAnimation(.easeOut(duration: 0.12), completionCriteria: .removed) {
+            withAnimation(.easeOut(duration: OrbitLiveSwapMath.rollbackDuration), completionCriteria: .removed) {
                 session.translationY = 0
                 session.isSettling = true
                 dragSession = session

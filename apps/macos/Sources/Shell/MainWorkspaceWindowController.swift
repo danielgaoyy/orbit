@@ -256,10 +256,13 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
     var isZoomHudVisible = false
     weak var commandPaletteToolbarItem: NSToolbarItem?
     weak var overviewToolbarItem: NSToolbarItem?
+    weak var overviewDotBadgeView: OrbitToolbarToggleDotView?
     weak var inspectorTabStripToolbarItem: NSToolbarItem?
     weak var inspectorTabStripMaxWidthConstraint: NSLayoutConstraint?
     weak var inspectorToolbarItem: NSToolbarItem?
+    weak var inspectorDotBadgeView: OrbitToolbarToggleDotView?
     weak var conversationActionsToolbarItem: NSToolbarItem?
+    var hasScheduledToolbarDotRetry = false
 
     // Per-window Inspector focus isolation (`⌘⇧N` multi-window safe)
     var isInspectorFocused: Bool = false

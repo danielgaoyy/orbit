@@ -745,8 +745,8 @@ extension MainWorkspaceWindowController {
     func refreshNativeToolbarToggleAppearance() {
         let isDark = window?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let palette = preferences.resolvedPalette(for: isDark ? .dark : .light)
-        let appearance = window?.effectiveAppearance
         window?.backgroundColor = NSColor(palette.canvas)
+        var needsDotRetry = false
 
         if let searchItem = commandPaletteToolbarItem {
             let searchTitle = OrbitL10n.tr("Search")
@@ -774,13 +774,19 @@ extension MainWorkspaceWindowController {
                 }
             }()
             overviewItem.label = OrbitL10n.tr("Overview")
-            overviewItem.image = Self.makeNativeToolbarSymbolImage(
-                systemName: "list.bullet",
-                accessibilityDescription: OrbitL10n.tr("Overview"),
+            if overviewItem.image == nil || overviewItem.image?.isTemplate == false {
+                overviewItem.image = Self.makeNativeToolbarSymbolImage(
+                    systemName: "list.bullet",
+                    accessibilityDescription: OrbitL10n.tr("Overview")
+                )
+            }
+            if !syncToolbarToggleDot(
                 dotColor: dotNSColor,
-                activeTint: isVisible ? NSColor.labelColor : nil,
-                appearance: appearance
-            )
+                action: #selector(handleToggleOverviewToolbar(_:)),
+                storedDotView: &overviewDotBadgeView
+            ) {
+                needsDotRetry = true
+            }
             let overviewChord = store.shortcuts.effectiveChord(for: .toggleOverviewHud).macDisplayString
             let overviewBase = overviewChord.isEmpty
                 ? OrbitL10n.tr("Toggle Overview")
@@ -801,13 +807,19 @@ extension MainWorkspaceWindowController {
             let isOpen = store.sidePanel.isActiveScopeOpen
             let hasUnseen = !isOpen && !store.sidePanel.unseenTabIDs.isEmpty
             inspectorItem.label = OrbitL10n.tr("Inspector")
-            inspectorItem.image = Self.makeNativeToolbarSymbolImage(
-                systemName: "sidebar.right",
-                accessibilityDescription: OrbitL10n.tr("Inspector"),
+            if inspectorItem.image == nil || inspectorItem.image?.isTemplate == false {
+                inspectorItem.image = Self.makeNativeToolbarSymbolImage(
+                    systemName: "sidebar.right",
+                    accessibilityDescription: OrbitL10n.tr("Inspector")
+                )
+            }
+            if !syncToolbarToggleDot(
                 dotColor: hasUnseen ? NSColor(palette.accentSky) : nil,
-                activeTint: isOpen ? NSColor.labelColor : nil,
-                appearance: appearance
-            )
+                action: #selector(handleToggleInspectorToolbar(_:)),
+                storedDotView: &inspectorDotBadgeView
+            ) {
+                needsDotRetry = true
+            }
             let inspectorChord = store.shortcuts.effectiveChord(for: .toggleSidePanel).macDisplayString
             let inspectorBase = inspectorChord.isEmpty
                 ? OrbitL10n.tr("Toggle Inspector")
@@ -816,63 +828,120 @@ extension MainWorkspaceWindowController {
                 ? "\(inspectorBase) — \(OrbitL10n.tr("Unseen updates"))"
                 : inspectorBase
         }
+
+        if needsDotRetry && !hasScheduledToolbarDotRetry {
+            hasScheduledToolbarDotRetry = true
+            Task { @MainActor [weak self] in
+                guard let self, self.isObservingWindowState else { return }
+                self.hasScheduledToolbarDotRetry = false
+                self.refreshNativeToolbarToggleAppearance()
+            }
+        }
+    }
+
+    private func syncToolbarToggleDot(
+        dotColor: NSColor?,
+        action: Selector,
+        storedDotView: inout OrbitToolbarToggleDotView?
+    ) -> Bool {
+        guard let dotColor else {
+            storedDotView?.isHidden = true
+            return true
+        }
+        guard let button = findToolbarButton(forAction: action) else {
+            return false
+        }
+        let dot: OrbitToolbarToggleDotView
+        if let existing = storedDotView, existing.superview === button {
+            dot = existing
+        } else {
+            storedDotView?.removeFromSuperview()
+            let created = OrbitToolbarToggleDotView()
+            created.translatesAutoresizingMaskIntoConstraints = false
+            button.addSubview(created)
+            NSLayoutConstraint.activate([
+                created.widthAnchor.constraint(equalToConstant: OrbitToolbarToggleDotView.diameter),
+                created.heightAnchor.constraint(equalToConstant: OrbitToolbarToggleDotView.diameter),
+                created.topAnchor.constraint(equalTo: button.topAnchor, constant: OrbitToolbarToggleDotView.edgeInset),
+                created.trailingAnchor.constraint(equalTo: button.trailingAnchor, constant: -OrbitToolbarToggleDotView.edgeInset),
+            ])
+            storedDotView = created
+            dot = created
+        }
+        dot.dotColor = dotColor
+        dot.isHidden = false
+        return true
+    }
+
+    private func findToolbarButton(forAction action: Selector) -> NSButton? {
+        guard let root = window?.contentView?.superview else { return nil }
+        func search(_ view: NSView) -> NSButton? {
+            if let button = view as? NSButton, button.target === self, button.action == action {
+                return button
+            }
+            for subview in view.subviews {
+                if let match = search(subview) {
+                    return match
+                }
+            }
+            return nil
+        }
+        return search(root)
     }
 
     private static func makeNativeToolbarSymbolImage(
         systemName: String,
-        accessibilityDescription: String,
-        dotColor: NSColor?,
-        activeTint: NSColor?,
-        appearance: NSAppearance?
+        accessibilityDescription: String
     ) -> NSImage? {
         guard let base = NSImage(systemSymbolName: systemName, accessibilityDescription: accessibilityDescription) else {
             return nil
         }
-        guard let dotColor else {
-            base.isTemplate = true
-            return base
-        }
-        let canvasSize = NSSize(width: 22, height: 18)
-        let resolvedAppearance = appearance ?? NSApp.effectiveAppearance
-        let composed = NSImage(size: canvasSize, flipped: false) { rect in
-            var rendered = false
-            resolvedAppearance.performAsCurrentDrawingAppearance {
-                guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-                let symbolConfig = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
-                let styled = base.withSymbolConfiguration(symbolConfig) ?? base
-                let drawTint = activeTint ?? NSColor.secondaryLabelColor
-                let symbolSize = styled.size
-                let drawRect = NSRect(
-                    x: floor((rect.width - symbolSize.width) * 0.5),
-                    y: floor((rect.height - symbolSize.height) * 0.5),
-                    width: symbolSize.width,
-                    height: symbolSize.height
-                )
-                var proposedRect = drawRect
-                if let cgSymbol = styled.cgImage(
-                    forProposedRect: &proposedRect,
-                    context: NSGraphicsContext.current,
-                    hints: nil
-                ) {
-                    ctx.saveGState()
-                    ctx.clip(to: drawRect, mask: cgSymbol)
-                    ctx.setFillColor(drawTint.cgColor)
-                    ctx.fill(drawRect)
-                    ctx.restoreGState()
-                } else {
-                    styled.draw(in: drawRect)
-                }
-                let dotRect = CGRect(x: rect.width - 6.5, y: rect.height - 6.5, width: 6, height: 6)
-                ctx.saveGState()
-                ctx.setFillColor(dotColor.cgColor)
-                ctx.fillEllipse(in: dotRect)
-                ctx.restoreGState()
-                rendered = true
-            }
-            return rendered
-        }
-        composed.isTemplate = false
-        composed.accessibilityDescription = accessibilityDescription
-        return composed
+        // Keep the pure template SF Symbol intact so AppKit renders it at native toolbar scale,
+        // weight, tint, and Liquid Glass vibrancy whether or not a status dot overlay is shown.
+        base.isTemplate = true
+        return base
+    }
+}
+
+/// Non-interactive status indicator dot overlaid inside a bordered `NSToolbarButton`
+/// without altering its template SF Symbol image, scale, or intrinsic layout bounds.
+final class OrbitToolbarToggleDotView: NSView {
+    static let diameter: CGFloat = 6
+    static let edgeInset: CGFloat = 6
+
+    var dotColor: NSColor = .clear {
+        didSet { needsDisplay = true }
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = Self.diameter * 0.5
+        layer?.masksToBounds = true
+        layer?.zPosition = 10
+        setAccessibilityElement(false)
+        setAccessibilityHidden(true)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var wantsUpdateLayer: Bool { true }
+    override var mouseDownCanMoveWindow: Bool { true }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+
+    override func updateLayer() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer?.cornerRadius = Self.diameter * 0.5
+        layer?.masksToBounds = true
+        layer?.zPosition = 10
+        layer?.backgroundColor = dotColor.cgColor
+        CATransaction.commit()
     }
 }

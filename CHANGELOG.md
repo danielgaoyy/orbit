@@ -10,6 +10,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.16.12] - 2026-12-23
+
+### Added
+- **First-Class DeepSeek Harness (`dsh`, `@deepseek-ai/dsh`) ACP 1.0 Provider Support (`orbit-protocol`, `orbit-providers`, `orbit-shim`, `orbit-daemon`, `orbit-client-core`, `orbit-cli`, `orbit-ffi-uniffi`, `apps/desktop`, `apps/macos`, `apps/ios`, `apps/android`, `apps/harmony`)**: brings DeepSeek Harness to full feature parity with `codex` and `agy` across the entire Orbit fleet ([#374](https://github.com/danielgaoyy/orbit/pull/374)):
+  - **ACP 1.0 Dialect Parity**: added `ProviderKind::Dsh` (`dsh --profile acp`, `ORBIT_DSH_BIN`), grouped `configOptions` parsing (`model` JSON `[provider, model]` tuples + `reasoning_effort` thinking options via `session/set_config_option`), `session/resume` & `session/close` lifecycle, first-prompt `[System Instructions]` injection, 1M context window `usage_update` occupancy, inline image attachments, and `@deepseek-ai/dsh` install/update recipes.
+  - **Native Tool Details, Diff Synthesis & Permission Enforcement**: mapped DSH `kind: "other"` tools (`bash`, `read`, `edit`, `apply_patch`, `str_replace_editor`, `grep`, `glob`, `web_search`, `web_fetch`) to native Orbit tool cards with synthesized `FileEdit.unified_diff`, cached tool metadata to enrich minimal `{ toolCall: { toolCallId } }` permission prompts, mapped `SessionMode` to `DSH_PERMISSION_MODE` (`danger-full-access` / `read-only` / `workspace-write`), and added shell-wrapper-aware readiness probing.
+  - **Zero-Mutation `/btw` Kernel Sandbox & Cross-Client Parity**: seeded an RAII ephemeral `$DSH_HOME` copy (static profile/credential config only, excluding `sessions/`) inside Linux `bwrap` alongside `DSH_PERMISSION_MODE=read-only` so `/btw` side sessions run cleanly without touching host `$DSH_HOME` or workspace files; synchronized UniFFI Swift/Kotlin bindings and UI metadata across Desktop, Apple (`OrbitAppleKit` / macOS / iOS), Android, and HarmonyOS.
+
+---
+
 ## [0.16.11] - 2026-12-23
 
 ### Fixed

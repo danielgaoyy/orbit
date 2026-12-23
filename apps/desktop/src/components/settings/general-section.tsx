@@ -48,7 +48,7 @@ export const GeneralSection = memo(function GeneralSection({ hostId }: { hostId:
     typeof draftMode === "string" && ["default", "accept_edits", "auto", "full_access"].includes(draftMode)
       ? draftMode
       : "accept_edits";
-  const appVersion = normalizeSemver(storeAppVersion) ?? "0.16.11";
+  const appVersion = normalizeSemver(storeAppVersion) ?? "0.16.12";
 
   return (
     <div className="flex flex-col gap-6">

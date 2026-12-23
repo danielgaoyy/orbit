@@ -10,6 +10,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.16.11] - 2026-12-23
+
+### Fixed
+
+- **Previously paired devices** ([#372](https://github.com/danielgaoyy/orbit/pull/372)) — When a saved Cloudflare Quick Tunnel fails, desktop and mobile clients in Auto or Relay Only mode can find an encrypted replacement address without signing in or scanning a new code. Orbit checks the original host identity and pairing before saving the address. This requires a reachable remote host, its original pairing and fleet credentials, and a current recovery record.
+- **Cloudflare tunnel recovery** ([#370](https://github.com/danielgaoyy/orbit/pull/370)) — The Quick Tunnel supervisor checks public connectivity even when the local relay is healthy. It rebuilds a lost registration with bounded retries and reports public health separately. Direct connections, SSH and named tunnels retain their existing behavior.
+
+### Operator rollout
+
+Deploy the [directory migration](services/cloud-sync-worker/README.md) and upgrade the remote daemons while they are reachable. Follow the [relay migration steps](deploy/README.md) to enable supervision on a legacy Quick Tunnel. The migration changes the hostname. Keep an independent access path until you have verified reconnection. Records refresh every 12 hours and expire after seven days without renewal. DNS propagation and registration can delay recovery.
+
+---
+
 ## [0.16.10] - 2026-12-23
 
 ### Added
@@ -543,7 +556,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 Earlier releases (`v0.1.0` – `v0.15.3`) are listed with full auto-generated notes on [GitHub Releases](https://github.com/danielgaoyy/orbit/releases).
 
-[Unreleased]: https://github.com/danielgaoyy/orbit/compare/v0.15.38...HEAD
+[Unreleased]: https://github.com/danielgaoyy/orbit/compare/v0.16.11...HEAD
+[0.16.11]: https://github.com/danielgaoyy/orbit/compare/v0.16.10...v0.16.11
 [0.15.38]: https://github.com/danielgaoyy/orbit/compare/v0.15.37...v0.15.38
 [0.15.37]: https://github.com/danielgaoyy/orbit/compare/v0.15.36...v0.15.37
 [0.15.36]: https://github.com/danielgaoyy/orbit/compare/v0.15.35...v0.15.36

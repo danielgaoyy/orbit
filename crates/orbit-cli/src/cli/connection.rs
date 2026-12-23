@@ -71,7 +71,9 @@ pub struct RemoteRpcError {
 
 impl std::fmt::Display for RemoteRpcError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "[{}] {}", self.code, self.message)
+        let prefix = format!("{}: ", self.code);
+        let clean_msg = self.message.strip_prefix(&prefix).unwrap_or(&self.message);
+        write!(f, "[{}] {}", self.code, clean_msg)
     }
 }
 

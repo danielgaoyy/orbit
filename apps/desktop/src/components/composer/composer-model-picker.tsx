@@ -51,6 +51,7 @@ import {
   type ProviderKind,
   type ProviderModelCatalog,
   type ProviderMultiAccountCapability,
+  type ProviderReadinessInfo,
   type ReasoningEffort,
   isAgentTurnBusy,
   orbitIpc,
@@ -73,6 +74,7 @@ const EMPTY_PROFILES: readonly AgentProfile[] = [];
 const EMPTY_ACP_AGENTS: readonly AcpAgentAvailability[] = [];
 const EMPTY_ACCOUNT_SLOTS: readonly ProviderAccountSlot[] = [];
 const EMPTY_ACCOUNT_CAPABILITIES: readonly ProviderMultiAccountCapability[] = [];
+const EMPTY_READINESS: readonly ProviderReadinessInfo[] = [];
 
 /**
  * Isolated Agent + Model + Thinking Mode Selector (`[ProviderIcon Model Effort ⚡ ▾]`).
@@ -129,6 +131,11 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
     s.selectedHostId
       ? (s.hostDetails[s.selectedHostId]?.account_capabilities ?? EMPTY_ACCOUNT_CAPABILITIES)
       : EMPTY_ACCOUNT_CAPABILITIES,
+  );
+  const hostProviderReadiness = useOrbitSelector((s) =>
+    s.selectedHostId
+      ? (s.hostDetails[s.selectedHostId]?.provider_readiness ?? EMPTY_READINESS)
+      : EMPTY_READINESS,
   );
 
   // Single primitive-serialized selector replaces repeated `.agents.find(...)` scans
@@ -193,6 +200,7 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
   >(null);
   const [hermesSlotBusy, setHermesSlotBusy] = useState(false);
   const [hermesLogin, setHermesLogin] = useState<HermesLoginMethod | null>(null);
+  const [nativeLoginProvider, setNativeLoginProvider] = useState<ProviderKind | null>(null);
   const [browsedProvider, setBrowsedProvider] = useState<ProviderKind>("codex");
   const [hoveredModelKey, setHoveredModelKey] = useState<string | null>(null);
   const [hoveredSubKey, setHoveredSubKey] = useState<string | null>(null);
@@ -811,8 +819,8 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
           setHermesAccountsOpen(false);
           setHoveredModelKey(null);
           setHoveredSubKey(null);
-          if (selectedHostId && providerCatalogs.length === 0) {
-            void orbitIpc.refreshProviderModels(selectedHostId, false);
+          if (selectedHostId) {
+            void orbitActions.refreshHostCapabilities(selectedHostId, false);
           }
         }
       }}
@@ -967,6 +975,30 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
                     </span>
                   </button>
                 )}
+                {effectiveBrowsedProvider !== "acp" &&
+                  selectedHostId &&
+                  hostProviderReadiness.some(
+                    (r) =>
+                      r.kind === effectiveBrowsedProvider &&
+                      r.installed &&
+                      r.auth_status === "unauthenticated",
+                  ) &&
+                  (effectiveBrowsedProvider === "claude_code" ||
+                    effectiveBrowsedProvider === "codex" ||
+                    effectiveBrowsedProvider === "antigravity") && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setModelPopoverOpen(false);
+                        setNativeLoginProvider(effectiveBrowsedProvider);
+                      }}
+                      className="text-signal-warning hover:bg-accent border-border-subtle flex h-[20px] cursor-pointer items-center gap-1 rounded-[5px] border px-1.5 text-[10.5px] font-medium transition-colors"
+                    >
+                      <KeyRound className="size-2.5 shrink-0" />
+                      <span>{t("onboarding.signInCli")}</span>
+                    </button>
+                  )}
                 {selectedHostId && (
                   <SimpleTooltip label={t("composer.refreshModels")} side="top">
                     <button
@@ -978,6 +1010,7 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
                         if (refreshingModels || !selectedHostId) return;
                         setRefreshingModels(true);
                         try {
+                          await orbitActions.refreshHostCapabilities(selectedHostId, true);
                           const catalogs = await orbitIpc.refreshProviderModelsNow(selectedHostId, true);
                           if (effectiveBrowsedProvider === "acp" && isBrowsedHermes) {
                             await Promise.all([
@@ -1752,6 +1785,20 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
           setHermesFilter(hermesLogin.id);
           setHermesLogin(null);
           void refreshHermesSlots();
+        }}
+      />
+    )}
+    {nativeLoginProvider && selectedHostId && (
+      <AccountLoginDialog
+        open
+        hostId={selectedHostId}
+        provider={nativeLoginProvider}
+        onOpenChange={(open) => {
+          if (!open) setNativeLoginProvider(null);
+        }}
+        onCompleted={() => {
+          setNativeLoginProvider(null);
+          void orbitActions.refreshHostCapabilities(selectedHostId, true);
         }}
       />
     )}

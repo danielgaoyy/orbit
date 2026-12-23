@@ -2299,7 +2299,7 @@ internal fun SettingsPairHostSubpage(
                             }
                         }
                         Text(
-                            text = "Run `orbit pair` on your workstation or devbox to generate an encrypted Noise NK pairing QR code or URI.",
+                            text = "Open Orbit on your computer (or run `orbit pair`) to show a pairing QR code or link.",
                             style = typography.meta,
                             color = colors.fgTertiary,
                             modifier = Modifier.padding(horizontal = OrbitSpacing.xs),

@@ -27,6 +27,7 @@ public struct OrbitAgentActivityWatermark: Equatable, Hashable, Sendable {
 @Observable
 public final class OrbitFleetStore {
     public private(set) var overview: FfiFleetOverview?
+    public var localBootstrap: FfiLocalBootstrapStatus? { overview?.localBootstrap }
     public private(set) var hosts: [FfiHostCard] = []
     public private(set) var sidebar: FfiFleetSidebar?
     public private(set) var hostDetailsById: [String: FfiHostDetail] = [:]

@@ -18,6 +18,14 @@ struct WireCliHarnessStatus: Decodable, Equatable, Identifiable, Sendable {
     let can_update: Bool
     let update_command_preview: String?
     let install_hint: String?
+    var auth_status: String? = nil
+    var can_guided_login: Bool? = nil
+    var login_hint: String? = nil
+    var can_install: Bool? = nil
+    var install_method: String? = nil
+    var install_preview: String? = nil
+    var managed_by_orbit: Bool? = nil
+    var can_uninstall: Bool? = nil
 }
 
 struct WireCliHarnessUpdateItemResult: Decodable, Equatable, Identifiable, Sendable {
@@ -95,6 +103,8 @@ struct OrbitCliHarnessesSectionContent: View {
     let onUpdateHarnesses: ([String]) -> Void
     let onRefreshModels: () -> Void
     let onCopyInstallHint: (String) -> Void
+    var onInstallHarness: ((String) -> Void)? = nil
+    var onUninstallHarness: ((String) -> Void)? = nil
 
     @Environment(\.orbitPalette) private var palette
     private let l10n = OrbitLocalizationState.shared
@@ -198,23 +208,37 @@ struct OrbitCliHarnessesSectionContent: View {
                             }
                         }
                         Spacer()
-                        if item.installed && item.can_update {
-                            Button {
-                                onUpdateHarnesses([item.harness_id])
-                            } label: {
-                                if updatingHarnessId == item.harness_id {
-                                    OrbitMacActivitySpinner(.compact)
-                                } else {
-                                    Text(OrbitL10n.tr("Update"))
+                        HStack(spacing: 6) {
+                            if item.installed && item.can_update {
+                                Button {
+                                    onUpdateHarnesses([item.harness_id])
+                                } label: {
+                                    if updatingHarnessId == item.harness_id {
+                                        OrbitMacActivitySpinner(.compact)
+                                    } else {
+                                        Text(OrbitL10n.tr("Update"))
+                                    }
                                 }
+                                .controlSize(.small)
+                                .disabled(isUpdatingHarnesses)
                             }
-                            .controlSize(.small)
-                            .disabled(isUpdatingHarnesses)
-                        } else if !item.installed, let hint = item.install_hint, !hint.isEmpty {
-                            Button(OrbitL10n.tr("Copy Install")) {
-                                onCopyInstallHint(hint)
+                            if item.installed, (item.managed_by_orbit ?? false), (item.can_uninstall ?? false), let onUninstallHarness {
+                                Button(OrbitL10n.tr("Uninstall"), role: .destructive) {
+                                    onUninstallHarness(item.harness_id)
+                                }
+                                .controlSize(.small)
                             }
-                            .controlSize(.small)
+                            if !item.installed, (item.can_install ?? false), let onInstallHarness {
+                                Button(OrbitL10n.tr("Install")) {
+                                    onInstallHarness(item.harness_id)
+                                }
+                                .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
+                            } else if !item.installed, let hint = item.install_hint, !hint.isEmpty {
+                                Button(OrbitL10n.tr("Copy Install")) {
+                                    onCopyInstallHint(hint)
+                                }
+                                .controlSize(.small)
+                            }
                         }
                     }
                     .padding(.vertical, 3)

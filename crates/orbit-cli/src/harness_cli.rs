@@ -9,9 +9,11 @@ use std::path::Path;
 use std::time::Duration;
 
 use clap::Subcommand;
+use orbit_client_core::ClientInboundEvent;
 use orbit_protocol::{
-    CliHarnessStatus, CliHarnessUpdateReport, CliUpdateOutcomeStatus, ProviderModelCatalog,
-    RecommendedRoutingSourceInfo, WireMessage,
+    CliHarnessInstallJob, CliHarnessStatus, CliHarnessUpdateReport, CliInstallStage,
+    CliUpdateOutcomeStatus, ProviderAuthStatus, ProviderModelCatalog, RecommendedRoutingSourceInfo,
+    WireMessage,
 };
 use uuid::Uuid;
 
@@ -19,11 +21,24 @@ use crate::cli::connection::{OrbitClient, RemoteRpcError};
 
 #[derive(Subcommand)]
 pub enum HarnessAction {
-    /// List installed coding agent CLI harnesses, detected versions, and safe update commands.
+    /// List coding agent CLI harnesses, detected versions, auth state, and one-click install/update support.
     List {
         /// Include other installed ACP Registry agents in addition to native CLIs and Hermes.
         #[arg(long)]
         include_acp: bool,
+    },
+    /// One-click install a coding agent CLI into Orbit's user directory (and expose in `~/.local/bin` by default).
+    Install {
+        /// Harness ID (e.g. `claude_code`, `codex`, `opencode`, `pi`, `gemini_cli`, `goose`, `acp:hermes`).
+        harness_id: String,
+        /// Keep the binary strictly inside Orbit's managed tools directory without creating a `~/.local/bin` link.
+        #[arg(long)]
+        no_local_bin: bool,
+    },
+    /// Cleanly uninstall an Orbit-managed CLI harness (never touches user-installed binaries outside Orbit).
+    Uninstall {
+        /// Harness ID to uninstall (e.g. `claude_code`, `codex`, `pi`, `acp:hermes`).
+        harness_id: String,
     },
     /// One-click update one or more installed CLI harnesses (omit IDs to update all updatable harnesses).
     Update {
@@ -107,21 +122,101 @@ fn print_harnesses(harnesses: &[CliHarnessStatus], json_mode: bool) -> anyhow::R
     }
     let installed_count = harnesses.iter().filter(|h| h.installed).count();
     let updatable_count = harnesses.iter().filter(|h| h.can_update).count();
+    let installable_missing = harnesses
+        .iter()
+        .filter(|h| !h.installed && h.can_install)
+        .count();
     println!(
-        "CLI Harnesses ({installed_count} installed, {updatable_count} one-click updatable):\n"
+        "CLI Harnesses ({installed_count} installed, {updatable_count} updatable, {installable_missing} one-click installable):\n"
     );
     for h in harnesses {
-        let state = if h.installed { "installed" } else { "missing" };
+        let state = if h.installed {
+            match h.auth_status {
+                Some(ProviderAuthStatus::Authenticated) => "ready",
+                Some(ProviderAuthStatus::Unauthenticated) => "sign in",
+                Some(ProviderAuthStatus::Unknown) | None => "installed",
+            }
+        } else {
+            "missing"
+        };
         let ver = h
             .installed_version
             .as_deref()
             .map(|v| format!("v{v}"))
             .unwrap_or_else(|| "-".to_string());
-        let cmd = h.update_command_preview.as_deref().unwrap_or("-");
+        let action = if h.installed {
+            if h.managed_by_orbit {
+                h.update_command_preview
+                    .as_deref()
+                    .map(|c| format!("[managed] {c}"))
+                    .unwrap_or_else(|| "[managed]".to_string())
+            } else {
+                h.update_command_preview
+                    .as_deref()
+                    .unwrap_or("-")
+                    .to_string()
+            }
+        } else if h.can_install {
+            format!("orbit harness install {}", h.harness_id)
+        } else {
+            h.install_preview.as_deref().unwrap_or("-").to_string()
+        };
         println!(
-            "  {:<18} {:<10} {:<14} {:<16} {}",
-            h.harness_id, state, ver, h.display_name, cmd
+            "  {:<18} {:<10} {:<14} {:<18} {}",
+            h.harness_id, state, ver, h.display_name, action
         );
+    }
+    if installed_count == 0 && installable_missing > 0 {
+        println!(
+            "\nTip: install a CLI with one command, e.g. `orbit harness install claude_code` or `orbit harness install codex`."
+        );
+    }
+    Ok(())
+}
+
+fn print_install_result(job: &CliHarnessInstallJob, json_mode: bool) -> anyhow::Result<()> {
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(job)?);
+    } else {
+        match job.stage {
+            CliInstallStage::Completed => {
+                let ver = job
+                    .installed_version
+                    .as_deref()
+                    .map(|v| format!(" ({v})"))
+                    .unwrap_or_default();
+                println!(
+                    "[✓] Installed {} (`{}`){ver}",
+                    job.display_name, job.harness_id
+                );
+                if let Some(ref exe) = job.executable_path {
+                    println!("    Binary   : {exe}");
+                }
+                if let Some(ref link) = job.user_bin_link {
+                    println!("    CLI Link : {link}");
+                }
+            }
+            CliInstallStage::Cancelled => {
+                println!("[!] Cancelled installation of `{}`.", job.harness_id);
+            }
+            CliInstallStage::Failed => {
+                let err = job
+                    .error
+                    .as_deref()
+                    .or(job.stage_detail.as_deref())
+                    .unwrap_or("installation failed");
+                anyhow::bail!("Failed to install `{}`: {err}", job.harness_id);
+            }
+            _ => {}
+        }
+    }
+    if job.stage == CliInstallStage::Failed {
+        let err = job
+            .error
+            .as_deref()
+            .or(job.stage_detail.as_deref())
+            .unwrap_or("installation failed");
+        anyhow::bail!("Failed to install `{}`: {err}", job.harness_id);
     }
     Ok(())
 }
@@ -169,17 +264,34 @@ fn print_update_report(report: &CliHarnessUpdateReport, json_mode: bool) -> anyh
     Ok(())
 }
 
-fn print_catalogs(catalogs: &[ProviderModelCatalog], json_mode: bool) -> anyhow::Result<()> {
+fn print_catalogs(
+    catalogs: &[ProviderModelCatalog],
+    installed_providers: Option<&[orbit_protocol::ProviderKind]>,
+    json_mode: bool,
+) -> anyhow::Result<()> {
     if json_mode {
         println!("{}", serde_json::to_string_pretty(catalogs)?);
         return Ok(());
     }
-    let total_models: usize = catalogs.iter().map(|c| c.models.len()).sum();
+    let live_catalogs: Vec<&ProviderModelCatalog> = match installed_providers {
+        Some(installed) => catalogs
+            .iter()
+            .filter(|c| installed.contains(&c.provider))
+            .collect(),
+        None => catalogs.iter().collect(),
+    };
+    if live_catalogs.is_empty() {
+        println!(
+            "No installed coding agent CLIs detected to probe live models. Install a CLI with `orbit harness install claude_code` (or run `orbit harness list`)."
+        );
+        return Ok(());
+    }
+    let total_models: usize = live_catalogs.iter().map(|c| c.models.len()).sum();
     println!(
-        "Refreshed {total_models} models across {} provider catalogs:",
-        catalogs.len()
+        "Refreshed {total_models} models across {} installed provider catalog(s):",
+        live_catalogs.len()
     );
-    for cat in catalogs {
+    for cat in live_catalogs {
         println!(
             "  {:<16} {:>3} models (default: {})",
             cat.provider.display_name(),
@@ -222,6 +334,165 @@ pub async fn cmd_harness(
             let harnesses = orbit_providers::inspect_cli_harnesses(home_dir, include_acp).await;
             print_harnesses(&harnesses, json_mode)
         }
+        HarnessAction::Install {
+            harness_id,
+            no_local_bin,
+        } => {
+            let expose_in_local_bin = !no_local_bin;
+            if let Some(ref c) = client {
+                let mut sub_rx = c.subscribe();
+                let req_id = Uuid::new_v4();
+                if let Some(WireMessage::CliHarnessInstallStarted {
+                    job_id,
+                    harness_id: canonical_id,
+                    ..
+                }) = rpc_or_fallback_local(
+                    c,
+                    explicit_server,
+                    req_id,
+                    WireMessage::InstallCliHarness {
+                        request_id: req_id,
+                        harness_id: harness_id.clone(),
+                        expose_in_local_bin,
+                    },
+                    Duration::from_secs(30),
+                )
+                .await?
+                {
+                    if !json_mode {
+                        eprintln!("Installing `{canonical_id}` (job {job_id})...");
+                    }
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+                    loop {
+                        let remaining =
+                            deadline.saturating_duration_since(tokio::time::Instant::now());
+                        if remaining.is_zero() {
+                            anyhow::bail!(
+                                "Timed out waiting for `{canonical_id}` installation to finish."
+                            );
+                        }
+                        match tokio::time::timeout(remaining, sub_rx.recv()).await {
+                            Ok(Ok(ClientInboundEvent::Wire(
+                                WireMessage::CliHarnessInstallUpdated { job },
+                            ))) if job.job_id == job_id => {
+                                if !json_mode
+                                    && !job.stage.is_terminal()
+                                    && let Some(ref detail) = job.stage_detail
+                                {
+                                    let pct = job
+                                        .progress_pct
+                                        .map(|p| format!(" ({p}%)"))
+                                        .unwrap_or_default();
+                                    eprintln!("  [{:?}]{pct} {detail}", job.stage);
+                                }
+                                if job.stage.is_terminal() {
+                                    return print_install_result(&job, json_mode);
+                                }
+                            }
+                            Ok(Ok(ClientInboundEvent::Disconnected))
+                            | Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                                anyhow::bail!(
+                                    "Disconnected from Orbit daemon during installation."
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(_) => {
+                                anyhow::bail!(
+                                    "Timed out waiting for `{canonical_id}` installation to finish."
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<CliHarnessInstallJob>();
+            let cancel = tokio::sync::watch::channel(false).1;
+            let home_owned = home_dir.to_path_buf();
+            let hid_owned = harness_id.clone();
+            let progress_task = tokio::spawn(async move {
+                while let Some(job) = rx.recv().await {
+                    if !json_mode
+                        && !job.stage.is_terminal()
+                        && let Some(ref detail) = job.stage_detail
+                    {
+                        let pct = job
+                            .progress_pct
+                            .map(|p| format!(" ({p}%)"))
+                            .unwrap_or_default();
+                        eprintln!("  [{:?}]{pct} {detail}", job.stage);
+                    }
+                }
+            });
+            let job_id = format!("cli_install_{}", Uuid::new_v4().simple());
+            let job = orbit_providers::harness_install::install_cli_harness(
+                &home_owned,
+                job_id,
+                &hid_owned,
+                expose_in_local_bin,
+                cancel,
+                std::sync::Arc::new(move |update| {
+                    let _ = tx.send(update);
+                }),
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let _ = progress_task.await;
+            print_install_result(&job, json_mode)
+        }
+        HarnessAction::Uninstall { harness_id } => {
+            if let Some(ref c) = client {
+                let req_id = Uuid::new_v4();
+                if let Some(WireMessage::CliHarnessUninstalled {
+                    harness_id: canonical_id,
+                    removed,
+                    ..
+                }) = rpc_or_fallback_local(
+                    c,
+                    explicit_server,
+                    req_id,
+                    WireMessage::UninstallCliHarness {
+                        request_id: req_id,
+                        harness_id: harness_id.clone(),
+                    },
+                    Duration::from_secs(30),
+                )
+                .await?
+                {
+                    if json_mode {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "harness_id": canonical_id,
+                                "removed": removed,
+                            }))?
+                        );
+                    } else if removed {
+                        println!("[✓] Uninstalled Orbit-managed `{canonical_id}`.");
+                    } else {
+                        println!("[i] `{canonical_id}` is not managed by Orbit (nothing removed).");
+                    }
+                    return Ok(());
+                }
+            }
+            let removed =
+                orbit_providers::harness_install::uninstall_cli_harness(home_dir, &harness_id)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "harness_id": harness_id,
+                        "removed": removed,
+                    }))?
+                );
+            } else if removed {
+                println!("[✓] Uninstalled Orbit-managed `{harness_id}`.");
+            } else {
+                println!("[i] `{harness_id}` is not managed by Orbit (nothing removed).");
+            }
+            Ok(())
+        }
         HarnessAction::Update {
             harness_ids,
             include_acp,
@@ -259,6 +530,28 @@ pub async fn cmd_harness(
         HarnessAction::RefreshModels => {
             if let Some(ref c) = client {
                 let req_id = Uuid::new_v4();
+                let mut available = c
+                    .welcome_host()
+                    .map(|h| h.available_providers.clone())
+                    .unwrap_or_default();
+                let cap_req = Uuid::new_v4();
+                if let Ok(Some(WireMessage::HostCapabilitiesUpdated {
+                    available_providers,
+                    ..
+                })) = rpc_or_fallback_local(
+                    c,
+                    explicit_server,
+                    cap_req,
+                    WireMessage::RefreshHostCapabilities {
+                        request_id: cap_req,
+                        force: true,
+                    },
+                    Duration::from_secs(15),
+                )
+                .await
+                {
+                    available = available_providers;
+                }
                 if let Some(WireMessage::ProviderModelsSnapshot { catalogs, .. }) =
                     rpc_or_fallback_local(
                         c,
@@ -272,11 +565,16 @@ pub async fn cmd_harness(
                     )
                     .await?
                 {
-                    return print_catalogs(&catalogs, json_mode);
+                    return print_catalogs(&catalogs, Some(&available), json_mode);
                 }
             }
+            let installed: Vec<orbit_protocol::ProviderKind> =
+                orbit_providers::discover_installed_providers()
+                    .into_iter()
+                    .map(|p| p.kind)
+                    .collect();
             let catalogs = orbit_providers::probe_all_provider_models_with_options(true).await;
-            print_catalogs(&catalogs, json_mode)
+            print_catalogs(&catalogs, Some(&installed), json_mode)
         }
     }
 }

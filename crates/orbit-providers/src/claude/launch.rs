@@ -419,7 +419,7 @@ pub(super) async fn spawn_claude_shim_and_init(
             }
         }
     }
-    crate::shell_snapshot::merge_cached_shell_env_into_map(&mut env);
+    crate::shell_snapshot::merge_login_shell_env_into_map_async(&mut env).await;
 
     let launch = crate::resolve_executable_for_launch(&cfg.executable);
     let final_args = launch.build_checked_args(&args)?;

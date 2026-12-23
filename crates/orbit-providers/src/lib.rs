@@ -14,6 +14,7 @@ pub mod auth_fingerprint;
 pub mod claude;
 pub mod codex;
 pub mod driver;
+pub mod harness_install;
 pub mod harness_update;
 mod managed_dispatch;
 pub mod pi;
@@ -409,6 +410,13 @@ pub use driver::{
     ProviderSessionHandle, SessionLaunchConfig, cancel_prompt_receipt_if_pending,
     classify_provider_quota_signal, is_assistant_quota_exhaustion_message,
     parse_human_reset_duration_secs,
+};
+pub use harness_install::{
+    InstallPlanPreview, InstallProgressCallback, ManagedHarnessRecord, ManagedToolsManifest,
+    can_harness_guided_login, default_user_local_bin_dir, get_managed_harness_record,
+    inspect_install_plan, install_cli_harness, is_harness_installed, load_managed_manifest,
+    managed_tools_runtime_path_dirs, orbit_managed_tools_root, uninstall_cli_harness,
+    update_orbit_managed_harness,
 };
 pub use harness_update::{
     ResolvedUpdatePlan, inspect_cli_harnesses, parse_cli_version_output, probe_cli_version,
@@ -909,12 +917,27 @@ pub(crate) fn collect_executable_search_dirs_for_os(
             push_unique(join_windows_subpath(home, &[".cargo", "bin"]));
             push_unique(join_windows_subpath(home, &["scoop", "shims"]));
             push_unique(join_windows_subpath(home, &[".volta", "bin"]));
+            push_unique(join_windows_subpath(home, &[".bun", "bin"]));
+            push_unique(join_windows_subpath(home, &[".deno", "bin"]));
+            push_unique(join_windows_subpath(home, &["go", "bin"]));
+            push_unique(join_windows_subpath(
+                home,
+                &[".local", "share", "mise", "shims"],
+            ));
         }
 
         if let Some(ref dir) = appdata {
             push_unique(join_windows_subpath(dir, &["npm"]));
+            push_unique(join_windows_subpath(dir, &["fnm", "aliases", "default"]));
         } else if let Some(ref home) = user_profile {
             push_unique(join_windows_subpath(home, &["AppData", "Roaming", "npm"]));
+            push_unique(join_windows_subpath(
+                home,
+                &["AppData", "Roaming", "fnm", "aliases", "default"],
+            ));
+        }
+        if let Some(nvm_symlink) = env_lookup("NVM_SYMLINK").filter(|v| !v.trim().is_empty()) {
+            push_unique(PathBuf::from(nvm_symlink.trim()));
         }
 
         if let Some(ref dir) = local_appdata {
@@ -974,19 +997,116 @@ pub(crate) fn collect_executable_search_dirs_for_os(
                 home.join(".local/bin"),
                 home.join(".npm-global/bin"),
                 home.join(".cargo/bin"),
+                home.join(".volta/bin"),
+                home.join(".bun/bin"),
+                home.join(".local/share/pnpm"),
+                home.join(".pnpm"),
+                home.join(".fnm/aliases/default/bin"),
+                home.join(".local/share/fnm/aliases/default/bin"),
+                home.join(".fnm/current/bin"),
+                home.join(".asdf/shims"),
+                home.join(".mise/shims"),
+                home.join(".local/share/mise/shims"),
+                home.join(".pyenv/shims"),
+                home.join(".opencode/bin"),
+                home.join(".claude/local"),
+                home.join(".hermes/bin"),
+                home.join(".yarn/bin"),
+                home.join(".deno/bin"),
+                home.join(".nix-profile/bin"),
+                home.join("go/bin"),
             ] {
                 push_unique(extra);
             }
+            if let Some(nvm_bin) = resolve_nvm_default_bin_dir(&home) {
+                push_unique(nvm_bin);
+            }
+        }
+        if let Some(xdg_bin) = env_lookup("XDG_BIN_HOME").filter(|v| !v.trim().is_empty()) {
+            push_unique(PathBuf::from(xdg_bin.trim()));
+        }
+        if let Some(pnpm_home) = env_lookup("PNPM_HOME").filter(|v| !v.trim().is_empty()) {
+            push_unique(PathBuf::from(pnpm_home.trim()));
+        }
+        if let Some(gopath) = env_lookup("GOPATH").filter(|v| !v.trim().is_empty()) {
+            push_unique(PathBuf::from(gopath.trim()).join("bin"));
         }
         for extra in [
             PathBuf::from("/opt/homebrew/bin"),
             PathBuf::from("/usr/local/bin"),
+            PathBuf::from("/home/linuxbrew/.linuxbrew/bin"),
         ] {
             push_unique(extra);
         }
     }
 
+    // Orbit-managed user tools (`~/.local/share/orbit/tools/bin` / `%LOCALAPPDATA%\Orbit\tools\bin`
+    // or `<orbit_home>/tools/bin`) are always searchable so one-click installed CLIs work
+    // immediately without mutating shell RC files, while preserving precedence for user PATH.
+    for managed_dir in crate::harness_install::managed_tools_search_dirs_with(env_lookup, None) {
+        push_unique(managed_dir);
+    }
+
     search_dirs
+}
+
+fn resolve_nvm_default_bin_dir(home: &Path) -> Option<PathBuf> {
+    let versions_dir = home.join(".nvm/versions/node");
+    if !versions_dir.is_dir() {
+        return None;
+    }
+    let default_alias = std::fs::read_to_string(home.join(".nvm/alias/default"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut installed: Vec<(String, PathBuf)> = std::fs::read_dir(&versions_dir)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_str()?.to_string();
+            let bin = entry.path().join("bin");
+            bin.is_dir().then_some((name, bin))
+        })
+        .collect();
+    if installed.is_empty() {
+        return None;
+    }
+
+    if let Some(alias) = default_alias {
+        let prefix = if alias.starts_with('v') {
+            alias
+        } else {
+            format!("v{alias}")
+        };
+        if let Some((_, bin)) = installed.iter().find(|(n, _)| n == &prefix) {
+            return Some(bin.clone());
+        }
+        let matching: Vec<_> = installed
+            .iter()
+            .filter(|(n, _)| n.starts_with(&prefix))
+            .cloned()
+            .collect();
+        if !matching.is_empty() {
+            installed = matching;
+        }
+    }
+
+    // Pick newest numeric SemVer version (`v22.14.0` > `v20.19.0` > `v18.20.0`).
+    installed.sort_by_key(|(a, _)| parse_node_semver_tuple(a));
+    installed.pop().map(|(_, bin)| bin)
+}
+
+fn parse_node_semver_tuple(raw: &str) -> (u32, u32, u32) {
+    let mut parts = raw.trim().trim_start_matches('v').split('.');
+    let major = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    let minor = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    let patch = parts
+        .next()
+        .and_then(|p| p.split('-').next())
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(0);
+    (major, minor, patch)
 }
 
 fn default_executable_search_dirs() -> Vec<PathBuf> {
@@ -1112,7 +1232,10 @@ fn find_windows_executable_in_dirs(
     None
 }
 
-fn find_executable_in_dirs(binary_name: &str, search_dirs: &[PathBuf]) -> Option<PathBuf> {
+pub(crate) fn find_executable_in_dirs(
+    binary_name: &str,
+    search_dirs: &[PathBuf],
+) -> Option<PathBuf> {
     #[cfg(windows)]
     {
         let pathext = env::var("PATHEXT").ok();

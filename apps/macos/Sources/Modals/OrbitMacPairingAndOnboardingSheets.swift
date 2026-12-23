@@ -2,9 +2,380 @@ import AppKit
 import Foundation
 import SwiftUI
 
-// MARK: - 2. 4-Step Native macOS Onboarding Guide Sheet
+// MARK: - Shared One-Click CLI Setup Card (Welcome Sheet + Launchpad 0-CLI Inline Card)
 
-private struct OrbitLocalReadinessRow: Decodable, Identifiable, Equatable {
+struct OrbitWireCliInstallJob: Decodable, Equatable, Identifiable, Sendable {
+    var id: String { harness_id }
+    let job_id: String
+    let harness_id: String
+    let display_name: String
+    let stage: String
+    let progress_pct: UInt8?
+    let stage_detail: String?
+    let installed_version: String?
+    let executable_path: String?
+    let user_bin_link: String?
+    let error: String?
+
+    var isActive: Bool {
+        stage != "completed" && stage != "failed" && stage != "cancelled"
+    }
+}
+
+private let orbitFeaturedMacHarnessIds: [String] = [
+    "claude_code",
+    "codex",
+    "antigravity",
+    "opencode",
+    "pi",
+    "gemini_cli",
+    "acp:hermes",
+]
+
+struct OrbitMacCliSetupListView: View {
+    @Bindable var store: OrbitMacAppStore
+    let hostId: String?
+    let palette: OrbitPalette
+
+    @State private var harnesses: [WireCliHarnessStatus] = []
+    @State private var isLoading: Bool = false
+    @State private var showMore: Bool = false
+    @State private var startingHarnessIds: Set<String> = []
+    @State private var copiedHintId: String?
+    @State private var actionError: String?
+
+    private var activeDetail: FfiHostDetail? {
+        guard let hostId else { return nil }
+        return store.fleet.detail(forHostId: hostId)
+    }
+
+    private var activeInstallJobs: [String: OrbitWireCliInstallJob] {
+        guard let raw = activeDetail?.cliInstallJobsJson,
+              let data = raw.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode([OrbitWireCliInstallJob].self, from: data) else {
+            return [:]
+        }
+        return Dictionary(uniqueKeysWithValues: decoded.map { ($0.harness_id, $0) })
+    }
+
+    private var sortedHarnesses: [WireCliHarnessStatus] {
+        harnesses.sorted { a, b in
+            let ta = a.installed ? 0 : ((a.can_install ?? false) ? 1 : 2)
+            let tb = b.installed ? 0 : ((b.can_install ?? false) ? 1 : 2)
+            if ta != tb { return ta < tb }
+            let ra = orbitFeaturedMacHarnessIds.firstIndex(of: a.harness_id) ?? 100
+            let rb = orbitFeaturedMacHarnessIds.firstIndex(of: b.harness_id) ?? 100
+            if ra != rb { return ra < rb }
+            return a.display_name.localizedCaseInsensitiveCompare(b.display_name) == .orderedAscending
+        }
+    }
+
+    private var primaryRows: [WireCliHarnessStatus] {
+        sortedHarnesses.filter { item in
+            item.installed
+                || orbitFeaturedMacHarnessIds.contains(item.harness_id)
+                || (activeInstallJobs[item.harness_id]?.isActive == true)
+        }
+    }
+
+    private var extraRows: [WireCliHarnessStatus] {
+        let primaryIds = Set(primaryRows.map(\.harness_id))
+        return sortedHarnesses.filter { !primaryIds.contains($0.harness_id) }
+    }
+
+    var body: some View {
+        let visible = showMore ? (primaryRows + extraRows) : primaryRows
+
+        VStack(alignment: .leading, spacing: 10) {
+            if let actionError {
+                Text(actionError)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(palette.danger)
+            }
+
+            VStack(spacing: 0) {
+                if isLoading && visible.isEmpty {
+                    HStack(spacing: 8) {
+                        OrbitMacActivitySpinner(.inline)
+                        Text(OrbitL10n.tr("Scanning CLI harnesses…"))
+                            .font(.system(size: 12))
+                            .foregroundStyle(palette.fgMuted)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 18)
+                } else if visible.isEmpty {
+                    Text(OrbitL10n.tr("Install Claude Code, Codex, OpenCode, or Pi to start coding."))
+                        .font(.system(size: 12))
+                        .foregroundStyle(palette.fgMuted)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 18)
+                } else {
+                    ForEach(Array(visible.enumerated()), id: \.element.id) { idx, row in
+                        if idx > 0 {
+                            OrbitMacHairline()
+                                .padding(.leading, 44)
+                        }
+                        harnessRowView(row)
+                    }
+                }
+            }
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(palette.isDark ? Color.white.opacity(0.045) : Color.black.opacity(0.028))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(palette.isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.06), lineWidth: 0.5)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+            HStack {
+                if !extraRows.isEmpty {
+                    Button(showMore ? OrbitL10n.tr("Show fewer CLIs") : OrbitL10n.fmt("Show more CLIs (%d)", extraRows.count)) {
+                        showMore.toggle()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(palette.fgMuted)
+                }
+                Spacer()
+                Button {
+                    Task { @MainActor in await reloadHarnesses(forceRefresh: true) }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 10.5))
+                        Text(OrbitL10n.tr("Re-check"))
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .foregroundStyle(palette.fgMuted)
+                }
+                .buttonStyle(.plain)
+                .disabled(isLoading)
+            }
+        }
+        .task(id: hostId ?? "local") {
+            await reloadHarnesses(forceRefresh: false)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            Task { @MainActor in await reloadHarnesses(forceRefresh: true) }
+        }
+        .onChange(of: activeDetail?.cliInstallJobsJson) { _, _ in
+            if activeInstallJobs.values.contains(where: { $0.stage == "completed" }) {
+                Task { @MainActor in await reloadHarnesses(forceRefresh: false) }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func harnessRowView(_ row: WireCliHarnessStatus) -> some View {
+        let job = activeInstallJobs[row.harness_id]
+        let isInstalling = startingHarnessIds.contains(row.harness_id) || (job?.isActive == true)
+        let provider = row.provider.flatMap(OrbitMacModalFormat.parseProviderKind) ?? .acp
+        let auth = (row.auth_status ?? "unknown").lowercased()
+
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 11) {
+                OrbitProviderIcon(provider: provider, size: 17)
+                    .frame(width: 20, height: 20)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(row.display_name)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(palette.fgPrimary)
+                            .lineLimit(1)
+                        if row.installed, let ver = row.installed_version, !ver.isEmpty {
+                            Text("v\(ver.replacingOccurrences(of: "^v", with: "", options: .regularExpression))")
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(palette.fgMuted)
+                        }
+                    }
+                    if isInstalling, let detail = job?.stage_detail, !detail.isEmpty {
+                        Text(detail)
+                            .font(.system(size: 11))
+                            .foregroundStyle(palette.fgMuted)
+                            .lineLimit(1)
+                    } else if job?.stage == "failed", let err = job?.error, !err.isEmpty {
+                        Text(err)
+                            .font(.system(size: 11))
+                            .foregroundStyle(palette.danger)
+                            .lineLimit(1)
+                    }
+                }
+
+                Spacer(minLength: 8)
+
+                if isInstalling {
+                    HStack(spacing: 6) {
+                        OrbitMacActivitySpinner(.inline)
+                        if let pct = job?.progress_pct {
+                            Text("\(pct)%")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(palette.fgMuted)
+                        }
+                        if let jobId = job?.job_id, let hostId {
+                            Button {
+                                Task { @MainActor in await cancelInstall(hostId: hostId, jobId: jobId) }
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(palette.fgMuted)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                } else if row.installed {
+                    if auth == "authenticated" {
+                        statusPill(OrbitL10n.tr("Ready"), color: palette.direct)
+                    } else if auth == "unauthenticated" {
+                        if let loginHint = row.login_hint, !loginHint.isEmpty {
+                            copyButton(id: "login:\(row.harness_id)", title: OrbitL10n.tr("Copy Login"), text: loginHint)
+                        } else {
+                            statusPill(OrbitL10n.tr("Login Required"), color: palette.warning)
+                        }
+                    } else {
+                        statusPill(OrbitL10n.tr("Installed"), color: palette.fgSecondary)
+                    }
+                } else if let hostId, (row.can_install ?? false) {
+                    Button {
+                        Task { @MainActor in await installHarness(hostId: hostId, harnessId: row.harness_id) }
+                    } label: {
+                        Text(OrbitL10n.tr("Install"))
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(palette.onPrimary)
+                            .padding(.horizontal, 11)
+                            .frame(height: 24)
+                            .background(palette.primary, in: Capsule())
+                    }
+                    .buttonStyle(OrbitMacTactilePlainButtonStyle())
+                } else if let hint = row.install_hint, !hint.isEmpty {
+                    copyButton(id: "install:\(row.harness_id)", title: OrbitL10n.tr("Copy Cmd"), text: hint)
+                } else {
+                    statusPill(OrbitL10n.tr("Not Installed"), color: palette.fgFaint)
+                }
+            }
+            if isInstalling, let pct = job?.progress_pct {
+                ProgressView(value: Double(pct), total: 100)
+                    .progressViewStyle(.linear)
+                    .controlSize(.mini)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+    }
+
+    private func statusPill(_ label: String, color: Color) -> some View {
+        HStack(spacing: 5) {
+            Circle().fill(color).frame(width: 6, height: 6)
+            Text(label)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(color)
+        }
+    }
+
+    private func copyButton(id: String, title: String, text: String) -> some View {
+        let isCopied = copiedHintId == id
+        return Button {
+            OrbitMacModalFormat.copyToPasteboard(text)
+            copiedHintId = id
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                if copiedHintId == id { copiedHintId = nil }
+            }
+        } label: {
+            Text(isCopied ? OrbitL10n.tr("Copied") : title)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(isCopied ? palette.direct : palette.fgSecondary)
+                .padding(.horizontal, 9)
+                .frame(height: 22)
+                .background(palette.subtleFill, in: Capsule())
+        }
+        .buttonStyle(OrbitMacTactilePlainButtonStyle())
+    }
+
+    private func reloadHarnesses(forceRefresh: Bool) async {
+        guard let core = store.session?.core else { return }
+        isLoading = true
+        defer { isLoading = false }
+        if let hostId {
+            if forceRefresh {
+                _ = await OrbitCoreExecutor.shared.run(lane: .utility) {
+                    try? core.refreshHostCapabilitiesJson(hostId: hostId, force: true)
+                }
+            }
+            if let raw = await OrbitCoreExecutor.shared.run(lane: .utility, {
+                try? core.listCliHarnessesJson(hostId: hostId, includeAcp: false)
+            }),
+               let data = raw.data(using: .utf8),
+               let decoded = try? JSONDecoder().decode([WireCliHarnessStatus].self, from: data) {
+                harnesses = decoded
+                actionError = nil
+                return
+            }
+        }
+        // Fallback while local daemon is still booting
+        if let desktop = store.session?.desktop,
+           let raw = await OrbitCoreExecutor.shared.run(lane: .utility, {
+               try? desktop.probeLocalProviderReadinessJson()
+           }),
+           let data = raw.data(using: .utf8),
+           let rows = try? JSONDecoder().decode([OrbitLocalReadinessRowFallback].self, from: data) {
+            harnesses = rows.map {
+                WireCliHarnessStatus(
+                    harness_id: $0.kind,
+                    provider: $0.kind,
+                    acp_agent_id: nil,
+                    display_name: $0.display_name,
+                    binary_name: $0.kind,
+                    installed: $0.installed,
+                    executable_path: $0.executable_path,
+                    installed_version: nil,
+                    update_method: nil,
+                    can_update: false,
+                    update_command_preview: nil,
+                    install_hint: $0.install_hint,
+                    auth_status: $0.auth_status,
+                    can_guided_login: false,
+                    login_hint: $0.login_hint,
+                    can_install: false,
+                    install_method: nil,
+                    install_preview: nil,
+                    managed_by_orbit: false,
+                    can_uninstall: false
+                )
+            }
+        }
+    }
+
+    private func installHarness(hostId: String, harnessId: String) async {
+        guard let core = store.session?.core else { return }
+        startingHarnessIds.insert(harnessId)
+        actionError = nil
+        defer { startingHarnessIds.remove(harnessId) }
+        do {
+            _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
+                try core.installCliHarnessJson(
+                    hostId: hostId,
+                    harnessId: harnessId,
+                    exposeInLocalBin: true
+                )
+            }
+            await store.fleet.refreshHostDetail(hostId: hostId, core: core)
+        } catch {
+            actionError = error.localizedDescription
+        }
+    }
+
+    private func cancelInstall(hostId: String, jobId: String) async {
+        guard let core = store.session?.core else { return }
+        _ = await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
+            try? core.cancelCliHarnessInstall(hostId: hostId, jobId: jobId)
+        }
+    }
+}
+
+private struct OrbitLocalReadinessRowFallback: Decodable {
     let kind: String
     let display_name: String
     let installed: Bool
@@ -12,17 +383,37 @@ private struct OrbitLocalReadinessRow: Decodable, Identifiable, Equatable {
     let auth_status: String
     let install_hint: String
     let login_hint: String
+}
 
-    var id: String { kind }
+/// Inline Launchpad 0-CLI Install Card shown on macOS whenever the active online host has 0 CLIs.
+struct OrbitMacZeroCliInstallCard: View {
+    @Bindable var store: OrbitMacAppStore
+    let hostId: String
+    let palette: OrbitPalette
 
-    var isAuthenticated: Bool {
-        auth_status.lowercased() == "authenticated"
-    }
-
-    var isUnauthenticated: Bool {
-        auth_status.lowercased() == "unauthenticated"
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(OrbitL10n.tr("Install a coding agent CLI to start"))
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(palette.fgPrimary)
+                Text(OrbitL10n.tr("One-click install into your user folder (also available in your terminal via ~/.local/bin)."))
+                    .font(.system(size: 12))
+                    .foregroundStyle(palette.fgMuted)
+            }
+            OrbitMacCliSetupListView(store: store, hostId: hostId, palette: palette)
+        }
+        .padding(18)
+        .frame(maxWidth: 500)
+        .background(palette.elevated, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(palette.hairline, lineWidth: 0.5)
+        )
     }
 }
+
+// MARK: - Minimalist 1-Step Native macOS Welcome Sheet
 
 public struct OrbitMacOnboardingSheet: View {
     @Bindable var store: OrbitMacAppStore
@@ -30,20 +421,7 @@ public struct OrbitMacOnboardingSheet: View {
     let onDismiss: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    @State private var step: Int = 0
-    @State private var localMachineInfo: FfiLocalMachineInfo?
-    @State private var readinessRows: [OrbitLocalReadinessRow] = []
-    @State private var isProbingReadiness: Bool = false
-    @State private var isPairingLocal: Bool = false
-    @State private var isInstallingCli: Bool = false
-    @State private var cliInstallStatus: String?
-    @State private var addedProjects: [String] = []
-    @State private var copiedHintId: String?
-    @State private var copiedHintResetTask: Task<Void, Never>?
-    @State private var lastReprobeAt: Date = .distantPast
-    @State private var actionError: String?
+    @State private var isRetryingLocal: Bool = false
 
     public init(
         store: OrbitMacAppStore,
@@ -56,44 +434,31 @@ public struct OrbitMacOnboardingSheet: View {
     }
 
     private var localHost: FfiHostCard? {
-        store.fleet.hosts.first(where: { $0.isLocal }) ?? store.fleet.hosts.first
+        store.fleet.hosts.first(where: { $0.isLocal })
     }
 
-    private var isLocalHostOnline: Bool {
-        guard let host = localHost else { return false }
-        return host.connectionState == .onlineDirect || host.connectionState == .onlineRelay
+    private var activeHost: FfiHostCard? {
+        if let sel = store.fleet.selectedHostId,
+           let found = store.fleet.hosts.first(where: { $0.hostId == sel }) {
+            return found
+        }
+        return localHost ?? store.fleet.hosts.first
+    }
+
+    private var isLocalOnline: Bool {
+        guard let localHost else { return false }
+        return localHost.connectionState == .onlineDirect || localHost.connectionState == .onlineRelay
     }
 
     public var body: some View {
         let palette = preferences.resolvedPalette(for: colorScheme)
+        let bootstrap = store.fleet.localBootstrap
+        let stage = bootstrap?.stage ?? "idle"
+        let failed = !isLocalOnline && stage == "failed"
+        let optedOut = !isLocalOnline && (bootstrap?.optedOut ?? false)
 
         VStack(spacing: 0) {
-            // Serene top chrome: minimal 4-segment progress indicator + quiet close button
-            ZStack {
-                HStack(spacing: 6) {
-                    ForEach(0..<4, id: \.self) { idx in
-                        let isCurrent = idx == step
-                        let isDone = idx < step
-                        Button {
-                            withAnimation(OrbitMotion.resolve(OrbitMotion.ui, reduceMotion: reduceMotion)) {
-                                step = idx
-                            }
-                        } label: {
-                            Capsule()
-                                .fill(
-                                    isCurrent
-                                        ? palette.fgPrimary
-                                        : (isDone ? palette.direct.opacity(0.75) : palette.fgFaint.opacity(0.28))
-                                )
-                                .frame(width: isCurrent ? 28 : 10, height: 4)
-                                .padding(.vertical, 8)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .help(stepLabel(for: idx))
-                    }
-                }
-
+            VStack(spacing: 12) {
                 HStack {
                     Spacer()
                     OrbitMacGhostActionButton(cornerRadius: 12, horizontalPadding: 0, minSize: CGSize(width: 24, height: 24)) {
@@ -105,61 +470,80 @@ public struct OrbitMacOnboardingSheet: View {
                     }
                     .help(OrbitL10n.tr("Skip Setup"))
                 }
-            }
-            .padding(.horizontal, 20)
-            .padding(.top, 14)
-            .padding(.bottom, 6)
 
-            // Main stage content
-            ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    if let actionError {
-                        HStack(spacing: 8) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .font(.system(size: 12))
-                                .foregroundStyle(palette.danger)
-                            Text(actionError)
-                                .font(.system(size: 12))
-                                .foregroundStyle(palette.fgPrimary)
-                            Spacer()
-                            Button {
-                                self.actionError = nil
-                            } label: {
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(palette.fgMuted)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 9)
-                        .background(palette.danger.opacity(0.11), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    }
-
-                    Group {
-                        switch step {
-                        case 0:
-                            stepOneDaemonAndHarnesses(palette: palette)
-                        case 1:
-                            stepTwoAddProject(palette: palette)
-                        case 2:
-                            stepThreeShortcutsAndGestures(palette: palette)
-                        default:
-                            stepFourMobilePairingAndReady(palette: palette)
-                        }
-                    }
-                    .id(step)
-                    .transition(.opacity)
+                if let appIcon = NSApp?.applicationIconImage {
+                    Image(nsImage: appIcon)
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: 48, height: 48)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
-                .padding(.horizontal, 30)
-                .padding(.top, 6)
-                .padding(.bottom, 22)
+
+                VStack(spacing: 4) {
+                    Text(OrbitL10n.tr("Welcome to Orbit"))
+                        .font(.system(size: 19, weight: .semibold))
+                        .tracking(-0.3)
+                        .foregroundStyle(palette.fgPrimary)
+                    Text(OrbitL10n.tr("Your local engine connects automatically. Install or sign in to a coding CLI to start."))
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(palette.fgMuted)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 420)
+                }
+
+                // Quiet local engine status capsule
+                HStack(spacing: 8) {
+                    if isLocalOnline {
+                        Circle().fill(palette.direct).frame(width: 7, height: 7)
+                        Text(OrbitL10n.tr("This Mac · Connected"))
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(palette.fgPrimary)
+                    } else if failed || optedOut {
+                        Image(systemName: "laptopcomputer")
+                            .font(.system(size: 12))
+                            .foregroundStyle(failed ? palette.danger : palette.fgMuted)
+                        Text(failed ? OrbitL10n.tr("Couldn't start local Orbit engine") : OrbitL10n.tr("This Mac is disconnected"))
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(palette.fgPrimary)
+                        Spacer(minLength: 4)
+                        Button(optedOut ? OrbitL10n.tr("Connect This Mac") : OrbitL10n.tr("Retry")) {
+                            retryLocal()
+                        }
+                        .controlSize(.mini)
+                        .disabled(isRetryingLocal)
+                    } else {
+                        OrbitMacActivitySpinner(.inline)
+                        Text(OrbitL10n.tr("Starting local Orbit engine…"))
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(palette.fgSecondary)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+            .padding(.horizontal, 24)
+            .padding(.top, 14)
+            .padding(.bottom, 12)
+
+            OrbitMacHairline()
+
+            ScrollView {
+                OrbitMacCliSetupListView(
+                    store: store,
+                    hostId: activeHost?.hostId,
+                    palette: palette
+                )
+                .padding(.horizontal, 24)
+                .padding(.vertical, 16)
             }
             .orbitGlassScrollEdgeEffect(.vertical)
 
-            // Calm footer action bar
+            OrbitMacHairline()
+
             HStack(spacing: 10) {
-                Button(OrbitL10n.tr("Skip Setup")) {
+                Button(OrbitL10n.tr("Skip")) {
                     finishOnboarding()
                 }
                 .buttonStyle(.plain)
@@ -168,725 +552,41 @@ public struct OrbitMacOnboardingSheet: View {
 
                 Spacer()
 
-                if step > 0 {
-                    onboardingActionButton(
-                        title: OrbitL10n.tr("Back"),
-                        systemImage: nil,
-                        isPrimary: false,
-                        palette: palette
-                    ) {
-                        withAnimation(OrbitMotion.resolve(OrbitMotion.ui, reduceMotion: reduceMotion)) {
-                            step = max(0, step - 1)
-                        }
-                    }
-                }
-
-                if step < 3 {
-                    onboardingActionButton(
-                        title: OrbitL10n.tr("Continue"),
-                        systemImage: "arrow.right",
-                        isPrimary: true,
-                        palette: palette
-                    ) {
-                        withAnimation(OrbitMotion.resolve(OrbitMotion.ui, reduceMotion: reduceMotion)) {
-                            step = min(3, step + 1)
-                        }
-                    }
-                } else {
-                    onboardingActionButton(
-                        title: OrbitL10n.tr("Start Using Orbit"),
-                        systemImage: "arrow.right",
-                        isPrimary: true,
-                        palette: palette
-                    ) {
-                        finishOnboarding()
-                        if let firstProject = addedProjects.first {
-                            store.startNewSessionDraft(hostId: localHost?.hostId, cwd: firstProject)
-                        }
-                    }
-                }
-            }
-            .padding(.horizontal, 26)
-            .padding(.vertical, 16)
-        }
-        .frame(width: 640, height: 540)
-        .background(palette.canvas)
-        .environment(\.orbitPalette, palette)
-        .orbitSheetBackdropDismissDisabled(true)
-        .task {
-            await probeLocalEnvironment(force: true)
-        }
-        .onDisappear {
-            copiedHintResetTask?.cancel()
-            copiedHintResetTask = nil
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            guard step == 0 else { return }
-            Task { @MainActor in
-                await probeLocalEnvironment(force: false)
-            }
-        }
-    }
-
-    private func onboardingActionButton(
-        title: String,
-        systemImage: String?,
-        isPrimary: Bool,
-        palette: OrbitPalette,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 5) {
-                Text(title)
-                    .font(.system(size: 12.5, weight: isPrimary ? .semibold : .medium))
-                if let systemImage {
-                    Image(systemName: systemImage)
-                        .font(.system(size: 11, weight: .semibold))
-                }
-            }
-            .foregroundStyle(isPrimary ? palette.onPrimary : palette.fgPrimary)
-            .padding(.horizontal, isPrimary ? 16 : 14)
-            .frame(height: 30)
-            .background(
-                Capsule().fill(isPrimary ? palette.primary : palette.subtleFill)
-            )
-        }
-        .buttonStyle(OrbitMacTactilePlainButtonStyle())
-    }
-
-    private func onboardingHeroHeader(
-        icon: String? = nil,
-        usesAppIcon: Bool = false,
-        title: String,
-        subtitle: String,
-        palette: OrbitPalette
-    ) -> some View {
-        VStack(spacing: 10) {
-            if usesAppIcon, let appIcon = NSApp?.applicationIconImage {
-                Image(nsImage: appIcon)
-                    .resizable()
-                    .interpolation(.high)
-                    .frame(width: 58, height: 58)
-                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .shadow(color: Color.black.opacity(palette.isDark ? 0.35 : 0.12), radius: 14, x: 0, y: 6)
-            } else if let icon {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(palette.subtleFill)
-                        .frame(width: 48, height: 48)
-                    Image(systemName: icon)
-                        .font(.system(size: 21, weight: .light))
-                        .symbolRenderingMode(.hierarchical)
-                        .foregroundStyle(palette.fgPrimary.opacity(0.9))
-                }
-            }
-
-            VStack(spacing: 4) {
-                Text(title)
-                    .font(.system(size: 22, weight: .semibold))
-                    .tracking(-0.4)
-                    .foregroundStyle(palette.fgPrimary)
-                    .multilineTextAlignment(.center)
-                Text(subtitle)
-                    .font(.system(size: 13))
-                    .foregroundStyle(palette.fgMuted)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 440)
-            }
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.top, 2)
-    }
-
-    private func onboardingGroupedContainer<Content: View>(
-        palette: OrbitPalette,
-        @ViewBuilder content: () -> Content
-    ) -> some View {
-        VStack(spacing: 0) {
-            content()
-        }
-        .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(palette.isDark ? Color.white.opacity(0.045) : Color.black.opacity(0.028))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(palette.isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.06), lineWidth: 0.5)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-    }
-
-    private func stepLabel(for idx: Int) -> String {
-        switch idx {
-        case 0: return OrbitL10n.tr("Daemon & CLIs")
-        case 1: return OrbitL10n.tr("Project")
-        case 2: return OrbitL10n.tr("Shortcuts")
-        default: return OrbitL10n.tr("Pair & Ready")
-        }
-    }
-
-    private func stepSubtitle(for idx: Int) -> String {
-        switch idx {
-        case 0: return OrbitL10n.tr("Connect your Mac daemon and inspect installed AI coding CLIs")
-        case 1: return OrbitL10n.tr("Choose your first workspace repository and optional CLI tools")
-        case 2: return OrbitL10n.tr("Keyboard-first navigation tuned for native macOS")
-        default: return OrbitL10n.tr("Pair Orbit on iOS or Android and start orchestrating agents")
-        }
-    }
-
-    @ViewBuilder
-    private func stepOneDaemonAndHarnesses(palette: OrbitPalette) -> some View {
-        VStack(spacing: 18) {
-            onboardingHeroHeader(
-                usesAppIcon: true,
-                title: OrbitL10n.tr("Welcome to Orbit"),
-                subtitle: stepSubtitle(for: 0),
-                palette: palette
-            )
-
-            // Live local daemon status capsule (or one-click connect)
-            HStack(spacing: 8) {
-                if isLocalHostOnline {
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(palette.direct)
-                            .frame(width: 7, height: 7)
-                        Text(localHost?.displayName ?? localMachineInfo?.hostname ?? OrbitL10n.tr("This Mac"))
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(palette.fgPrimary)
-                        if let version = localHost?.daemonVersion, !version.isEmpty {
-                            Text("· v\(version)")
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(palette.fgMuted)
-                        }
-                    }
-                    .padding(.horizontal, 12)
-                    .frame(height: 28)
-                    .background(palette.direct.opacity(palette.isDark ? 0.14 : 0.09), in: Capsule())
-                } else {
-                    Button {
-                        Task { @MainActor in await connectLocalMachine() }
-                    } label: {
-                        HStack(spacing: 6) {
-                            if isPairingLocal {
-                                OrbitMacActivitySpinner(.inline)
-                            } else {
-                                Image(systemName: "bolt.fill")
-                                    .font(.system(size: 11, weight: .semibold))
-                            }
-                            Text(isPairingLocal ? OrbitL10n.tr("Connecting…") : OrbitL10n.tr("Connect This Mac"))
-                                .font(.system(size: 12, weight: .semibold))
-                        }
-                        .foregroundStyle(palette.onPrimary)
-                        .padding(.horizontal, 14)
-                        .frame(height: 28)
-                        .background(palette.primary, in: Capsule())
-                    }
-                    .buttonStyle(OrbitMacTactilePlainButtonStyle())
-                }
-            }
-            .frame(maxWidth: .infinity)
-
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text(OrbitL10n.tr("Detected AI CLI Harnesses"))
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(palette.fgMuted)
-                    Spacer()
-                    if isProbingReadiness {
-                        OrbitMacActivitySpinner(.inline)
-                    } else {
-                        Button {
-                            Task { @MainActor in await probeLocalEnvironment(force: true) }
-                        } label: {
-                            Image(systemName: "arrow.clockwise")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(palette.fgMuted)
-                                .frame(width: 22, height: 22)
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .help(OrbitL10n.tr("Re-check"))
-                    }
-                }
-                .padding(.horizontal, 4)
-
-                onboardingGroupedContainer(palette: palette) {
-                    if readinessRows.isEmpty {
-                        Text(
-                            isProbingReadiness
-                                ? OrbitL10n.tr("Scanning local CLI harnesses…")
-                                : OrbitL10n.tr("Install Claude Code, Codex, Antigravity, or Gemini CLI to launch local agents.")
-                        )
-                        .font(.system(size: 12))
-                        .foregroundStyle(palette.fgMuted)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 18)
-                        .frame(maxWidth: .infinity, alignment: .center)
-                    } else {
-                        ForEach(Array(readinessRows.enumerated()), id: \.element.id) { idx, row in
-                            if idx > 0 {
-                                OrbitMacHairline()
-                                    .padding(.leading, 44)
-                            }
-                            readinessRowCard(row, palette: palette)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private func readinessRowCard(_ row: OrbitLocalReadinessRow, palette: OrbitPalette) -> some View {
-        let statusLabel: String = {
-            if !row.installed { return OrbitL10n.tr("Not Installed") }
-            if row.isAuthenticated { return OrbitL10n.tr("Ready") }
-            if row.isUnauthenticated { return OrbitL10n.tr("Login Required") }
-            return OrbitL10n.tr("Installed")
-        }()
-        let statusColor: Color = {
-            if !row.installed { return palette.fgFaint }
-            if row.isAuthenticated { return palette.direct }
-            if row.isUnauthenticated { return palette.warning }
-            return palette.accentSky
-        }()
-        let commandHint = row.installed ? row.login_hint : row.install_hint
-        let showHintButton = (!row.installed || row.isUnauthenticated) && !commandHint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-
-        return HStack(spacing: 12) {
-            Group {
-                if let provider = OrbitMacModalFormat.parseProviderKind(row.kind) {
-                    OrbitProviderIcon(provider: provider, size: 17)
-                } else {
-                    Image(systemName: "terminal")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(palette.fgMuted)
-                }
-            }
-            .frame(width: 20, height: 20)
-
-            Text(row.display_name)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(palette.fgPrimary)
-                .lineLimit(1)
-
-            if let path = row.executable_path, !path.isEmpty {
-                Text(OrbitPathLogic.shortPath(path))
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(palette.fgFaint)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-
-            Spacer(minLength: 8)
-
-            if showHintButton {
-                let isCopied = copiedHintId == row.id
                 Button {
-                    OrbitMacModalFormat.copyToPasteboard(commandHint)
-                    copiedHintId = row.id
-                    copiedHintResetTask?.cancel()
-                    copiedHintResetTask = Task { @MainActor in
-                        do {
-                            try await Task.sleep(nanoseconds: 1_600_000_000)
-                        } catch {
-                            return
-                        }
-                        guard !Task.isCancelled else { return }
-                        if copiedHintId == row.id { copiedHintId = nil }
-                    }
+                    finishOnboarding()
+                    store.startNewSessionDraft(hostId: activeHost?.hostId)
                 } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
-                            .font(.system(size: 10, weight: .medium))
-                        Text(isCopied ? OrbitL10n.tr("Copied") : OrbitL10n.tr("Copy Cmd"))
-                            .font(.system(size: 11, weight: .medium))
+                    HStack(spacing: 5) {
+                        Text(OrbitL10n.tr("Start Coding"))
+                            .font(.system(size: 12.5, weight: .semibold))
+                        Image(systemName: "arrow.right")
+                            .font(.system(size: 11, weight: .semibold))
                     }
-                    .foregroundStyle(isCopied ? palette.direct : palette.fgSecondary)
-                    .padding(.horizontal, 9)
-                    .frame(height: 22)
-                    .background(palette.subtleFill, in: Capsule())
+                    .foregroundStyle(palette.onPrimary)
+                    .padding(.horizontal, 16)
+                    .frame(height: 30)
+                    .background(Capsule().fill(palette.primary))
                 }
                 .buttonStyle(OrbitMacTactilePlainButtonStyle())
             }
-
-            HStack(spacing: 5) {
-                Circle()
-                    .fill(statusColor)
-                    .frame(width: 6, height: 6)
-                Text(statusLabel)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(row.installed ? statusColor : palette.fgMuted)
-            }
+            .padding(.horizontal, 24)
+            .padding(.vertical, 14)
         }
-        .padding(.horizontal, 14)
-        .frame(height: 44)
+        .frame(width: 520, height: 490)
+        .background(palette.canvas)
+        .environment(\.orbitPalette, palette)
+        .orbitSheetBackdropDismissDisabled(true)
     }
 
-    @ViewBuilder
-    private func stepTwoAddProject(palette: OrbitPalette) -> some View {
-        VStack(spacing: 18) {
-            onboardingHeroHeader(
-                icon: "folder.badge.plus",
-                title: OrbitL10n.tr("Add Your First Project Folder"),
-                subtitle: stepSubtitle(for: 1),
-                palette: palette
-            )
-
-            HStack(spacing: 10) {
-                onboardingActionButton(
-                    title: OrbitL10n.tr("Choose Folder…"),
-                    systemImage: "folder",
-                    isPrimary: true,
-                    palette: palette
-                ) {
-                    chooseProjectFolder()
-                }
-
-                onboardingActionButton(
-                    title: isInstallingCli ? OrbitL10n.tr("Installing…") : OrbitL10n.tr("Install `orbit` CLI to PATH"),
-                    systemImage: "terminal",
-                    isPrimary: false,
-                    palette: palette
-                ) {
-                    Task { @MainActor in await installBundledCli() }
-                }
-            }
-
-            if let cliInstallStatus {
-                HStack(spacing: 6) {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 11))
-                        .foregroundStyle(palette.direct)
-                    Text(cliInstallStatus)
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(palette.fgSecondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-            }
-
-            if !addedProjects.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(OrbitL10n.tr("Added Projects"))
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(palette.fgMuted)
-                        .padding(.horizontal, 4)
-                    onboardingGroupedContainer(palette: palette) {
-                        ForEach(Array(addedProjects.enumerated()), id: \.element) { idx, dir in
-                            if idx > 0 {
-                                OrbitMacHairline()
-                                    .padding(.leading, 38)
-                            }
-                            HStack(spacing: 10) {
-                                Image(systemName: "checkmark.circle.fill")
-                                    .font(.system(size: 13))
-                                    .foregroundStyle(palette.direct)
-                                    .frame(width: 16)
-                                Text(OrbitPathLogic.basename(dir))
-                                    .font(.system(size: 12.5, weight: .medium))
-                                    .foregroundStyle(palette.fgPrimary)
-                                    .lineLimit(1)
-                                Text(OrbitPathLogic.shortPath(dir))
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundStyle(palette.fgFaint)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                Spacer()
-                            }
-                            .padding(.horizontal, 14)
-                            .frame(height: 38)
-                        }
-                    }
-                }
-            }
-
-            if let hostId = localHost?.hostId,
-               let discovered = store.fleet.hostDetailsById[hostId]?.discoveredProjects,
-               !discovered.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(OrbitL10n.tr("Discovered Repositories"))
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(palette.fgMuted)
-                        .padding(.horizontal, 4)
-                    onboardingGroupedContainer(palette: palette) {
-                        let visibleRepos = Array(discovered.prefix(5))
-                        ForEach(Array(visibleRepos.enumerated()), id: \.element.path) { idx, proj in
-                            let alreadyAdded = addedProjects.contains(proj.path)
-                            if idx > 0 {
-                                OrbitMacHairline()
-                                    .padding(.leading, 38)
-                            }
-                            HStack(spacing: 10) {
-                                Image(systemName: proj.isGitRepo ? "arrow.triangle.branch" : "folder")
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(palette.fgMuted)
-                                    .frame(width: 16)
-                                Text(proj.name)
-                                    .font(.system(size: 12.5, weight: .medium))
-                                    .foregroundStyle(palette.fgPrimary)
-                                    .lineLimit(1)
-                                Text(OrbitPathLogic.shortPath(proj.path))
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundStyle(palette.fgFaint)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                Spacer(minLength: 8)
-                                Button {
-                                    guard !alreadyAdded else { return }
-                                    actionError = nil
-                                    Task { @MainActor in
-                                        let ok = await store.addProjectDirectory(hostId: hostId, directory: proj.path)
-                                        guard ok else {
-                                            actionError = store.lastActionError ?? OrbitL10n.tr("Failed to add project directory")
-                                            return
-                                        }
-                                        store.draftCwd = proj.path
-                                        if !addedProjects.contains(proj.path) {
-                                            addedProjects.append(proj.path)
-                                        }
-                                    }
-                                } label: {
-                                    HStack(spacing: 4) {
-                                        Image(systemName: alreadyAdded ? "checkmark" : "plus")
-                                            .font(.system(size: 10, weight: .semibold))
-                                        Text(alreadyAdded ? OrbitL10n.tr("Added") : OrbitL10n.tr("Add"))
-                                            .font(.system(size: 11, weight: .medium))
-                                    }
-                                    .foregroundStyle(alreadyAdded ? palette.direct : palette.fgSecondary)
-                                    .padding(.horizontal, 9)
-                                    .frame(height: 22)
-                                    .background(alreadyAdded ? palette.direct.opacity(0.12) : palette.subtleFill, in: Capsule())
-                                }
-                                .buttonStyle(OrbitMacTactilePlainButtonStyle())
-                            }
-                            .padding(.horizontal, 14)
-                            .frame(height: 40)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func stepThreeShortcutsAndGestures(palette: OrbitPalette) -> some View {
-        let items: [(title: String, chord: String)] = [
-            (
-                OrbitL10n.tr("Command Palette"),
-                store.shortcuts.effectiveChord(for: .commandPalette).macDisplayString
-            ),
-            (
-                OrbitL10n.tr("Quick Open File"),
-                store.shortcuts.effectiveChord(for: .quickOpenFile).macDisplayString
-            ),
-            (
-                OrbitL10n.tr("Workspace Directory"),
-                store.shortcuts.effectiveChord(for: .openWorkspaceDirectory).macDisplayString
-            ),
-            (
-                OrbitL10n.tr("Next Attention"),
-                store.shortcuts.effectiveChord(for: .nextAttention).macDisplayString
-            ),
-            (
-                OrbitL10n.tr("Toggle Inspector"),
-                store.shortcuts.effectiveChord(for: .toggleSidePanel).macDisplayString
-            ),
-            (
-                OrbitL10n.tr("Ask Side Question (/btw)"),
-                store.shortcuts.effectiveChord(for: .toggleSideQuestion).macDisplayString
-            ),
-            (
-                OrbitL10n.tr("Cycle Permission Mode"),
-                store.shortcuts.effectiveChord(for: .cycleMode).macDisplayString
-            ),
-            (
-                OrbitL10n.tr("Global Quick Dispatch"),
-                preferences.globalHotkeyPreset.label
-            ),
-        ]
-
-        VStack(spacing: 18) {
-            onboardingHeroHeader(
-                icon: "command",
-                title: OrbitL10n.tr("Shortcuts"),
-                subtitle: stepSubtitle(for: 2),
-                palette: palette
-            )
-
-            onboardingGroupedContainer(palette: palette) {
-                ForEach(0..<4, id: \.self) { rowIdx in
-                    if rowIdx > 0 {
-                        OrbitMacHairline()
-                    }
-                    HStack(spacing: 0) {
-                        let left = items[rowIdx * 2]
-                        let right = items[rowIdx * 2 + 1]
-                        shortcutRowCell(title: left.title, chord: left.chord, palette: palette)
-                        OrbitMacHairline(axis: .vertical)
-                            .frame(height: 22)
-                        shortcutRowCell(title: right.title, chord: right.chord, palette: palette)
-                    }
-                    .frame(height: 44)
-                }
-            }
-
-            HStack(spacing: 8) {
-                Image(systemName: "hand.draw")
-                    .font(.system(size: 13))
-                    .foregroundStyle(palette.fgMuted)
-                Text(OrbitL10n.tr("Drag files or paste screenshots directly into the Composer. Use ⌘= / ⌘- / ⌘0 anytime to scale the interface."))
-                    .font(.system(size: 12))
-                    .foregroundStyle(palette.fgMuted)
-                    .multilineTextAlignment(.leading)
-            }
-            .padding(.horizontal, 4)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-    }
-
-    private func shortcutRowCell(title: String, chord: String, palette: OrbitPalette) -> some View {
-        HStack(spacing: 8) {
-            Text(title)
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(palette.fgPrimary)
-                .lineLimit(1)
-            Spacer(minLength: 6)
-            OrbitMacKbdBadge(chord, compact: true)
-        }
-        .padding(.horizontal, 14)
-        .frame(maxWidth: .infinity)
-    }
-
-    @ViewBuilder
-    private func stepFourMobilePairingAndReady(palette: OrbitPalette) -> some View {
-        VStack(spacing: 18) {
-            onboardingHeroHeader(
-                icon: "iphone.and.arrow.forward",
-                title: OrbitL10n.tr("Pair & Ready"),
-                subtitle: stepSubtitle(for: 3),
-                palette: palette
-            )
-
-            if let host = localHost {
-                VStack(spacing: 12) {
-                    OrbitMacPairingQrCard(store: store, hostId: host.hostId, qrSize: 168)
-                }
-                .frame(maxWidth: 440)
-            } else {
-                onboardingGroupedContainer(palette: palette) {
-                    VStack(spacing: 10) {
-                        Image(systemName: "checkmark.seal.fill")
-                            .font(.system(size: 28))
-                            .foregroundStyle(palette.direct)
-                        Text(OrbitL10n.tr("Orbit is ready"))
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(palette.fgPrimary)
-                        Text(OrbitL10n.tr("Connect this Mac or add a remote SSH host in Settings → Hosts anytime to generate a mobile pairing QR code."))
-                            .font(.system(size: 12))
-                            .foregroundStyle(palette.fgMuted)
-                            .multilineTextAlignment(.center)
-                    }
-                    .padding(24)
-                    .frame(maxWidth: .infinity)
-                }
-            }
-        }
-        .frame(maxWidth: .infinity)
-    }
-
-    private func probeLocalEnvironment(force: Bool) async {
-        if !force && Date().timeIntervalSince(lastReprobeAt) < 2.5 {
-            return
-        }
-        lastReprobeAt = Date()
+    private func retryLocal() {
         guard let desktop = store.session?.desktop else { return }
-        isProbingReadiness = true
-        defer { isProbingReadiness = false }
-
-        async let machineInfoTask: FfiLocalMachineInfo? = OrbitCoreExecutor.shared.run(lane: .utility) {
-            try? desktop.getLocalMachineInfo()
-        }
-        async let readinessJsonTask: String? = OrbitCoreExecutor.shared.run(lane: .utility) {
-            try? desktop.probeLocalProviderReadinessJson()
-        }
-        let (info, json) = await (machineInfoTask, readinessJsonTask)
-        localMachineInfo = info
-        if let json, let data = json.data(using: .utf8),
-           let decoded = try? JSONDecoder().decode([OrbitLocalReadinessRow].self, from: data) {
-            readinessRows = decoded
-        }
-    }
-
-    private func connectLocalMachine() async {
-        guard let desktop = store.session?.desktop else {
-            actionError = OrbitL10n.tr("Orbit Core is not ready yet")
-            return
-        }
-        isPairingLocal = true
-        actionError = nil
-        defer { isPairingLocal = false }
-        do {
-            _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try desktop.pairLocalHost()
-            }
-            await store.refreshAllOnlineHostsAndActiveStage()
-            store.showToast(OrbitL10n.tr("Connected this Mac to Orbit"), style: .success)
-        } catch {
-            actionError = error.localizedDescription
-        }
-    }
-
-    private func installBundledCli() async {
-        guard let desktop = store.session?.desktop else {
-            actionError = OrbitL10n.tr("Orbit Core is not ready yet")
-            return
-        }
-        isInstallingCli = true
-        actionError = nil
-        defer { isInstallingCli = false }
-        do {
-            let installedPath: String = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try desktop.installBundledCliToPath()
-            }
-            cliInstallStatus = OrbitL10n.fmt("Installed CLI at %@", installedPath)
-            store.showToast(OrbitL10n.tr("Installed orbit CLI to PATH"), style: .success)
-        } catch {
-            actionError = error.localizedDescription
-        }
-    }
-
-    private func chooseProjectFolder() {
-        guard let hostId = localHost?.hostId else {
-            actionError = OrbitL10n.tr("Connect this Mac in Step 1 before adding a project folder")
-            return
-        }
-        actionError = nil
+        isRetryingLocal = true
         Task { @MainActor in
-            let panel = NSOpenPanel()
-            panel.canChooseFiles = false
-            panel.canChooseDirectories = true
-            panel.allowsMultipleSelection = false
-            panel.canCreateDirectories = true
-            panel.prompt = OrbitL10n.tr("Add Project")
-
-            let response: NSApplication.ModalResponse
-            if let hostWindow = NSApp.keyWindow ?? NSApp.mainWindow {
-                response = await panel.beginSheetModal(for: hostWindow)
-            } else {
-                response = panel.runModal()
+            await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
+                try? desktop.ensureLocalDaemonReady(forceRetry: true)
             }
-            guard response == .OK, let url = panel.url else { return }
-            let path = url.path
-            let ok = await store.addProjectDirectory(hostId: hostId, directory: path)
-            guard ok else {
-                actionError = store.lastActionError ?? OrbitL10n.tr("Failed to add project directory")
-                return
-            }
-            store.draftCwd = path
-            if !addedProjects.contains(path) {
-                addedProjects.append(path)
-            }
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            isRetryingLocal = false
         }
     }
 

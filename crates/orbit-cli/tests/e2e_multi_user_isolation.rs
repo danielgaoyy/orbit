@@ -42,6 +42,7 @@ async fn same_machine_multi_user_daemons_auto_isolate_ports_and_block_cross_talk
         let _ = run_daemon(DaemonConfig {
             home_dir: home_a_bg,
             listen_addr: shared_addr,
+            explicit_listen: false,
             relay_url: None,
         })
         .await;
@@ -67,6 +68,7 @@ async fn same_machine_multi_user_daemons_auto_isolate_ports_and_block_cross_talk
         let _ = run_daemon(DaemonConfig {
             home_dir: home_b_bg,
             listen_addr: shared_addr,
+            explicit_listen: false,
             relay_url: None,
         })
         .await;

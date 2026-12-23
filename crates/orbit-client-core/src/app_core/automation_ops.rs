@@ -308,6 +308,14 @@ impl OrbitAppCore {
             [host_id, 25, "list CLI harnesses"] => |request_id| WireMessage::ListCliHarnesses { request_id, include_acp };
         pub async fn update_cli_harnesses_on_host(self: &Arc<Self>, host_id: &str, harness_ids: Vec<String>, include_acp: bool, refresh_models: bool) -> CliHarnessUpdateReport
             [host_id, 600, "update CLI harnesses"] => |request_id| WireMessage::UpdateCliHarnesses { request_id, harness_ids, include_acp, refresh_models };
+        pub async fn refresh_host_capabilities_on_host(self: &Arc<Self>, host_id: &str, force: bool) -> HostCapabilitiesSnapshotView
+            [host_id, 25, "refresh host capabilities"] => |request_id| WireMessage::RefreshHostCapabilities { request_id, force };
+        pub async fn install_cli_harness_on_host(self: &Arc<Self>, host_id: &str, harness_id: String, expose_in_local_bin: bool) -> CliHarnessInstallStartedView
+            [host_id, 30, "install CLI harness"] => |request_id| WireMessage::InstallCliHarness { request_id, harness_id, expose_in_local_bin };
+        pub async fn cancel_cli_harness_install_on_host(self: &Arc<Self>, host_id: &str, job_id: String) -> ()
+            [host_id, 15, "cancel CLI harness install"] => |request_id| WireMessage::CancelCliHarnessInstall { request_id, job_id };
+        pub async fn uninstall_cli_harness_on_host(self: &Arc<Self>, host_id: &str, harness_id: String) -> bool
+            [host_id, 30, "uninstall CLI harness"] => |request_id| WireMessage::UninstallCliHarness { request_id, harness_id };
         pub async fn refresh_provider_models_now_on_host(self: &Arc<Self>, host_id: &str, force_refresh: bool) -> Vec<ProviderModelCatalog>
             [host_id, 45, "refresh provider models"] => |request_id| WireMessage::ListProviderModels { request_id, force_refresh };
         #[allow(clippy::too_many_arguments)]

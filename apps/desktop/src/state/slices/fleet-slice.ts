@@ -429,6 +429,7 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
   let copyBlocksReqSeq = 0;
   const inFlightForks = new Set<string>();
   let onboardingAutoPromptChecked = false;
+  const lastCapRefreshByHost = new Map<string, number>();
 
   const archiveSubagentTargets = (
     hostId: string,
@@ -1128,6 +1129,20 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
     },
 
 
+    async refreshHostCapabilities(hostId: string, force = false): Promise<void> {
+      if (!hostId) return;
+      const now = Date.now();
+      const prev = lastCapRefreshByHost.get(hostId) ?? 0;
+      if (!force && now - prev < 5_000) return;
+      lastCapRefreshByHost.set(hostId, now);
+      try {
+        await orbitIpc.refreshHostCapabilities(hostId, force);
+        await ctx.actions.reloadHostDetail(hostId, true);
+      } catch {
+        // Older daemon or transient offline host: fall back quietly
+      }
+    },
+
     async reloadHostDetail(hostId: string, includeFleetOverview = false): Promise<void> {
       const prevBeforeFetch = getState().hostDetails[hostId];
       let overview: FleetOverviewView | null = null;
@@ -1811,6 +1826,9 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
         "~";
 
       const nextProvider = resolveAvailableDraftProvider(detail, getState().draftProvider);
+      if (targetHostId) {
+        void ctx.actions.refreshHostCapabilities(targetHostId, false);
+      }
       const draftKey = `draft::${targetHostId ?? "none"}`;
 
       setState((s) => {

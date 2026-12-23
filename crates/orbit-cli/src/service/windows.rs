@@ -1765,6 +1765,7 @@ Probe $cmd $sid $local scm-migrate
                         listen_addr: persisted
                             .listen_addr
                             .unwrap_or_else(super::super::default_daemon_listen),
+                        explicit_listen: false,
                         relay_url: persisted.relay_url,
                     };
                     orbit_daemon::run_daemon_until(config, exporter, async move {

@@ -153,12 +153,12 @@ struct StageUnpairedZeroStateView: View {
                             .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                             .accessibilityHidden(true)
 
-                        Text(OrbitL10n.tr("Pair Your First Host"))
+                        Text(OrbitL10n.tr("Connect to Your Computer"))
                             .font(OrbitTypography.title)
                             .foregroundStyle(palette.fgPrimary)
                             .accessibilityAddTraits(.isHeader)
 
-                        let pairHintRaw = OrbitL10n.tr("Run `orbit pair` on your Mac or Linux workstation to stream agents over LAN or E2EE Relay.")
+                        let pairHintRaw = OrbitL10n.tr("Open Orbit on your computer (or run `orbit pair` in a terminal) and scan the QR code to connect.")
                         Group {
                             if let parsed = try? AttributedString(
                                 markdown: pairHintRaw,

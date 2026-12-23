@@ -249,9 +249,27 @@ pub fn is_cli_on_path() -> bool {
 
     #[cfg(not(target_os = "windows"))]
     {
-        std::env::var("PATH")
+        if std::env::var("PATH")
             .ok()
             .is_some_and(|p| path_entries_contain_dir(&p, bin_dir, false))
+        {
+            return true;
+        }
+        // GUI apps launched from Finder/Spotlight/desktop launchers inherit a minimal PATH;
+        // also check `/usr/local/bin/orbit`, `/opt/homebrew/bin/orbit`, and the user's cached
+        // login-shell PATH so already-installed CLIs are accurately recognized.
+        if Path::new("/usr/local/bin/orbit").is_file()
+            || Path::new("/opt/homebrew/bin/orbit").is_file()
+            || Path::new("/usr/bin/orbit").is_file()
+        {
+            return true;
+        }
+        orbit_providers::shell_snapshot::cached_login_shell_path_dirs()
+            .iter()
+            .any(|dir| {
+                normalize_path_entry(&dir.to_string_lossy(), false)
+                    == normalize_path_entry(&bin_dir.to_string_lossy(), false)
+            })
     }
 }
 

@@ -296,6 +296,10 @@ export class OrbitHarmonyCore {
   listCliHarnessesJson(hostId: string, includeAcp: boolean): Promise<string>;
   updateCliHarnessesJson(hostId: string, harnessIdsJson: string, includeAcp: boolean, refreshModels: boolean): Promise<string>;
   refreshProviderModelsNowJson(hostId: string, forceRefresh: boolean): Promise<string>;
+  refreshHostCapabilitiesJson(hostId: string, force: boolean): Promise<string>;
+  installCliHarnessJson(hostId: string, harnessId: string, exposeInLocalBin: boolean): Promise<string>;
+  cancelCliHarnessInstall(hostId: string, jobId: string): Promise<void>;
+  uninstallCliHarness(hostId: string, harnessId: string): Promise<boolean>;
   setHostMeshParticipateJson(hostId: string, participate: boolean): string;
   personalAgentBriefingJson(primaryRouterHostId?: string | null): string;
   personalAgentBriefingJsonAsync(primaryRouterHostId?: string | null): Promise<string>;

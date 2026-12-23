@@ -120,6 +120,7 @@ impl LinkTask {
                     .await;
 
                     run_online_link(
+                        &self.manager,
                         &row.registration_id,
                         &row.mesh_id,
                         &remote_host_id,
@@ -247,7 +248,9 @@ impl LinkTask {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_online_link(
+    manager_weak: &Weak<ConnectedHostsManager>,
     registration_id: &str,
     mesh_id: &str,
     remote_host_id: &str,
@@ -285,6 +288,49 @@ async fn run_online_link(
                             host_id: remote_host_id.to_owned(),
                             event,
                         });
+                    }
+                    WireMessage::HostCapabilitiesUpdated {
+                        available_providers,
+                        ..
+                    } => {
+                        if let Some(manager) = manager_weak.upgrade() {
+                            let hostname = {
+                                let mut links = manager.links.write().await;
+                                if let Some(link) = links.get_mut(registration_id) {
+                                    if let Some(ref mut info) = link.remote_info {
+                                        info.available_providers = available_providers.clone();
+                                        Some(info.hostname.clone())
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Ok(Some(row)) = manager.store.get_connected_host(registration_id)
+                            {
+                                let hname = hostname
+                                    .or(row.cached_hostname.clone())
+                                    .unwrap_or_default();
+                                let _ = manager.store.update_connected_host_cache(
+                                    registration_id,
+                                    remote_host_id,
+                                    &hname,
+                                    &available_providers,
+                                );
+                                if let Ok(Some(updated_row)) =
+                                    manager.store.get_connected_host(registration_id)
+                                {
+                                    let links = manager.links.read().await;
+                                    if let Some(link) = links.get(registration_id) {
+                                        let summary = build_summary(&updated_row, Some(link));
+                                        let _ = manager
+                                            .status_updates_tx
+                                            .send((updated_row.mesh_id.clone(), summary));
+                                    }
+                                }
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -393,7 +439,17 @@ mod tests {
             .expect("fill queue");
         let (incoming, rx) = mpsc::channel(1);
         let (events, _) = broadcast::channel(1);
-        let online = run_online_link("reg", "mesh", "peer", &tx, rx, &pending, &events);
+        let manager_weak = Weak::new();
+        let online = run_online_link(
+            &manager_weak,
+            "reg",
+            "mesh",
+            "peer",
+            &tx,
+            rx,
+            &pending,
+            &events,
+        );
         tokio::pin!(online);
         // Keep the queue full through the interval's immediate first tick.
         tokio::select! {
@@ -423,7 +479,17 @@ mod tests {
         let (events, _) = broadcast::channel(1);
         let (tx, mut out) = mpsc::channel(1);
         let (_incoming, rx) = mpsc::channel(1);
-        let online = run_online_link("reg", "mesh", "peer", &tx, rx, &pending, &events);
+        let manager_weak = Weak::new();
+        let online = run_online_link(
+            &manager_weak,
+            "reg",
+            "mesh",
+            "peer",
+            &tx,
+            rx,
+            &pending,
+            &events,
+        );
         tokio::select! {
             _ = online => panic!("healthy peer closed"),
             msg = out.recv() => assert!(matches!(msg, Some(WireMessage::Ping { .. }))),
@@ -431,7 +497,17 @@ mod tests {
         }
         drop(out);
         let (_incoming, rx) = mpsc::channel(1);
-        let online = run_online_link("reg", "mesh", "peer", &tx, rx, &pending, &events);
+        let manager_weak = Weak::new();
+        let online = run_online_link(
+            &manager_weak,
+            "reg",
+            "mesh",
+            "peer",
+            &tx,
+            rx,
+            &pending,
+            &events,
+        );
         tokio::time::timeout(Duration::from_secs(1), online)
             .await
             .expect("closed writer");

@@ -4032,6 +4032,7 @@ fn board_cas_capability_blocks_guarded_writes_on_legacy_daemon_welcome_and_allow
                 supports_rich_side_sessions: false,
                 supports_exact_create_mode: false,
                 supports_media_preview: false,
+                supports_cli_install: false,
             }),
         },
     );
@@ -7045,6 +7046,7 @@ fn qr_pairing_preserves_friendly_label_across_welcome_hostname_update() {
                 available_providers: vec![],
                 supports_exact_create_mode: true,
                 supports_media_preview: true,
+                supports_cli_install: false,
                 supports_rich_side_sessions: true,
                 supports_safe_queue_flush: true,
                 board_cas_supported: true,
@@ -8184,6 +8186,7 @@ fn welcome_adopts_daemon_relay_and_apply_relay_to_fleet_updates_all_hosts() {
                 supports_rich_side_sessions: false,
                 supports_exact_create_mode: false,
                 supports_media_preview: false,
+                supports_cli_install: false,
             }),
         },
     );
@@ -8510,6 +8513,7 @@ fn agent_message_delivery_updates_fold_in_place_across_stage_and_stage_delta() {
                 supports_rich_side_sessions: false,
                 supports_exact_create_mode: false,
                 supports_media_preview: false,
+                supports_cli_install: false,
             }),
         },
     );
@@ -9186,6 +9190,7 @@ fn welcome_merges_shareable_direct_endpoints_and_filters_loopback() {
                 supports_rich_side_sessions: false,
                 supports_exact_create_mode: false,
                 supports_media_preview: false,
+                supports_cli_install: false,
             }),
         },
     );
@@ -9446,6 +9451,7 @@ fn welcome_upgrades_legacy_ssh_relay_to_modern_cloudflare_relay_and_promotes_fle
                 supports_rich_side_sessions: false,
                 supports_exact_create_mode: false,
                 supports_media_preview: false,
+                supports_cli_install: false,
             }),
         },
     );
@@ -9497,6 +9503,7 @@ fn welcome_upgrades_legacy_ssh_relay_to_modern_cloudflare_relay_and_promotes_fle
                 supports_rich_side_sessions: false,
                 supports_exact_create_mode: false,
                 supports_media_preview: false,
+                supports_cli_install: false,
             }),
         },
     );
@@ -10677,6 +10684,7 @@ fn safe_queue_flush_capability_negotiation_and_reorder_rollback() {
                 supports_rich_side_sessions: false,
                 supports_exact_create_mode: false,
                 supports_media_preview: false,
+                supports_cli_install: false,
             }),
         },
     );
@@ -10857,6 +10865,7 @@ fn r3_01_safe_queue_flush_bound_to_session_gen_and_pre_welcome_window_sends_zero
         supports_rich_side_sessions: false,
         supports_exact_create_mode: false,
         supports_media_preview: false,
+        supports_cli_install: false,
     };
     core.handle_inbound_wire_for_gen(
         &hid,
@@ -18491,6 +18500,7 @@ fn welcome_reconcile_cleans_tun_and_stale_endpoints_and_respects_loopback_mode()
                 supports_rich_side_sessions: false,
                 supports_exact_create_mode: false,
                 supports_media_preview: false,
+                supports_cli_install: false,
             }),
         },
     );
@@ -24761,4 +24771,163 @@ fn pending_agent_read_guard_blocks_stale_finished_and_allows_newer_or_manual_unr
     let mut caught_up = make_summary(42, 42, AttentionState::None);
     assert!(guard.apply_or_should_retire(&mut caught_up));
     assert_eq!(caught_up.read_seq, 42);
+}
+
+#[test]
+fn welcome_empty_providers_clears_state_and_capabilities_update_live() {
+    let core = OrbitAppCore::open_in_memory_with_discovery(false).expect("core");
+    let kp = orbit_crypto::HostIdentityKeypair::generate().expect("kp");
+    let host_id = kp.host_id().expect("host_id");
+    let offer = orbit_crypto::PairingOffer {
+        host_id: host_id.clone(),
+        hostname: "clean-mac".into(),
+        label: None,
+        daemon_pubkey_b64: kp.public_key_b64,
+        direct_endpoints: vec!["ws://127.0.0.1:6868/ws".into()],
+        relay_url: None,
+        pairing_secret: "secret_clean_0123456789abcdef01234567".into(),
+    };
+    core.pair_host(&offer.to_qr_uri().expect("uri"))
+        .expect("pair");
+
+    // 1. Fresh host must NEVER fabricate fake providers before Welcome.
+    let initial = core.host_detail(&host_id).expect("detail");
+    assert!(
+        initial.host.available_providers.is_empty(),
+        "new host should start with empty available_providers, not fake CLIs"
+    );
+
+    // 2. Empty Welcome must clear any prior provider list and surface supports_cli_install.
+    {
+        let mut guard = core.hosts.write().expect("hosts");
+        let st = guard.get_mut(&host_id).expect("state");
+        st.available_providers = vec![ProviderKind::Codex];
+    }
+    core.handle_inbound_wire(
+        &host_id,
+        WireMessage::Welcome {
+            host: Box::new(orbit_protocol::HostInfo {
+                host_id: host_id.clone(),
+                hostname: "clean-mac".into(),
+                os: "macos".into(),
+                arch: "aarch64".into(),
+                public_key_b64: "pk".into(),
+                protocol_version: orbit_protocol::PROTOCOL_VERSION,
+                daemon_version: "0.16.7".into(),
+                available_providers: vec![],
+                relay_url: None,
+                direct_endpoints: vec![],
+                board_cas_supported: true,
+                supports_safe_queue_flush: true,
+                composer_draft_sync_supported: true,
+                supports_rich_side_sessions: true,
+                supports_exact_create_mode: true,
+                supports_media_preview: true,
+                supports_cli_install: true,
+            }),
+        },
+    );
+    let after_welcome = core.host_detail(&host_id).expect("detail");
+    assert!(
+        after_welcome.host.available_providers.is_empty(),
+        "Welcome with empty available_providers must overwrite stale list"
+    );
+    assert!(after_welcome.host.supports_cli_install);
+
+    // 3. Live HostCapabilitiesUpdated adds newly installed CLI and readiness without reconnect.
+    let readiness = vec![orbit_protocol::ProviderReadinessInfo {
+        kind: ProviderKind::ClaudeCode,
+        display_name: "Claude Code".into(),
+        installed: true,
+        executable_path: Some("/home/u/.local/share/orbit/tools/bin/claude".into()),
+        auth_status: orbit_protocol::ProviderAuthStatus::Unauthenticated,
+        install_hint: String::new(),
+        login_hint: "claude login".into(),
+    }];
+    core.handle_inbound_wire(
+        &host_id,
+        WireMessage::HostCapabilitiesUpdated {
+            request_id: None,
+            available_providers: vec![ProviderKind::ClaudeCode],
+            readiness: readiness.clone(),
+            acp_installed_count: 0,
+        },
+    );
+    let after_caps = core.host_detail(&host_id).expect("detail");
+    assert_eq!(
+        after_caps.host.available_providers,
+        vec![ProviderKind::ClaudeCode]
+    );
+    assert_eq!(after_caps.provider_readiness, readiness);
+
+    // 4. Install job updates and uninstall events update HostDetailView.cli_install_jobs.
+    let job = orbit_protocol::CliHarnessInstallJob {
+        job_id: "job_1".into(),
+        harness_id: "claude_code".into(),
+        display_name: "Claude Code".into(),
+        stage: orbit_protocol::CliInstallStage::Downloading,
+        progress_pct: Some(42),
+        bytes_downloaded: 1024,
+        bytes_total: Some(4096),
+        stage_detail: Some("Downloading...".into()),
+        installed_version: None,
+        executable_path: None,
+        user_bin_link: None,
+        can_guided_login: true,
+        error: None,
+    };
+    core.handle_inbound_wire(
+        &host_id,
+        WireMessage::CliHarnessInstallUpdated {
+            job: Box::new(job.clone()),
+        },
+    );
+    let during_install = core.host_detail(&host_id).expect("detail");
+    assert_eq!(during_install.cli_install_jobs.len(), 1);
+    assert_eq!(during_install.cli_install_jobs[0].progress_pct, Some(42));
+
+    core.handle_inbound_wire(
+        &host_id,
+        WireMessage::CliHarnessUninstalled {
+            request_id: Uuid::new_v4(),
+            harness_id: "claude_code".into(),
+            removed: true,
+        },
+    );
+    let after_uninstall = core.host_detail(&host_id).expect("detail");
+    assert!(after_uninstall.cli_install_jobs.is_empty());
+}
+
+#[test]
+fn removing_local_host_persists_opt_out_until_cleared() {
+    let core = OrbitAppCore::open_in_memory_with_discovery(false).expect("core");
+    let kp = orbit_crypto::HostIdentityKeypair::generate().expect("kp");
+    let host_id = kp.host_id().expect("host_id");
+    let offer = orbit_crypto::PairingOffer {
+        host_id: host_id.clone(),
+        hostname: "my-laptop".into(),
+        label: None,
+        daemon_pubkey_b64: kp.public_key_b64,
+        direct_endpoints: vec!["ws://127.0.0.1:6868/ws".into()],
+        relay_url: None,
+        pairing_secret: "secret_local_0123456789abcdef01234567".into(),
+    };
+    core.pair_host(&offer.to_qr_uri().expect("uri"))
+        .expect("pair");
+    {
+        let mut guard = core.hosts.write().expect("hosts");
+        guard.get_mut(&host_id).expect("state").is_local = true;
+    }
+    assert!(!core.is_local_host_opted_out());
+
+    core.remove_host(&host_id).expect("remove local host");
+    assert!(
+        core.is_local_host_opted_out(),
+        "removing a local host must persist local opt-out so auto-connect does not fight user choice"
+    );
+    assert!(core.fleet_overview().local_bootstrap.opted_out);
+
+    core.set_local_host_opted_out(false);
+    assert!(!core.is_local_host_opted_out());
+    assert!(!core.fleet_overview().local_bootstrap.opted_out);
 }

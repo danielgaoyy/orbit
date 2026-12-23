@@ -17,11 +17,11 @@ pub(crate) const MODEL_CATALOG_CACHE_FILENAME: &str = "model-catalog-cache.json"
 pub(crate) const MODEL_CATALOG_CACHE_TTL: Duration = Duration::from_secs(6 * 3600);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct ProviderBinaryFingerprint {
-    provider: String,
-    path: String,
-    mtime_secs: u64,
-    len: u64,
+pub(crate) struct ProviderBinaryFingerprint {
+    pub(crate) provider: String,
+    pub(crate) path: String,
+    pub(crate) mtime_secs: u64,
+    pub(crate) len: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,7 +43,7 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn compute_installed_provider_fingerprints() -> Vec<ProviderBinaryFingerprint> {
+pub(crate) fn compute_installed_provider_fingerprints() -> Vec<ProviderBinaryFingerprint> {
     let mut fps: Vec<ProviderBinaryFingerprint> = discover_installed_providers()
         .into_iter()
         .map(|p| {

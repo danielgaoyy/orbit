@@ -1,5 +1,6 @@
 use orbit_client_core::app_core::{
     AgentCardView, ClientProjectView, DirectoryListingView, FleetOverviewView, HostCardView,
+    LocalBootstrapStatusView,
 };
 use orbit_client_core::contract::GitReposInspectionView;
 use orbit_protocol::{
@@ -25,10 +26,18 @@ ffi_from_struct!(HostCardView => FfiHostCard {
     direct_endpoints, relay_url, connection_state, last_error, vec available_providers,
     workspace_count, agent_count, pending_approval_count, supports_server_queue, is_local,
     mesh_participate, supports_safe_queue_flush, board_cas_supported,
-    composer_draft_sync_supported, supports_rich_side_sessions
+    composer_draft_sync_supported, supports_rich_side_sessions, supports_cli_install
 });
-ffi_from_struct!(FleetOverviewView => FfiFleetOverview {
-    revision, total_pending_approvals, vec hosts, vec projects, project_order
+ffi_from_struct!(LocalBootstrapStatusView => FfiLocalBootstrapStatus {
+    stage, error, opted_out
+});
+ffi_from_struct!(FleetOverviewView => FfiFleetOverview |v| {
+    revision,
+    total_pending_approvals,
+    hosts: ffi_vec(v.hosts),
+    projects: ffi_vec(v.projects),
+    project_order,
+    local_bootstrap: Some(v.local_bootstrap.into()),
 });
 ffi_from_struct!(NestedGitRepo => FfiNestedGitRepo { path, relative_path, name, git_branch });
 ffi_from_struct!(GitReposInspectionView => FfiGitReposInspection {

@@ -154,6 +154,8 @@ pub struct HostCardView {
     #[serde(default)]
     pub supports_rich_side_sessions: bool,
     #[serde(default)]
+    pub supports_cli_install: bool,
+    #[serde(default)]
     pub is_local: bool,
     #[serde(default = "default_true")]
     pub mesh_participate: bool,
@@ -190,10 +192,46 @@ impl Default for HostCardView {
             board_cas_supported: false,
             composer_draft_sync_supported: false,
             supports_rich_side_sessions: false,
+            supports_cli_install: false,
             is_local: false,
             mesh_participate: true,
         }
     }
+}
+
+/// Non-blocking startup status for automatic local Orbit daemon bootstrap on desktop clients.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalBootstrapStatusView {
+    /// `"idle"` | `"installing_runtime"` | `"starting_daemon"` | `"connecting"` | `"ready"` | `"failed"`
+    pub stage: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub opted_out: bool,
+}
+
+impl Default for LocalBootstrapStatusView {
+    fn default() -> Self {
+        Self {
+            stage: "idle".to_string(),
+            error: None,
+            opted_out: false,
+        }
+    }
+}
+
+/// Live host provider capabilities & authentication readiness returned by `RefreshHostCapabilities`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HostCapabilitiesSnapshotView {
+    pub available_providers: Vec<ProviderKind>,
+    pub readiness: Vec<ProviderReadinessInfo>,
+}
+
+/// Immediate acknowledgment returned when a one-click CLI install job starts on a host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliHarnessInstallStartedView {
+    pub job_id: String,
+    pub harness_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -204,6 +242,8 @@ pub struct FleetOverviewView {
     pub projects: Vec<ClientProjectView>,
     #[serde(default)]
     pub project_order: Vec<String>,
+    #[serde(default)]
+    pub local_bootstrap: LocalBootstrapStatusView,
 }
 
 /// Projected queued prompt row on `AgentCardView`, distinguishing client-local optimistic
@@ -512,6 +552,10 @@ pub struct HostDetailView {
     pub active_failovers: Vec<ConversationFailoverState>,
     #[serde(default)]
     pub active_account_logins: Vec<AccountLoginSession>,
+    #[serde(default)]
+    pub provider_readiness: Vec<ProviderReadinessInfo>,
+    #[serde(default)]
+    pub cli_install_jobs: Vec<CliHarnessInstallJob>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2911,6 +2955,7 @@ pub fn project_fleet_overview(
         projects,
         project_order,
         total_pending_approvals,
+        local_bootstrap: LocalBootstrapStatusView::default(),
     }
 }
 

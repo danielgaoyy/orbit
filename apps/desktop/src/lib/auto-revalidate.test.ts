@@ -378,11 +378,13 @@ describe("Zero-manual-refresh structural contracts", () => {
     assert.match(quotaPillSrc, /useAutoRevalidate/);
     assert.doesNotMatch(quotaPillSrc, /openSettings/);
 
-    // Onboarding removes Step 2 Refresh while keeping Step 1 Reconnect and Step 2 error Retry
+    // Minimalist 1-step Welcome Guide relies on auto-revalidation and keeps local Retry & error Retry
     const onboardingSrc = readSrc("components/onboarding/onboarding-guide.tsx");
+    const cliSetupSrc = readSrc("components/onboarding/cli-setup-card.tsx");
     assert.doesNotMatch(onboardingSrc, /t\("common\.refresh"\)/);
-    assert.match(onboardingSrc, /t\("banner\.reconnect"\)/);
-    assert.match(onboardingSrc, /t\("common\.retry"\)/);
+    assert.match(onboardingSrc, /t\("onboarding\.retryLocal"\)/);
+    assert.match(cliSetupSrc, /useAutoRevalidate/);
+    assert.match(cliSetupSrc, /t\("common\.retry"\)/);
 
     // Legitimate domain actions remain intact
     assert.match(readSrc("components/settings/host-lsp-section.tsx"), /<RotateCw\b/);

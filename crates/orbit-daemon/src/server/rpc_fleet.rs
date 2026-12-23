@@ -324,7 +324,32 @@ async fn handle_wire_rpc_fleet_inner(
 
     let req = rpc_dispatch_wire!(ctx, req;
         DiscoverFleetRouterHosts { request_id: r } [pr = Arc::clone(&runtime.personal_router), scope = session_scope.cloned()] => WireMessage::FleetRouterHostsSnapshot { request_id: r, hosts: pr.discover_fleet_router_hosts_for_scope(scope.as_ref()).await };
-        ListProviderModels { request_id: r, force_refresh } [rt = Arc::clone(runtime)] => WireMessage::ProviderModelsSnapshot { request_id: r, catalogs: rt.get_or_probe_provider_catalogs(force_refresh).await };
+        ListProviderModels { request_id: r, force_refresh } [rt = Arc::clone(runtime)] => {
+            if force_refresh {
+                let _ = rt.refresh_host_capabilities(true).await;
+            }
+            WireMessage::ProviderModelsSnapshot { request_id: r, catalogs: rt.get_or_probe_provider_catalogs(force_refresh).await }
+        };
+        RefreshHostCapabilities { request_id: r, force } [rt = Arc::clone(runtime)] => {
+            let (available_providers, readiness, acp_installed_count) = rt.refresh_host_capabilities(force).await;
+            WireMessage::HostCapabilitiesUpdated { request_id: Some(r), available_providers, readiness, acp_installed_count }
+        };
+        InstallCliHarness { request_id: r, harness_id, expose_in_local_bin } [rt = Arc::clone(runtime)] => {
+            match rt.harness_installer.start_install(Arc::clone(&rt), harness_id, expose_in_local_bin).await {
+                Ok((job_id, normalized_id)) => WireMessage::CliHarnessInstallStarted { request_id: r, job_id, harness_id: normalized_id },
+                Err(e) => rpc_err(r, "install_cli_harness_failed", e),
+            }
+        };
+        CancelCliHarnessInstall { request_id: r, job_id } [rt = Arc::clone(runtime)] => {
+            let _ = rt.harness_installer.cancel_install(&job_id).await;
+            WireMessage::Ack { request_id: r }
+        };
+        UninstallCliHarness { request_id: r, harness_id } [rt = Arc::clone(runtime)] => {
+            match rt.harness_installer.uninstall(&rt, &harness_id).await {
+                Ok(removed) => WireMessage::CliHarnessUninstalled { request_id: r, harness_id, removed },
+                Err(e) => rpc_err(r, "uninstall_cli_harness_failed", e),
+            }
+        };
         CancelSideQuestion { request_id: r, target_request_id } [ss = Arc::clone(&runtime.side_sessions)] => { let _ = ss.cancel_request(target_request_id).await; WireMessage::Ack { request_id: r } };
         TestImChannel { request_id: r, channel_id, target_chat_id, message } [im = Arc::clone(&runtime.im_channels)] => { let (ok, detail) = im.test_channel(&channel_id, &target_chat_id, &message).await; WireMessage::ImChannelTestResponse { request_id: r, ok, detail } };
         TestPushNotification { request_id: r, device_id } [p = Arc::clone(&runtime.push)] => { let res = p.test_push(device_id.as_deref()).await; WireMessage::PushTestResponse { request_id: r, attempted: res.attempted, delivered: res.delivered, detail: res.detail } };

@@ -624,6 +624,16 @@ const MOCK_TAURI_INIT_SCRIPT = `(() => {
           };
         case "refresh_provider_models_now":
           return [];
+        case "refresh_host_capabilities":
+          return { available_providers: ["claude_code", "codex", "antigravity"], readiness: [] };
+        case "install_cli_harness":
+          return { job_id: "job_smoke_1", harness_id: args.harnessId ?? "claude_code" };
+        case "cancel_cli_harness_install":
+          return null;
+        case "uninstall_cli_harness":
+          return true;
+        case "retry_local_bootstrap":
+          return null;
         case "upsert_permission_rule":
           return {
             id: args.rule?.id ?? "pr_smoke_1",

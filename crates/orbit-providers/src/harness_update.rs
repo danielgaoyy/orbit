@@ -645,39 +645,50 @@ async fn inspect_cli_harnesses_filtered(
 ) -> Vec<CliHarnessStatus> {
     let home_owned = home_dir.to_path_buf();
     let filter_owned = filter_ids.cloned();
-    let (native_entries, acp_entries): (
+    type HarnessDiscoveryBatch = (
         Vec<(ProviderKind, Option<PathBuf>)>,
         Vec<AcpAgentAvailability>,
-    ) = tokio::task::spawn_blocking(move || {
-        let search_dirs = default_executable_search_dirs();
-        let natives = ProviderKind::native_all()
-            .iter()
-            .copied()
-            .filter(|kind| {
-                filter_owned
-                    .as_ref()
-                    .is_none_or(|set| set.contains(kind.slug()))
-            })
-            .map(|kind| (kind, find_provider_executable_in(kind, &search_dirs)))
-            .collect();
-        // Hermes uses ACP for the session, but ships its own CLI and updater. Keep
-        // every other registry entry (including replacements) behind include_acp.
-        let acps = list_acp_agents(&home_owned)
-            .into_iter()
-            .filter(|a| {
-                let harness_id = format!("acp:{}", a.spec.id);
-                let passes_filter = filter_owned
-                    .as_ref()
-                    .is_none_or(|set| set.contains(&harness_id));
-                a.installed
-                    && passes_filter
-                    && (include_acp || (a.spec.id == "hermes" && a.spec.command == "hermes"))
-            })
-            .collect();
-        (natives, acps)
-    })
-    .await
-    .unwrap_or_default();
+        HashMap<ProviderKind, orbit_protocol::ProviderAuthStatus>,
+        crate::harness_install::ManagedToolsManifest,
+    );
+    let (native_entries, acp_entries, readiness_map, managed_manifest): HarnessDiscoveryBatch =
+        tokio::task::spawn_blocking(move || {
+            let search_dirs = default_executable_search_dirs();
+            let readiness = crate::readiness::probe_local_provider_readiness();
+            let readiness_map: HashMap<ProviderKind, orbit_protocol::ProviderAuthStatus> =
+                readiness
+                    .into_iter()
+                    .map(|r| (r.kind, r.auth_status))
+                    .collect();
+            let managed_manifest = crate::harness_install::load_managed_manifest(&home_owned);
+            let natives = ProviderKind::native_all()
+                .iter()
+                .copied()
+                .filter(|kind| {
+                    filter_owned
+                        .as_ref()
+                        .is_none_or(|set| set.contains(kind.slug()))
+                })
+                .map(|kind| (kind, find_provider_executable_in(kind, &search_dirs)))
+                .collect();
+            // Hermes is surfaced as a first-class engine even when not yet installed so users can
+            // install or update it from one unified view; other ACP registry entries remain behind
+            // `include_acp` (or an explicit filter).
+            let acps = list_acp_agents(&home_owned)
+                .into_iter()
+                .filter(|a| {
+                    let harness_id = format!("acp:{}", a.spec.id);
+                    let passes_filter = filter_owned
+                        .as_ref()
+                        .is_none_or(|set| set.contains(&harness_id));
+                    let is_hermes = a.spec.id == "hermes" && a.spec.command == "hermes";
+                    passes_filter && (is_hermes || (include_acp && a.installed))
+                })
+                .collect();
+            (natives, acps, readiness_map, managed_manifest)
+        })
+        .await
+        .unwrap_or_default();
 
     let tool_finder = |name: &str| find_executable(name);
     let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_VERSION_PROBES));
@@ -687,10 +698,24 @@ async fn inspect_cli_harnesses_filtered(
 
     for (idx, (kind, exe)) in native_entries.into_iter().enumerate() {
         let sem = Arc::clone(&semaphore);
+        let harness_id = kind.slug().to_string();
+        let managed = managed_manifest.harnesses.contains_key(&harness_id);
         let plan = exe
             .as_deref()
             .and_then(|p| resolve_native_update_plan(kind, p, &tool_finder));
-        let (install_hint, _) = provider_hints(kind);
+        let (install_hint, login_hint) = provider_hints(kind);
+        let install_plan = crate::harness_install::inspect_install_plan(home_dir, &harness_id);
+        let auth_status = exe.as_ref().and_then(|_| readiness_map.get(&kind).copied());
+        let can_guided_login = crate::harness_install::can_harness_guided_login(&harness_id);
+        let update_method = plan
+            .as_ref()
+            .map(|p| p.method)
+            .unwrap_or(CliUpdateMethod::Unsupported);
+        let can_update = exe.is_some() && (plan.is_some() || (managed && install_plan.can_install));
+        let update_preview = plan.map(|p| p.preview).or_else(|| {
+            (managed && install_plan.can_install)
+                .then(|| format!("orbit harness update {harness_id} (Orbit-managed)"))
+        });
         join_set.spawn(async move {
             let version = match exe.as_deref() {
                 Some(path) => {
@@ -702,7 +727,7 @@ async fn inspect_cli_harnesses_filtered(
             (
                 idx,
                 CliHarnessStatus {
-                    harness_id: kind.slug().to_string(),
+                    harness_id,
                     provider: Some(kind),
                     acp_agent_id: None,
                     display_name: kind.display_name().to_string(),
@@ -710,13 +735,19 @@ async fn inspect_cli_harnesses_filtered(
                     installed: exe.is_some(),
                     executable_path: exe.as_ref().map(|p| p.to_string_lossy().into_owned()),
                     installed_version: version,
-                    update_method: plan
-                        .as_ref()
-                        .map(|p| p.method)
-                        .unwrap_or(CliUpdateMethod::Unsupported),
-                    can_update: exe.is_some() && plan.is_some(),
-                    update_command_preview: plan.map(|p| p.preview),
+                    update_method,
+                    can_update,
+                    update_command_preview: update_preview,
                     install_hint: (!install_hint.is_empty()).then(|| install_hint.to_string()),
+                    auth_status,
+                    can_guided_login,
+                    login_hint: (!login_hint.is_empty()).then(|| login_hint.to_string()),
+                    can_install: install_plan.can_install,
+                    install_method: install_plan.method,
+                    install_preview: install_plan.preview,
+                    requires_runtime_bootstrap: install_plan.requires_runtime_bootstrap,
+                    managed_by_orbit: managed,
+                    can_uninstall: managed,
                 },
             )
         });
@@ -726,6 +757,8 @@ async fn inspect_cli_harnesses_filtered(
     for (offset, entry) in acp_entries.into_iter().enumerate() {
         let idx = acp_offset + offset;
         let sem = Arc::clone(&semaphore);
+        let harness_id = format!("acp:{}", entry.spec.id);
+        let managed = managed_manifest.harnesses.contains_key(&harness_id);
         let plan = acp_harness_plan(
             &entry.spec.id,
             &entry.spec.command,
@@ -733,6 +766,14 @@ async fn inspect_cli_harnesses_filtered(
             entry.spec.install_hint.as_deref(),
             &tool_finder,
         );
+        let install_plan = crate::harness_install::inspect_install_plan(home_dir, &harness_id);
+        let can_guided_login = crate::harness_install::can_harness_guided_login(&harness_id);
+        let can_update =
+            entry.installed && (plan.is_some() || (managed && install_plan.can_install));
+        let update_preview = plan.as_ref().map(|p| p.preview.clone()).or_else(|| {
+            (managed && install_plan.can_install)
+                .then(|| format!("orbit harness update {harness_id} (Orbit-managed)"))
+        });
         let resolved_path = entry.resolved_path.clone().map(PathBuf::from);
         join_set.spawn(async move {
             let version = match resolved_path.as_deref() {
@@ -745,9 +786,9 @@ async fn inspect_cli_harnesses_filtered(
             (
                 idx,
                 CliHarnessStatus {
-                    harness_id: format!("acp:{}", entry.spec.id),
+                    harness_id,
                     provider: None,
-                    acp_agent_id: Some(entry.spec.id),
+                    acp_agent_id: Some(entry.spec.id.clone()),
                     display_name: entry.spec.name,
                     binary_name: entry.spec.command,
                     installed: entry.installed,
@@ -757,9 +798,18 @@ async fn inspect_cli_harnesses_filtered(
                         .as_ref()
                         .map(|p| p.method)
                         .unwrap_or(CliUpdateMethod::Unsupported),
-                    can_update: entry.installed && plan.is_some(),
-                    update_command_preview: plan.map(|p| p.preview),
+                    can_update,
+                    update_command_preview: update_preview,
                     install_hint: entry.spec.install_hint,
+                    auth_status: None,
+                    can_guided_login,
+                    login_hint: (entry.spec.id == "hermes").then(|| "hermes auth add".to_string()),
+                    can_install: install_plan.can_install,
+                    install_method: install_plan.method,
+                    install_preview: install_plan.preview,
+                    requires_runtime_bootstrap: install_plan.requires_runtime_bootstrap,
+                    managed_by_orbit: managed,
+                    can_uninstall: managed,
                 },
             )
         });
@@ -773,6 +823,14 @@ async fn inspect_cli_harnesses_filtered(
     }
     ordered.sort_by_key(|(idx, _)| *idx);
     ordered.into_iter().map(|(_, item)| item).collect()
+}
+
+pub(crate) async fn probe_cli_version_public(executable: &Path) -> Option<String> {
+    probe_cli_version(executable).await
+}
+
+pub(crate) fn normalize_harness_id(raw: &str) -> String {
+    normalize_requested_harness_id(raw)
 }
 
 fn normalize_requested_harness_id(raw: &str) -> String {
@@ -849,6 +907,15 @@ pub async fn update_cli_harnesses(
                     can_update: false,
                     update_command_preview: None,
                     install_hint: None,
+                    auth_status: None,
+                    can_guided_login: false,
+                    login_hint: None,
+                    can_install: false,
+                    install_method: orbit_protocol::CliInstallMethod::Unsupported,
+                    install_preview: None,
+                    requires_runtime_bootstrap: None,
+                    managed_by_orbit: false,
+                    can_uninstall: false,
                 });
             }
         }
@@ -878,6 +945,54 @@ pub async fn update_cli_harnesses(
                     duration_ms: started.elapsed().as_millis() as u64,
                 },
             ));
+            continue;
+        }
+
+        if target.managed_by_orbit {
+            let prev_ver = target.installed_version.clone();
+            let res =
+                crate::harness_install::update_orbit_managed_harness(home_dir, &target.harness_id)
+                    .await;
+            let item = match res {
+                Ok(new_ver) => {
+                    let unchanged = prev_ver.is_some() && prev_ver == new_ver;
+                    CliHarnessUpdateItemResult {
+                        harness_id: target.harness_id,
+                        provider: target.provider,
+                        acp_agent_id: target.acp_agent_id,
+                        display_name: target.display_name,
+                        status: if unchanged {
+                            CliUpdateOutcomeStatus::AlreadyUpToDate
+                        } else {
+                            CliUpdateOutcomeStatus::Upgraded
+                        },
+                        previous_version: prev_ver,
+                        new_version: new_ver,
+                        command_preview: target.update_command_preview,
+                        summary: Some(if unchanged {
+                            "Already on the latest Orbit-managed release".into()
+                        } else {
+                            "Updated in Orbit user tools directory".into()
+                        }),
+                        error: None,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                    }
+                }
+                Err(err) => CliHarnessUpdateItemResult {
+                    harness_id: target.harness_id,
+                    provider: target.provider,
+                    acp_agent_id: target.acp_agent_id,
+                    display_name: target.display_name,
+                    status: CliUpdateOutcomeStatus::Failed,
+                    previous_version: prev_ver,
+                    new_version: None,
+                    command_preview: target.update_command_preview,
+                    summary: None,
+                    error: Some(err),
+                    duration_ms: started.elapsed().as_millis() as u64,
+                },
+            };
+            ordered_results.push((idx, item));
             continue;
         }
 
@@ -1460,6 +1575,15 @@ mod tests {
             can_update: true,
             update_command_preview: Some("claude update".into()),
             install_hint: None,
+            auth_status: None,
+            can_guided_login: true,
+            login_hint: None,
+            can_install: true,
+            install_method: orbit_protocol::CliInstallMethod::NativeBinary,
+            install_preview: None,
+            requires_runtime_bootstrap: None,
+            managed_by_orbit: false,
+            can_uninstall: false,
         };
         let plan = self_update_plan(&script, &["update"], "claude update".into());
 
@@ -1514,6 +1638,15 @@ mod tests {
             can_update: true,
             update_command_preview: Some("hermes update --yes".into()),
             install_hint: None,
+            auth_status: None,
+            can_guided_login: true,
+            login_hint: None,
+            can_install: true,
+            install_method: orbit_protocol::CliInstallMethod::UvTool,
+            install_preview: None,
+            requires_runtime_bootstrap: None,
+            managed_by_orbit: false,
+            can_uninstall: false,
         };
         let hermes_plan = self_update_plan(
             &hermes_bin,
@@ -1605,6 +1738,15 @@ mod tests {
             can_update: true,
             update_command_preview: Some(format!("{id} update")),
             install_hint: None,
+            auth_status: None,
+            can_guided_login: false,
+            login_hint: None,
+            can_install: false,
+            install_method: orbit_protocol::CliInstallMethod::Unsupported,
+            install_preview: None,
+            requires_runtime_bootstrap: None,
+            managed_by_orbit: false,
+            can_uninstall: false,
         };
         let plan = self_update_plan(&slow_bin, &["update"], "mock update".into());
         let (t1, t2, t3) = (mk_target("par_a"), mk_target("par_b"), mk_target("par_c"));

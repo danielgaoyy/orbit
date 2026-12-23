@@ -138,6 +138,10 @@ Canonical DTOs live in `crates/orbit-client-core/src/contract.rs` (plus `sidebar
 
 - **Voice RPCs**: All voice entry points take explicit `host_id` and correlate by UUID (`get/update_voice_config`, `download/delete_voice_model`, `transcribe_voice_audio`, `parse_voice_transcript`, `approve_voice_permission`, `synthesize_voice_speech`). `system_client_fallback` delegates capture to native/Web Speech; `voice_client_tts_required` delegates synthesis to client TTS; `requires_visual_confirmation` always routes plan, `human_only`, unassessed, or High/Critical requests to visual approval UI.
 - **FIM & Orbit Patrol**: `get_fim_config`, `update_fim_config`, `predict_inline_edit` (`InlineEditInput`), and `run_pr_patrol` take explicit `host_id` and return correlated daemon replies (see [`daemon-and-shim.md`](daemon-and-shim.md)).
+- **Zero-Click Local Bootstrap, Self-Healing & Live Capabilities**:
+  - Desktop (`apps/desktop`) and native macOS (`apps/macos`) call `OrbitAppCore::ensure_local_daemon_ready_async(force_retry)` non-blockingly at startup, exposing `FleetOverviewView.local_bootstrap` (`LocalBootstrapStatusView`: `stage`, `error`, `opted_out`). `local_daemon::ensure_local_daemon_running` stages any newer bundled sidecar atomically to `~/.local/bin/orbit` first (never launching from read-only `.dmg` mounts or downgrading newer binaries), attaches with 0 ms restart via loopback `/healthz` when already healthy, and honors `KV_LOCAL_HOST_OPT_OUT` whenever a user explicitly removes the local host (`remove_host`).
+  - `transport.rs` self-heals local host reconnect failures on 401 secret rotation, port shifts (`daemon.addr`), or crashed local daemons (bounded cooldown).
+  - `HostMemoryState` starts with empty `available_providers` (no fabricated CLIs), adopts empty `Welcome.available_providers` truthfully, requests `RefreshHostCapabilities` on connect and draft creation, and exposes `HostDetailView.{provider_readiness, cli_install_jobs}` plus `refresh_host_capabilities`, `install_cli_harness`, `cancel_cli_harness_install`, and `uninstall_cli_harness` across Tauri IPC, UniFFI, and OHOS N-API.
 
 ---
 

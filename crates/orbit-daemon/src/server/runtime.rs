@@ -306,6 +306,9 @@ pub struct DaemonConfig {
     pub home_dir: PathBuf,
     pub listen_addr: SocketAddr,
     pub relay_url: Option<String>,
+    /// When `true` (e.g. explicit `--listen <IP:PORT>`), fail fast if the port is already
+    /// occupied instead of silently falling back into `6868..=6999`.
+    pub explicit_listen: bool,
 }
 
 pub(crate) const QUOTA_CACHE_TTL: Duration = Duration::from_secs(60);
@@ -372,12 +375,16 @@ pub struct DaemonRuntime {
     pub account_slots: Arc<crate::account_slots::AccountSlotsManager>,
     pub account_login: Arc<crate::account_login::AccountLoginManager>,
     pub task_router: Arc<crate::task_router::TaskRouterManager>,
+    pub harness_installer: Arc<crate::harness_installer::CliInstallerManager>,
     pub push: Arc<PushManager>,
     pub(crate) voice: voice::VoiceService,
     pub(crate) media_preview: Arc<crate::media_preview::MediaPreviewService>,
+    available_providers: Arc<RwLock<Vec<ProviderKind>>>,
     provider_catalogs: Arc<RwLock<Option<Vec<ProviderModelCatalog>>>>,
     provider_catalogs_auth_fingerprints:
         Arc<RwLock<Option<orbit_providers::ProviderAuthFingerprints>>>,
+    provider_catalogs_binaries:
+        Arc<RwLock<Option<Vec<crate::server::catalog_cache::ProviderBinaryFingerprint>>>>,
     quota_cache: Arc<RwLock<Option<CachedQuotaSnapshots>>>,
     account_reset_wakeup_gen: Arc<std::sync::atomic::AtomicU64>,
     account_reset_wakeup_target: Arc<RwLock<Option<chrono::DateTime<chrono::Utc>>>>,
@@ -387,6 +394,8 @@ pub struct DaemonRuntime {
     pub relay_url: Arc<RwLock<Option<String>>>,
     relay_task: AsyncMutex<Option<tokio::task::JoinHandle<()>>>,
     catalog_refresh_lock: AsyncMutex<()>,
+    capabilities_refresh_lock: AsyncMutex<()>,
+    cli_discovery_watch_gen: Arc<std::sync::atomic::AtomicU64>,
     quota_refresh_lock: AsyncMutex<()>,
     pub(crate) upgrade_lock: AsyncMutex<()>,
     /// Internal graceful-shutdown trigger fired by the authenticated loopback
@@ -805,7 +814,9 @@ impl DaemonRuntime {
             supports_rich_side_sessions: true,
             supports_exact_create_mode: true,
             supports_media_preview: true,
+            supports_cli_install: true,
         };
+        let live_available_providers = Arc::new(RwLock::new(host_info.available_providers.clone()));
 
         let (pairing_secret_rotated_tx, _) = broadcast::channel(16);
         let (mesh_token_revoked_tx, _) = broadcast::channel(32);
@@ -830,6 +841,11 @@ impl DaemonRuntime {
         let account_slots = crate::account_slots::AccountSlotsManager::open(home_dir)?;
         let account_login = crate::account_login::AccountLoginManager::new(home_dir);
         let task_router = crate::task_router::TaskRouterManager::open(home_dir);
+        let harness_installer = crate::harness_installer::CliInstallerManager::new(
+            home_dir.to_path_buf(),
+            store.clone(),
+            orchestrator.broadcast_tx.clone(),
+        );
         orchestrator
             .set_personal_router(personal_router.clone())
             .await;
@@ -953,11 +969,14 @@ impl DaemonRuntime {
             account_slots,
             account_login,
             task_router,
+            harness_installer,
             push,
             voice: voice::VoiceService::new(home_dir),
             media_preview: Arc::new(crate::media_preview::MediaPreviewService::new(home_dir)),
+            available_providers: live_available_providers,
             provider_catalogs,
             provider_catalogs_auth_fingerprints: Arc::new(RwLock::new(None)),
+            provider_catalogs_binaries: Arc::new(RwLock::new(None)),
             quota_cache: Arc::new(RwLock::new(None)),
             account_reset_wakeup_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             account_reset_wakeup_target: Arc::new(RwLock::new(None)),
@@ -967,6 +986,8 @@ impl DaemonRuntime {
             relay_url: Arc::new(RwLock::new(persisted_relay)),
             relay_task: AsyncMutex::new(None),
             catalog_refresh_lock: AsyncMutex::new(()),
+            capabilities_refresh_lock: AsyncMutex::new(()),
+            cli_discovery_watch_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             quota_refresh_lock: AsyncMutex::new(()),
             upgrade_lock: AsyncMutex::new(()),
             graceful_shutdown: crate::server::GracefulShutdownTrigger::default(),
@@ -1129,6 +1150,9 @@ impl DaemonRuntime {
                 disk_hits = stats.disk_hits,
                 "Login shell environment snapshot warmed"
             );
+            // Re-scan installed providers after login-shell warmup so CLIs installed via
+            // nvm/volta/bun/pnpm/homebrew immediately appear without requiring a second restart.
+            let _ = rt_warm.refresh_host_capabilities(false).await;
             let _ = rt_warm.get_or_probe_provider_catalogs(false).await;
             if rt_warm.account_slots.refresh_detected_accounts(false).await {
                 let _ = rt_warm
@@ -1207,6 +1231,7 @@ impl DaemonRuntime {
     pub(crate) async fn invalidate_provider_catalog_cache(&self) {
         *self.provider_catalogs.write().await = None;
         *self.provider_catalogs_auth_fingerprints.write().await = None;
+        *self.provider_catalogs_binaries.write().await = None;
         let home = self.home_dir.clone();
         let _ = tokio::task::spawn_blocking(move || {
             remove_model_catalog_cache(&home);
@@ -1222,6 +1247,11 @@ impl DaemonRuntime {
         let current_fp = self
             .resolve_catalog_auth_fingerprints(agy_slot_dir.clone())
             .await;
+        let current_bins = tokio::task::spawn_blocking(
+            crate::server::catalog_cache::compute_installed_provider_fingerprints,
+        )
+        .await
+        .unwrap_or_default();
         if !force_refresh
             && self
                 .provider_catalogs_auth_fingerprints
@@ -1229,6 +1259,7 @@ impl DaemonRuntime {
                 .await
                 .as_ref()
                 == Some(&current_fp)
+            && self.provider_catalogs_binaries.read().await.as_ref() == Some(&current_bins)
             && let Some(cached) = self.provider_catalogs.read().await.clone()
         {
             return cached;
@@ -1238,6 +1269,11 @@ impl DaemonRuntime {
         let current_fp = self
             .resolve_catalog_auth_fingerprints(agy_slot_dir.clone())
             .await;
+        let current_bins = tokio::task::spawn_blocking(
+            crate::server::catalog_cache::compute_installed_provider_fingerprints,
+        )
+        .await
+        .unwrap_or_default();
         if !force_refresh
             && self
                 .provider_catalogs_auth_fingerprints
@@ -1245,6 +1281,7 @@ impl DaemonRuntime {
                 .await
                 .as_ref()
                 == Some(&current_fp)
+            && self.provider_catalogs_binaries.read().await.as_ref() == Some(&current_bins)
             && let Some(cached) = self.provider_catalogs.read().await.clone()
         {
             return cached;
@@ -1262,6 +1299,7 @@ impl DaemonRuntime {
             {
                 *self.provider_catalogs.write().await = Some(disk_cached.clone());
                 *self.provider_catalogs_auth_fingerprints.write().await = Some(current_fp);
+                *self.provider_catalogs_binaries.write().await = Some(current_bins);
                 return disk_cached;
             }
         } else {
@@ -1275,6 +1313,7 @@ impl DaemonRuntime {
             probe_all_provider_models_with_overrides(force_refresh, agy_slot_dir.as_deref()).await;
         *self.provider_catalogs.write().await = Some(probed.clone());
         *self.provider_catalogs_auth_fingerprints.write().await = Some(current_fp);
+        *self.provider_catalogs_binaries.write().await = Some(current_bins);
         let home_for_save = self.home_dir.clone();
         let probed_for_save = probed.clone();
         let _ = tokio::task::spawn_blocking(move || {
@@ -1672,21 +1711,161 @@ impl DaemonRuntime {
         }
     }
 
+    /// Re-scan installed coding CLIs, login-shell PATH, readiness, and ACP availability without
+    /// restarting the daemon. Whenever the installed provider set or binary fingerprints change
+    /// (or when `force` is `true`), broadcasts `HostCapabilitiesUpdated`, refreshes model catalogs,
+    /// ACP availability, and detected accounts, and re-attaches credential watchers for newly
+    /// created config directories.
+    pub async fn refresh_host_capabilities(
+        self: &Arc<Self>,
+        force: bool,
+    ) -> (
+        Vec<ProviderKind>,
+        Vec<orbit_protocol::ProviderReadinessInfo>,
+        u32,
+    ) {
+        let _guard = self.capabilities_refresh_lock.lock().await;
+        if force {
+            orbit_providers::invalidate_windows_fresh_path_cache();
+            orbit_providers::invalidate_shell_snapshot();
+            let _ = orbit_providers::resolve_login_shell_env().await;
+        }
+
+        let home_for_probe = self.home_dir.clone();
+        let (next_providers, acp_agents, acp_installed_count, next_bins) =
+            tokio::task::spawn_blocking(move || {
+                let discovered = discover_installed_providers();
+                let mut providers: Vec<ProviderKind> =
+                    discovered.into_iter().map(|d| d.kind).collect();
+                let acp_list = orbit_providers::list_acp_agents(&home_for_probe);
+                let acp_count = acp_list.iter().filter(|a| a.installed).count() as u32;
+                if acp_count > 0 {
+                    providers.push(ProviderKind::Acp);
+                }
+                let bins = crate::server::catalog_cache::compute_installed_provider_fingerprints();
+                (providers, acp_list, acp_count, bins)
+            })
+            .await
+            .unwrap_or_default();
+
+        let readiness = self.probe_enriched_provider_readiness().await;
+
+        let providers_changed = {
+            let mut guard = self.available_providers.write().await;
+            if *guard != next_providers {
+                *guard = next_providers.clone();
+                true
+            } else {
+                false
+            }
+        };
+        let binaries_changed = self
+            .provider_catalogs_binaries
+            .read()
+            .await
+            .as_ref()
+            .is_some_and(|prev| prev != &next_bins);
+
+        if providers_changed || binaries_changed || force {
+            tracing::info!(
+                providers = ?next_providers,
+                acp_installed_count,
+                providers_changed,
+                binaries_changed,
+                force,
+                "Refreshed live host CLI capabilities"
+            );
+            if providers_changed || binaries_changed {
+                self.invalidate_provider_catalog_cache().await;
+            }
+            let _ = self
+                .orchestrator
+                .broadcast_tx
+                .send(DaemonBroadcast::HostCapabilitiesUpdated {
+                    available_providers: next_providers.clone(),
+                    readiness: readiness.clone(),
+                    acp_installed_count,
+                });
+
+            if providers_changed || binaries_changed {
+                let rt_bg = Arc::clone(self);
+                tokio::spawn(async move {
+                    let _ = rt_bg.get_or_probe_provider_catalogs(false).await;
+                });
+            }
+            if providers_changed || force {
+                let _ = self
+                    .orchestrator
+                    .broadcast_tx
+                    .send(DaemonBroadcast::AcpAgentsUpdated(acp_agents));
+            }
+            if self
+                .account_slots
+                .refresh_detected_accounts(providers_changed || force)
+                .await
+            {
+                let _ = self
+                    .orchestrator
+                    .broadcast_tx
+                    .send(DaemonBroadcast::AccountSlotsUpdated);
+            }
+            // Re-attach unified auth + CLI watcher so newly created `~/.claude`/`~/.codex`/`~/.gemini`
+            // or `~/.local/bin` directories are watched immediately after first CLI installation.
+            if providers_changed || force {
+                let mut slot = self.provider_auth_watcher.lock().await;
+                *slot = spawn_provider_auth_watcher(Arc::clone(self));
+            }
+        }
+
+        (next_providers, readiness, acp_installed_count)
+    }
+
     pub async fn list_cli_harnesses(
-        &self,
+        self: &Arc<Self>,
         include_acp: bool,
     ) -> Vec<orbit_protocol::CliHarnessStatus> {
-        orbit_providers::inspect_cli_harnesses(&self.home_dir, include_acp).await
+        let harnesses = orbit_providers::inspect_cli_harnesses(&self.home_dir, include_acp).await;
+        // Opportunistically reconcile live `available_providers` whenever harness inspection
+        // detects newly installed or removed binaries.
+        let mut live_providers: Vec<ProviderKind> = harnesses
+            .iter()
+            .filter_map(|h| {
+                (h.installed && h.provider.is_some())
+                    .then_some(h.provider)
+                    .flatten()
+            })
+            .collect();
+        let home_clone = self.home_dir.clone();
+        let has_acp = tokio::task::spawn_blocking(move || {
+            orbit_providers::has_any_installed_acp_agent(&home_clone)
+        })
+        .await
+        .unwrap_or(false);
+        if has_acp {
+            live_providers.push(ProviderKind::Acp);
+        }
+        let changed = {
+            let guard = self.available_providers.read().await;
+            *guard != live_providers
+        };
+        if changed {
+            let rt = Arc::clone(self);
+            tokio::spawn(async move {
+                let _ = rt.refresh_host_capabilities(false).await;
+            });
+        }
+        harnesses
     }
 
     pub async fn update_cli_harnesses(
-        &self,
+        self: &Arc<Self>,
         harness_ids: Vec<String>,
         include_acp: bool,
         refresh_models: bool,
     ) -> orbit_protocol::CliHarnessUpdateReport {
         let mut report =
             orbit_providers::update_cli_harnesses(&self.home_dir, &harness_ids, include_acp).await;
+        let _ = self.refresh_host_capabilities(false).await;
 
         if refresh_models {
             // Only re-probe all native CLI model catalogs when native harnesses were included in
@@ -1888,6 +2067,7 @@ impl DaemonRuntime {
 
     pub async fn effective_host_info(&self) -> HostInfo {
         let mut info = self.host_info.clone();
+        info.available_providers = self.available_providers.read().await.clone();
         info.relay_url = self.relay_url.read().await.clone();
         if let Some(bound) = *self.listen_addr.read().await
             && bound.port() > 0
@@ -1965,6 +2145,71 @@ impl DaemonRuntime {
     }
 }
 
+fn collect_cli_discovery_watch_dirs(orbit_home: &Path) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let user_home = resolve_user_home();
+    if user_home.is_dir() {
+        dirs.push(user_home.clone());
+    }
+    let managed_bin = orbit_providers::orbit_managed_tools_root(Some(orbit_home)).join("bin");
+    if managed_bin.is_dir() {
+        dirs.push(managed_bin);
+    }
+    #[cfg(unix)]
+    {
+        for rel in [
+            ".local/bin",
+            ".npm-global/bin",
+            ".cargo/bin",
+            ".bun/bin",
+            ".volta/bin",
+            ".opencode/bin",
+            ".hermes/bin",
+        ] {
+            let p = user_home.join(rel);
+            if p.is_dir() {
+                dirs.push(p);
+            }
+        }
+        for sys in ["/opt/homebrew/bin", "/usr/local/bin"] {
+            let p = PathBuf::from(sys);
+            if p.is_dir() {
+                dirs.push(p);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        for rel in [
+            ".local\\bin",
+            ".npm-global\\bin",
+            ".cargo\\bin",
+            ".volta\\bin",
+            ".bun\\bin",
+        ] {
+            let p = user_home.join(rel);
+            if p.is_dir() {
+                dirs.push(p);
+            }
+        }
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let p = PathBuf::from(appdata).join("npm");
+            if p.is_dir() {
+                dirs.push(p);
+            }
+        }
+        if let Ok(local_appdata) = std::env::var("LOCALAPPDATA") {
+            for sub in ["pnpm", "Microsoft\\WinGet\\Links"] {
+                let p = PathBuf::from(&local_appdata).join(sub);
+                if p.is_dir() {
+                    dirs.push(p);
+                }
+            }
+        }
+    }
+    dirs
+}
+
 fn spawn_provider_auth_watcher(runtime: Arc<DaemonRuntime>) -> Option<notify::RecommendedWatcher> {
     use std::collections::HashSet;
 
@@ -1972,17 +2217,49 @@ fn spawn_provider_auth_watcher(runtime: Arc<DaemonRuntime>) -> Option<notify::Re
 
     let targets = orbit_providers::default_provider_auth_watch_targets();
     let watched_names: HashSet<&'static str> = targets.iter().map(|t| t.file_name).collect();
-    let watched_dirs: HashSet<PathBuf> = targets
+    let auth_dirs: HashSet<PathBuf> = targets
         .into_iter()
         .map(|t| t.dir)
         .filter(|d| d.is_dir())
+        .collect();
+    let cli_dirs: HashSet<PathBuf> = collect_cli_discovery_watch_dirs(&runtime.home_dir)
+        .into_iter()
+        .collect();
+    let user_home = resolve_user_home();
+    let watched_dirs: HashSet<PathBuf> = auth_dirs
+        .iter()
+        .cloned()
+        .chain(cli_dirs.iter().cloned())
         .collect();
     if watched_dirs.is_empty() {
         return None;
     }
 
+    let home_trigger_names: HashSet<&'static str> = [
+        ".zshrc",
+        ".zprofile",
+        ".zshenv",
+        ".zlogin",
+        ".bashrc",
+        ".bash_profile",
+        ".bash_login",
+        ".profile",
+        ".claude",
+        ".claude.json",
+        ".codex",
+        ".gemini",
+        ".hermes",
+        ".local",
+    ]
+    .into_iter()
+    .collect();
+
     let tokio_handle = tokio::runtime::Handle::current();
     let rt_weak = Arc::downgrade(&runtime);
+    let auth_dirs_for_cb = auth_dirs.clone();
+    let cli_dirs_for_cb = cli_dirs.clone();
+    let user_home_for_cb = user_home.clone();
+
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
         let Ok(ev) = res else {
             return;
@@ -1992,16 +2269,53 @@ fn spawn_provider_auth_watcher(runtime: Arc<DaemonRuntime>) -> Option<notify::Re
         }
         let touches_cred = ev.paths.is_empty()
             || ev.paths.iter().any(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|name| watched_names.contains(name))
+                let in_auth_dir = p
+                    .parent()
+                    .is_some_and(|parent| auth_dirs_for_cb.contains(parent));
+                in_auth_dir
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|name| watched_names.contains(name))
             });
-        if !touches_cred {
+
+        let touches_cli_or_home_rc = ev.paths.iter().any(|p| {
+            let Some(parent) = p.parent() else {
+                return false;
+            };
+            if parent == user_home_for_cb {
+                return p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| home_trigger_names.contains(name));
+            }
+            cli_dirs_for_cb.contains(parent)
+        });
+
+        if !touches_cred && !touches_cli_or_home_rc {
             return;
         }
         let Some(rt) = rt_weak.upgrade() else {
             return;
         };
+
+        if touches_cli_or_home_rc {
+            let cli_seq = rt
+                .cli_discovery_watch_gen
+                .fetch_add(1, Ordering::SeqCst)
+                .wrapping_add(1);
+            let rt_cli = Arc::clone(&rt);
+            tokio_handle.spawn(async move {
+                tokio::time::sleep(Duration::from_millis(1000)).await;
+                if rt_cli.cli_discovery_watch_gen.load(Ordering::SeqCst) != cli_seq {
+                    return;
+                }
+                let _ = rt_cli.refresh_host_capabilities(false).await;
+            });
+        }
+
+        if !touches_cred {
+            return;
+        }
         let seq = rt
             .provider_auth_watch_gen
             .fetch_add(1, Ordering::SeqCst)
@@ -2407,6 +2721,7 @@ mod concurrent_bootstrap_tests {
                     home_dir: home_for_server,
                     listen_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
                     relay_url: None,
+                    explicit_listen: false,
                 },
                 None,
                 None,

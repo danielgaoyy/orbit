@@ -241,4 +241,49 @@ impl OhosCoreFacade {
                 .refresh_provider_models_now_on_host(&host_id, force_refresh),
         )
     }
+
+    pub fn refresh_host_capabilities_json(
+        &self,
+        host_id: &str,
+        force: bool,
+    ) -> Result<String, String> {
+        let host_id = normalize_required_id(host_id, "host_id")?;
+        self.rpc_json(
+            self.inner
+                .refresh_host_capabilities_on_host(&host_id, force),
+        )
+    }
+
+    pub fn install_cli_harness_json(
+        &self,
+        host_id: &str,
+        harness_id: &str,
+        expose_in_local_bin: bool,
+    ) -> Result<String, String> {
+        let host_id = normalize_required_id(host_id, "host_id")?;
+        let harness_id = normalize_required_id(harness_id, "harness_id")?;
+        self.rpc_json(self.inner.install_cli_harness_on_host(
+            &host_id,
+            harness_id,
+            expose_in_local_bin,
+        ))
+    }
+
+    pub fn cancel_cli_harness_install(&self, host_id: &str, job_id: &str) -> Result<(), String> {
+        let host_id = normalize_required_id(host_id, "host_id")?;
+        let job_id = normalize_required_id(job_id, "job_id")?;
+        self.inner.run_mobile_rpc(
+            self.inner
+                .cancel_cli_harness_install_on_host(&host_id, job_id),
+        )
+    }
+
+    pub fn uninstall_cli_harness(&self, host_id: &str, harness_id: &str) -> Result<bool, String> {
+        let host_id = normalize_required_id(host_id, "host_id")?;
+        let harness_id = normalize_required_id(harness_id, "harness_id")?;
+        self.inner.run_mobile_rpc(
+            self.inner
+                .uninstall_cli_harness_on_host(&host_id, harness_id),
+        )
+    }
 }

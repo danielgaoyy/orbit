@@ -147,6 +147,8 @@ impl OrbitAppCore {
         let mut adopted_daemon_relay = false;
         let mut adopted_modern_relay: Option<String> = None;
         let mut request_composer_drafts_after_welcome = false;
+        let mut local_host_welcomed = false;
+        let mut refresh_after_first_cli_ready = false;
         let mut refresh_mesh_labels = false;
         let mut mesh_auth_failed_peers: Vec<String> = Vec::new();
         let mut mesh_online_peers: Vec<String> = Vec::new();
@@ -209,9 +211,11 @@ impl OrbitAppCore {
                     }
                     state.supports_rich_side_sessions = host.supports_rich_side_sessions;
                     state.supports_media_preview = host.supports_media_preview;
+                    state.supports_cli_install = host.supports_cli_install;
                     state.os_arch = Some(format!("{} / {}", host.os, host.arch));
-                    if !host.available_providers.is_empty() {
-                        state.available_providers = host.available_providers;
+                    state.available_providers = host.available_providers;
+                    if state.is_local {
+                        local_host_welcomed = true;
                     }
                     let has_pending_relay_override = state.pending_relay_override
                         || state
@@ -1750,6 +1754,102 @@ impl OrbitAppCore {
                 WireMessage::CliHarnessesUpdated { request_id, report } => {
                     state.pending_rpcs.resolve_with(request_id, || *report);
                 }
+                WireMessage::HostCapabilitiesUpdated {
+                    request_id,
+                    available_providers,
+                    readiness,
+                    ..
+                } => {
+                    let became_non_empty =
+                        state.available_providers.is_empty() && !available_providers.is_empty();
+                    let changed = state.available_providers != available_providers
+                        || state.provider_readiness != readiness;
+                    state.available_providers = available_providers.clone();
+                    state.provider_readiness = readiness.clone();
+                    if changed {
+                        notify_fleet = true;
+                        notify_host = true;
+                    }
+                    if became_non_empty {
+                        refresh_after_first_cli_ready = true;
+                    }
+                    if let Some(req_id) = request_id {
+                        let snap = HostCapabilitiesSnapshotView {
+                            available_providers,
+                            readiness,
+                        };
+                        state.pending_rpcs.resolve_with(req_id, || snap);
+                    }
+                }
+                WireMessage::CliHarnessInstallStarted {
+                    request_id,
+                    job_id,
+                    harness_id,
+                } => {
+                    if !state
+                        .cli_install_jobs
+                        .iter()
+                        .any(|j| j.harness_id == harness_id && j.job_id == job_id)
+                    {
+                        let initial = CliHarnessInstallJob {
+                            job_id: job_id.clone(),
+                            harness_id: harness_id.clone(),
+                            display_name: harness_id.clone(),
+                            stage: orbit_protocol::CliInstallStage::Pending,
+                            progress_pct: Some(0),
+                            bytes_downloaded: 0,
+                            bytes_total: None,
+                            stage_detail: None,
+                            installed_version: None,
+                            executable_path: None,
+                            user_bin_link: None,
+                            can_guided_login: false,
+                            error: None,
+                        };
+                        if let Some(slot) = state
+                            .cli_install_jobs
+                            .iter_mut()
+                            .find(|j| j.harness_id == harness_id)
+                        {
+                            *slot = initial;
+                        } else {
+                            state.cli_install_jobs.push(initial);
+                        }
+                    }
+                    notify_host = true;
+                    state
+                        .pending_rpcs
+                        .resolve_with(request_id, || CliHarnessInstallStartedView {
+                            job_id,
+                            harness_id,
+                        });
+                }
+                WireMessage::CliHarnessInstallUpdated { job } => {
+                    let job_val = *job;
+                    if let Some(slot) = state
+                        .cli_install_jobs
+                        .iter_mut()
+                        .find(|j| j.harness_id == job_val.harness_id)
+                    {
+                        *slot = job_val;
+                    } else {
+                        state.cli_install_jobs.push(job_val);
+                    }
+                    notify_host = true;
+                }
+                WireMessage::CliHarnessUninstalled {
+                    request_id,
+                    harness_id,
+                    removed,
+                } => {
+                    if removed {
+                        state
+                            .cli_install_jobs
+                            .retain(|j| j.harness_id != harness_id);
+                        notify_host = true;
+                    }
+                    state.pending_rpcs.resolve_with(request_id, || removed);
+                }
                 WireMessage::AccountSlotsSnapshot {
                     request_id,
                     mut slots,
@@ -3000,6 +3100,39 @@ impl OrbitAppCore {
                     cross_host_ancestors_to_notify.push((anc_host, anc_agent));
                 }
             }
+        }
+        if local_host_welcomed {
+            self.set_local_bootstrap_status("ready", None);
+        }
+        if refresh_after_first_cli_ready {
+            let core_ref = Arc::clone(self);
+            let hid = host_id.to_string();
+            self.runtime.spawn(async move {
+                let Ok(session) = core_ref.require_online_session(&hid) else {
+                    return;
+                };
+                let _ = session
+                    .send_wire(WireMessage::ListAccountSlots {
+                        request_id: Uuid::new_v4(),
+                    })
+                    .await;
+                let _ = session
+                    .send_wire(WireMessage::GetTaskRoutingPolicy {
+                        request_id: Uuid::new_v4(),
+                    })
+                    .await;
+                let _ = session
+                    .send_wire(WireMessage::ListProviderModels {
+                        request_id: Uuid::new_v4(),
+                        force_refresh: false,
+                    })
+                    .await;
+                let _ = session
+                    .send_wire(WireMessage::ListAcpAgents {
+                        request_id: Uuid::new_v4(),
+                    })
+                    .await;
+            });
         }
         if notify_fleet {
             self.emit(|revision| CoreNotification::FleetChanged { revision });

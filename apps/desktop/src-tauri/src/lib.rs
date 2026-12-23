@@ -262,6 +262,7 @@ pub fn run() {
                 OrbitAppCore::open_in_memory_with_discovery(false)
             })?;
             core.connect_all_hosts();
+            core.ensure_local_daemon_ready_async(false);
             app.manage(DesktopAppState::new(core));
 
             updater::sweep_stale_update_staging_dirs();
@@ -310,6 +311,7 @@ pub fn run() {
             fleet::export_host_pairing_uri,
             fleet::pair_ssh_host,
             fleet::pair_local_host,
+            fleet::retry_local_bootstrap,
             fleet::remove_host,
             fleet::update_host_config,
             fleet::set_host_mesh_participate,
@@ -567,6 +569,10 @@ pub fn run() {
             automations::refresh_recommended_task_routing,
             automations::list_cli_harnesses,
             automations::update_cli_harnesses,
+            automations::refresh_host_capabilities,
+            automations::install_cli_harness,
+            automations::cancel_cli_harness_install,
+            automations::uninstall_cli_harness,
             automations::refresh_provider_models_now,
             automations::list_account_slots,
             automations::create_account_slot,

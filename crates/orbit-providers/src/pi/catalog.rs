@@ -196,7 +196,7 @@ pub async fn probe_pi_models(executable: Option<&Path>) -> ProviderModelCatalog 
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    crate::shell_snapshot::apply_cached_shell_env(&mut cmd);
+    crate::shell_snapshot::apply_login_shell_env_async(&mut cmd).await;
     cmd.env("NO_COLOR", "1");
     cmd.env("CI", "1");
 

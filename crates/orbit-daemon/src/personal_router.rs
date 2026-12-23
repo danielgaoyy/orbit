@@ -243,6 +243,19 @@ impl PersonalRouterManager {
         external_webhook_secret: Option<String>,
         activate: bool,
     ) -> anyhow::Result<RouterStatusSnapshot> {
+        // Validate that a launchable provider binary exists BEFORE persisting `enabled: true`
+        // when activation is requested so failed activation never leaves broken state on disk.
+        if activate && new_config.enabled {
+            let cfg_check = new_config.clone();
+            let (resolved_provider, resolved_acp_id) =
+                tokio::task::spawn_blocking(move || resolve_effective_router_provider(&cfg_check))
+                    .await
+                    .map_err(|e| anyhow::anyhow!("router provider probe failed: {e}"))??;
+            let _ = self
+                .orchestrator
+                .resolve_launch_executable(resolved_provider, resolved_acp_id.as_deref())
+                .await?;
+        }
         {
             let mut guard = self.state.write().await;
             if let Some(secret) = external_webhook_secret {
@@ -494,11 +507,7 @@ impl PersonalRouterManager {
                 let hermes_has_memory = detect_hermes_existing_memory(&user_home);
                 let hermes_gateway_running = detect_hermes_gateway_running(&user_home);
                 let mut providers = Vec::new();
-                for kind in [
-                    ProviderKind::ClaudeCode,
-                    ProviderKind::Codex,
-                    ProviderKind::Antigravity,
-                ] {
+                for &kind in ProviderKind::native_all() {
                     if find_provider_executable(kind).is_some() {
                         providers.push(kind);
                     }
@@ -1823,11 +1832,15 @@ fn resolve_effective_router_provider(
                 return Ok((ProviderKind::Acp, Some("hermes".to_string())));
             }
             // Graceful fallback when user enables Router before installing Hermes
-            for fallback in [
+            let preferred_order = [
                 ProviderKind::ClaudeCode,
                 ProviderKind::Antigravity,
                 ProviderKind::Codex,
-            ] {
+            ];
+            for fallback in preferred_order
+                .into_iter()
+                .chain(ProviderKind::native_all().iter().copied())
+            {
                 if find_provider_executable(fallback).is_some() {
                     warn!(
                         fallback = ?fallback,
@@ -2115,6 +2128,7 @@ mod tests {
                 supports_rich_side_sessions: true,
                 supports_exact_create_mode: true,
                 supports_media_preview: true,
+                supports_cli_install: true,
             };
             let listen_port = Arc::new(RwLock::new(6868));
             let orch_cfg = Arc::new(RwLock::new(orbit_protocol::OrchestrationConfig::default()));
@@ -2275,5 +2289,89 @@ mod tests {
         assert!(prompt.contains("orbit_memory"));
         assert!(prompt.contains("account-wide default permission mode"));
         assert!(!prompt.contains("NOT a chatty Q&A bot"));
+    }
+
+    #[tokio::test]
+    async fn configure_activate_does_not_persist_enabled_when_cli_missing() {
+        let tmp = std::env::temp_dir().join(format!(
+            "orbit-router-missing-cli-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let store = Arc::new(OrbitStore::open_in_memory().expect("store"));
+        let host_info = HostInfo {
+            host_id: "host_self".into(),
+            hostname: "Test Host".into(),
+            os: "linux".into(),
+            arch: "aarch64".into(),
+            public_key_b64: "pk".into(),
+            protocol_version: orbit_protocol::PROTOCOL_VERSION,
+            daemon_version: "0.16.7".into(),
+            available_providers: vec![],
+            relay_url: None,
+            direct_endpoints: vec![],
+            supports_safe_queue_flush: true,
+            board_cas_supported: true,
+            composer_draft_sync_supported: true,
+            supports_rich_side_sessions: true,
+            supports_exact_create_mode: true,
+            supports_media_preview: true,
+            supports_cli_install: true,
+        };
+        let listen_port = Arc::new(RwLock::new(6868));
+        let orch_cfg = Arc::new(RwLock::new(orbit_protocol::OrchestrationConfig::default()));
+        let scripts = crate::workspace_runtime::WorkspaceScriptRegistry::new();
+        let keep_awake = Arc::new(crate::keep_awake::KeepAwakeManager::new(false));
+        let provider_catalogs = Arc::new(RwLock::new(None));
+        let hooks = crate::hooks::HooksEngine::new(tmp.clone());
+        let orch = AgentOrchestrator::new(
+            tmp.clone(),
+            host_info.host_id.clone(),
+            "tok".into(),
+            Arc::clone(&listen_port),
+            orch_cfg,
+            Arc::clone(&store),
+            scripts,
+            keep_awake,
+            provider_catalogs,
+            hooks,
+        )
+        .await;
+        let connected = ConnectedHostsManager::new(host_info.host_id.clone(), Arc::clone(&store));
+        let mgr = PersonalRouterManager::new(
+            tmp.clone(),
+            host_info,
+            listen_port,
+            "tok".into(),
+            store,
+            orch,
+            connected,
+        );
+
+        let broken_cfg = PersonalRouterConfig {
+            enabled: true,
+            provider: ProviderKind::Acp,
+            acp_agent_id: Some("nonexistent-router-cli-9999".into()),
+            ..PersonalRouterConfig::default()
+        };
+        let err = mgr
+            .configure(broken_cfg, None, true)
+            .await
+            .expect_err("activating missing router CLI must fail");
+        assert!(
+            !err.to_string().is_empty(),
+            "error should explain why launch failed"
+        );
+        let snap = mgr.status_snapshot().await;
+        assert!(
+            !snap.config.enabled,
+            "failed activation must not persist enabled: true in memory"
+        );
+        assert!(
+            !tmp.join("personal_router.json").exists(),
+            "failed activation must not write enabled: true to personal_router.json"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

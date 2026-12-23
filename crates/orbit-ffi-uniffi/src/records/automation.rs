@@ -259,6 +259,10 @@ pub struct FfiHostDetail {
     pub account_slots_snapshot_json: Option<String>,
     #[uniffi(default = None)]
     pub account_slots_snapshot: Option<FfiAccountSlotsSnapshot>,
+    #[uniffi(default = None)]
+    pub provider_readiness_json: Option<String>,
+    #[uniffi(default = None)]
+    pub cli_install_jobs_json: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]

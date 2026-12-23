@@ -331,6 +331,7 @@ pub(super) fn contracts() -> Result<Vec<(String, Value)>, Box<dyn Error>> {
                 hosts: vec![],
                 projects: vec![],
                 project_order: vec![],
+                local_bootstrap: Default::default(),
             })?,
         ),
         (

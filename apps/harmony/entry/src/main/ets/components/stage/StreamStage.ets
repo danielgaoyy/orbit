@@ -1824,15 +1824,6 @@ export struct StreamStage {
                 this.store.scanQrAndPair(this.getUIContext().getHostContext());
               });
             }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
-
-          Button($r('app.string.stage_discover_local_daemon'))
-            .attributeModifier(orbitButtonSubhead(ORBIT_COLOR.fgSecondary, Color.Transparent))
-            .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
-            .onClick((): void => {
-              guardClickAgainstDrawerSwipe((): void => {
-                this.store.discoverAndPairLocalDaemon();
-              });
-            }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
         }
         .constraintSize({ maxWidth: 460 })
         .width('100%')

@@ -282,6 +282,7 @@ export const orbitIpc = {
     invoke("pair_ssh_host", { sshAlias, remotePort: remotePort ?? null }),
   getLocalMachineInfo: (): Promise<T.LocalMachineInfo | null> => invokeNullable("get_local_machine_info"),
   pairLocalHost: (): Promise<T.HostCardView> => invoke("pair_local_host"),
+  retryLocalBootstrap: voidCmd("retry_local_bootstrap"),
   updateHostConfig: (params: {
     hostId: string; customName?: string | null; routeMode?: T.HostRouteMode; sshAlias?: string | null;
     remoteDaemonPort?: number; customDirectEndpoint?: string | null; relayUrl?: string | null; reconnect?: boolean;
@@ -313,6 +314,25 @@ export const orbitIpc = {
     invokeArray("refresh_provider_models_now", { hostId, forceRefresh }),
   listCliHarnesses: (hostId: string, includeAcp = false): Promise<T.CliHarnessStatus[]> =>
     invokeArray("list_cli_harnesses", { hostId, includeAcp }),
+  refreshHostCapabilities: (
+    hostId: string,
+    force = false,
+  ): Promise<T.HostCapabilitiesSnapshotView> =>
+    invokeOrFallback(
+      "refresh_host_capabilities",
+      () => ({ available_providers: [], readiness: [] }),
+      { hostId, force },
+    ),
+  installCliHarness: (
+    hostId: string,
+    harnessId: string,
+    exposeInLocalBin = true,
+  ): Promise<T.CliHarnessInstallStartedView> =>
+    invoke("install_cli_harness", { hostId, harnessId, exposeInLocalBin }),
+  cancelCliHarnessInstall: (hostId: string, jobId: string): Promise<void> =>
+    invokeVoid("cancel_cli_harness_install", { hostId, jobId }),
+  uninstallCliHarness: (hostId: string, harnessId: string): Promise<boolean> =>
+    invokeOrFallback("uninstall_cli_harness", false, { hostId, harnessId }),
   updateCliHarnesses: (
     hostId: string,
     options?: { harnessIds?: string[]; includeAcp?: boolean; refreshModels?: boolean },

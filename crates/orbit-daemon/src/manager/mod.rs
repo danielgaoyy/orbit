@@ -218,6 +218,12 @@ pub enum DaemonBroadcast {
         snapshots: Vec<orbit_protocol::ProviderQuotaSnapshot>,
     },
     ProviderModelsUpdated(Vec<orbit_protocol::ProviderModelCatalog>),
+    HostCapabilitiesUpdated {
+        available_providers: Vec<ProviderKind>,
+        readiness: Vec<orbit_protocol::ProviderReadinessInfo>,
+        acp_installed_count: u32,
+    },
+    CliHarnessInstallUpdated(orbit_protocol::CliHarnessInstallJob),
     SessionTelemetryUpdated(orbit_protocol::SessionTelemetrySnapshot),
     /// Emitted authoritatively when a top-level foreground session genuinely settles
     /// (turn ended cleanly, not manually interrupted, no queued follow-up, and zero pending
@@ -1593,50 +1599,69 @@ impl AgentOrchestrator {
         provider: ProviderKind,
         acp_agent_id: Option<&str>,
     ) -> anyhow::Result<(PathBuf, Option<orbit_protocol::AcpAgentSpec>)> {
-        let home_dir = self.home_dir.clone();
-        let acp_id = acp_agent_id.map(ToOwned::to_owned);
-        tokio::task::spawn_blocking(move || {
-            if provider == ProviderKind::Acp {
-                let id = acp_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("`acp_agent_id` is required when provider is `acp`")
-                    })?;
-                let spec = orbit_providers::get_acp_agent_spec(&home_dir, id).ok_or_else(|| {
-                    anyhow::anyhow!("ACP agent `{id}` not found in registry on this host")
-                })?;
-                if !spec.enabled {
-                    anyhow::bail!("ACP agent `{id}` is disabled on this host");
+        let lookup_once = || {
+            let home_dir = self.home_dir.clone();
+            let acp_id = acp_agent_id.map(ToOwned::to_owned);
+            tokio::task::spawn_blocking(move || {
+                if provider == ProviderKind::Acp {
+                    let id = acp_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("`acp_agent_id` is required when provider is `acp`")
+                        })?;
+                    let spec =
+                        orbit_providers::get_acp_agent_spec(&home_dir, id).ok_or_else(|| {
+                            anyhow::anyhow!("ACP agent `{id}` not found in registry on this host")
+                        })?;
+                    if !spec.enabled {
+                        anyhow::bail!("ACP agent `{id}` is disabled on this host");
+                    }
+                    let exe = orbit_providers::resolve_acp_agent_command(&spec.command)
+                        .ok_or_else(|| {
+                            let hint = spec
+                                .install_hint
+                                .as_deref()
+                                .map(|h| format!(" (install: `{h}`)"))
+                                .unwrap_or_default();
+                            anyhow::anyhow!(
+                                "ACP agent `{}` executable (`{}`) not found on host PATH{hint}",
+                                spec.name,
+                                spec.command
+                            )
+                        })?;
+                    return Ok((exe, Some(spec)));
                 }
-                let exe =
-                    orbit_providers::resolve_acp_agent_command(&spec.command).ok_or_else(|| {
-                        let hint = spec
-                            .install_hint
-                            .as_deref()
-                            .map(|h| format!(" (install: `{h}`)"))
-                            .unwrap_or_default();
-                        anyhow::anyhow!(
-                            "ACP agent `{}` executable (`{}`) not found on host PATH{hint}",
-                            spec.name,
-                            spec.command
-                        )
-                    })?;
-                return Ok((exe, Some(spec)));
-            }
 
-            let exe = find_provider_executable(provider).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "{} binary (`{}`) not found on host PATH",
-                    provider.display_name(),
-                    provider.default_binary()
-                )
-            })?;
-            Ok((exe, None))
-        })
-        .await
-        .map_err(|e| anyhow::anyhow!("executable resolution task failed: {e}"))?
+                let exe = find_provider_executable(provider).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "{} binary (`{}`) not found on host PATH",
+                        provider.display_name(),
+                        provider.default_binary()
+                    )
+                })?;
+                Ok((exe, None))
+            })
+        };
+
+        let first = lookup_once()
+            .await
+            .map_err(|e| anyhow::anyhow!("executable resolution task failed: {e}"))?;
+        match first {
+            Ok(found) => Ok(found),
+            Err(first_err) => {
+                // Retry once after refreshing login-shell PATH & Windows registry PATH so a CLI
+                // installed while the daemon is already running launches immediately without restart.
+                orbit_providers::invalidate_windows_fresh_path_cache();
+                orbit_providers::invalidate_shell_snapshot();
+                let _ = orbit_providers::resolve_login_shell_env().await;
+                lookup_once()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("executable resolution task failed: {e}"))?
+                    .or(Err(first_err))
+            }
+        }
     }
 
     pub(crate) async fn invalidate_roster_fingerprint(&self, agent_id: &str) {

@@ -419,10 +419,13 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
     () => effectiveCapabilities.find((c) => c.provider === newProvider) ?? null,
     [newProvider, effectiveCapabilities],
   );
+  const signedInCountForNewProvider = countSignedInAccounts(nativeSlots, newProvider);
   const oneClickDisabled =
     slotBusy ||
     atAccountCap ||
-    (selectedProviderCapability !== null && !selectedProviderCapability.supported);
+    (signedInCountForNewProvider >= 1 &&
+      selectedProviderCapability !== null &&
+      !selectedProviderCapability.supported);
 
   const insightsEmptyOrLoading = insightsError ? (
     <div className="text-ink-muted flex flex-col items-center gap-2 px-4 py-6 text-center text-[13px]">

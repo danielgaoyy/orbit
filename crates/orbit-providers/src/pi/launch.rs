@@ -310,7 +310,9 @@ pub async fn spawn_pi_session(cfg: SessionLaunchConfig) -> Result<ProviderSessio
             )?),
             None => None,
         };
-        let spec = try_build_pi_spawn_spec(&cfg, true, mcp_guard.as_ref().and_then(|g| g.path()))?;
+        let mut spec =
+            try_build_pi_spawn_spec(&cfg, true, mcp_guard.as_ref().and_then(|g| g.path()))?;
+        crate::shell_snapshot::merge_login_shell_env_into_map_async(&mut spec.env).await;
         let fresh = spawn_detached_shim(&cfg.orbit_exe, &cfg.shim_socket, &spec)
             .await
             .map_err(|e| format!("failed to spawn pi shim: {e}"))?;

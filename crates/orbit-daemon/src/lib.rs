@@ -25,6 +25,7 @@ pub mod git_write;
 pub mod goals;
 pub mod guardian;
 pub mod guardian_llm;
+pub mod harness_installer;
 pub mod hooks;
 pub mod ide_migrate;
 pub mod idle_cleanup;

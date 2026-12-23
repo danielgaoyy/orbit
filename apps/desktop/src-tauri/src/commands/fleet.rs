@@ -127,6 +127,7 @@ core_blocking_try! {
 core_passthrough! {
     connect_host(host_id: String) => |c| c.reconnect_host_async(host_id);
     connect_all_hosts() => |c| c.connect_all_hosts();
+    retry_local_bootstrap() => |c| c.ensure_local_daemon_ready_async(true);
     refresh_host(host_id: String) => |c| c.refresh_host(&host_id);
     refresh_quotas(host_id: String) => |c| c.refresh_quotas(&host_id);
     refresh_provider_models(host_id: String, force_refresh: bool)

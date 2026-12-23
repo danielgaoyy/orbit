@@ -287,4 +287,57 @@ impl OrbitMobileCore {
                 .refresh_provider_models_now_on_host(&host_id, force_refresh)
         )?)
     }
+
+    pub fn refresh_host_capabilities_json(
+        &self,
+        host_id: String,
+        force: bool,
+    ) -> Result<String, FfiOrbitError> {
+        let host_id = harmony_parity::normalize_required_id(&host_id, "host_id")?;
+        ffi_to_json!(self.rpc_raw(
+            self.inner
+                .refresh_host_capabilities_on_host(&host_id, force)
+        )?)
+    }
+
+    pub fn install_cli_harness_json(
+        &self,
+        host_id: String,
+        harness_id: String,
+        expose_in_local_bin: bool,
+    ) -> Result<String, FfiOrbitError> {
+        let host_id = harmony_parity::normalize_required_id(&host_id, "host_id")?;
+        let harness_id = harmony_parity::normalize_required_id(&harness_id, "harness_id")?;
+        ffi_to_json!(self.rpc_raw(self.inner.install_cli_harness_on_host(
+            &host_id,
+            harness_id,
+            expose_in_local_bin,
+        ))?)
+    }
+
+    pub fn cancel_cli_harness_install(
+        &self,
+        host_id: String,
+        job_id: String,
+    ) -> Result<(), FfiOrbitError> {
+        let host_id = harmony_parity::normalize_required_id(&host_id, "host_id")?;
+        let job_id = harmony_parity::normalize_required_id(&job_id, "job_id")?;
+        self.rpc_raw(
+            self.inner
+                .cancel_cli_harness_install_on_host(&host_id, job_id),
+        )
+    }
+
+    pub fn uninstall_cli_harness(
+        &self,
+        host_id: String,
+        harness_id: String,
+    ) -> Result<bool, FfiOrbitError> {
+        let host_id = harmony_parity::normalize_required_id(&host_id, "host_id")?;
+        let harness_id = harmony_parity::normalize_required_id(&harness_id, "harness_id")?;
+        self.rpc_raw(
+            self.inner
+                .uninstall_cli_harness_on_host(&host_id, harness_id),
+        )
+    }
 }

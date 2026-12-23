@@ -902,6 +902,7 @@ mod checked_tests {
                 supports_rich_side_sessions: false,
                 supports_exact_create_mode: false,
                 supports_media_preview: false,
+                supports_cli_install: false,
             }),
         };
         for _ in 0..2 {

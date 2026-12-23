@@ -4312,20 +4312,51 @@ fn atomic_install_executable(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Install the bundled `orbit` CLI sidecar into `~/.local/bin/orbit` ONLY if no local `orbit`
-/// binary exists yet. Called strictly on explicit user opt-in ("Connect This Machine").
+/// Install or upgrade the bundled `orbit` CLI sidecar into `~/.local/bin/orbit`, strictly
+/// respecting SemVer never-downgrade and dev-daemon guards so an outdated binary is refreshed
+/// while a newer manually installed binary or dev LaunchAgent is never overwritten.
 pub fn ensure_bundled_sidecar_installed() -> Result<(), String> {
     let Some(home) = resolve_user_home_dir() else {
         return Ok(());
     };
     let exe_name = if cfg!(windows) { "orbit.exe" } else { "orbit" };
     let install_path = home.join(".local/bin").join(exe_name);
-    if install_path.is_file() {
+    let Some(sidecar) = bundled_orbit_sidecar_path() else {
         return Ok(());
+    };
+    if install_path.is_file() {
+        if cfg!(debug_assertions) || orbit_client_core::local_daemon::is_dev_daemon_configured() {
+            return Ok(());
+        }
+        let probe_sync = |path: &Path| -> Option<String> {
+            let mut cmd = std::process::Command::new(path);
+            cmd.arg("--version");
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            let out = cmd.output().ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            orbit_client_core::local_daemon::parse_orbit_version_output(&String::from_utf8_lossy(
+                &out.stdout,
+            ))
+        };
+        let sidecar_ver = probe_sync(&sidecar);
+        let installed_ver = probe_sync(&install_path);
+        let should_upgrade = match (sidecar_ver.as_deref(), installed_ver.as_deref()) {
+            (Some(sv), cur) => {
+                orbit_client_core::local_daemon::should_install_sidecar(sv, cur, false)
+            }
+            (None, _) => false,
+        };
+        if !should_upgrade {
+            return Ok(());
+        }
     }
-    if let Some(sidecar) = bundled_orbit_sidecar_path() {
-        atomic_install_executable(&sidecar, &install_path)?;
-    }
+    atomic_install_executable(&sidecar, &install_path)?;
     Ok(())
 }
 

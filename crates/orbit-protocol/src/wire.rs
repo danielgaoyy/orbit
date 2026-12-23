@@ -3328,6 +3328,55 @@ pub enum WireMessage {
         request_id: Uuid,
         report: Box<CliHarnessUpdateReport>,
     },
+    /// Re-scan installed coding CLIs, login-shell PATH, readiness, and ACP agents on this host
+    /// without restarting the daemon, returning and broadcasting `HostCapabilitiesUpdated`.
+    RefreshHostCapabilities {
+        request_id: Uuid,
+        #[serde(default)]
+        force: bool,
+    },
+    /// Authoritative live host CLI availability & readiness snapshot (correlated reply when
+    /// `request_id` is `Some`, or unsolicited broadcast to connected clients & mesh peers when `None`).
+    HostCapabilitiesUpdated {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<Uuid>,
+        available_providers: Vec<ProviderKind>,
+        #[serde(default)]
+        readiness: Vec<ProviderReadinessInfo>,
+        #[serde(default)]
+        acp_installed_count: u32,
+    },
+    /// One-click install a supported coding CLI into Orbit's user-scoped tools directory
+    /// (and optionally create a non-clobbering symlink/shim in `~/.local/bin` by default).
+    InstallCliHarness {
+        request_id: Uuid,
+        harness_id: String,
+        #[serde(default = "wire_default_true")]
+        expose_in_local_bin: bool,
+    },
+    CliHarnessInstallStarted {
+        request_id: Uuid,
+        job_id: String,
+        harness_id: String,
+    },
+    /// Streaming progress and completion broadcast for an active one-click CLI install job.
+    CliHarnessInstallUpdated {
+        job: Box<CliHarnessInstallJob>,
+    },
+    CancelCliHarnessInstall {
+        request_id: Uuid,
+        job_id: String,
+    },
+    /// Cleanly remove an Orbit-managed CLI installation from the user tools directory.
+    UninstallCliHarness {
+        request_id: Uuid,
+        harness_id: String,
+    },
+    CliHarnessUninstalled {
+        request_id: Uuid,
+        harness_id: String,
+        removed: bool,
+    },
     TaskRouteResolved {
         request_id: Uuid,
         decision: Box<TaskRouteDecision>,
@@ -3666,6 +3715,8 @@ impl WireMessage {
             | Self::TaskRoutingPolicySnapshot { request_id, .. }
             | Self::CliHarnessesSnapshot { request_id, .. }
             | Self::CliHarnessesUpdated { request_id, .. }
+            | Self::CliHarnessInstallStarted { request_id, .. }
+            | Self::CliHarnessUninstalled { request_id, .. }
             | Self::TaskRouteResolved { request_id, .. }
             | Self::AccountSlotCreated { request_id, .. }
             | Self::ConversationAccountSwitched { request_id, .. } => Some(*request_id),
@@ -3684,6 +3735,7 @@ impl WireMessage {
             | Self::AccountSlotsSnapshot { request_id, .. }
             | Self::ConversationFailoverUpdated { request_id, .. }
             | Self::AccountLoginSessionUpdated { request_id, .. }
+            | Self::HostCapabilitiesUpdated { request_id, .. }
             | Self::RpcError { request_id, .. } => *request_id,
 
             Self::Hello { .. }
@@ -4005,6 +4057,11 @@ impl WireMessage {
             | Self::RefreshRecommendedTaskRouting { .. }
             | Self::ListCliHarnesses { .. }
             | Self::UpdateCliHarnesses { .. }
+            | Self::RefreshHostCapabilities { .. }
+            | Self::InstallCliHarness { .. }
+            | Self::CliHarnessInstallUpdated { .. }
+            | Self::CancelCliHarnessInstall { .. }
+            | Self::UninstallCliHarness { .. }
             | Self::ResolveTaskRoute { .. }
             | Self::ListAccountSlots { .. }
             | Self::CreateAccountSlot { .. }

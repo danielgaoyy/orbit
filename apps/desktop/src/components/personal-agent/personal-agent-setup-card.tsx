@@ -29,6 +29,7 @@ import { refreshPersonalAgentBriefing } from "./use-personal-agent-briefing";
 export const PersonalAgentSetupCard = memo(function PersonalAgentSetupCard() {
   const { t } = useI18n();
   const fleetHosts = useOrbitSelector((s) => s.fleet.hosts);
+  const hostDetails = useOrbitSelector((s) => s.hostDetails);
   const existingPa = useOrbitSelector(selectPersonalAgentRef);
 
   const [candidates, setCandidates] = useState<RouterHostCapabilities[]>([]);
@@ -63,6 +64,17 @@ export const PersonalAgentSetupCard = memo(function PersonalAgentSetupCard() {
   }, [existingPa]);
 
   const recommended = useMemo(() => selectRecommendedRouterHost(candidates), [candidates]);
+  const recommendedHasAnyCli = useMemo(() => {
+    if (!recommended) return false;
+    if (recommended.hermes_installed) return true;
+    const card =
+      hostDetails[recommended.host_id]?.host ??
+      fleetHosts.find((h) => h.host_id === recommended.host_id);
+    if ((card?.available_providers.length ?? 0) > 0) return true;
+    return Boolean(
+      hostDetails[recommended.host_id]?.acp_agents?.some((a) => a.installed && a.spec.enabled),
+    );
+  }, [recommended, hostDetails, fleetHosts]);
 
   const capabilitySummary = useMemo(() => {
     if (!recommended) return "";
@@ -171,6 +183,12 @@ export const PersonalAgentSetupCard = memo(function PersonalAgentSetupCard() {
             </div>
           )}
 
+          {recommended && recommended.online && !recommendedHasAnyCli && (
+            <div className="border-border-subtle bg-surface-recessed text-ink-secondary rounded-[8px] border px-3 py-2 text-[12.5px]">
+              {t("onboarding.noCliForRouter")}
+            </div>
+          )}
+
           {error && (
             <div
               role="alert"
@@ -182,21 +200,31 @@ export const PersonalAgentSetupCard = memo(function PersonalAgentSetupCard() {
         </CardContent>
 
         <CardFooter className="flex-col items-stretch gap-2">
-          <Button
-            type="button"
-            disabled={discovering || activating || !recommended || !recommended.online}
-            onClick={() => void handleOneClickEnable()}
-            className="w-full"
-          >
-            {activating && <OrbitSpinner size={13} />}
-            <span>
-              {activating
-                ? t("briefing.setupEnabling")
-                : recommended
-                  ? t("briefing.setupEnableOnHost", { host: recommended.host_name })
-                  : t("briefing.setupEnableDefault")}
-            </span>
-          </Button>
+          {recommended && recommended.online && !recommendedHasAnyCli ? (
+            <Button
+              type="button"
+              onClick={() => orbitActions.openOnboardingGuide()}
+              className="w-full"
+            >
+              <span>{t("onboarding.installCliNow")}</span>
+            </Button>
+          ) : (
+            <Button
+              type="button"
+              disabled={discovering || activating || !recommended || !recommended.online}
+              onClick={() => void handleOneClickEnable()}
+              className="w-full"
+            >
+              {activating && <OrbitSpinner size={13} />}
+              <span>
+                {activating
+                  ? t("briefing.setupEnabling")
+                  : recommended
+                    ? t("briefing.setupEnableOnHost", { host: recommended.host_name })
+                    : t("briefing.setupEnableDefault")}
+              </span>
+            </Button>
+          )}
           <Button
             type="button"
             variant="ghost"

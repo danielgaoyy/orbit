@@ -287,8 +287,21 @@ case ":${PATH}:" in
         echo "    Add to Git Bash PATH: export PATH=\"\$HOME/.local/bin:\$PATH\""
         echo "    Or run deploy/install.ps1 in PowerShell to register %USERPROFILE%\\.local\\bin in your Windows User PATH."
       else
-        echo "    Add to PATH: export PATH=\"\$HOME/.local/bin:\$PATH\""
+        RC_FILE="~/.profile"
+        case "${SHELL:-}" in
+          */zsh)  RC_FILE="~/.zshrc" ;;
+          */bash) RC_FILE="~/.bashrc" ;;
+        esac
+        echo "    Add to PATH (persists across shells):"
+        echo "      echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ${RC_FILE} && export PATH=\"\$HOME/.local/bin:\$PATH\""
       fi
     fi
     ;;
 esac
+
+echo ""
+echo "Next steps:"
+echo "  orbit daemon up                    # start the local Orbit engine"
+echo "  orbit status                       # verify daemon & detected coding CLIs"
+echo "  orbit harness install claude_code  # (optional) one-click install a coding CLI"
+echo "  orbit pair                         # display QR code for mobile/remote pairing"

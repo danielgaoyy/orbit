@@ -856,6 +856,12 @@ pub struct HostInfo {
     /// streaming tunnels. Older daemons omit this field (decoding as `false`).
     #[serde(default, skip_serializing_if = "wire_is_false")]
     pub supports_media_preview: bool,
+    /// True when the daemon supports live provider discovery broadcasts (`HostCapabilitiesUpdated` /
+    /// `RefreshHostCapabilities`) and one-click user-directory CLI harness installation
+    /// (`InstallCliHarness` / `CancelCliHarnessInstall` / `UninstallCliHarness`).
+    /// Older daemons omit this field (decoding as `false`).
+    #[serde(default, skip_serializing_if = "wire_is_false")]
+    pub supports_cli_install: bool,
 }
 
 /// Hard UTF-8 byte cap for a single live-synced composer draft (64 KiB) to bound RAM and relay traffic.
@@ -1163,6 +1169,95 @@ pub struct ControlOperationStatusView {
     pub items: Vec<ControlOperationItemView>,
 }
 
+/// Coarse local authentication/session readiness status for a coding agent CLI.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderAuthStatus {
+    Authenticated,
+    Unauthenticated,
+    #[default]
+    Unknown,
+}
+
+/// Snapshot of a coding agent CLI's installation and login readiness on a host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderReadinessInfo {
+    pub kind: ProviderKind,
+    pub display_name: String,
+    pub installed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_path: Option<String>,
+    #[serde(default)]
+    pub auth_status: ProviderAuthStatus,
+    #[serde(default)]
+    pub install_hint: String,
+    #[serde(default)]
+    pub login_hint: String,
+}
+
+/// Server-resolved one-click installation channel into the user's managed Orbit tools directory.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CliInstallMethod {
+    NativeBinary,
+    AcpRegistryArchive,
+    NpmUserPrefix,
+    UvTool,
+    #[default]
+    Unsupported,
+}
+
+/// Streaming lifecycle stage for an active or finished one-click CLI installation job.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CliInstallStage {
+    #[default]
+    Pending,
+    Resolving,
+    BootstrappingRuntime,
+    Downloading,
+    Verifying,
+    Extracting,
+    Installing,
+    Probing,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl CliInstallStage {
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
+}
+
+/// Streaming progress & final outcome for a one-click CLI harness installation job.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliHarnessInstallJob {
+    pub job_id: String,
+    pub harness_id: String,
+    pub display_name: String,
+    pub stage: CliInstallStage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_pct: Option<u8>,
+    #[serde(default)]
+    pub bytes_downloaded: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_bin_link: Option<String>,
+    #[serde(default)]
+    pub can_guided_login: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// Package manager or self-update strategy resolved server-side for a coding agent CLI harness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1185,7 +1280,7 @@ pub enum CliUpdateOutcomeStatus {
     SkippedNotInstalled,
 }
 
-/// Host-probed version and server-resolved update metadata for a native or ACP CLI harness.
+/// Host-probed version and server-resolved update/install metadata for a native or ACP CLI harness.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CliHarnessStatus {
     /// Stable identifier: native provider slug (e.g. `"claude_code"`) or `"acp:<agent_id>"`.
@@ -1207,6 +1302,24 @@ pub struct CliHarnessStatus {
     pub update_command_preview: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub install_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_status: Option<ProviderAuthStatus>,
+    #[serde(default)]
+    pub can_guided_login: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_hint: Option<String>,
+    #[serde(default)]
+    pub can_install: bool,
+    #[serde(default)]
+    pub install_method: CliInstallMethod,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requires_runtime_bootstrap: Option<String>,
+    #[serde(default)]
+    pub managed_by_orbit: bool,
+    #[serde(default)]
+    pub can_uninstall: bool,
 }
 
 /// Per-harness outcome entry returned by `WireMessage::CliHarnessesUpdated`.

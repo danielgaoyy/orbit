@@ -590,6 +590,22 @@ impl ShellSnapshotCache {
         None
     }
 
+    /// Stale-while-revalidate variant of [`Self::resolve_env_cached`]: returns `(Some(env), false)`
+    /// on a fresh hit, or `(Some(last_known_env), true)` when the user edited a shell RC file
+    /// (preventing temporary loss of login-shell `PATH` while a background refresh runs).
+    pub fn resolve_env_cached_stale_ok(&self) -> (Option<HashMap<String, String>>, bool) {
+        if let Some(fresh) = self.resolve_env_cached() {
+            return (Some(fresh), false);
+        }
+        if let Ok(guard) = self.memory.read()
+            && let Some(ref entry) = guard.entry
+            && !entry.env.is_empty()
+        {
+            return (Some(entry.env.clone()), true);
+        }
+        (None, false)
+    }
+
     #[cfg(unix)]
     async fn resolve_key_and_cached_async(
         &self,
@@ -1084,24 +1100,28 @@ pub fn apply_cached_shell_env(cmd: &mut tokio::process::Command) -> bool {
 /// receives the user's shell PATH and proxy environment variables.
 pub async fn apply_login_shell_env_async(cmd: &mut tokio::process::Command) -> bool {
     let snapshot = resolve_login_shell_env().await;
-    if !snapshot.is_empty() {
+    let applied = !snapshot.is_empty();
+    if applied {
         apply_shell_env_to_command(cmd, &snapshot);
-        return true;
     }
-    false
+    append_orbit_runtime_path_to_std_command(cmd.as_std_mut());
+    applied
 }
 
 /// Merge cached login-shell `PATH` & non-conflicting environment variables into a
 /// `std::process::Command` without overwriting any explicit caller env vars.
 /// Returns `true` when a warm snapshot was applied.
 pub fn apply_cached_std_shell_env(cmd: &mut std::process::Command) -> bool {
-    if let Some(snapshot) = resolve_login_shell_env_cached()
+    let applied = if let Some(snapshot) = resolve_login_shell_env_cached()
         && !snapshot.is_empty()
     {
         apply_shell_env_to_std_command(cmd, &snapshot);
-        return true;
-    }
-    false
+        true
+    } else {
+        false
+    };
+    append_orbit_runtime_path_to_std_command(cmd);
+    applied
 }
 
 /// Apply an explicit snapshot map onto a `tokio::process::Command` without overwriting
@@ -1155,24 +1175,106 @@ pub fn apply_shell_env_to_std_command(
 /// (such as [`orbit_shim::ShimSpawnSpec::env`]) without overwriting any explicit keys already
 /// present in `target`. Returns `true` when a warm snapshot was applied.
 pub fn merge_cached_shell_env_into_map(target: &mut HashMap<String, String>) -> bool {
-    if let Some(snapshot) = resolve_login_shell_env_cached()
+    let applied = if let Some(snapshot) = resolve_login_shell_env_cached()
         && !snapshot.is_empty()
     {
         merge_shell_env_into_map(&snapshot, target);
-        return true;
-    }
-    false
+        true
+    } else {
+        false
+    };
+    append_orbit_runtime_path_to_map(target);
+    applied
 }
 
 /// Async variant of [`merge_cached_shell_env_into_map`] that awaits the bounded (`<= 3s`)
-/// login-shell snapshot on cold miss so first-boot ACP shims never spawn with an empty shell env.
+/// login-shell snapshot on cold miss so first-boot shims never spawn with a stale/empty shell env.
 pub async fn merge_login_shell_env_into_map_async(target: &mut HashMap<String, String>) -> bool {
     let snapshot = resolve_login_shell_env().await;
-    if !snapshot.is_empty() {
+    let applied = !snapshot.is_empty();
+    if applied {
         merge_shell_env_into_map(&snapshot, target);
-        return true;
     }
-    false
+    append_orbit_runtime_path_to_map(target);
+    applied
+}
+
+fn collect_orbit_extra_runtime_path_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    #[cfg(windows)]
+    {
+        dirs.extend(crate::windows_fresh_registry_path_dirs());
+    }
+    for dir in crate::harness_install::managed_tools_runtime_path_dirs() {
+        if dir.is_dir() {
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
+
+fn append_orbit_runtime_path_to_map(target: &mut HashMap<String, String>) {
+    let extra = collect_orbit_extra_runtime_path_dirs();
+    if extra.is_empty() {
+        return;
+    }
+    let base_os: Option<OsString> = target
+        .get("PATH")
+        .map(OsString::from)
+        .or_else(|| std::env::var_os("PATH"));
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut merged: Vec<PathBuf> = Vec::new();
+    if let Some(ref base) = base_os {
+        for d in std::env::split_paths(base) {
+            if !d.as_os_str().is_empty() && seen.insert(d.clone()) {
+                merged.push(d);
+            }
+        }
+    }
+    let mut added = false;
+    for d in extra {
+        if !d.as_os_str().is_empty() && seen.insert(d.clone()) {
+            merged.push(d);
+            added = true;
+        }
+    }
+    if added
+        && let Ok(joined) = std::env::join_paths(merged)
+        && let Some(s) = joined.to_str()
+    {
+        target.insert("PATH".to_string(), s.to_string());
+    }
+}
+
+fn append_orbit_runtime_path_to_std_command(cmd: &mut std::process::Command) {
+    let extra = collect_orbit_extra_runtime_path_dirs();
+    if extra.is_empty() {
+        return;
+    }
+    let explicit_path = cmd
+        .get_envs()
+        .find(|(k, _)| *k == OsStr::new("PATH"))
+        .and_then(|(_, v)| v.map(OsStr::to_os_string));
+    let base_os = explicit_path.or_else(|| std::env::var_os("PATH"));
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut merged: Vec<PathBuf> = Vec::new();
+    if let Some(ref base) = base_os {
+        for d in std::env::split_paths(base) {
+            if !d.as_os_str().is_empty() && seen.insert(d.clone()) {
+                merged.push(d);
+            }
+        }
+    }
+    let mut added = false;
+    for d in extra {
+        if !d.as_os_str().is_empty() && seen.insert(d.clone()) {
+            merged.push(d);
+            added = true;
+        }
+    }
+    if added && let Ok(joined) = std::env::join_paths(merged) {
+        cmd.env("PATH", joined);
+    }
 }
 
 /// Merge a specific snapshot map into `target` without overwriting explicit entries in `target`
@@ -1208,10 +1310,17 @@ pub fn merge_shell_env_into_map(
     }
 }
 
-/// Return cached login-shell `PATH` directories (strictly read-only and non-blocking; never
-/// spawns background probe tasks during read-only bootstrap or executable discovery).
+/// Return cached login-shell `PATH` directories without blocking. When an already-warmed
+/// snapshot becomes stale because a CLI installer edited `~/.zshrc`/`~/.bashrc`, serves the
+/// last-known-good `PATH` while immediately triggering a deduplicated background refresh so
+/// discovery never drops to an empty list mid-install.
 pub fn cached_login_shell_path_dirs() -> Vec<PathBuf> {
-    let Some(snapshot) = global_shell_snapshot_cache().resolve_env_cached() else {
+    let cache = global_shell_snapshot_cache();
+    let (maybe_snap, is_stale) = cache.resolve_env_cached_stale_ok();
+    if is_stale && (cache.cache_dir_override.is_some() || is_orbit_home_configured()) {
+        cache.warm_in_background();
+    }
+    let Some(snapshot) = maybe_snap else {
         return Vec::new();
     };
     let Some(login_path) = snapshot.get("PATH") else {
@@ -1399,7 +1508,14 @@ pub fn merge_paths(login_path: &str, current_path: Option<&OsStr>) -> Option<OsS
 }
 
 #[cfg(unix)]
-fn build_probe_command_args(shell_path: &str, nonce: &str) -> Vec<String> {
+fn find_setsid_binary() -> Option<&'static str> {
+    ["/usr/bin/setsid", "/bin/setsid"]
+        .into_iter()
+        .find(|candidate| Path::new(candidate).is_file())
+}
+
+#[cfg(unix)]
+fn build_probe_command_args(shell_path: &str, nonce: &str, use_setsid: bool) -> Vec<String> {
     let base = Path::new(shell_path)
         .file_name()
         .and_then(|s| s.to_str())
@@ -1415,15 +1531,38 @@ fn build_probe_command_args(shell_path: &str, nonce: &str) -> Vec<String> {
              printf '%s%s' '__ORBIT_SHELL_ENV_END_' '{nonce}__'"
         );
         vec!["-l".to_string(), "-c".to_string(), script]
-    } else if base == "zsh" || base == "bash" {
+    } else if base == "bash" {
+        // Login shells (`bash -l`) skip `~/.bashrc` when `~/.bash_profile` exists without sourcing
+        // it or when no `~/.profile` exists. Source `~/.bashrc` explicitly (guarded against loops)
+        // so toolchains like nvm/volta/bun/pnpm configured there are always captured.
+        let script = format!(
+            "if [ -f \"$HOME/.bashrc\" ] && [ -z \"${{_ORBIT_BASHRC_SOURCED:-}}\" ]; then \
+               _ORBIT_BASHRC_SOURCED=1; . \"$HOME/.bashrc\" >/dev/null 2>&1 || true; \
+             fi; \
+             printf '%s%s' '__ORBIT_SHELL_ENV_START_' '{nonce}__'; \
+             command env -0 2>/dev/null || command env; \
+             printf '%s%s' '__ORBIT_SHELL_ENV_END_' '{nonce}__'"
+        );
+        // GNU Bash with `-i` touches `/dev/tty` and stalls on SIGTTIN/SIGTTOU (`do_signal_stop`)
+        // unless detached into a new session (`setsid`). Only pass `-i +m` when detached via
+        // `setsid`; otherwise run non-interactive `-l -c` (which still reads `.profile` + `.bashrc`).
+        if use_setsid {
+            vec![
+                "-l".to_string(),
+                "-i".to_string(),
+                "+m".to_string(),
+                "-c".to_string(),
+                script,
+            ]
+        } else {
+            vec!["-l".to_string(), "-c".to_string(), script]
+        }
+    } else if base == "zsh" {
         let script = format!(
             "printf '%s%s' '__ORBIT_SHELL_ENV_START_' '{nonce}__'; \
              command env -0 2>/dev/null || command env; \
              printf '%s%s' '__ORBIT_SHELL_ENV_END_' '{nonce}__'"
         );
-        // Pass `+m` (disable job control / MONITOR) so interactive login shells spawned in an
-        // isolated background process group (`process_group(0)`) never call `tcsetpgrp()` and
-        // stall on `SIGTTOU`.
         vec![
             "-l".to_string(),
             "-i".to_string(),
@@ -1474,7 +1613,8 @@ async fn probe_login_shell_env(
     let nonce = Uuid::new_v4().simple().to_string();
     let start_marker = format!("__ORBIT_SHELL_ENV_START_{nonce}__");
     let end_marker = format!("__ORBIT_SHELL_ENV_END_{nonce}__");
-    let args = build_probe_command_args(shell_path, &nonce);
+    let setsid_bin = find_setsid_binary();
+    let args = build_probe_command_args(shell_path, &nonce, setsid_bin.is_some());
 
     let safe_cwd = if home_dir.is_dir() {
         home_dir.to_path_buf()
@@ -1482,14 +1622,25 @@ async fn probe_login_shell_env(
         PathBuf::from("/")
     };
 
-    let mut cmd = tokio::process::Command::new(shell_path);
-    cmd.args(&args)
-        .current_dir(safe_cwd)
+    // On Linux (`util-linux` `setsid`), detach the probe from any controlling `/dev/tty` without
+    // using `unsafe pre_exec` so GNU Bash `-l -i +m` never stalls on SIGTTIN/SIGTTOU
+    // (`do_signal_stop`) when the daemon or CLI has a controlling terminal. Because `setsid` is
+    // spawned without `.process_group(0)`, `setsid(2)` succeeds directly in-process so child PID
+    // == PGID == SID and `kill_probe_process_group_and_wait` still reaps the entire tree cleanly.
+    let mut cmd = if let Some(setsid) = setsid_bin {
+        let mut c = tokio::process::Command::new(setsid);
+        c.arg("-w").arg(shell_path).args(&args);
+        c
+    } else {
+        let mut c = tokio::process::Command::new(shell_path);
+        c.args(&args).process_group(0);
+        c
+    };
+    cmd.current_dir(safe_cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .process_group(0);
+        .kill_on_drop(true);
 
     for (k, v) in PROBE_GUARD_ENVS {
         cmd.env(k, v);

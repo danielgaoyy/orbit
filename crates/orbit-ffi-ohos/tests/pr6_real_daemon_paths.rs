@@ -98,6 +98,7 @@ impl LiveTestDaemon {
                 DaemonConfig {
                     home_dir: home_bg,
                     listen_addr: addr,
+                    explicit_listen: false,
                     relay_url: None,
                 },
                 None,

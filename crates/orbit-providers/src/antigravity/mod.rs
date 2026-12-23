@@ -119,6 +119,7 @@ pub async fn spawn_antigravity_session(
 
         let mut env = build_agy_launch_env(&cfg);
         env.remove("ORBIT_AGY_GEMINI_DIR");
+        crate::shell_snapshot::merge_login_shell_env_into_map_async(&mut env).await;
 
         let launch = crate::resolve_executable_for_launch(&cfg.executable);
         let final_args = launch.build_checked_args(&args)?;

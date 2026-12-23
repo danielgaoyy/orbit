@@ -612,7 +612,7 @@ struct OrbitMacStageJumpToLatestOverlay: View {
                     .frame(width: 30, height: 30)
                     .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(OrbitMacTactilePlainButtonStyle())
                 .allowsHitTesting(showButton)
                 .accessibilityHidden(!showButton)
                 .accessibilityValue(isRunning ? OrbitL10n.tr("Running") : "")
@@ -628,20 +628,9 @@ struct OrbitMacStageJumpToLatestOverlay: View {
 
     @ViewBuilder
     private func jumpToLatestCircleSurface<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        if #available(macOS 26.0, *) {
-            content()
-                .frame(width: 30, height: 30)
-                .glassEffect(.regular.interactive(), in: Circle())
-        } else {
-            content()
-                .frame(width: 30, height: 30)
-                .background(
-                    Circle()
-                        .fill(.regularMaterial)
-                        .shadow(color: Color.black.opacity(0.14), radius: 6, y: 2)
-                )
-                .overlay(Circle().strokeBorder(palette.borderDefault, lineWidth: 0.5))
-        }
+        content()
+            .frame(width: 30, height: 30)
+            .orbitLiquidGlassCircle(interactive: true)
     }
 }
 

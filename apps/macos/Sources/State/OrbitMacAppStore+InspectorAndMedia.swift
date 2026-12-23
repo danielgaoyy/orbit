@@ -171,6 +171,17 @@ extension OrbitMacAppStore {
         let panelScope = activeInspectorScope ?? explicitScope
 
         if let url = Self.isAllowedDirectRemoteMediaURL(trimmed) {
+            if OrbitMacMediaModality.classify(mediaKind: "", mimeType: "", pathOrUrl: trimmed) == .image {
+                let title = url.lastPathComponent.isEmpty ? trimmed : url.lastPathComponent
+                openMediaPreview(
+                    pathOrUrl: trimmed,
+                    alt: title,
+                    mediaKind: "image",
+                    hostId: targetHostId,
+                    cwd: targetCwd
+                )
+                return
+            }
             let host = url.host?.lowercased() ?? ""
             if host == "localhost" || host == "127.0.0.1" || host == "::1" || host.hasSuffix(".local") {
                 openInspectorTab(
@@ -192,10 +203,14 @@ extension OrbitMacAppStore {
         }
 
         guard let parsed = Self.parseStageFileLinkLocation(trimmed, cwd: targetCwd) else { return }
+        if openImagePreviewIfImage(path: parsed.path, hostId: targetHostId, cwd: targetCwd) {
+            return
+        }
         let fileTitle = OrbitPathLogic.basename(parsed.path)
+        let displayTitle = fileTitle.isEmpty ? parsed.path : fileTitle
         openInspectorTab(
             .fileViewer,
-            title: fileTitle.isEmpty ? parsed.path : fileTitle,
+            title: displayTitle,
             targetId: parsed.path,
             focusLine: parsed.focusLine,
             focusEndLine: parsed.focusEndLine,
@@ -204,6 +219,27 @@ extension OrbitMacAppStore {
             explicitCwd: targetCwd,
             in: panelScope
         )
+    }
+
+    @discardableResult
+    public func openImagePreviewIfImage(
+        path: String,
+        hostId explicitHostId: String? = nil,
+        cwd explicitCwd: String? = nil
+    ) -> Bool {
+        guard OrbitMacMediaModality.classify(mediaKind: "", mimeType: "", pathOrUrl: path) == .image else {
+            return false
+        }
+        let fileTitle = OrbitPathLogic.basename(path)
+        let displayTitle = fileTitle.isEmpty ? path : fileTitle
+        openMediaPreview(
+            pathOrUrl: path,
+            alt: displayTitle,
+            mediaKind: "image",
+            hostId: explicitHostId,
+            cwd: explicitCwd
+        )
+        return true
     }
 
     public func openSubagentFromStage(childAgentId: String, title: String) {

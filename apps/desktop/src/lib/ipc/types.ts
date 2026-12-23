@@ -1881,6 +1881,8 @@ export interface FailoverCandidateSummary {
   resets_at: string | null;
 }
 
+export type AccountSwitchTiming = "defer_if_busy" | "interrupt_now" | "cancel_pending";
+
 export interface ConversationFailoverState {
   agent_id: string;
   provider: ProviderKind;
@@ -1890,6 +1892,7 @@ export interface ConversationFailoverState {
   generation: number;
   burst_retries: number;
   pending_msg_id: string | null;
+  pending_switch_slot_id?: string | null;
   candidates: FailoverCandidateSummary[];
   earliest_reset_at: string | null;
   partial_turn_summary: string | null;
@@ -1946,6 +1949,7 @@ export interface ConversationAccountSwitchedView {
   to_slot_id: string;
   generation: number;
   transfer_tier: string;
+  deferred?: boolean;
   state: ConversationFailoverState;
 }
 

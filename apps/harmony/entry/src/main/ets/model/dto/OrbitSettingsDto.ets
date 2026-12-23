@@ -659,6 +659,7 @@ export interface ConversationFailoverStateDto {
   generation: number;
   burst_retries: number;
   pending_msg_id?: string | null;
+  pending_switch_slot_id?: string | null;
   candidates: FailoverCandidateSummaryDto[];
   earliest_reset_at?: string | null;
   partial_turn_summary?: string | null;

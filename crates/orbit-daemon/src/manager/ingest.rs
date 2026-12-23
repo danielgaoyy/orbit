@@ -925,11 +925,16 @@ impl AgentOrchestrator {
                     && message_ids.len() == 1
                 {
                     let steer_key = (agent_id.to_string(), message_ids[0].clone());
-                    let should_promote_mid_turn =
-                        tracker.awaiting_ack.get(&steer_key).is_some_and(|entry| {
-                            entry.acked.load(Ordering::Acquire)
-                                && !entry.barrier_emitted.load(Ordering::Acquire)
-                        });
+                    // `acknowledge_without_activating` (used by native mid-turn steers) and
+                    // `acknowledge_deferred_in_queue` both set `barrier_emitted = true` without
+                    // emitting `DriverEvent::TurnActivated`. Promote solely on `acked == true` so
+                    // `PromptDeliveryUpdated` winning the race against `confirm_awaiting_ack`
+                    // still buffers behind its own unfinalized `UserPrompt` without switching
+                    // `active_turn_by_agent`.
+                    let should_promote_mid_turn = tracker
+                        .awaiting_ack
+                        .get(&steer_key)
+                        .is_some_and(|entry| entry.acked.load(Ordering::Acquire));
                     if should_promote_mid_turn
                         && let Some(awaiting) = tracker.awaiting_ack.remove(&steer_key)
                     {
@@ -2381,9 +2386,9 @@ impl AgentOrchestrator {
             .slots
             .with_existing_state_mut(agent_id, |st| st.pending_account_slot_switch.take())
             .flatten();
-        if let Some(target_slot_id) = pending_global_target {
-            // A host-wide account switch was deferred while this turn ran; now that the turn hit
-            // quota exhaustion, switch immediately regardless of automatic failover policy.
+        if let Some(pending) = pending_global_target {
+            // A manual or host-wide account switch was deferred while this turn ran; now that the
+            // turn hit quota exhaustion, switch immediately regardless of automatic failover policy.
             let orch_sw = Arc::clone(self);
             let aid_sw = agent_id.to_string();
             tokio::spawn(async move {
@@ -2391,28 +2396,46 @@ impl AgentOrchestrator {
                     let slot = orch_sw.slots.get_or_create(&aid_sw);
                     Arc::clone(&slot.account_switch_lock)
                 };
-                let _guard = lock.lock().await;
+                let guard = lock.lock().await;
                 orch_sw.slots.with_state_mut(&aid_sw, |st| {
                     st.account_switch_in_flight = true;
                 });
                 let res = orch_sw
-                    .switch_conversation_account_with_options(
+                    .switch_conversation_account_locked(
+                        &guard,
                         &aid_sw,
                         None,
-                        Some(target_slot_id),
+                        Some(pending.target_slot_id),
                         false,
                         true,
-                        Some(false),
+                        pending.pin_override,
+                        orbit_protocol::AccountSwitchTiming::InterruptNow,
                     )
                     .await;
                 orch_sw.slots.with_existing_state_mut(&aid_sw, |st| {
                     st.account_switch_in_flight = false;
                 });
                 if let Err(err) = res {
+                    if let Some(mgr) = orch_sw.account_slots().await
+                        && let Some(prev) = mgr.get_failover_state(&aid_sw).await
+                    {
+                        let cleared = mgr
+                            .set_pending_switch_slot(
+                                &aid_sw,
+                                prev.provider,
+                                prev.current_slot_id.as_deref(),
+                                None,
+                                prev.generation,
+                            )
+                            .await;
+                        let _ = orch_sw
+                            .broadcast_tx
+                            .send(DaemonBroadcast::ConversationFailoverUpdated(cleared));
+                    }
                     tracing::warn!(
                         agent_id = %aid_sw,
                         error = %err,
-                        "deferred host-wide account switch on quota signal failed"
+                        "deferred account switch on quota signal failed"
                     );
                 }
             });
@@ -3394,7 +3417,6 @@ impl AgentOrchestrator {
                     None
                 };
             let ag_status_is_idle = matches!(ag.status, AgentStatus::Idle);
-            let ag_status_is_waiting = ag.status.is_waiting();
             let ag_latest_seq = ag.latest_seq;
             let ag_has_pending_async_work = ag.has_pending_async_work;
             let _ = self.broadcast_tx.send(DaemonBroadcast::AgentUpdated(ag));
@@ -3519,183 +3541,7 @@ impl AgentOrchestrator {
             }
 
             if let Some(peeked_queue_id) = drained_prompt {
-                let mgr = Arc::clone(self);
-                let aid = agent_id.to_string();
-                tokio::spawn(async move {
-                    if mgr.has_pending_human_gates(&aid).await
-                        || mgr
-                            .slots
-                            .with_existing_state(&aid, |st| st.suppress_auto_drain)
-                            .unwrap_or(false)
-                    {
-                        return;
-                    }
-                    let _ = mgr.apply_pending_account_slot_switch_if_any(&aid).await;
-                    let aid_peek = aid.clone();
-                    let qid_peek = peeked_queue_id.clone();
-                    let peeked = mgr
-                        .with_store(move |s| {
-                            let ag = s.get_agent(&aid_peek).ok().flatten()?;
-                            if ag.archived_at.is_some()
-                                || ag.status.is_foreground_busy()
-                                || matches!(
-                                    ag.status,
-                                    AgentStatus::AwaitingPermission { .. }
-                                        | AgentStatus::Error { .. }
-                                )
-                            {
-                                return None;
-                            }
-                            let item = s.peek_queued_prompt(&aid_peek, &qid_peek).ok().flatten()?;
-                            Some((item, ag))
-                        })
-                        .await
-                        .ok()
-                        .flatten();
-                    let Some((peeked_item, existing_ag)) = peeked else {
-                        return;
-                    };
-
-                    // Preflight `PrePromptSubmit` hook BEFORE consuming the queued prompt so a
-                    // blocked hook preserves the prompt intact for the user.
-                    let checked_prompt = match mgr
-                        .run_pre_prompt_submit_hook(
-                            &aid,
-                            Some(&existing_ag),
-                            peeked_item.wire_prompt.clone(),
-                        )
-                        .await
-                    {
-                        Ok(p) => p,
-                        Err(e) => {
-                            tracing::warn!(
-                                agent_id = %aid,
-                                queue_id = %peeked_queue_id,
-                                error = %e,
-                                "PrePromptSubmit hook blocked auto-drain of queued prompt"
-                            );
-                            let aid_notice = aid.clone();
-                            let msg = format!("Queued prompt paused: {e}");
-                            if let Ok(Ok(ev)) = mgr
-                                .with_store(move |s| {
-                                    s.append_timeline_event(
-                                        &aid_notice,
-                                        1,
-                                        None,
-                                        TimelinePayload::Notice {
-                                            level: "warning".into(),
-                                            message: msg,
-                                        },
-                                    )
-                                })
-                                .await
-                            {
-                                let _ = mgr.broadcast_tx.send(DaemonBroadcast::TimelineLive(ev));
-                            }
-                            return;
-                        }
-                    };
-
-                    // Ensure the provider driver is live BEFORE consuming the SQLite queue row so
-                    // transient resume failures never drop the queued prompt.
-                    if let Err(e) = mgr.get_or_resume_driver(&aid).await {
-                        tracing::warn!(
-                            agent_id = %aid,
-                            queue_id = %peeked_queue_id,
-                            error = %e,
-                            "Failed ensuring driver ready before auto-draining queued prompt; keeping prompt queued"
-                        );
-                        return;
-                    }
-
-                    // Re-check gates and foreground-idle atomically right before taking the row.
-                    if mgr.has_pending_human_gates(&aid).await
-                        || mgr
-                            .slots
-                            .with_existing_state(&aid, |st| st.suppress_auto_drain)
-                            .unwrap_or(false)
-                    {
-                        return;
-                    }
-                    let aid_claim = aid.clone();
-                    let qid_claim = peeked_queue_id.clone();
-                    let claimed = {
-                        let queue_lock = mgr.agent_queue_lock(&aid).await;
-                        let _queue_guard = queue_lock.lock().await;
-                        mgr.with_store(move |s| {
-                            let Some(ag) = s.get_agent(&aid_claim).ok().flatten() else {
-                                return (None, None);
-                            };
-                            if ag.archived_at.is_some()
-                                || ag.status.is_foreground_busy()
-                                || matches!(
-                                    ag.status,
-                                    AgentStatus::AwaitingPermission { .. }
-                                        | AgentStatus::Error { .. }
-                                )
-                            {
-                                return (None, None);
-                            }
-                            let item = s.take_queued_prompt(&aid_claim, &qid_claim).ok().flatten();
-                            if item.is_none() {
-                                return (None, None);
-                            }
-                            let _ = s.set_agent_attention(&aid_claim, AttentionState::None);
-                            let _ = s.touch_agent_activity(&aid_claim, Utc::now());
-                            let refreshed = s.get_agent(&aid_claim).ok().flatten();
-                            (item, refreshed)
-                        })
-                        .await
-                        .unwrap_or((None, None))
-                    };
-                    let (Some(next_item), refreshed_ag) = claimed else {
-                        return;
-                    };
-                    if let Some(refreshed) = refreshed_ag {
-                        let _ = mgr
-                            .broadcast_tx
-                            .send(DaemonBroadcast::AgentUpdated(refreshed));
-                    }
-                    if let Err(e) = mgr
-                        .dispatch_user_prompt_with_handoff(
-                            &aid,
-                            checked_prompt,
-                            Some(next_item.display_prompt.clone()),
-                            next_item.badges.clone(),
-                            None,
-                            ActiveTurnBehavior::Steer,
-                            Some(format!("u_q_{}", next_item.queue_id)),
-                            false,
-                            true,
-                        )
-                        .await
-                    {
-                        tracing::warn!(
-                            agent_id = %aid,
-                            queue_id = %next_item.queue_id,
-                            error = %e,
-                            "Failed auto-draining daemon queued prompt; re-queuing at front"
-                        );
-                        let aid_requeue = aid.clone();
-                        let restore_item = next_item;
-                        let restored_opt = {
-                            let queue_lock = mgr.agent_queue_lock(&aid).await;
-                            let _queue_guard = queue_lock.lock().await;
-                            mgr.with_store(move |s| {
-                                let _ = s.requeue_agent_prompt_front(&aid_requeue, &restore_item);
-                                s.get_agent(&aid_requeue).ok().flatten()
-                            })
-                            .await
-                            .ok()
-                            .flatten()
-                        };
-                        if let Some(restored_ag) = restored_opt {
-                            let _ = mgr
-                                .broadcast_tx
-                                .send(DaemonBroadcast::AgentUpdated(restored_ag));
-                        }
-                    }
-                });
+                self.spawn_queued_prompt_drain(agent_id.to_string(), peeked_queue_id);
             } else if effects.should_check_auto_archive && auto_arch {
                 let mgr = Arc::clone(self);
                 let aid = agent_id.to_string();
@@ -3764,9 +3610,7 @@ impl AgentOrchestrator {
                         }
                     });
                 }
-            } else if (ag_status_is_idle || ag_status_is_waiting)
-                && self.has_pending_account_slot_switch(agent_id)
-            {
+            } else if ag_status_is_idle && self.has_pending_account_slot_switch(agent_id) {
                 let mgr = Arc::clone(self);
                 let aid = agent_id.to_string();
                 tokio::spawn(async move {
@@ -3775,5 +3619,200 @@ impl AgentOrchestrator {
             }
         }
         Ok(())
+    }
+
+    /// Spawn the single shared queued-prompt auto-drain path (used after turn settlement in
+    /// `ingest` and after `InterruptNow` mid-turn account switches that bypass `ingest`).
+    pub(super) fn spawn_queued_prompt_drain(
+        self: &Arc<Self>,
+        agent_id: String,
+        peeked_queue_id: String,
+    ) {
+        let mgr = Arc::clone(self);
+        tokio::spawn(async move {
+            if mgr.has_pending_human_gates(&agent_id).await
+                || mgr
+                    .slots
+                    .with_existing_state(&agent_id, |st| st.suppress_auto_drain)
+                    .unwrap_or(false)
+            {
+                return;
+            }
+            let _ = mgr
+                .apply_pending_account_slot_switch_if_any(&agent_id)
+                .await;
+            let aid_peek = agent_id.clone();
+            let qid_peek = peeked_queue_id.clone();
+            let peeked = mgr
+                .with_store(move |s| {
+                    let ag = s.get_agent(&aid_peek).ok().flatten()?;
+                    if ag.archived_at.is_some()
+                        || ag.status.is_foreground_busy()
+                        || matches!(
+                            ag.status,
+                            AgentStatus::AwaitingPermission { .. } | AgentStatus::Error { .. }
+                        )
+                    {
+                        return None;
+                    }
+                    let item = s.peek_queued_prompt(&aid_peek, &qid_peek).ok().flatten()?;
+                    Some((item, ag))
+                })
+                .await
+                .ok()
+                .flatten();
+            let Some((peeked_item, existing_ag)) = peeked else {
+                return;
+            };
+
+            // Preflight `PrePromptSubmit` hook BEFORE consuming the queued prompt so a
+            // blocked hook preserves the prompt intact for the user.
+            let checked_prompt = match mgr
+                .run_pre_prompt_submit_hook(
+                    &agent_id,
+                    Some(&existing_ag),
+                    peeked_item.wire_prompt.clone(),
+                )
+                .await
+            {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::warn!(
+                        agent_id = %agent_id,
+                        queue_id = %peeked_queue_id,
+                        error = %e,
+                        "PrePromptSubmit hook blocked auto-drain of queued prompt"
+                    );
+                    let aid_notice = agent_id.clone();
+                    let msg = format!("Queued prompt paused: {e}");
+                    if let Ok(Ok(ev)) = mgr
+                        .with_store(move |s| {
+                            s.append_timeline_event(
+                                &aid_notice,
+                                1,
+                                None,
+                                TimelinePayload::Notice {
+                                    level: "warning".into(),
+                                    message: msg,
+                                },
+                            )
+                        })
+                        .await
+                    {
+                        let _ = mgr.broadcast_tx.send(DaemonBroadcast::TimelineLive(ev));
+                    }
+                    return;
+                }
+            };
+
+            let switch_lock = {
+                let slot = mgr.slots.get_or_create(&agent_id);
+                Arc::clone(&slot.account_switch_lock)
+            };
+            let switch_guard = switch_lock.lock().await;
+            let _ = mgr
+                .apply_pending_account_slot_switch_locked(&agent_id, &switch_guard)
+                .await;
+
+            // Ensure the provider driver is live BEFORE consuming the SQLite queue row so
+            // transient resume failures never drop the queued prompt.
+            if let Err(e) = mgr.get_or_resume_driver(&agent_id).await {
+                tracing::warn!(
+                    agent_id = %agent_id,
+                    queue_id = %peeked_queue_id,
+                    error = %e,
+                    "Failed ensuring driver ready before auto-draining queued prompt; keeping prompt queued"
+                );
+                return;
+            }
+
+            // Re-check gates and foreground-idle atomically right before taking the row.
+            if mgr.has_pending_human_gates(&agent_id).await
+                || mgr
+                    .slots
+                    .with_existing_state(&agent_id, |st| st.suppress_auto_drain)
+                    .unwrap_or(false)
+            {
+                return;
+            }
+            let aid_claim = agent_id.clone();
+            let qid_claim = peeked_queue_id.clone();
+            let claimed = {
+                let queue_lock = mgr.agent_queue_lock(&agent_id).await;
+                let _queue_guard = queue_lock.lock().await;
+                mgr.with_store(move |s| {
+                    let Some(ag) = s.get_agent(&aid_claim).ok().flatten() else {
+                        return (None, None);
+                    };
+                    if ag.archived_at.is_some()
+                        || ag.status.is_foreground_busy()
+                        || matches!(
+                            ag.status,
+                            AgentStatus::AwaitingPermission { .. } | AgentStatus::Error { .. }
+                        )
+                    {
+                        return (None, None);
+                    }
+                    let item = s.take_queued_prompt(&aid_claim, &qid_claim).ok().flatten();
+                    if item.is_none() {
+                        return (None, None);
+                    }
+                    let _ = s.set_agent_attention(&aid_claim, AttentionState::None);
+                    let _ = s.touch_agent_activity(&aid_claim, Utc::now());
+                    let refreshed = s.get_agent(&aid_claim).ok().flatten();
+                    (item, refreshed)
+                })
+                .await
+                .unwrap_or((None, None))
+            };
+            let (Some(next_item), refreshed_ag) = claimed else {
+                return;
+            };
+            if let Some(refreshed) = refreshed_ag {
+                let _ = mgr
+                    .broadcast_tx
+                    .send(DaemonBroadcast::AgentUpdated(refreshed));
+            }
+            let dispatch_res = mgr
+                .dispatch_user_prompt_with_handoff(
+                    &agent_id,
+                    checked_prompt,
+                    Some(next_item.display_prompt.clone()),
+                    next_item.badges.clone(),
+                    None,
+                    ActiveTurnBehavior::Steer,
+                    Some(format!("u_q_{}", next_item.queue_id)),
+                    false,
+                    true,
+                )
+                .await;
+            drop(switch_guard);
+            if let Err(e) = dispatch_res {
+                tracing::warn!(
+                    agent_id = %agent_id,
+                    queue_id = %next_item.queue_id,
+                    error = %e,
+                    "Failed auto-draining daemon queued prompt; re-queuing at front"
+                );
+                let aid_requeue = agent_id.clone();
+                let restore_item = next_item;
+                let restored_opt = {
+                    let queue_lock = mgr.agent_queue_lock(&agent_id).await;
+                    let _queue_guard = queue_lock.lock().await;
+                    mgr.with_store(move |s| {
+                        let _ = s.requeue_agent_prompt_front(&aid_requeue, &restore_item);
+                        s.get_agent(&aid_requeue).ok().flatten()
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                };
+                if let Some(restored_ag) = restored_opt {
+                    let _ = mgr
+                        .broadcast_tx
+                        .send(DaemonBroadcast::AgentUpdated(restored_ag));
+                }
+            }
+        });
     }
 }

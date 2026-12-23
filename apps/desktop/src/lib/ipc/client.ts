@@ -875,7 +875,7 @@ export const orbitIpc = {
   provisionCloudflareTunnelRelay: (params: {
     targetHostId: string; sshAlias: string; relayPort: number; publicHostname?: string | null; tunnelToken?: string | null; applyToAllHosts?: boolean;
   }): Promise<string> => invoke("provision_cloudflare_tunnel_relay", params),
-  getAppVersion: (): Promise<string> => invokeOrFallback("get_app_version", "0.16.7"),
+  getAppVersion: (): Promise<string> => invokeOrFallback("get_app_version", "0.16.8"),
   checkAppUpdate: (): Promise<T.ReleaseUpdateInfo> => invoke("check_app_update"),
   performAppSelfUpdate: async (targetTag: string | null | undefined, onProgress: (ev: T.AppUpdateProgress) => void): Promise<void> => {
     if (!isTauriRuntime()) throw new Error("Native updates require Orbit Desktop");
@@ -993,8 +993,20 @@ export const orbitIpc = {
     invokeNullable("rename_account_slot", { hostId, provider, slotId, label }),
   setAccountFailoverPolicy: (hostId: string, policy: T.AccountFailoverPolicy): Promise<T.AccountSlotsSnapshotView | null> =>
     invokeNullable("set_account_failover_policy", { hostId, policy }),
-  switchConversationAccount: (hostId: string, agentId: string, targetSlotId?: string | null, resumePartialTurn = false): Promise<T.ConversationAccountSwitchedView | null> =>
-    invokeNullable("switch_conversation_account", { hostId, agentId, targetSlotId: targetSlotId ?? null, resumePartialTurn }),
+  switchConversationAccount: (
+    hostId: string,
+    agentId: string,
+    targetSlotId?: string | null,
+    resumePartialTurn = false,
+    timing?: T.AccountSwitchTiming,
+  ): Promise<T.ConversationAccountSwitchedView | null> =>
+    invokeNullable("switch_conversation_account", {
+      hostId,
+      agentId,
+      targetSlotId: targetSlotId ?? null,
+      resumePartialTurn,
+      ...(timing ? { timing } : {}),
+    }),
   reconcileConversationFailover: (hostId: string, agentId: string, action: T.FailoverReconcileAction): Promise<T.ConversationFailoverState | null> =>
     invokeNullable("reconcile_conversation_failover", { hostId, agentId, action }),
   startAccountSlotLogin: (

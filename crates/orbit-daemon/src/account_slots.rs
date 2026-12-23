@@ -2050,6 +2050,7 @@ impl AccountSlotsManager {
                 generation: 0,
                 burst_retries: 0,
                 pending_msg_id: effective_msg_id.clone(),
+                pending_switch_slot_id: None,
                 candidates: Vec::new(),
                 earliest_reset_at: signal.resets_at,
                 partial_turn_summary: None,
@@ -2618,9 +2619,19 @@ impl AccountSlotsManager {
         {
             let mut states = self.failover_states.write().await;
             for (agent_id, state) in states.iter_mut() {
-                if state.provider != provider
-                    || state.current_slot_id.as_deref() != Some(deleted_slot_id)
-                {
+                let cleared_pending =
+                    state.pending_switch_slot_id.as_deref() == Some(deleted_slot_id);
+                if state.provider != provider {
+                    continue;
+                }
+                if cleared_pending {
+                    state.pending_switch_slot_id = None;
+                }
+                if state.current_slot_id.as_deref() != Some(deleted_slot_id) {
+                    if cleared_pending {
+                        state.updated_at = now;
+                        updated.push(state.clone());
+                    }
                     continue;
                 }
                 cleared_agents.push(agent_id.clone());
@@ -2629,6 +2640,7 @@ impl AccountSlotsManager {
                 state.epoch = state.epoch.saturating_add(1);
                 state.burst_retries = 0;
                 state.pending_msg_id = None;
+                state.pending_switch_slot_id = None;
                 state.candidates.clear();
                 state.earliest_reset_at = None;
                 state.partial_turn_summary = None;
@@ -2650,6 +2662,49 @@ impl AccountSlotsManager {
         updated
     }
 
+    pub async fn set_pending_switch_slot(
+        &self,
+        agent_id: &str,
+        provider: ProviderKind,
+        current_slot_id: Option<&str>,
+        pending_slot_id: Option<&str>,
+        generation: u64,
+    ) -> ConversationFailoverState {
+        let now = Utc::now();
+        let mut states = self.failover_states.write().await;
+        let next = if let Some(prev) = states.get(agent_id) {
+            let mut updated = prev.clone();
+            updated.pending_switch_slot_id = pending_slot_id.map(ToOwned::to_owned);
+            if updated.current_slot_id.is_none() {
+                updated.current_slot_id = current_slot_id.map(ToOwned::to_owned);
+            }
+            updated.epoch = updated.epoch.saturating_add(1);
+            updated.updated_at = now;
+            updated
+        } else {
+            ConversationFailoverState {
+                agent_id: agent_id.to_string(),
+                provider,
+                current_slot_id: current_slot_id.map(ToOwned::to_owned),
+                status: ConversationFailoverStatus::Idle,
+                epoch: 1,
+                generation,
+                burst_retries: 0,
+                pending_msg_id: None,
+                pending_switch_slot_id: pending_slot_id.map(ToOwned::to_owned),
+                candidates: Vec::new(),
+                earliest_reset_at: None,
+                partial_turn_summary: None,
+                detail: None,
+                default_credential_changed: false,
+                detected_default_account: None,
+                updated_at: now,
+            }
+        };
+        states.insert(agent_id.to_string(), next.clone());
+        next
+    }
+
     pub async fn record_completed_switch(
         &self,
         agent_id: &str,
@@ -2669,6 +2724,7 @@ impl AccountSlotsManager {
             generation,
             burst_retries: 0,
             pending_msg_id: None,
+            pending_switch_slot_id: None,
             candidates: Vec::new(),
             earliest_reset_at: None,
             partial_turn_summary: None,
@@ -2731,6 +2787,9 @@ impl AccountSlotsManager {
             generation: states.get(agent_id).map_or(0, |s| s.generation),
             burst_retries: 0,
             pending_msg_id: Some(msg_id.to_string()),
+            pending_switch_slot_id: states
+                .get(agent_id)
+                .and_then(|s| s.pending_switch_slot_id.clone()),
             candidates: Vec::new(),
             earliest_reset_at: None,
             partial_turn_summary: None,
@@ -2765,6 +2824,7 @@ impl AccountSlotsManager {
                 generation: 0,
                 burst_retries: 0,
                 pending_msg_id: None,
+                pending_switch_slot_id: None,
                 candidates: Vec::new(),
                 earliest_reset_at: None,
                 partial_turn_summary: None,
@@ -4702,6 +4762,63 @@ mod tests {
                 .slot_roles
                 .contains_key(&account_slot_role_key(ProviderKind::Codex, &slot_3.slot_id))
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pending_switch_slot_id_lifecycle_and_deleted_slot_cleanup() {
+        let dir = std::env::temp_dir().join(format!(
+            "orbit_pending_switch_lifecycle_{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let mgr = AccountSlotsManager::open(&dir).expect("open");
+
+        let pending = mgr
+            .set_pending_switch_slot(
+                "ag_1",
+                ProviderKind::Codex,
+                Some("default"),
+                Some("slot_2"),
+                1,
+            )
+            .await;
+        assert_eq!(pending.status, ConversationFailoverStatus::Idle);
+        assert_eq!(pending.pending_switch_slot_id.as_deref(), Some("slot_2"));
+
+        // Non-switch turn success must preserve a queued deferred switch.
+        mgr.record_turn_succeeded("ag_1").await;
+        assert_eq!(
+            mgr.get_failover_state("ag_1")
+                .await
+                .and_then(|s| s.pending_switch_slot_id),
+            Some("slot_2".to_string())
+        );
+
+        // Deleting the queued target slot clears pending_switch_slot_id even when current != deleted.
+        let cleared = mgr
+            .clear_failovers_for_deleted_slot(ProviderKind::Codex, "slot_2", Some("default"))
+            .await;
+        assert_eq!(cleared.len(), 1);
+        assert_eq!(cleared[0].pending_switch_slot_id, None);
+        assert_eq!(cleared[0].current_slot_id.as_deref(), Some("default"));
+
+        // Completing a switch clears pending_switch_slot_id.
+        let _ = mgr
+            .set_pending_switch_slot(
+                "ag_1",
+                ProviderKind::Codex,
+                Some("default"),
+                Some("slot_3"),
+                1,
+            )
+            .await;
+        let done = mgr
+            .record_completed_switch("ag_1", ProviderKind::Codex, "slot_3", 2)
+            .await;
+        assert_eq!(done.pending_switch_slot_id, None);
+        assert_eq!(done.current_slot_id.as_deref(), Some("slot_3"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -389,9 +389,22 @@ impl AgentOrchestrator {
                 })
             })
             .await?;
+        let switch_lock = {
+            let slot = self.slots.get_or_create(agent_id);
+            Arc::clone(&slot.account_switch_lock)
+        };
+        let switch_guard = switch_lock.lock().await;
+        if existing_agent
+            .as_ref()
+            .is_some_and(|ag| !ag.status.is_foreground_busy())
+        {
+            let _ = self
+                .apply_pending_account_slot_switch_locked(agent_id, &switch_guard)
+                .await;
+        }
         let _ = self.get_or_resume_driver(agent_id).await?;
         self.wait_for_driver_ready(agent_id).await?;
-        Box::pin(self.dispatch_user_prompt_with_handoff(
+        let dispatch_res = Box::pin(self.dispatch_user_prompt_with_handoff(
             agent_id,
             prompt,
             display_prompt,
@@ -402,7 +415,9 @@ impl AgentOrchestrator {
             record_human_prompt,
             false,
         ))
-        .await
+        .await;
+        drop(switch_guard);
+        dispatch_res
     }
 
     /// Server-authoritative queued follow-up prompt:
@@ -2641,9 +2656,14 @@ impl AgentOrchestrator {
                     )
                 })?;
         }
+        let switch_lock = {
+            let slot = self.slots.get_or_create(&batch.recipient_id);
+            Arc::clone(&slot.account_switch_lock)
+        };
+        let switch_guard = switch_lock.lock().await;
         if !ag.status.is_foreground_busy() {
             let _ = self
-                .apply_pending_account_slot_switch_if_any(&batch.recipient_id)
+                .apply_pending_account_slot_switch_locked(&batch.recipient_id, &switch_guard)
                 .await;
         }
         if batch.active_turn_behavior == ActiveTurnBehavior::Interrupt {
@@ -2771,7 +2791,7 @@ impl AgentOrchestrator {
             tracker.note_turn_started(&batch.recipient_id, &turn_id);
         }
 
-        if cmd_tx
+        let send_res = cmd_tx
             .send(DriverCommand::SendPrompt {
                 turn_id: turn_id.clone(),
                 prompt: wire_prompt,
@@ -2781,9 +2801,9 @@ impl AgentOrchestrator {
                 message_id: None,
                 delivery_receipt: None,
             })
-            .await
-            .is_err()
-        {
+            .await;
+        drop(switch_guard);
+        if send_res.is_err() {
             let drop_ts = Utc::now().timestamp_millis();
             {
                 let mut qmap = self.notification_queued_at.write().await;

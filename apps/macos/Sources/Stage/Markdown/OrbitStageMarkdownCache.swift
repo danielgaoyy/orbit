@@ -507,7 +507,6 @@ enum OrbitStageMarkdownCache {
         baseSize: CGFloat,
         codeSize: CGFloat,
         bodyLineSpacing: CGFloat,
-        listLineSpacing: CGFloat,
         inkTag: Int,
         isDark: Bool,
         highlightQuery: String,
@@ -516,7 +515,7 @@ enum OrbitStageMarkdownCache {
         var hasher = Hasher()
         hasher.combine(blocks)
         let h = hasher.finalize()
-        let keyStr = "prose|\(h)|\(blocks.count)|\(Int((baseSize * 10).rounded()))|\(Int((codeSize * 10).rounded()))|\(Int((bodyLineSpacing * 10).rounded()))|\(Int((listLineSpacing * 10).rounded()))|\(inkTag)|\(isDark ? 1 : 0)|\(highlightQuery)|\(subagentKeyTag)"
+        let keyStr = "prose|\(h)|\(blocks.count)|\(Int((baseSize * 10).rounded()))|\(Int((codeSize * 10).rounded()))|\(Int((bodyLineSpacing * 10).rounded()))|\(inkTag)|\(isDark ? 1 : 0)|\(highlightQuery)|\(subagentKeyTag)"
         guard let hit = proseRunCache.object(forKey: keyStr as NSString) else { return false }
         return hit.blocks == blocks
     }
@@ -716,7 +715,6 @@ enum OrbitStageMarkdownCache {
         baseSize: CGFloat,
         codeSize: CGFloat,
         bodyLineSpacing: CGFloat,
-        listLineSpacing: CGFloat,
         inkTag: Int,
         isDark: Bool,
         highlightQuery: String,
@@ -728,7 +726,7 @@ enum OrbitStageMarkdownCache {
         var hasher = Hasher()
         hasher.combine(blocks)
         let h = hasher.finalize()
-        let keyStr = "prose|\(h)|\(blocks.count)|\(Int((baseSize * 10).rounded()))|\(Int((codeSize * 10).rounded()))|\(Int((bodyLineSpacing * 10).rounded()))|\(Int((listLineSpacing * 10).rounded()))|\(inkTag)|\(isDark ? 1 : 0)|\(highlightQuery)|\(subagentKeyTag)"
+        let keyStr = "prose|\(h)|\(blocks.count)|\(Int((baseSize * 10).rounded()))|\(Int((codeSize * 10).rounded()))|\(Int((bodyLineSpacing * 10).rounded()))|\(inkTag)|\(isDark ? 1 : 0)|\(highlightQuery)|\(subagentKeyTag)"
         if skipCacheWrite,
            let slot = tailProseRunSlot,
            slot.key == keyStr,
@@ -1457,8 +1455,7 @@ enum OrbitStagePaginationPrewarmer {
         let codeFontSize: CGFloat = compact
             ? max(12, (density.scaledCodeFontSize - 1.0).rounded())
             : density.scaledCodeFontSize.rounded()
-        let bodyLineSpacing: CGFloat = compact ? 4.0 : 6.2
-        let listLineSpacing: CGFloat = compact ? 3.5 : 5.0
+        let bodyLineSpacing = OrbitMacStageMarkdownView.bodyLineSpacing(compact: compact)
         let isDark = palette.isDark
         let subagentLookup = subagentMatcherIfNeeded(subagentEntries)
 
@@ -1562,7 +1559,6 @@ enum OrbitStagePaginationPrewarmer {
                         baseFontSize: baseFontSize,
                         codeFontSize: codeFontSize,
                         bodyLineSpacing: bodyLineSpacing,
-                        listLineSpacing: listLineSpacing,
                         compact: compact,
                         isBubble: false,
                         isMutedTrace: false,
@@ -1578,7 +1574,6 @@ enum OrbitStagePaginationPrewarmer {
                             baseFontSize: baseFontSize,
                             codeFontSize: codeFontSize,
                             bodyLineSpacing: bodyLineSpacing,
-                            listLineSpacing: listLineSpacing,
                             compact: compact,
                             isBubble: false,
                             isMutedTrace: false,

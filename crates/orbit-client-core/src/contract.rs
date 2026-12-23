@@ -989,5 +989,7 @@ pub struct ConversationAccountSwitchedView {
     pub to_slot_id: String,
     pub generation: u64,
     pub transfer_tier: String,
+    #[serde(default)]
+    pub deferred: bool,
     pub state: ConversationFailoverState,
 }

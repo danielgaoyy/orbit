@@ -1125,6 +1125,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_switch_conversation_account_json(
     ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_switch_conversation_account_with_timing_json(
+    ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_sync_composer_draft(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_synced_composer_draft(
@@ -1786,6 +1788,8 @@ internal object UniffiLib {
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_switch_agent_provider(`ptr`: Long,`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,`provider`: RustBuffer.ByValue,`model`: RustBuffer.ByValue,`effort`: RustBuffer.ByValue,`acpAgentId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_switch_conversation_account_json(`ptr`: Long,`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,`targetSlotId`: RustBuffer.ByValue,`resumePartialTurn`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_switch_conversation_account_with_timing_json(`ptr`: Long,`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,`targetSlotId`: RustBuffer.ByValue,`resumePartialTurn`: Byte,`timing`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_sync_composer_draft(`ptr`: Long,`hostId`: RustBuffer.ByValue,`scopeKey`: RustBuffer.ByValue,`text`: RustBuffer.ByValue,`config`: RustBuffer.ByValue,`immediate`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
@@ -2758,6 +2762,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_switch_conversation_account_json() and 0xFFFF) != 47580) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_switch_conversation_account_with_timing_json() and 0xFFFF) != 22960) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_sync_composer_draft() and 0xFFFF) != 26482) {
@@ -4384,6 +4391,8 @@ public interface OrbitMobileCoreInterface {
     fun `switchAgentProvider`(`hostId`: kotlin.String, `agentId`: kotlin.String, `provider`: FfiProviderKind, `model`: kotlin.String?, `effort`: FfiReasoningEffort?, `acpAgentId`: kotlin.String?)
     
     fun `switchConversationAccountJson`(`hostId`: kotlin.String, `agentId`: kotlin.String, `targetSlotId`: kotlin.String?, `resumePartialTurn`: kotlin.Boolean): kotlin.String
+    
+    fun `switchConversationAccountWithTimingJson`(`hostId`: kotlin.String, `agentId`: kotlin.String, `targetSlotId`: kotlin.String?, `resumePartialTurn`: kotlin.Boolean, `timing`: kotlin.String?): kotlin.String
     
     fun `syncComposerDraft`(`hostId`: kotlin.String, `scopeKey`: kotlin.String, `text`: kotlin.String, `config`: FfiComposerDraftConfig?, `immediate`: kotlin.Boolean)
     
@@ -7652,6 +7661,25 @@ open class OrbitMobileCore: Disposable, AutoCloseable, OrbitMobileCoreInterface
         FfiConverterString.lower(`agentId`),
         FfiConverterOptionalString.lower(`targetSlotId`),
         FfiConverterBoolean.lower(`resumePartialTurn`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiOrbitException::class)override fun `switchConversationAccountWithTimingJson`(`hostId`: kotlin.String, `agentId`: kotlin.String, `targetSlotId`: kotlin.String?, `resumePartialTurn`: kotlin.Boolean, `timing`: kotlin.String?): kotlin.String {
+            return FfiConverterString.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_switch_conversation_account_with_timing_json(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterString.lower(`agentId`),
+        FfiConverterOptionalString.lower(`targetSlotId`),
+        FfiConverterBoolean.lower(`resumePartialTurn`),
+        FfiConverterOptionalString.lower(`timing`),_status)
 }
     }
     )
@@ -13915,6 +13943,8 @@ data class FfiConversationFailoverState (
     , 
     var `pendingMsgId`: kotlin.String?
     , 
+    var `pendingSwitchSlotId`: kotlin.String?
+    , 
     var `candidates`: List<FfiFailoverCandidateSummary>
     , 
     var `earliestResetAtRfc3339`: kotlin.String?
@@ -13952,6 +13982,7 @@ public object FfiConverterTypeFfiConversationFailoverState: FfiConverterRustBuff
             FfiConverterULong.read(buf),
             FfiConverterUByte.read(buf),
             FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
             FfiConverterSequenceTypeFfiFailoverCandidateSummary.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterOptionalString.read(buf),
@@ -13971,6 +14002,7 @@ public object FfiConverterTypeFfiConversationFailoverState: FfiConverterRustBuff
             FfiConverterULong.allocationSize(value.`generation`) +
             FfiConverterUByte.allocationSize(value.`burstRetries`) +
             FfiConverterOptionalString.allocationSize(value.`pendingMsgId`) +
+            FfiConverterOptionalString.allocationSize(value.`pendingSwitchSlotId`) +
             FfiConverterSequenceTypeFfiFailoverCandidateSummary.allocationSize(value.`candidates`) +
             FfiConverterOptionalString.allocationSize(value.`earliestResetAtRfc3339`) +
             FfiConverterOptionalString.allocationSize(value.`partialTurnSummary`) +
@@ -13989,6 +14021,7 @@ public object FfiConverterTypeFfiConversationFailoverState: FfiConverterRustBuff
             FfiConverterULong.write(value.`generation`, buf)
             FfiConverterUByte.write(value.`burstRetries`, buf)
             FfiConverterOptionalString.write(value.`pendingMsgId`, buf)
+            FfiConverterOptionalString.write(value.`pendingSwitchSlotId`, buf)
             FfiConverterSequenceTypeFfiFailoverCandidateSummary.write(value.`candidates`, buf)
             FfiConverterOptionalString.write(value.`earliestResetAtRfc3339`, buf)
             FfiConverterOptionalString.write(value.`partialTurnSummary`, buf)

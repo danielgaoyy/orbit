@@ -521,7 +521,7 @@ public struct OrbitMacSubagentCrewMiniDock: View {
                     .padding(.vertical, 6)
                 }
                 .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
-                .orbitLiquidGlassSurface(cornerRadius: 18, interactive: true)
+                .orbitLiquidGlassSurface(cornerRadius: 18, interactive: false)
                 .frame(maxWidth: 520)
             }
         }

@@ -65,6 +65,7 @@ public struct OrbitStageFailoverState: Identifiable, Codable, Equatable, Hashabl
     public let generation: UInt64
     public let burstRetries: Int
     public let pendingMsgId: String?
+    public let pendingSwitchSlotId: String?
     public let candidates: [OrbitStageFailoverCandidate]
     public let earliestResetAtRfc3339: String?
     public let partialTurnSummary: String?
@@ -82,6 +83,7 @@ public struct OrbitStageFailoverState: Identifiable, Codable, Equatable, Hashabl
         generation: UInt64 = 0,
         burstRetries: Int = 0,
         pendingMsgId: String? = nil,
+        pendingSwitchSlotId: String? = nil,
         candidates: [OrbitStageFailoverCandidate] = [],
         earliestResetAtRfc3339: String? = nil,
         partialTurnSummary: String? = nil,
@@ -98,6 +100,7 @@ public struct OrbitStageFailoverState: Identifiable, Codable, Equatable, Hashabl
         self.generation = generation
         self.burstRetries = burstRetries
         self.pendingMsgId = pendingMsgId
+        self.pendingSwitchSlotId = pendingSwitchSlotId
         self.candidates = candidates
         self.earliestResetAtRfc3339 = earliestResetAtRfc3339
         self.partialTurnSummary = partialTurnSummary
@@ -116,6 +119,7 @@ public struct OrbitStageFailoverState: Identifiable, Codable, Equatable, Hashabl
         case generation
         case burstRetries = "burst_retries"
         case pendingMsgId = "pending_msg_id"
+        case pendingSwitchSlotId = "pending_switch_slot_id"
         case candidates
         case earliestResetAtRfc3339 = "earliest_reset_at"
         case partialTurnSummary = "partial_turn_summary"
@@ -136,6 +140,7 @@ public struct OrbitStageFailoverState: Identifiable, Codable, Equatable, Hashabl
         generation = try c.decodeIfPresent(UInt64.self, forKey: .generation) ?? 0
         burstRetries = try c.decodeIfPresent(Int.self, forKey: .burstRetries) ?? 0
         pendingMsgId = try c.decodeIfPresent(String.self, forKey: .pendingMsgId)
+        pendingSwitchSlotId = try c.decodeIfPresent(String.self, forKey: .pendingSwitchSlotId)
         candidates = try c.decodeIfPresent([OrbitStageFailoverCandidate].self, forKey: .candidates) ?? []
         earliestResetAtRfc3339 = try c.decodeIfPresent(String.self, forKey: .earliestResetAtRfc3339)
         partialTurnSummary = try c.decodeIfPresent(String.self, forKey: .partialTurnSummary)
@@ -233,6 +238,7 @@ public enum OrbitStageFailoverLogic {
     private struct WireSwitchResult: Decodable {
         let transfer_tier: String?
         let to_slot_id: String?
+        let deferred: Bool?
     }
 
     public static func fromFfi(_ snapshot: FfiAccountSlotsSnapshot) -> OrbitAccountSlotsSnapshot {
@@ -267,6 +273,7 @@ public enum OrbitStageFailoverLogic {
                 generation: f.generation,
                 burstRetries: Int(f.burstRetries),
                 pendingMsgId: f.pendingMsgId,
+                pendingSwitchSlotId: f.pendingSwitchSlotId,
                 candidates: f.candidates.map { c in
                     OrbitStageFailoverCandidate(
                         slotId: c.slotId,
@@ -398,12 +405,16 @@ public enum OrbitStageFailoverLogic {
         )
     }
 
-    public static func decodeSwitchTransferTier(fromJson json: String) -> String? {
+    public static func decodeSwitchResult(fromJson json: String) -> (transferTier: String?, deferred: Bool)? {
         guard let data = json.data(using: .utf8),
               let parsed = try? JSONDecoder().decode(WireSwitchResult.self, from: data) else {
             return nil
         }
-        return parsed.transfer_tier
+        return (parsed.transfer_tier, parsed.deferred ?? false)
+    }
+
+    public static func decodeSwitchTransferTier(fromJson json: String) -> String? {
+        decodeSwitchResult(fromJson: json)?.transferTier
     }
 
     public static func parseProviderKind(from wire: String) -> FfiProviderKind? {

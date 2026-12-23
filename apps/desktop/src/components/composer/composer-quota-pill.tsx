@@ -36,6 +36,7 @@ import {
 import { useI18n } from "@/lib/i18n";
 import { scheduleIdleTask } from "@/lib/idle-schedule";
 import {
+  type AccountSwitchTiming,
   type ProviderAccountSlot,
   type ProviderKind,
   type ProviderMultiAccountCapability,
@@ -111,6 +112,23 @@ export const ComposerQuotaPill = memo(function ComposerQuotaPill({
       ? (s.hostDetails[hostId]?.active_failovers?.find((f) => f.agent_id === agentId) ?? null)
       : null,
   );
+  const isForegroundRunning = useOrbitSelector((s) => {
+    if (!agentId) return false;
+    const ag = s.hostDetails[hostId]?.agents.find((a) => a.agent_id === agentId);
+    return Boolean(ag?.is_foreground_running ?? ag?.is_running);
+  });
+  const isAwaitingApproval = useOrbitSelector((s) => {
+    if (!agentId) return false;
+    const ag = s.hostDetails[hostId]?.agents.find((a) => a.agent_id === agentId);
+    return Boolean(ag?.is_awaiting_permission);
+  });
+  const isBackgroundWaiting = useOrbitSelector((s) => {
+    if (!agentId) return false;
+    const ag = s.hostDetails[hostId]?.agents.find((a) => a.agent_id === agentId);
+    return Boolean(ag?.is_background_waiting);
+  });
+  const isAgentBusy = isForegroundRunning || isAwaitingApproval || isBackgroundWaiting;
+  const [confirmBusySlot, setConfirmBusySlot] = useState<ProviderAccountSlot | null>(null);
 
   const projectPinnedSlotId = useMemo(() => {
     if (agentId || !hostId || !provider || !selectedWorkspaceCwd) return null;
@@ -407,6 +425,75 @@ export const ComposerQuotaPill = memo(function ComposerQuotaPill({
     supportsMultiAccount && (providerSlots.length >= 2 || canOneClickLogin),
   );
 
+  const executeSwitch = useCallback(
+    async (slot: ProviderAccountSlot, timing: AccountSwitchTiming) => {
+      if (!hostId || !agentId || busySlotId) return;
+      const displayName = formatAccountDisplayName(slot, t("accounts.defaultLabel"));
+      const reqSeq = ++switchSeqRef.current;
+      const reqScope = scopeKey;
+      const reqHost = hostId;
+      setBusySlotId(slot.slot_id);
+      try {
+        const res = await orbitIpc.switchConversationAccount(
+          reqHost,
+          agentId,
+          slot.slot_id,
+          activeFailover?.status === "paused_partial_turn",
+          timing,
+        );
+        if (res?.deferred) {
+          orbitActions.showToast(t("accounts.switchDeferredToast", { label: displayName }));
+        } else if (res?.transfer_tier === "cancelled_pending") {
+          orbitActions.showToast(t("accounts.switchCancelledToast"));
+        } else if (res?.transfer_tier === "no_pending_switch") {
+          // Turn already settled and switched before Cancel arrived.
+        } else if (res?.transfer_tier === "tier2_credential_reload") {
+          orbitActions.showToast(t("accounts.reloadedToast", { label: displayName }));
+        } else if (res?.transfer_tier === "tier2_tail_handoff") {
+          orbitActions.showToast(t("accounts.switchedRestoredToast", { label: displayName }));
+        } else {
+          orbitActions.showToast(t("accounts.switchedToast", { label: displayName }));
+        }
+        if (scopeKeyRef.current === reqScope && switchSeqRef.current === reqSeq) {
+          setConfirmBusySlot(null);
+          setOpen(false);
+        }
+        lastQuotaProbeByHost.delete(reqHost);
+        if (scopeKeyRef.current === reqScope) {
+          void revalidateQuotas();
+        }
+      } catch (err) {
+        orbitActions.showToast(String(err));
+      } finally {
+        if (scopeKeyRef.current === reqScope && switchSeqRef.current === reqSeq) {
+          setBusySlotId(null);
+        }
+      }
+    },
+    [hostId, agentId, busySlotId, activeFailover?.status, scopeKey, t, setOpen, revalidateQuotas],
+  );
+
+  const handleCancelPendingSwitch = useCallback(async () => {
+    if (!hostId || !agentId || busySlotId) return;
+    setBusySlotId("__cancel_pending__");
+    try {
+      const res = await orbitIpc.switchConversationAccount(
+        hostId,
+        agentId,
+        null,
+        false,
+        "cancel_pending",
+      );
+      if (res?.transfer_tier === "cancelled_pending") {
+        orbitActions.showToast(t("accounts.switchCancelledToast"));
+      }
+    } catch (err) {
+      orbitActions.showToast(String(err));
+    } finally {
+      setBusySlotId(null);
+    }
+  }, [hostId, agentId, busySlotId, t]);
+
   const handleSelectSlot = useCallback(
     async (slot: ProviderAccountSlot) => {
       if (!hostId || !provider || busySlotId) return;
@@ -439,32 +526,15 @@ export const ComposerQuotaPill = memo(function ComposerQuotaPill({
         setOpen(false);
         return;
       }
-      const reqSeq = ++switchSeqRef.current;
-      const reqScope = scopeKey;
-      const reqHost = hostId;
-      setBusySlotId(slot.slot_id);
-      try {
-        await orbitIpc.switchConversationAccount(
-          reqHost,
-          agentId,
-          slot.slot_id,
-          activeFailover?.status === "paused_partial_turn",
-        );
-        orbitActions.showToast(t("accounts.switchedToast", { label: displayName }));
-        if (scopeKeyRef.current === reqScope && switchSeqRef.current === reqSeq) {
-          setOpen(false);
-        }
-        lastQuotaProbeByHost.delete(reqHost);
-        if (scopeKeyRef.current === reqScope) {
-          void revalidateQuotas();
-        }
-      } catch (err) {
-        orbitActions.showToast(String(err));
-      } finally {
-        if (scopeKeyRef.current === reqScope && switchSeqRef.current === reqSeq) {
-          setBusySlotId(null);
-        }
+      const isQuotaBlocked =
+        activeFailover?.status === "offer_available" ||
+        activeFailover?.status === "paused_partial_turn" ||
+        activeFailover?.status === "all_exhausted";
+      if (isAgentBusy && !isQuotaBlocked) {
+        setConfirmBusySlot(slot);
+        return;
       }
+      await executeSwitch(slot, "defer_if_busy");
     },
     [
       hostId,
@@ -474,13 +544,13 @@ export const ComposerQuotaPill = memo(function ComposerQuotaPill({
       projectPinnedSlotId,
       quotas,
       model,
-      scopeKey,
       presentation.isZeroExhausted,
       activeSlot?.slot_id,
       activeFailover?.status,
+      isAgentBusy,
+      executeSwitch,
       t,
       setOpen,
-      revalidateQuotas,
     ],
   );
 
@@ -838,6 +908,92 @@ export const ComposerQuotaPill = memo(function ComposerQuotaPill({
                       {t("accounts.lowQuotaSpareAvailableHint")}
                     </div>
                   )}
+
+                {(() => {
+                  const pendingSlot = activeFailover?.pending_switch_slot_id
+                    ? (providerSlots.find(
+                        (sl) => sl.slot_id === activeFailover.pending_switch_slot_id,
+                      ) ?? null)
+                    : null;
+                  if (!pendingSlot || !agentId) return null;
+                  const pendingLabel = formatAccountShortLabel(
+                    pendingSlot,
+                    t("accounts.defaultLabel"),
+                  );
+                  return (
+                    <div className="border-border-subtle bg-surface-recessed/70 flex flex-col gap-1.5 rounded-[8px] border px-2.5 py-2 text-[11px]">
+                      <div className="text-ink-primary font-medium leading-snug">
+                        {t("accounts.switchPendingBanner", { label: pendingLabel })}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={Boolean(busySlotId)}
+                          onClick={() => void executeSwitch(pendingSlot, "interrupt_now")}
+                          className="text-accent hover:underline cursor-pointer font-medium disabled:opacity-50"
+                        >
+                          {t("accounts.switchNowAction")}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={Boolean(busySlotId)}
+                          onClick={() => void handleCancelPendingSwitch()}
+                          className="text-ink-muted hover:text-ink-primary cursor-pointer disabled:opacity-50"
+                        >
+                          {t("accounts.cancelSwitchAction")}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                {confirmBusySlot && agentId && (
+                  <div className="border-signal-warning/30 bg-signal-warning-bg flex flex-col gap-2 rounded-[8px] border px-2.5 py-2 text-[11px]">
+                    <div className="flex flex-col gap-0.5">
+                      <span className="text-ink-primary font-semibold">
+                        {t("accounts.busySwitchTitle")}
+                      </span>
+                      <span className="text-ink-secondary leading-snug">
+                        {isAwaitingApproval
+                          ? t("accounts.busySwitchBodyApproval")
+                          : isBackgroundWaiting
+                            ? t("accounts.busySwitchBodyWaiting")
+                            : t("accounts.busySwitchBody", {
+                                label: formatAccountShortLabel(
+                                  confirmBusySlot,
+                                  t("accounts.defaultLabel"),
+                                ),
+                              })}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={Boolean(busySlotId)}
+                        onClick={() => void executeSwitch(confirmBusySlot, "defer_if_busy")}
+                        className="bg-ink-primary text-surface-elevated cursor-pointer rounded-[6px] px-2 py-1 text-[10.5px] font-medium hover:opacity-90 disabled:opacity-50"
+                      >
+                        {t("accounts.switchAfterTurnAction")}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={Boolean(busySlotId)}
+                        onClick={() => void executeSwitch(confirmBusySlot, "interrupt_now")}
+                        className="border-signal-danger/40 text-signal-danger cursor-pointer rounded-[6px] border px-2 py-1 text-[10.5px] font-medium hover:opacity-90 disabled:opacity-50"
+                      >
+                        {t("accounts.stopAndSwitchNowAction")}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={Boolean(busySlotId)}
+                        onClick={() => setConfirmBusySlot(null)}
+                        className="text-ink-muted hover:text-ink-primary ml-auto cursor-pointer px-1 text-[10.5px] disabled:opacity-50"
+                      >
+                        {t("accounts.cancelSwitchAction")}
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 {providerSlots.length > 0 && (
                   <div className="flex flex-col gap-0.5">

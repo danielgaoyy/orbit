@@ -454,6 +454,7 @@ async fn e2e_assistant_quota_banner_zero_spares_triggers_failover_and_default_re
                 agent_id: agent.agent_id.clone(),
                 target_slot_id: Some(orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID.to_string()),
                 resume_partial_turn: false,
+                timing: None,
             },
             Duration::from_secs(25),
             |w| {

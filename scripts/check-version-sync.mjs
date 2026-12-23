@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Verify all 17 release version files stay strictly synchronized across Rust,
+ * Verify all 18 release version files stay strictly synchronized across Rust,
  * Tauri Desktop, Docs, Android, HarmonyOS, iOS, and native macOS — including the integer
  * versionCode / CURRENT_PROJECT_VERSION formula (MAJOR*1_000_000 + MINOR*1000 + PATCH).
  *
@@ -261,10 +261,10 @@ if (errors.length > 0) {
   for (const err of errors) {
     console.error(`  - ${err}`);
   }
-  console.error("Run `node scripts/bump-version.mjs <X.Y.Z>` to synchronize all 17 release files.");
+  console.error("Run `node scripts/bump-version.mjs <X.Y.Z>` to synchronize all 18 release files.");
   process.exit(1);
 }
 
 console.log(
-  `[check-version-sync] PASS: all 17 release files aligned at v${canonicalVersion} (code ${expectedCode})${expectedTag ? ` matching tag ${expectedTag}` : ""}.`,
+  `[check-version-sync] PASS: all 18 release files aligned at v${canonicalVersion} (code ${expectedCode})${expectedTag ? ` matching tag ${expectedTag}` : ""}.`,
 );

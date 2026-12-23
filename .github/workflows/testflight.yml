@@ -7,8 +7,6 @@ on:
         description: "Your Apple App Store Connect Bundle ID (e.g. dev.orbit.app)"
         required: true
         default: "dev.orbit.app"
-  push:
-    tags: ["v*"]
 
 permissions:
   contents: read
@@ -73,7 +71,7 @@ jobs:
       - name: Build Rust UniFFI XCFramework & Generate Xcode Project
         run: |
           brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
-          ./apps/ios/scripts/build-rust-xcframework.sh --device-only
+          ./apps/ios/scripts/build-rust-xcframework.sh --device-only --skip-bindgen
           sed -i '' "s/PRODUCT_BUNDLE_IDENTIFIER: dev\.orbit\.app\.live-activity$/PRODUCT_BUNDLE_IDENTIFIER: ${TARGET_BUNDLE_ID}.live-activity/g" apps/ios/project.yml
           sed -i '' "s/PRODUCT_BUNDLE_IDENTIFIER: dev\.orbit\.app$/PRODUCT_BUNDLE_IDENTIFIER: ${TARGET_BUNDLE_ID}/g" apps/ios/project.yml
           sed -i '' "s/CFBundleURLName: dev\.orbit\.app$/CFBundleURLName: ${TARGET_BUNDLE_ID}/g" apps/ios/project.yml

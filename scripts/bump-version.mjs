@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Atomically bump all 17 Orbit release version files (and lockfiles) to X.Y.Z,
+ * Atomically bump all 18 Orbit release version files (and lockfiles) to X.Y.Z,
  * then verify via `scripts/check-version-sync.mjs`.
  *
  * Usage:

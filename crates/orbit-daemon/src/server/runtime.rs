@@ -2965,4 +2965,249 @@ mod concurrent_bootstrap_tests {
             "expected account generation bump on default credential reload"
         );
     }
+
+    #[tokio::test]
+    async fn switch_conversation_account_defers_when_busy_cancels_and_interrupt_settles_cleanly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rt = DaemonRuntime::bootstrap(dir.path())
+            .await
+            .expect("bootstrap runtime");
+
+        let (slot_1, _, _) = rt
+            .account_slots
+            .create_slot(
+                ProviderKind::Codex,
+                "Work".into(),
+                Some(orbit_protocol::AccountIsolationKind::EnvDir),
+            )
+            .await
+            .expect("create slot_1");
+        let (slot_2, _, _) = rt
+            .account_slots
+            .create_slot(
+                ProviderKind::Codex,
+                "Backup".into(),
+                Some(orbit_protocol::AccountIsolationKind::EnvDir),
+            )
+            .await
+            .expect("create slot_2");
+        rt.account_slots
+            .update_slot_identity(
+                ProviderKind::Codex,
+                &slot_1.slot_id,
+                Some("work@example.com".into()),
+                Some("hash_work".into()),
+                orbit_protocol::AccountSlotAuthState::Ready,
+                false,
+            )
+            .await;
+        rt.account_slots
+            .update_slot_identity(
+                ProviderKind::Codex,
+                &slot_2.slot_id,
+                Some("backup@example.com".into()),
+                Some("hash_backup".into()),
+                orbit_protocol::AccountSlotAuthState::Ready,
+                false,
+            )
+            .await;
+
+        let now = chrono::Utc::now();
+        let cwd_str = dir.path().to_string_lossy().to_string();
+        rt.store
+            .upsert_workspace(&orbit_protocol::WorkspaceSummary {
+                workspace_id: "ws_busy_switch".into(),
+                title: "Busy Switch Test".into(),
+                cwd: cwd_str.clone(),
+                git_branch: None,
+                is_worktree: false,
+                updated_at: now,
+                source_cwd: None,
+                base_ref: None,
+                parent_workspace_id: None,
+                archived_at: None,
+                background: false,
+                setup_status: orbit_protocol::WorkspaceSetupStatus::Idle,
+                mission_goal: None,
+                project_root: None,
+                board_revision: 0,
+                title_locked: false,
+                auto_clustered: false,
+                is_curated: false,
+            })
+            .expect("upsert workspace");
+        let mut labels = HashMap::new();
+        labels.insert(
+            orbit_protocol::LABEL_ACCOUNT_SLOT_ID.to_string(),
+            slot_1.slot_id.clone(),
+        );
+        let ag = orbit_protocol::AgentSummary {
+            agent_id: "ag_busy_switch".into(),
+            workspace_id: "ws_busy_switch".into(),
+            cwd: cwd_str,
+            title: "Busy Session".into(),
+            provider: ProviderKind::Codex,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: orbit_protocol::SessionMode::FullAccess,
+            status: orbit_protocol::AgentStatus::Running {
+                turn_id: "turn_busy_1".into(),
+            },
+            parent_agent_id: None,
+            parent_host_id: None,
+            latest_seq: 0,
+            timeline_epoch: 0,
+            created_at: now,
+            updated_at: now,
+            archived_at: None,
+            background: false,
+            auto_archive: false,
+            profile_id: None,
+            labels,
+            attention: orbit_protocol::AttentionState::Permission,
+            last_activity_at: None,
+            last_human_prompt_at: None,
+            queued_prompts: Vec::new(),
+            read_seq: 0,
+            is_pinned: false,
+            pinned_order: 0,
+            handle: None,
+            cluster_suggestion: None,
+            task_summary: None,
+            forked_from_agent_id: None,
+            forked_at_seq: None,
+            acp_agent_id: None,
+            has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
+            foreground_phase: None,
+        };
+        rt.store.upsert_agent(&ag, None).expect("upsert agent");
+        rt.store
+            .append_timeline_event(
+                &ag.agent_id,
+                1,
+                Some("turn_busy_1"),
+                orbit_protocol::TimelinePayload::UserPrompt {
+                    message_id: "u_1".into(),
+                    text: "Run tests".into(),
+                    badges: Vec::new(),
+                },
+            )
+            .expect("user prompt");
+        rt.store
+            .append_timeline_event(
+                &ag.agent_id,
+                1,
+                Some("turn_busy_1"),
+                orbit_protocol::TimelinePayload::AssistantMessage {
+                    item_id: "a_stream_1".into(),
+                    text: "Working on it...".into(),
+                    streaming: true,
+                },
+            )
+            .expect("streaming assistant");
+
+        // 1. DeferIfBusy queues without interrupting or switching slot yet.
+        let (_, to_slot, _, tier, deferred, st_deferred) = rt
+            .orchestrator
+            .switch_conversation_account_with_timing(
+                &ag.agent_id,
+                Some(slot_2.slot_id.clone()),
+                false,
+                orbit_protocol::AccountSwitchTiming::DeferIfBusy,
+            )
+            .await
+            .expect("defer switch");
+        assert!(deferred);
+        assert_eq!(tier, "deferred");
+        assert_eq!(to_slot, slot_2.slot_id);
+        assert_eq!(
+            st_deferred.pending_switch_slot_id.as_deref(),
+            Some(slot_2.slot_id.as_str())
+        );
+        let still_busy = rt.store.get_agent(&ag.agent_id).expect("get").expect("ag");
+        assert_eq!(still_busy.account_slot_id(), Some(slot_1.slot_id.as_str()));
+        assert!(still_busy.status.is_foreground_busy());
+
+        // 2. CancelPending clears the queued deferred switch cleanly.
+        let (_, _, _, cancel_tier, cancel_deferred, st_cancelled) = rt
+            .orchestrator
+            .switch_conversation_account_with_timing(
+                &ag.agent_id,
+                None,
+                false,
+                orbit_protocol::AccountSwitchTiming::CancelPending,
+            )
+            .await
+            .expect("cancel pending");
+        assert!(!cancel_deferred);
+        assert_eq!(cancel_tier, "cancelled_pending");
+        assert_eq!(st_cancelled.pending_switch_slot_id, None);
+
+        // 2b. Repeating CancelPending with nothing queued returns "no_pending_switch".
+        let (_, _, _, repeat_tier, repeat_deferred, _) = rt
+            .orchestrator
+            .switch_conversation_account_with_timing(
+                &ag.agent_id,
+                None,
+                false,
+                orbit_protocol::AccountSwitchTiming::CancelPending,
+            )
+            .await
+            .expect("repeat cancel pending");
+        assert!(!repeat_deferred);
+        assert_eq!(repeat_tier, "no_pending_switch");
+
+        // 3. InterruptNow settles Running -> Idle, clears permission attention, finalizes streaming
+        //    assistant message, switches slot, pins it, and emits honest notice.
+        let (_, to_now, gen_now, _now_tier, now_deferred, st_now) = rt
+            .orchestrator
+            .switch_conversation_account_with_timing(
+                &ag.agent_id,
+                Some(slot_2.slot_id.clone()),
+                false,
+                orbit_protocol::AccountSwitchTiming::InterruptNow,
+            )
+            .await
+            .expect("interrupt now");
+        assert!(!now_deferred);
+        assert_eq!(to_now, slot_2.slot_id);
+        assert_eq!(gen_now, 1);
+        assert_eq!(st_now.pending_switch_slot_id, None);
+
+        let settled = rt.store.get_agent(&ag.agent_id).expect("get").expect("ag");
+        assert_eq!(settled.status, orbit_protocol::AgentStatus::Idle);
+        assert_eq!(settled.attention, orbit_protocol::AttentionState::None);
+        assert_eq!(settled.account_slot_id(), Some(slot_2.slot_id.as_str()));
+        assert!(settled.is_account_slot_pinned());
+
+        let (events, _) = rt
+            .store
+            .fetch_timeline_since(&ag.agent_id, 0, 50)
+            .expect("timeline");
+        let assistant_finalized = events.iter().any(|e| {
+            matches!(
+                &e.payload,
+                orbit_protocol::TimelinePayload::AssistantMessage { item_id, streaming: false, .. }
+                    if item_id == "a_stream_1"
+            )
+        });
+        assert!(
+            assistant_finalized,
+            "streaming assistant message must be finalized on InterruptNow"
+        );
+        let notice_interrupted = events.iter().any(|e| {
+            matches!(
+                &e.payload,
+                orbit_protocol::TimelinePayload::Notice { message, .. }
+                    if message.contains("Interrupted current turn and switched")
+            )
+        });
+        assert!(
+            notice_interrupted,
+            "timeline notice must explain mid-turn interruption"
+        );
+    }
 }

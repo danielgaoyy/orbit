@@ -116,7 +116,7 @@ ffi_from_struct!(FailoverCandidateSummary => FfiFailoverCandidateSummary |v| {
 });
 ffi_from_struct!(ConversationFailoverState => FfiConversationFailoverState |v| {
     agent_id, provider, current_slot_id, status, epoch, generation, burst_retries,
-    pending_msg_id, vec candidates,
+    pending_msg_id, pending_switch_slot_id, vec candidates,
     earliest_reset_at_rfc3339: v.earliest_reset_at.map(|dt| dt.to_rfc3339()),
     partial_turn_summary, detail, default_credential_changed, detected_default_account,
     updated_at_rfc3339: v.updated_at.to_rfc3339(),

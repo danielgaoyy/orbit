@@ -29,6 +29,7 @@ struct OrbitMacModelPickerAccountSection: View {
     @State private var isExpanded: Bool = false
     @State private var isHeaderHovered: Bool = false
     @State private var busySlotId: String? = nil
+    @State private var confirmBusySlot: OrbitAccountSlotRecord? = nil
 
     var body: some View {
         let _ = OrbitLocalizationState.shared.revision
@@ -93,6 +94,10 @@ struct OrbitMacModelPickerAccountSection: View {
             )
         } ?? false
         let activeNeedsAuth = activeSlot?.authState == .authRequired || activeSlot?.authState == .unauthenticated
+        let pendingSwitchSlot = failover?.pendingSwitchSlotId.flatMap { pid in
+            pSlots.first(where: { $0.slotId == pid })
+        }
+        let sessionActivity = store.sessionActivityForAccountSwitch(hostId: hostId, agentId: agentId)
 
         let hasExplicitPin = (resolvedDraft?.source == .draftOverride || resolvedDraft?.source == .projectPin)
         let availability = OrbitAccountsQuotaLogic.summarizeProviderAvailability(
@@ -170,6 +175,13 @@ struct OrbitMacModelPickerAccountSection: View {
                                     .padding(.horizontal, 5)
                                     .padding(.vertical, 1)
                                     .background(palette.warning.opacity(0.12), in: Capsule())
+                            } else if !isExpanded, pendingSwitchSlot != nil {
+                                Text(OrbitL10n.tr("After turn"))
+                                    .font(.system(size: 9.5, weight: .medium))
+                                    .foregroundStyle(palette.accentSky)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(palette.accentSky.opacity(0.12), in: Capsule())
                             } else if !isExpanded, isLowWithSpare {
                                 Text(OrbitL10n.tr("Low · Spare Ready"))
                                     .font(.system(size: 9.5, weight: .medium))
@@ -221,6 +233,60 @@ struct OrbitMacModelPickerAccountSection: View {
 
                     if isExpanded {
                         VStack(spacing: 2) {
+                            if let pendingSlot = pendingSwitchSlot, let agentId, !agentId.isEmpty {
+                                OrbitMacPendingSwitchBanner(
+                                    targetName: OrbitAccountsQuotaLogic.formatAccountShortLabel(pendingSlot, defaultLabel: defaultLabel),
+                                    isBusy: busySlotId != nil,
+                                    palette: palette,
+                                    onSwitchNow: {
+                                        executeSwitch(
+                                            agentId: agentId,
+                                            slot: pendingSlot,
+                                            resumePartialTurn: failover?.status == .pausedPartialTurn,
+                                            timing: "interrupt_now"
+                                        )
+                                    },
+                                    onCancel: {
+                                        guard busySlotId == nil else { return }
+                                        busySlotId = pendingSlot.slotId
+                                        Task { @MainActor in
+                                            _ = await store.cancelPendingAccountSwitch(hostId: hostId, agentId: agentId)
+                                            busySlotId = nil
+                                        }
+                                    }
+                                )
+                            }
+
+                            if let pendingConfirm = confirmBusySlot, let agentId, !agentId.isEmpty {
+                                OrbitMacBusySwitchConfirmCard(
+                                    targetName: OrbitAccountsQuotaLogic.formatAccountShortLabel(pendingConfirm, defaultLabel: defaultLabel),
+                                    activity: sessionActivity,
+                                    isBusy: busySlotId != nil,
+                                    palette: palette,
+                                    onDefer: {
+                                        confirmBusySlot = nil
+                                        executeSwitch(
+                                            agentId: agentId,
+                                            slot: pendingConfirm,
+                                            resumePartialTurn: failover?.status == .pausedPartialTurn,
+                                            timing: "defer_if_busy"
+                                        )
+                                    },
+                                    onInterruptNow: {
+                                        confirmBusySlot = nil
+                                        executeSwitch(
+                                            agentId: agentId,
+                                            slot: pendingConfirm,
+                                            resumePartialTurn: failover?.status == .pausedPartialTurn,
+                                            timing: "interrupt_now"
+                                        )
+                                    },
+                                    onCancel: {
+                                        confirmBusySlot = nil
+                                    }
+                                )
+                            }
+
                             if resolvedDraft?.skippedExhaustedPreferred == true {
                                 Text(OrbitL10n.tr("Skipped exhausted default account"))
                                     .font(.system(size: 10))
@@ -423,13 +489,35 @@ struct OrbitMacModelPickerAccountSection: View {
             return
         }
 
+        let activity = store.sessionActivityForAccountSwitch(hostId: hostId, agentId: agentId)
+        if activity.isBusy && !(failover?.status.isQuotaBlocked ?? false) {
+            confirmBusySlot = slot
+            return
+        }
+
+        executeSwitch(
+            agentId: agentId,
+            slot: slot,
+            resumePartialTurn: failover?.status == .pausedPartialTurn,
+            timing: "defer_if_busy"
+        )
+    }
+
+    private func executeSwitch(
+        agentId: String,
+        slot: OrbitAccountSlotRecord,
+        resumePartialTurn: Bool,
+        timing: String
+    ) {
+        guard busySlotId == nil else { return }
         busySlotId = slot.slotId
         Task { @MainActor in
             let ok = await store.switchConversationAccountSlot(
                 hostId: hostId,
                 agentId: agentId,
                 targetSlot: slot,
-                resumePartialTurn: false
+                resumePartialTurn: resumePartialTurn,
+                timing: timing
             )
             busySlotId = nil
             if ok {
@@ -469,6 +557,7 @@ struct OrbitMacAccountSwitcherPopoverView: View {
     let onDismiss: () -> Void
 
     @State private var busySlotId: String? = nil
+    @State private var confirmBusySlot: OrbitAccountSlotRecord? = nil
 
     var body: some View {
         let _ = OrbitLocalizationState.shared.revision
@@ -518,6 +607,10 @@ struct OrbitMacAccountSwitcherPopoverView: View {
 
         let defaultLabel = OrbitL10n.tr("Default")
         let providerName = OrbitMacComposerLogic.providerDisplayName(provider)
+        let pendingSwitchSlot = failover?.pendingSwitchSlotId.flatMap { pid in
+            pSlots.first(where: { $0.slotId == pid })
+        }
+        let sessionActivity = store.sessionActivityForAccountSwitch(hostId: hostId, agentId: agentId)
         let sortedSlots = OrbitAccountsQuotaLogic.sortAccountSlots(pSlots, quotas: domainQuotas, nowMs: nowMs)
         let isAutoDraftPolicy = (
             agentId == nil
@@ -553,6 +646,60 @@ struct OrbitMacAccountSwitcherPopoverView: View {
             .padding(.bottom, 2)
 
             VStack(spacing: 2) {
+                if let pendingSlot = pendingSwitchSlot, let agentId, !agentId.isEmpty {
+                    OrbitMacPendingSwitchBanner(
+                        targetName: OrbitAccountsQuotaLogic.formatAccountShortLabel(pendingSlot, defaultLabel: defaultLabel),
+                        isBusy: busySlotId != nil,
+                        palette: palette,
+                        onSwitchNow: {
+                            executeSwitch(
+                                agentId: agentId,
+                                slot: pendingSlot,
+                                resumePartialTurn: failover?.status == .pausedPartialTurn,
+                                timing: "interrupt_now"
+                            )
+                        },
+                        onCancel: {
+                            guard busySlotId == nil else { return }
+                            busySlotId = pendingSlot.slotId
+                            Task { @MainActor in
+                                _ = await store.cancelPendingAccountSwitch(hostId: hostId, agentId: agentId)
+                                busySlotId = nil
+                            }
+                        }
+                    )
+                }
+
+                if let pendingConfirm = confirmBusySlot, let agentId, !agentId.isEmpty {
+                    OrbitMacBusySwitchConfirmCard(
+                        targetName: OrbitAccountsQuotaLogic.formatAccountShortLabel(pendingConfirm, defaultLabel: defaultLabel),
+                        activity: sessionActivity,
+                        isBusy: busySlotId != nil,
+                        palette: palette,
+                        onDefer: {
+                            confirmBusySlot = nil
+                            executeSwitch(
+                                agentId: agentId,
+                                slot: pendingConfirm,
+                                resumePartialTurn: failover?.status == .pausedPartialTurn,
+                                timing: "defer_if_busy"
+                            )
+                        },
+                        onInterruptNow: {
+                            confirmBusySlot = nil
+                            executeSwitch(
+                                agentId: agentId,
+                                slot: pendingConfirm,
+                                resumePartialTurn: failover?.status == .pausedPartialTurn,
+                                timing: "interrupt_now"
+                            )
+                        },
+                        onCancel: {
+                            confirmBusySlot = nil
+                        }
+                    )
+                }
+
                 if isAutoDraftPolicy, projectPin == nil, let predicted = autoPredictedSlot {
                     let isAutoActive = (draftOverride == nil)
                     let predictedName = OrbitAccountsQuotaLogic.formatAccountShortLabel(
@@ -753,13 +900,35 @@ struct OrbitMacAccountSwitcherPopoverView: View {
             return
         }
 
+        let activity = store.sessionActivityForAccountSwitch(hostId: hostId, agentId: agentId)
+        if activity.isBusy && !(failover?.status.isQuotaBlocked ?? false) {
+            confirmBusySlot = slot
+            return
+        }
+
+        executeSwitch(
+            agentId: agentId,
+            slot: slot,
+            resumePartialTurn: failover?.status == .pausedPartialTurn,
+            timing: "defer_if_busy"
+        )
+    }
+
+    private func executeSwitch(
+        agentId: String,
+        slot: OrbitAccountSlotRecord,
+        resumePartialTurn: Bool,
+        timing: String
+    ) {
+        guard busySlotId == nil else { return }
         busySlotId = slot.slotId
         Task { @MainActor in
             let ok = await store.switchConversationAccountSlot(
                 hostId: hostId,
                 agentId: agentId,
                 targetSlot: slot,
-                resumePartialTurn: false
+                resumePartialTurn: resumePartialTurn,
+                timing: timing
             )
             busySlotId = nil
             if ok {
@@ -784,6 +953,100 @@ struct OrbitMacAccountSwitcherPopoverView: View {
 }
 
 // MARK: - Shared Minimal Account Switcher Rows & Footer Buttons
+
+private struct OrbitMacPendingSwitchBanner: View {
+    let targetName: String
+    let isBusy: Bool
+    let palette: OrbitPalette
+    let onSwitchNow: () -> Void
+    let onCancel: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(OrbitL10n.fmt("Will switch to %@ after this turn", targetName))
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(palette.fgPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 6) {
+                Button(OrbitL10n.tr("Switch now"), action: onSwitchNow)
+                    .buttonStyle(.plain)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(palette.accentSky)
+                    .disabled(isBusy)
+                Button(OrbitL10n.tr("Cancel"), action: onCancel)
+                    .buttonStyle(.plain)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(palette.fgMuted)
+                    .disabled(isBusy)
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
+        .background(palette.accentSky.opacity(0.09), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(palette.accentSky.opacity(0.22), lineWidth: 0.5)
+        )
+        .padding(.bottom, 2)
+    }
+}
+
+private struct OrbitMacBusySwitchConfirmCard: View {
+    let targetName: String
+    let activity: OrbitMacAppStore.OrbitSessionSwitchActivity
+    let isBusy: Bool
+    let palette: OrbitPalette
+    let onDefer: () -> Void
+    let onInterruptNow: () -> Void
+    let onCancel: () -> Void
+
+    var body: some View {
+        let detail: String = {
+            if activity.isAwaitingApproval {
+                return OrbitL10n.tr("A permission or question is waiting. Switching now will cancel it.")
+            }
+            if activity.isBackgroundWaiting {
+                return OrbitL10n.tr("Background work is still running. Switching now will interrupt it.")
+            }
+            return OrbitL10n.fmt("Switch to %@ after this turn finishes, or interrupt immediately.", targetName)
+        }()
+        VStack(alignment: .leading, spacing: 6) {
+            Text(OrbitL10n.tr("Current turn is still active"))
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(palette.fgPrimary)
+            Text(detail)
+                .font(.system(size: 10))
+                .foregroundStyle(palette.fgSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 6) {
+                Button(OrbitL10n.tr("Switch after turn"), action: onDefer)
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
+                    .disabled(isBusy)
+                Button(OrbitL10n.tr("Stop & switch now"), action: onInterruptNow)
+                    .buttonStyle(.bordered)
+                    .tint(palette.danger)
+                    .controlSize(.mini)
+                    .disabled(isBusy)
+                Spacer(minLength: 0)
+                Button(OrbitL10n.tr("Cancel"), action: onCancel)
+                    .buttonStyle(.plain)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(palette.fgMuted)
+                    .disabled(isBusy)
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 7)
+        .background(palette.warning.opacity(0.09), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(palette.warning.opacity(0.28), lineWidth: 0.5)
+        )
+        .padding(.bottom, 2)
+    }
+}
 
 private struct OrbitMacAccountAutoRow: View {
     let strategy: String

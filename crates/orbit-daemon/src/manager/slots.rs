@@ -261,6 +261,12 @@ impl<K: Eq + Hash + Clone> Drop for WeakLockHandle<K> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PendingAccountSlotSwitch {
+    pub(super) target_slot_id: String,
+    pub(super) pin_override: Option<bool>,
+}
+
 /// Synchronous per-agent runtime state protected by the slot's own short-critical-section mutex
 /// (NEVER held across `.await`).
 #[derive(Default)]
@@ -311,10 +317,10 @@ pub(super) struct AgentSlotState {
     /// with, so host-wide account switches accurately detect stale running shims even when
     /// `orbit.account_slot_id` was originally unset.
     pub(super) started_account_slot_id: Option<String>,
-    /// Deferred target account slot queued by a host-wide account switch while this agent is
-    /// actively executing a healthy turn; applied automatically as soon as the turn settles or
+    /// Deferred target account slot queued by a manual or host-wide account switch while this
+    /// agent is actively executing a healthy turn; applied automatically once the turn settles or
     /// immediately if the in-flight turn hits quota exhaustion.
-    pub(super) pending_account_slot_switch: Option<String>,
+    pub(super) pending_account_slot_switch: Option<PendingAccountSlotSwitch>,
     /// True while a deferred or host-wide account switch is actively stopping/updating this agent.
     pub(super) account_switch_in_flight: bool,
     /// Last context compaction timestamp & token count.

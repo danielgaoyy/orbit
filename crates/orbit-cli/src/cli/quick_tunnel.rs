@@ -211,6 +211,8 @@ async fn monitor(
     let mut advertised = None;
     let started = Instant::now();
     let mut next_publish = started;
+    let mut next_directory = started;
+    let mut directory_delay = Duration::from_secs(15);
     let mut publish_delay = Duration::from_secs(15);
     loop {
         let (host, edge) = metrics(http, base).await;
@@ -236,6 +238,16 @@ async fn monitor(
                 relay_recovery::record(home, &host, attach)?;
                 advertised = Some(host);
                 next_publish = Instant::now();
+                next_directory = Instant::now();
+            }
+            if Instant::now() >= next_directory {
+                if relay_recovery::publish_predecessors(home).await {
+                    next_directory = Instant::now() + relay_recovery::REFRESH;
+                    directory_delay = Duration::from_secs(15);
+                } else {
+                    next_directory = Instant::now() + directory_delay;
+                    directory_delay = (directory_delay * 2).min(MAX_BACKOFF);
+                }
             }
             if Instant::now() >= next_publish {
                 let published = relay_recovery::publish(home).await;

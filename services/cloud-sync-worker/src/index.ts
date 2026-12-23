@@ -1,3 +1,4 @@
+import { relayRoute } from "./relay-routes.ts";
 import {
   authenticateBearer,
   handleAuthAuthorize,
@@ -30,6 +31,10 @@ export async function handleRequest(
   const method = request.method.toUpperCase();
 
   try {
+    if (path.startsWith("/v1/relay-routes/")) {
+      return await relayRoute(request, env, path.slice("/v1/relay-routes/".length));
+    }
+
     // Public health & capability discovery
     if (method === "GET" && (path === "/" || path === "/v1/health")) {
       return jsonResponse({

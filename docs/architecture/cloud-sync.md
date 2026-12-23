@@ -52,6 +52,16 @@ Open **Settings → Cloud Sync** and click **Continue with GitHub** or **Continu
 
 ## Quick Tunnel address recovery
 
+### Previously paired devices
+
+`orbit-client-core` handles cold start and reconnect for desktop and mobile. A failed ordinary Quick Tunnel dial in Auto or RelayOnly mode may look up an encrypted hostname using the existing host pairing and the prior fleet route. There is no account dependency. Healthy connections, authentication failures, mismatched identities, direct-only and SSH-only profiles do not trigger this recovery. Successful Noise authentication with the original keys is required before a live profile changes. The existing Welcome path persists the result. Newer user edits and pending overrides win.
+
+A connected CLI daemon verifies relay admission and publishes a pairing-specific hint. A supervised relay publishes a separate hint for each verified predecessor, allowing disconnected daemons and older saved routes to catch up. Both refresh every twelve hours and expire after seven days without refresh. The rolling predecessor list is capped at 16. Pair-specific hints work across longer outages while the daemon remains online and the underlying pairing and fleet token are unchanged. Memory is bounded to 128 lookup slots, six concurrent reads and a 30-second cache. The service returns a hostname candidate, never a pairing or admission credential.
+
+Use `ORBIT_RELAY_DIRECTORY_URL` to configure the same self-hosted HTTPS origin on participants, or `off` to opt out. The default is the compiled Orbit Cloud origin with the runtime server environment override. The directory is independent of the account's encrypted vault and auto-sync preference. See [security boundaries](security-architecture.md) and the [operator rollout](../../deploy/README.md).
+
+### Optional signed-in vault sync
+
 A CLI supervisor with auto-sync, an authenticated Orbit Cloud session and a cached unlock key can publish a verified Quick Tunnel successor without a running desktop. The previous primary must belong to its own recorded tunnel history and match the fleet admission token. Rotation preserves unknown vault fields, unrelated relay addresses, deleted hosts and direct-only or SSH-only profiles. The desktop and mobile connection paths coalesce a refresh on selected failed dials using their existing auto-sync scheduler.
 
 The publisher sends encrypted envelopes using `PATCH /v1/vault` and the last strong ETag in `If-Match`. A single conditional database update rejects stale writers with 412. A missing precondition returns 428. Older Workers reject the method, so the publisher retries without falling back to an unconditional overwrite. Existing interactive sync continues to use PUT. Deploy the Worker before enabling unattended publishing. See the [relay setup guide](../../deploy/README.md) for the initial migration and login requirements.

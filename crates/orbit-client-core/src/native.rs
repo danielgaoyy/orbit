@@ -396,6 +396,9 @@ pub struct HostSessionHandle {
     pub mode: HostConnectionState,
     pub via_ssh_tunnel: bool,
     pub welcome_host: Option<HostInfo>,
+    // Only set after the original host key and pairing secret authenticated
+    // a session through a discovered successor.
+    pub(crate) recovered_relay: Option<String>,
     out_tx: mpsc::Sender<OutboundPayload>,
     bus: SessionInboundBus,
     shutdown_guard: Option<Arc<SessionShutdownGuard>>,
@@ -412,6 +415,7 @@ impl HostSessionHandle {
             mode: HostConnectionState::OnlineDirect,
             via_ssh_tunnel: false,
             welcome_host: None,
+            recovered_relay: None,
             out_tx,
             bus: SessionInboundBus::new(16),
             shutdown_guard: Some(Arc::new(SessionShutdownGuard::new(shutdown_tx))),
@@ -1290,6 +1294,7 @@ async fn connect_direct_with_mesh_and_timeouts(
         mode: HostConnectionState::OnlineDirect,
         via_ssh_tunnel: ssh_tunnel.is_some(),
         welcome_host,
+        recovered_relay: None,
         out_tx,
         bus,
         shutdown_guard: Some(shutdown_guard),
@@ -2061,6 +2066,7 @@ async fn complete_e2ee_session_tasks(
         mode: HostConnectionState::OnlineRelay,
         via_ssh_tunnel: false,
         welcome_host: None,
+        recovered_relay: None,
         out_tx,
         bus,
         shutdown_guard: Some(shutdown_guard),
@@ -2271,6 +2277,47 @@ fn build_relay_candidates(profile_relay: Option<&str>, fallback_relays: &[String
 }
 
 async fn try_connect_relay_candidates(
+    profile: &SavedHostProfile,
+    fallback_relays: &[String],
+    replica: Option<Arc<OrbitStore>>,
+    mesh_id: Option<&str>,
+    app_in_background: Option<Arc<AtomicBool>>,
+) -> Result<HostSessionHandle, ClientCoreError> {
+    let error = match try_configured_relays(
+        profile,
+        fallback_relays,
+        replica.clone(),
+        mesh_id,
+        app_in_background.clone(),
+    )
+    .await
+    {
+        Ok(handle) => return Ok(handle),
+        Err(e)
+            if e.is_auth_error() || matches!(e, ClientCoreError::HostIdentityMismatch { .. }) =>
+        {
+            return Err(e);
+        }
+        Err(e) => e,
+    };
+    let Some(next) = crate::relay_discovery::discover_paired(profile).await else {
+        return Err(error);
+    };
+    let mut session = connect_via_relay_with_mesh(
+        &profile.host_id,
+        &next,
+        &profile.daemon_pubkey_b64,
+        &profile.pairing_secret,
+        replica,
+        mesh_id,
+        app_in_background,
+    )
+    .await?;
+    session.recovered_relay = Some(next);
+    Ok(session)
+}
+
+async fn try_configured_relays(
     profile: &SavedHostProfile,
     fallback_relays: &[String],
     replica: Option<Arc<OrbitStore>>,

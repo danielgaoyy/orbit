@@ -44,6 +44,12 @@ Peer daemons joining an Auto-Scoped Fleet Mesh authenticate using per-mesh `Stor
 
 ---
 
+### Paired relay directory
+
+`/v1/relay-routes/{slot}` is isolated from OAuth and vault APIs. Each scope uses two domain-separated SHA-256 derivations from an Orbit-generated random 32-byte credential. Pairing hints bind the pairing secret to the pinned public key and fleet token digest. Predecessor hints bind the fleet token to the exact old Quick Tunnel name. The slot is the SHA-256 digest of a derived write capability sent only in the HTTPS Authorization header on PUT. The service cannot derive a decryption key from that capability. A fresh AES-256-GCM nonce protects each hostname and the issue time is authenticated as associated data. Clients reject invalid tags, stale or future records and noncanonical hostnames. Lookups never follow redirects. Only the original token is used with the candidate. Normal Noise mutual authentication and host checks remain mandatory.
+
+The service observes network metadata, opaque slot identifiers, ciphertext length and times. D1 stores an hourly hash of the writer address for rate limiting. It accepts bounded records, rejects non-increasing timestamps and expires hints after seven days. Compromise or loss of the directory can delay recovery. It grants no access to an existing pairing. Opt out using `ORBIT_RELAY_DIRECTORY_URL=off`.
+
 ## 3. Cloud Sync Vault
 
 - **Cloud Sync Vault**: Optional Orbit Cloud Sync (Cloudflare Workers + D1) authenticates users via 1-click GitHub (`read:user`, upstream token immediately revoked) or Google (`openid email profile` + PKCE `S256`) OAuth, minting unlimited-device 365-day sliding `orb_v1_...` sessions stored SHA-256 hashed in D1. Client state is compressed and encrypted locally with Zstd + `AES-256-GCM` (`orbit-cloud-vault/v1`) before upload. By default, Instant Unlock stores an account-scoped key envelope (`orbit-auto-unlock-key-v1`) for zero-passphrase onboarding; users can switch to manual-only `Argon2id` passphrase mode (which deletes the remote auto-unlock key). Self-contained `orbit://sync-login?v=2&p=...` Device Link QR/URIs transfer sessions directly via camera scan or `--device-link-stdin` and are never written to logs or process `argv`. See [`cloud-sync.md`](cloud-sync.md).

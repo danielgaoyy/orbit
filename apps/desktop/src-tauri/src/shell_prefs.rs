@@ -264,7 +264,7 @@ pub fn is_cli_on_path() -> bool {
         {
             return true;
         }
-        orbit_providers::cached_login_shell_path_dirs()
+        orbit_providers::shell_snapshot::cached_login_shell_path_dirs()
             .iter()
             .any(|dir| {
                 normalize_path_entry(&dir.to_string_lossy(), false)

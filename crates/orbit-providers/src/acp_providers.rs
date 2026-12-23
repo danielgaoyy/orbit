@@ -2262,6 +2262,7 @@ for raw in sys.stdin:
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn dsh_spawn_spec_maps_session_mode_to_dsh_permission_mode_and_honors_override() {
         let tmp = std::env::temp_dir().join(format!(

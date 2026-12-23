@@ -1417,7 +1417,7 @@ fn side_denied_credential_paths(
     Ok(out)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", all(test, unix)))]
+#[cfg(target_os = "linux")]
 fn parse_shell_wrapper_dsh_home(executable: &Path) -> Option<PathBuf> {
     use std::io::Read;
     let file = fs::File::open(executable).ok()?;
@@ -1463,7 +1463,7 @@ fn parse_shell_wrapper_dsh_home(executable: &Path) -> Option<PathBuf> {
     None
 }
 
-#[cfg(any(target_os = "linux", all(test, unix)))]
+#[cfg(target_os = "linux")]
 fn resolve_dsh_home_for_side_sandbox(program: &std::ffi::OsStr) -> Option<PathBuf> {
     let prog_path = Path::new(program);
     let resolved_prog = if prog_path.components().count() > 1 {
@@ -1496,7 +1496,7 @@ fn resolve_dsh_home_for_side_sandbox(program: &std::ffi::OsStr) -> Option<PathBu
 /// config files (never copying `sessions/`, `attachments/`, `logs/`, or `cache/`) so `/btw`
 /// `dsh --profile acp` can compose `profiles/acp/cordis.yml` and open an ephemeral session
 /// inside `bwrap (KernelReadOnly)` without mutating the real host `$DSH_HOME`.
-#[cfg(any(target_os = "linux", all(test, unix)))]
+#[cfg(target_os = "linux")]
 fn seed_ephemeral_dsh_home(
     src_dsh_home: &Path,
     scratch_root: &Path,

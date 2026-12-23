@@ -710,6 +710,22 @@ impl OrbitAppCore {
                     h.daemon_version = welcome_host
                         .as_ref()
                         .map(|host| host.daemon_version.clone());
+                    // Welcome persists this generation's authenticated profile.
+                    // Preserve edits and explicit relay overrides made during the dial.
+                    if let Some(next) = &handle.recovered_relay
+                        && !h.is_local
+                        && !h.pending_relay_override
+                        && !h
+                            .transient_requests
+                            .iter()
+                            .any(|m| matches!(m, WireMessage::ConfigureHostRelay { .. }))
+                        && h.profile.route_mode == profile.route_mode
+                        && h.profile.relay_url == profile.relay_url
+                        && h.profile.daemon_pubkey_b64 == profile.daemon_pubkey_b64
+                        && h.profile.pairing_secret == profile.pairing_secret
+                    {
+                        h.profile.relay_url = Some(next.clone());
+                    }
                     h.profile.state = handle.mode;
                     if let Ok(mut routes) = self.last_route_was_relay.write() {
                         routes.insert(

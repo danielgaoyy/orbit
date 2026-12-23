@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { sha256Hex, randomBase64Url } from "./crypto.ts";
 import { handleRequest } from "./index.ts";
 import type {
   D1DatabaseLike,
@@ -26,6 +27,7 @@ class SqliteD1Adapter implements D1DatabaseLike {
     this.db = new DatabaseSync(":memory:");
     this.db.exec("PRAGMA foreign_keys = ON;");
     this.db.exec(MIGRATION_SQL);
+    this.db.exec(fs.readFileSync(path.resolve(__dirname, "../migrations/0002_relay_routes.sql"), "utf8"));
   }
 
   prepare(query: string): D1PreparedStatementLike {
@@ -580,4 +582,57 @@ test("sliding session extends expiry, denied callback marks flow denied, and inv
     ctx,
   );
   assert.equal(badVaultResp.status, 400);
+});
+
+test("paired route directory is isolated from accounts, rejects unauthorized writes and stale revisions", async () => {
+  const db = new SqliteD1Adapter();
+  const env = makeEnv(db);
+  const { ctx } = makeCtx();
+  const cap = randomBase64Url(32);
+  const slot = await sha256Hex(cap);
+  const url = "https://example.test/v1/relay-routes/" + slot;
+  const get = () => handleRequest(new Request(url), env, ctx);
+  const put = (value: unknown, authorization = cap) => handleRequest(new Request(url, {
+    method: "PUT", headers: { Authorization: "Bearer " + authorization }, body: JSON.stringify(value),
+  }), env, ctx);
+  const hint = { issued_at_ms: Date.now(), ciphertext: randomBase64Url(67) };
+  assert.equal((await get()).status, 404);
+  assert.equal((await put(hint, slot)).status, 403);
+  assert.equal((await put(hint, randomBase64Url(32))).status, 403);
+  assert.equal((await put({ ...hint, issued_at_ms: Date.now() - 600_000 })).status, 400);
+  assert.equal((await put({ ...hint, ciphertext: "a".repeat(4096) })).status, 400);
+  assert.equal((await put({ ...hint, host: "plaintext" })).status, 400);
+  assert.equal((await put(hint)).status, 204);
+  assert.equal((await put(hint)).status, 409);
+  const newer = { issued_at_ms: hint.issued_at_ms + 1, ciphertext: randomBase64Url(72) };
+  assert.equal((await put(newer)).status, 204);
+  assert.equal((await put(hint)).status, 409);
+  const response = await get();
+  assert.equal(response.headers.get("Cache-Control"), "no-store");
+  assert.deepEqual(await response.json(), newer);
+  assert.equal(db.db.prepare("SELECT COUNT(*) FROM vaults").get()?.["COUNT(*)"], 0);
+  db.db.exec("UPDATE relay_routes SET issued_at_ms = 1");
+  assert.equal((await get()).status, 404);
+});
+
+test("relay directory bounds anonymous slot creation and keeps existing writers working", async () => {
+  const db = new SqliteD1Adapter();
+  const { ctx } = makeCtx();
+  const env = makeEnv(db);
+  const now = Date.now();
+  const cap = randomBase64Url(32);
+  const send = async (credential: string, when: number) => handleRequest(new Request(
+    "https://example.test/v1/relay-routes/" + await sha256Hex(credential),
+    { method: "PUT", headers: { Authorization: "Bearer " + credential },
+      body: JSON.stringify({ issued_at_ms: when, ciphertext: randomBase64Url(67) }) },
+  ), env, ctx);
+  assert.equal((await send(cap, now)).status, 204);
+  const bucket = db.db.prepare("SELECT writer_bucket FROM relay_routes").get()?.writer_bucket;
+  for (let i = 1; i < 128; i += 1) {
+    db.db.prepare("INSERT INTO relay_routes VALUES (?,?,?,?)").run(String(i), "test", now, bucket);
+  }
+  assert.equal((await send(randomBase64Url(32), now)).status, 429);
+  assert.equal((await send(cap, now + 1)).status, 204);
+  db.db.exec("UPDATE relay_routes SET issued_at_ms=0");
+  assert.equal((await send(randomBase64Url(32), now)).status, 204);
 });

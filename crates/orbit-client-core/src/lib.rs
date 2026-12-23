@@ -26,6 +26,8 @@ pub mod math;
 #[cfg(feature = "native")]
 pub(crate) mod media_server;
 pub mod personal_agent;
+#[cfg(feature = "native")]
+pub mod relay_discovery;
 pub mod render;
 pub mod sidebar;
 pub mod stage;

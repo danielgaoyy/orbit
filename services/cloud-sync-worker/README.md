@@ -13,7 +13,9 @@ Serverless, zero-knowledge E2EE Cloud Sync backend for Orbit Desktop, CLI, iOS, 
 
 ## 5-Minute Deployment Guide
 
-For Quick Tunnel auto-recovery, deploy this Worker before upgrading the relay. `PATCH /v1/vault` uses the existing `vaults.etag` column and needs no database migration on an existing installation. It requires `If-Match` and returns 412 if another writer has changed the encrypted vault. Existing GET and PUT clients remain compatible.
+For an existing installation, confirm the production D1 binding, apply `0002_relay_routes.sql` using `npx wrangler d1 migrations apply orbit-cloud-sync --remote`, then deploy the Worker using `npx wrangler deploy`. The new table is independent of users, sessions and vaults. No new OAuth configuration is needed. Verify that a GET for a missing 64-hex slot under `/v1/relay-routes/` returns an empty 404 with `Cache-Control: no-store`. Check a test pairing from an old address before rolling out to clients.
+
+Quick Tunnel recovery works without an Orbit account. Reads use an opaque slot. PUT requires a matching high-entropy write capability, accepts at most 384 bytes and rejects stale writes. An origin may create up to 128 new slots per hour. Records expire after seven days. Periodic writes prune expired entries. See [the security model](../../docs/architecture/security-architecture.md) for the encryption and trust boundaries. The separate signed-in `PATCH /v1/vault` still requires `If-Match` and returns 412 for a stale write. Existing GET and PUT clients remain compatible.
 
 ### 1. Install Wrangler & sign in to Cloudflare
 ```bash

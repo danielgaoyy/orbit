@@ -1106,6 +1106,7 @@ pub(crate) fn stop_pid_file_process(pid_file: &Path) -> anyhow::Result<StopOutco
     };
     if let Some(raw) = record {
         let needles: &[&str] = match pid_file.file_name().and_then(|n| n.to_str()) {
+            Some("orbit-quick-tunnel.pid") => &["orbit", "watch-quick-tunnel"],
             Some("cloudflared-tunnel.pid") => &["cloudflared", "tunnel"],
             Some("daemon.pid") => &["orbit", "daemon"],
             Some("relay.pid") => &["orbit", "relay"],

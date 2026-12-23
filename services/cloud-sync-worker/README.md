@@ -13,6 +13,8 @@ Serverless, zero-knowledge E2EE Cloud Sync backend for Orbit Desktop, CLI, iOS, 
 
 ## 5-Minute Deployment Guide
 
+For Quick Tunnel auto-recovery, deploy this Worker before upgrading the relay. `PATCH /v1/vault` uses the existing `vaults.etag` column and needs no database migration on an existing installation. It requires `If-Match` and returns 412 if another writer has changed the encrypted vault. Existing GET and PUT clients remain compatible.
+
 ### 1. Install Wrangler & sign in to Cloudflare
 ```bash
 cd services/cloud-sync-worker

@@ -437,6 +437,33 @@ pub fn split_direct_relay_url(raw: &str) -> Result<(String, Option<String>), Rel
     })
 }
 
+/// Only one DNS label issued by Quick Tunnels. Reject ports, paths,
+/// userinfo, query injection and lookalike suffixes before building URLs.
+pub fn is_quick_tunnel_host(host: &str) -> bool {
+    host.strip_suffix(".trycloudflare.com")
+        .is_some_and(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+}
+
+pub fn is_quick_tunnel_token(token: &str) -> bool {
+    (16..=256).contains(&token.len())
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// Recognize only canonical authenticated Quick Tunnel URLs issued by Orbit.
+pub fn quick_tunnel_parts(url: &str) -> Option<(&str, &str)> {
+    let (host, token) = url.strip_prefix("wss://")?.split_once("?ft=")?;
+    (is_quick_tunnel_host(host) && is_quick_tunnel_token(token)).then_some((host, token))
+}
+
 /// Check whether a raw Relay URL uses the `ssh+relay://` transport scheme.
 pub fn is_ssh_relay_url(raw: &str) -> bool {
     strip_scheme_ci(raw.trim(), "ssh+relay://").is_some()

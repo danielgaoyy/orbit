@@ -1912,6 +1912,31 @@ impl DaemonRuntime {
         raw_relay_url: Option<String>,
         persist: bool,
     ) -> std::pin::Pin<Box<dyn Future<Output = anyhow::Result<Option<String>>> + Send + 'a>> {
+        self.change_outbound_relay(raw_relay_url, persist, None)
+    }
+
+    pub fn is_relay_connected(&self) -> bool {
+        self.relay_connected.load(Ordering::Relaxed)
+    }
+
+    /// Ignore a stale discovery if a concurrent user change won either on
+    /// disk or in this runtime while the network probes were in flight.
+    pub async fn replace_outbound_relay_if_current(
+        self: &Arc<Self>,
+        expected: &str,
+        next: String,
+    ) -> anyhow::Result<()> {
+        self.change_outbound_relay(Some(next), true, Some(expected))
+            .await?;
+        Ok(())
+    }
+
+    fn change_outbound_relay<'a>(
+        self: &'a Arc<Self>,
+        raw_relay_url: Option<String>,
+        persist: bool,
+        expected: Option<&'a str>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = anyhow::Result<Option<String>>> + Send + 'a>> {
         Box::pin(async move {
             let normalized = match raw_relay_url
                 .as_deref()
@@ -1922,15 +1947,25 @@ impl DaemonRuntime {
                 None => None,
             };
 
+            let mut task_guard = self.relay_task.lock().await;
+            let current = self.relay_url.read().await.clone();
+            if expected.is_some() && current.as_deref() != expected {
+                return Ok(current);
+            }
             if persist {
+                let mut changed = false;
                 DaemonPersistedConfig::update(&self.home_dir, |cfg| {
-                    cfg.relay_url = normalized.clone()
+                    if expected.is_none() || cfg.relay_url.as_deref() == expected {
+                        cfg.relay_url = normalized.clone();
+                        changed = true;
+                    }
                 })?;
+                if !changed {
+                    return Ok(current);
+                }
             }
             write_live_relay_file(&self.home_dir, normalized.as_deref());
 
-            let mut task_guard = self.relay_task.lock().await;
-            let current = self.relay_url.read().await.clone();
             if current == normalized
                 && task_guard
                     .as_ref()

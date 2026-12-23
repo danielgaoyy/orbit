@@ -9,7 +9,7 @@ use clap::Subcommand;
 use orbit_crypto::{HostIdentityKeypair, PairingOffer};
 use orbit_daemon::{
     DAEMON_ADDR_FILENAME, DaemonConfig, DaemonPersistedConfig, DaemonRuntime,
-    run_daemon_until_with_web,
+    run_daemon_until_with_maintenance,
 };
 use orbit_protocol::{AuditChainVerification, WireMessage};
 use orbit_relay_transport::{is_ssh_relay_url, redact_relay_url};
@@ -211,7 +211,7 @@ pub async fn cmd_daemon(
                 .unwrap_or_else(default_daemon_listen);
             let effective_relay = relay.or(persisted.relay_url);
             let home_for_cleanup = home_dir.clone();
-            run_daemon_until_with_web(
+            run_daemon_until_with_maintenance(
                 DaemonConfig {
                     home_dir,
                     listen_addr: effective_listen,
@@ -220,6 +220,7 @@ pub async fn cmd_daemon(
                 exporter,
                 serve_web.map(web_assets::router).transpose()?,
                 orbit_daemon::wait_daemon_shutdown_signal(),
+                super::relay_recovery::maintain,
             )
             .await?;
             cleanup_live_addr_files(&home_for_cleanup);

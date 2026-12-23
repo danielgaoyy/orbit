@@ -492,6 +492,22 @@ pub async fn run_daemon_until_with_web(
     web: Option<Router>,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
+    run_daemon_until_with_maintenance(config, exporter, web, shutdown, |_| std::future::pending())
+        .await
+}
+
+/// Run optional host maintenance in the server's lifetime. Dropping the server
+/// cancels pending work; a completed maintenance task cannot stop the daemon.
+pub async fn run_daemon_until_with_maintenance<F>(
+    config: DaemonConfig,
+    exporter: Option<Arc<telemetry::Exporter>>,
+    web: Option<Router>,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+    maintenance: impl FnOnce(Arc<DaemonRuntime>) -> F,
+) -> anyhow::Result<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     let _instance_lock = DaemonInstanceLockGuard::acquire(&config.home_dir)?;
     crate::browser::BrowserManager::sweep_stale_profiles_if_owner_dead(&config.home_dir);
     let persisted = DaemonPersistedConfig::load(&config.home_dir);
@@ -542,6 +558,7 @@ pub async fn run_daemon_until_with_web(
 
     let runtime_shutdown = runtime.clone();
     let internal_trigger = runtime.graceful_shutdown.clone();
+    let background = maintenance(runtime.clone());
     let app = build_http_router(runtime, web);
     axum::serve(
         listener,
@@ -550,6 +567,7 @@ pub async fn run_daemon_until_with_web(
     .with_graceful_shutdown(async move {
         tokio::select! {
             () = shutdown => {}
+            () = async {background.await; std::future::pending::<()>().await} => {}
             () = internal_trigger.wait() => {
                 info!("Graceful daemon shutdown requested via loopback /internal/shutdown RPC");
             }

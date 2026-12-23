@@ -13,6 +13,7 @@ use orbit_protocol::WireMessage;
 use orbit_relay::{RelayConfig, RelayPersistedConfig, run_relay_with_options};
 use uuid::Uuid;
 
+use super::{quick_tunnel, relay_recovery};
 use crate::cli::connection::{OrbitClient, http_client, read_local_host_identity};
 use crate::cli::output::print_out;
 use crate::service::{
@@ -75,7 +76,19 @@ pub enum RelayAction {
         /// Read a Cloudflare Named Tunnel token from stdin (`0o600` EnvironmentFile, never stored in argv).
         #[arg(long)]
         tunnel_token_stdin: bool,
+        /// Read an existing Quick Tunnel fleet admission token from stdin (SSH provisioning).
+        #[arg(long, conflicts_with = "tunnel_token_stdin")]
+        fleet_token_stdin: bool,
         /// Do not auto-configure the local Orbit Daemon to attach to the provisioned tunnel URL.
+        #[arg(long)]
+        no_attach_daemon: bool,
+    },
+    #[command(hide = true)]
+    WatchQuickTunnel {
+        #[arg(long)]
+        cloudflared: PathBuf,
+        #[arg(long)]
+        port: u16,
         #[arg(long)]
         no_attach_daemon: bool,
     },
@@ -319,10 +332,12 @@ pub async fn cmd_relay(home_dir: PathBuf, json_mode: bool, args: RelayArgs) -> a
         Some(RelayAction::Status) => {
             let persisted = RelayPersistedConfig::load_strict(&home_dir)?.unwrap_or_default();
             let healthy = check_local_health_addr(persisted.listen_addr).await;
+            let quick_status = quick_tunnel::public_status(&home_dir, persisted.listen_addr).await;
             if json_mode {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
+                        "quick_tunnel_public_healthy": quick_status,
                         "running": healthy,
                         "status": if healthy { "running" } else { "stopped" },
                         "listen_addr": persisted.listen_addr.to_string(),
@@ -336,6 +351,16 @@ pub async fn cmd_relay(home_dir: PathBuf, json_mode: bool, args: RelayArgs) -> a
                     if healthy { "RUNNING" } else { "STOPPED" }
                 );
                 println!("Listen Addr  : {}", persisted.listen_addr);
+                if let Some(public) = quick_status {
+                    println!(
+                        "Quick Tunnel : {}",
+                        if public {
+                            "PUBLIC ROUTE VERIFIED"
+                        } else {
+                            "PUBLIC ROUTE UNAVAILABLE"
+                        }
+                    );
+                }
                 if persisted.fleet_token.is_some() {
                     println!("Fleet Token  : configured (zero-config fleet admission enabled)");
                 }
@@ -345,11 +370,19 @@ pub async fn cmd_relay(home_dir: PathBuf, json_mode: bool, args: RelayArgs) -> a
                 }
             }
         }
+        Some(RelayAction::WatchQuickTunnel {
+            cloudflared,
+            port,
+            no_attach_daemon,
+        }) => {
+            return quick_tunnel::run(&home_dir, &cloudflared, port, !no_attach_daemon).await;
+        }
         Some(RelayAction::Tunnel {
             port,
             allow_pubkeys: sub_keys,
             hostname,
             tunnel_token_stdin,
+            fleet_token_stdin,
             no_attach_daemon,
         }) => {
             let validated_keys = validate_relay_pubkeys(allow_pubkeys.into_iter().chain(sub_keys))?;
@@ -399,11 +432,23 @@ pub async fn cmd_relay(home_dir: PathBuf, json_mode: bool, args: RelayArgs) -> a
             )
             .await??;
             anyhow::ensure!(version.status.success(), "cloudflared --version failed");
-            let fleet_token =
-                orbit_client_core::desktop_ops::load_or_create_fleet_relay_token(&home_dir)
-                    .map_err(|e| anyhow::anyhow!(e))?;
-
             let mut persisted = RelayPersistedConfig::load_strict(&home_dir)?.unwrap_or_default();
+            let fleet_token = if fleet_token_stdin {
+                let mut input = String::new();
+                std::io::stdin().take(1024).read_to_string(&mut input)?;
+                input.trim().to_owned()
+            } else if let Some(token) = persisted.fleet_token.clone() {
+                token
+            } else {
+                orbit_client_core::desktop_ops::load_or_create_fleet_relay_token(&home_dir)
+                    .map_err(|e| anyhow::anyhow!(e))?
+            };
+            if clean_hostname.is_none() {
+                anyhow::ensure!(
+                    relay_recovery::valid_token(&fleet_token),
+                    "invalid Quick Tunnel fleet token"
+                );
+            }
             persisted.listen_addr = SocketAddr::from(([127, 0, 0, 1], port));
             persisted.fleet_token = Some(fleet_token.clone());
             if let Some((_, local_pk)) = read_local_host_identity(&home_dir)
@@ -425,11 +470,12 @@ pub async fn cmd_relay(home_dir: PathBuf, json_mode: bool, args: RelayArgs) -> a
                 port,
                 clean_hostname.as_deref(),
                 tunnel_token.as_deref(),
+                no_attach_daemon,
             )?;
             let cf_host = if let Some(host) = clean_hostname {
                 host
             } else {
-                wait_for_trycloudflare_host(&home_dir.join("cloudflared-tunnel.log")).await?
+                wait_for_trycloudflare_host(&home_dir.join(quick_tunnel::READY_FILE)).await?
             };
             let canonical_url = format!("wss://{cf_host}?ft={fleet_token}");
 
@@ -498,9 +544,8 @@ pub async fn cmd_relay(home_dir: PathBuf, json_mode: bool, args: RelayArgs) -> a
                     println!("    Local Daemon: attached and reloaded cleanly");
                 }
                 println!(
-                    "\nAttach any other machine (keeping the `?ft=` fleet admission token secret):"
+                    "    Share via Orbit pairing or encrypted sync. Keep the fleet token private."
                 );
-                println!("  orbit use-relay '{canonical_url}'");
             }
         }
         Some(RelayAction::Down) => {
@@ -664,11 +709,20 @@ fn start_cloudflare_tunnel_service(
     relay_port: u16,
     hostname: Option<&str>,
     tunnel_token: Option<&str>,
+    no_attach_daemon: bool,
 ) -> anyhow::Result<&'static str> {
     std::fs::create_dir_all(home_dir)?;
     let env_path = home_dir.join("cloudflared-tunnel.env");
     let log_path = home_dir.join("cloudflared-tunnel.log");
-    let pid_path = home_dir.join("cloudflared-tunnel.pid");
+    let quick = hostname.is_none();
+    let pid_path = home_dir.join(if quick {
+        quick_tunnel::PID_FILE
+    } else {
+        "cloudflared-tunnel.pid"
+    });
+    stop_pid_file_process(&home_dir.join(quick_tunnel::PID_FILE))?;
+    stop_pid_file_process(&home_dir.join("cloudflared-tunnel.pid"))?;
+    let _ = std::fs::remove_file(home_dir.join(quick_tunnel::READY_FILE));
     let _ = std::fs::write(&log_path, "");
 
     #[cfg(windows)]
@@ -687,18 +741,24 @@ fn start_cloudflare_tunnel_service(
         let _ = std::fs::remove_file(&env_path);
     }
 
-    let exec_cmd = if hostname.is_some() && tunnel_token.is_some() {
-        format!(
-            "\"{}\" tunnel --no-autoupdate --logfile \"{}\" run",
-            cf_bin.display(),
-            log_path.display()
-        )
+    let mut cmd = if quick {
+        let mut cmd = std::process::Command::new(std::env::current_exe()?);
+        cmd.arg("--home")
+            .arg(home_dir)
+            .args(["relay", "watch-quick-tunnel", "--cloudflared"])
+            .arg(cf_bin)
+            .arg("--port")
+            .arg(relay_port.to_string());
+        if no_attach_daemon {
+            cmd.arg("--no-attach-daemon");
+        }
+        cmd
     } else {
-        format!(
-            "\"{}\" tunnel --no-autoupdate --url http://127.0.0.1:{relay_port} --logfile \"{}\"",
-            cf_bin.display(),
-            log_path.display()
-        )
+        let mut cmd = std::process::Command::new(cf_bin);
+        cmd.args(["tunnel", "--no-autoupdate", "--logfile"])
+            .arg(&log_path)
+            .arg("run");
+        cmd
     };
 
     // Only write user-wide `~/.config/systemd/user/orbit-relay-tunnel.service` for the default
@@ -720,6 +780,23 @@ fn start_cloudflare_tunnel_service(
         } else {
             String::new()
         };
+        let exec_cmd = std::iter::once(cmd.get_program())
+            .chain(cmd.get_args())
+            .map(|arg| {
+                let arg = arg
+                    .to_str()
+                    .ok_or_else(|| anyhow::anyhow!("non-UTF8 tunnel service path"))?;
+                anyhow::ensure!(!arg.contains(['\r', '\n']), "invalid tunnel service path");
+                Ok(format!(
+                    "\"{}\"",
+                    arg.replace('\\', "\\\\")
+                        .replace('"', "\\\"")
+                        .replace('%', "%%")
+                        .replace('$', "$$")
+                ))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?
+            .join(" ");
         let unit = format!(
             "[Unit]\n\
              Description=Orbit Zero-Port Cloudflare Tunnel Relay\n\
@@ -756,26 +833,14 @@ fn start_cloudflare_tunnel_service(
         }
     }
 
-    stop_pid_file_process(&pid_path)?;
-
     let out_file = std::fs::File::options()
         .create(true)
         .append(true)
         .open(&log_path)?;
     let err_file = out_file.try_clone()?;
 
-    let mut cmd = std::process::Command::new(cf_bin);
-    cmd.args(["tunnel", "--no-autoupdate"]);
-    if hostname.is_some()
-        && let Some(tok) = tunnel_token
-    {
-        cmd.arg("--logfile").arg(&log_path).arg("run");
+    if let Some(tok) = tunnel_token {
         cmd.env("TUNNEL_TOKEN", tok);
-    } else {
-        cmd.arg("--url")
-            .arg(format!("http://127.0.0.1:{relay_port}"))
-            .arg("--logfile")
-            .arg(&log_path);
     }
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::from(out_file))
@@ -820,31 +885,22 @@ fn stop_cloudflare_tunnel_service(home_dir: &Path) -> anyhow::Result<()> {
             .stderr(std::process::Stdio::null())
             .status();
     }
-    let pid_path = home_dir.join("cloudflared-tunnel.pid");
-    stop_pid_file_process(&pid_path)?;
+    stop_pid_file_process(&home_dir.join(quick_tunnel::PID_FILE))?;
+    stop_pid_file_process(&home_dir.join("cloudflared-tunnel.pid"))?;
+    let _ = std::fs::remove_file(home_dir.join(quick_tunnel::READY_FILE));
     Ok(())
 }
 
-async fn wait_for_trycloudflare_host(log_path: &Path) -> anyhow::Result<String> {
-    for _ in 0..50 {
-        if let Ok(content) = std::fs::read_to_string(log_path) {
-            for token in content.split(|c: char| {
-                !c.is_ascii_alphanumeric() && c != '-' && c != '.' && c != ':' && c != '/'
-            }) {
-                if let Some(host) = token.strip_prefix("https://")
-                    && host.ends_with(".trycloudflare.com")
-                    && host.len() > ".trycloudflare.com".len()
-                {
-                    return Ok(host.to_string());
-                }
-            }
+async fn wait_for_trycloudflare_host(path: &Path) -> anyhow::Result<String> {
+    for _ in 0..240 {
+        if let Ok(host) = std::fs::read_to_string(path)
+            && relay_recovery::valid_host(&host)
+        {
+            return Ok(host);
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    anyhow::bail!(
-        "Timed out waiting for trycloudflare.com URL in {}",
-        log_path.display()
-    )
+    anyhow::bail!("Timed out verifying Cloudflare Quick Tunnel. Check cloudflared-tunnel.log")
 }
 
 #[cfg(test)]

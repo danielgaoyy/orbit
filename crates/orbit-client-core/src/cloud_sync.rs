@@ -2283,11 +2283,28 @@ impl OrbitCloudClient {
         revision: u64,
         envelope: &EncryptedVaultEnvelope,
     ) -> Result<(u64, Option<String>), CloudSyncError> {
+        self.save_vault_conditionally(base_url, session_token, revision, envelope, None)
+            .await
+    }
+
+    /// Use a separate verb when a precondition is mandatory. A legacy server
+    /// must fail closed instead of treating an unknown header as an ordinary PUT.
+    pub async fn save_vault_conditionally(
+        &self,
+        base_url: &str,
+        session_token: &str,
+        revision: u64,
+        envelope: &EncryptedVaultEnvelope,
+        expected_etag: Option<&str>,
+    ) -> Result<(u64, Option<String>), CloudSyncError> {
         let base = normalize_cloud_sync_server_url(base_url)?;
         let url = format!("{base}/v1/vault");
-        let resp = self
-            .http_client()?
-            .put(&url)
+        let client = self.http_client()?;
+        let request = match expected_etag {
+            Some(tag) => client.patch(&url).header("If-Match", tag),
+            None => client.put(&url),
+        };
+        let resp = request
             .header("Authorization", format!("Bearer {}", session_token.trim()))
             .header("Accept", "application/json")
             .json(&serde_json::json!({

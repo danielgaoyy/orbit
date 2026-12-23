@@ -82,6 +82,15 @@ Protocol types separate foreground execution from passive background waits:
 
 ## 5. Off-LAN Relay, Keepalives & Auto-Scoped Fleet Mesh
 
+### Supervised Quick Tunnels
+
+Both CLI and compatible SSH installers launch one `orbit relay watch-quick-tunnel` per home. A file lock prevents duplicate supervisors. Each run binds cloudflared metrics to loopback, drains stderr in bounded chunks and reaps the previous child before retrying with backoff from 3 to 300 seconds. Named Tunnels, user-managed relay URLs and SSH forwarding retain their own lifecycles.
+
+The supervisor correlates `/ready`, `/quicktunnel` and the relay's local and public `/healthz` instance headers. Three failed checks with registration loss or HTTP 530 can trigger replacement. Prolonged absence of all edge connections requires an independent edge API response. DNS failures alone, an unhealthy origin and individual client errors do not rotate a registered tunnel. A verified hostname and up to 16 previous names are recorded atomically without the admission token. The local daemon can adopt a verified successor even when hairpin fallback is connected. `--no-attach-daemon` disables this local adoption.
+
+A single maintenance future lives with the CLI daemon and is cancelled on shutdown. Disconnected daemons can look up the encrypted fleet record with bounded backoff. They check their own identity, route mode, token, primary URL and relay admission before replacing a matching live and persisted URL under the relay task lock. This changes the outbound registration without restarting the daemon or its shims. See [Cloud Sync](cloud-sync.md) for provisioning and conflict handling.
+
+
 - **Happy-Eyeballs & interface hygiene**: Direct and mesh probes filter out synthetic TUN ranges (`198.18.0.0/15`) and virtual bridge interfaces (`virbr*`/`incusbr*`/`cni*`/`vmnet*`/`tun*`), advertise LAN addresses only when bound non-loopback, and stagger candidates at 60 ms across a 2.2–2.5 s direct window before falling back to Relay.
 - **Bounded handshakes & preemptive reconnects**: `RelayConnector::open_ws` enforces a 12 s handshake timeout, Direct WS enforces 10 s, and `OrbitAppCore` applies a 30 s outer cap with `connect_attempt_gen` + `AbortHandle` preemption.
 - **Inbound keepalive watchdogs**: Client sessions run `10 s Ping / 35 s inbound timeout`; daemon mesh links run `15 s Ping / 50 s timeout`. `on_network_changed` preempts stalled dials and probes live sessions with a 4 s Ping check.

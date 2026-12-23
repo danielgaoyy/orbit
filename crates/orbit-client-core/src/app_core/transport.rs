@@ -1133,6 +1133,7 @@ impl OrbitAppCore {
         let is_identity_mismatch = matches!(err, ClientCoreError::HostIdentityMismatch { .. });
         let mut ssh_self_heal_alias: Option<String> = None;
         let mut backoff_ms = None;
+        let mut refresh_tunnel = false;
         let mut stale_dial = false;
         if let Ok(mut guard) = self.hosts.write()
             && let Some(h) = guard.get_mut(host_id)
@@ -1155,6 +1156,21 @@ impl OrbitAppCore {
                 reset_host_composer_draft_session_state(h);
                 h.last_error = Some(err.to_string());
                 h.reconnect_attempt = h.reconnect_attempt.saturating_add(1);
+
+                // Elapsed retry intervals grow on mobile. Coalesce across
+                // hosts using the existing signed-in auto-sync scheduler.
+                refresh_tunnel = !is_identity_mismatch
+                    && matches!(h.reconnect_attempt, 2 | 5 | 10)
+                    && matches!(
+                        h.profile.route_mode,
+                        crate::viewmodel::HostRouteMode::Auto
+                            | crate::viewmodel::HostRouteMode::RelayOnly
+                    )
+                    && h.profile
+                        .relay_url
+                        .as_deref()
+                        .and_then(orbit_relay_transport::quick_tunnel_parts)
+                        .is_some();
 
                 if is_identity_mismatch {
                     h.workspaces.clear();
@@ -1236,6 +1252,9 @@ impl OrbitAppCore {
         }
         if stale_dial {
             return;
+        }
+        if refresh_tunnel {
+            self.schedule_cloud_auto_sync(true);
         }
         if is_identity_mismatch {
             self.replica_writer

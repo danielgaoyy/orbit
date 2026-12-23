@@ -329,26 +329,6 @@ struct OrbitMacComposerBarView: View {
             .fixedSize()
             .help(OrbitL10n.tr("Attach Context (Files, Screenshot, Active Windows)"))
 
-            if isPersonalAgentSession {
-                // Avoid duplicate Stop controls when PA is foreground-running with an
-                // empty composer (`!hasPayload`): the Action Circle itself renders the
-                // Stop control (`.paProcessing`), so only show the Processing stop pill
-                // when the user has typed a queued follow-up payload.
-                if isForegroundRunning && hasPayload && !voiceController.isRecording && activeScope != nil {
-                    OrbitMacPersonalAgentProcessingPill {
-                        store.stopActiveAgent()
-                    }
-                }
-            } else {
-                OrbitMacComposerPermissionModeMenu(
-                    activeMode: activeMode,
-                    effectiveProvider: effectiveProvider,
-                    onSelectMode: { mode in
-                        store.selectComposerMode(mode)
-                    }
-                )
-            }
-        } toolbarRight: {
             HStack(spacing: 2) {
                 // Native macOS cascading Model (Level-1 name only) -> Thinking Effort (Level-2 submenu)
                 OrbitMacUnifiedModelEffortButton(
@@ -373,7 +353,28 @@ struct OrbitMacComposerBarView: View {
                         latestSeq: activeAgent?.latestSeq ?? 0,
                         isForegroundRunning: isForegroundRunning
                     )
+                    .fixedSize()
                 }
+            }
+        } toolbarRight: {
+            if isPersonalAgentSession {
+                // Avoid duplicate Stop controls when PA is foreground-running with an
+                // empty composer (`!hasPayload`): the Action Circle itself renders the
+                // Stop control (`.paProcessing`), so only show the Processing stop pill
+                // when the user has typed a queued follow-up payload.
+                if isForegroundRunning && hasPayload && !voiceController.isRecording && activeScope != nil {
+                    OrbitMacPersonalAgentProcessingPill {
+                        store.stopActiveAgent()
+                    }
+                }
+            } else {
+                OrbitMacComposerPermissionModeMenu(
+                    activeMode: activeMode,
+                    effectiveProvider: effectiveProvider,
+                    onSelectMode: { mode in
+                        store.selectComposerMode(mode)
+                    }
+                )
             }
 
             // Stop-Speaking button while TTS playback is active. The microphone lives strictly

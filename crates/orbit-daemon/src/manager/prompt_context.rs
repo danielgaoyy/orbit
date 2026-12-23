@@ -180,6 +180,7 @@ impl AgentOrchestrator {
         let (events, total_events) = store.fetch_timeline_tail(agent_id, TAIL_FETCH_LIMIT).ok()?;
         let pre_window_omitted = total_events.saturating_sub(events.len());
         let mut entries: Vec<String> = Vec::new();
+        let mut last_assistant_entry_idx: Option<usize> = None;
         for ev in events {
             match ev.payload {
                 TimelinePayload::UserPrompt { text, badges, .. } => {
@@ -192,15 +193,30 @@ impl AgentOrchestrator {
                         continue;
                     };
                     entries.push(format!("User: {body}"));
+                    last_assistant_entry_idx = None;
                 }
                 TimelinePayload::AssistantMessage {
-                    text,
-                    streaming: false,
-                    ..
+                    text, streaming, ..
                 } => {
                     let trimmed = text.trim();
                     if !trimmed.is_empty() {
-                        entries.push(format!("Assistant: {trimmed}"));
+                        last_assistant_entry_idx = Some(entries.len());
+                        if streaming {
+                            entries
+                                .push(format!("Assistant (interrupted partial output): {trimmed}"));
+                        } else {
+                            entries.push(format!("Assistant: {trimmed}"));
+                        }
+                    }
+                }
+                TimelinePayload::Notice { message, .. }
+                    if message.starts_with("Interrupted current turn and switched") =>
+                {
+                    if let Some(idx) = last_assistant_entry_idx.take()
+                        && let Some(entry) = entries.get_mut(idx)
+                        && let Some(rest) = entry.strip_prefix("Assistant: ")
+                    {
+                        *entry = format!("Assistant (interrupted partial output): {rest}");
                     }
                 }
                 TimelinePayload::ToolCall {

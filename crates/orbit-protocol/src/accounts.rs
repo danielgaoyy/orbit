@@ -1114,6 +1114,9 @@ pub struct ConversationFailoverState {
     pub burst_retries: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_msg_id: Option<String>,
+    /// Target account slot queued to take effect once the active healthy turn settles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_switch_slot_id: Option<String>,
     #[serde(default)]
     pub candidates: Vec<FailoverCandidateSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1129,6 +1132,19 @@ pub struct ConversationFailoverState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detected_default_account: Option<String>,
     pub updated_at: DateTime<Utc>,
+}
+
+/// Requested timing when manually switching a conversation between account slots.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountSwitchTiming {
+    /// Switch immediately when idle/error/quota-blocked; otherwise queue for turn settle.
+    #[default]
+    DeferIfBusy,
+    /// Atomically interrupt any active turn, settle open gates/messages, and switch immediately.
+    InterruptNow,
+    /// Cancel any queued deferred switch without disturbing the active turn.
+    CancelPending,
 }
 
 /// Lifecycle status of an interactive one-click account login flow managed by the daemon.

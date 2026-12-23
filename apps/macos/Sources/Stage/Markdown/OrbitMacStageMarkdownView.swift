@@ -85,12 +85,12 @@ struct OrbitMacStageMarkdownView: View, Equatable {
             : density.scaledCodeFontSize.rounded()
     }
 
-    private var bodyLineSpacing: CGFloat {
+    static func bodyLineSpacing(compact: Bool) -> CGFloat {
         compact ? 4.0 : 6.2
     }
 
-    private var listLineSpacing: CGFloat {
-        compact ? 3.5 : 5.0
+    private var bodyLineSpacing: CGFloat {
+        Self.bodyLineSpacing(compact: compact)
     }
 
     static func proseInk(_ palette: OrbitPalette, isBubble: Bool, isMutedTrace: Bool = false) -> Color {
@@ -114,8 +114,9 @@ struct OrbitMacStageMarkdownView: View, Equatable {
         isBubble: Bool
     ) -> CGFloat {
         if case .listItem = previous, case let .listItem(_, _, _, depth, _) = current {
-            if compact || isBubble { return 4.5 }
-            return depth > 0 ? 6.0 : 8.0
+            if compact { return 5.0 }
+            if isBubble { return 7.5 }
+            return depth > 0 ? 8.0 : 10.0
         }
         if case .heading = previous {
             return compact ? 4.0 : 6.0
@@ -139,13 +140,13 @@ struct OrbitMacStageMarkdownView: View, Equatable {
         if isHeavyBlock(previous) || isHeavyBlock(current) {
             return compact ? 8.0 : (isBubble ? 10.0 : 14.0)
         }
-        if case .blockQuote = current { return compact ? 8.0 : 12.0 }
-        if case .blockQuote = previous { return compact ? 8.0 : 12.0 }
+        if case .blockQuote = current { return compact ? 8.0 : 13.0 }
+        if case .blockQuote = previous { return compact ? 8.0 : 13.0 }
         if case .paragraph = previous, case .listItem = current {
-            return compact ? 5.0 : (isBubble ? 6.0 : 9.0)
+            return compact ? 5.0 : (isBubble ? 8.0 : 10.0)
         }
         if case .listItem = previous, case .paragraph = current {
-            return compact ? 6.0 : (isBubble ? 8.0 : 10.0)
+            return compact ? 6.0 : (isBubble ? 9.0 : 11.0)
         }
 
         return compact ? 6.0 : (isBubble ? 8.0 : 12.0)
@@ -215,7 +216,6 @@ struct OrbitMacStageMarkdownView: View, Equatable {
                             baseFontSize: baseFontSize,
                             codeFontSize: codeFontSize,
                             bodyLineSpacing: bodyLineSpacing,
-                            listLineSpacing: listLineSpacing,
                             compact: compact,
                             isBubble: isBubble,
                             isMutedTrace: isMutedTrace,
@@ -234,7 +234,6 @@ struct OrbitMacStageMarkdownView: View, Equatable {
                             baseFontSize: baseFontSize,
                             codeFontSize: codeFontSize,
                             bodyLineSpacing: bodyLineSpacing,
-                            listLineSpacing: listLineSpacing,
                             compact: compact,
                             isBubble: isBubble,
                             isMutedTrace: isMutedTrace,

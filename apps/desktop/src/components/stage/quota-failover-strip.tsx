@@ -82,9 +82,13 @@ export const QuotaFailoverStrip = memo(function QuotaFailoverStrip({
         );
         if (res && successLabel) {
           orbitActions.showToast(
-            res.transfer_tier === "tier2_credential_reload"
-              ? t("accounts.reloadedToast", { label: successLabel })
-              : t("accounts.switchedToast", { label: successLabel }),
+            res.deferred
+              ? t("accounts.switchDeferredToast", { label: successLabel })
+              : res.transfer_tier === "tier2_credential_reload"
+                ? t("accounts.reloadedToast", { label: successLabel })
+                : res.transfer_tier === "tier2_tail_handoff"
+                  ? t("accounts.switchedRestoredToast", { label: successLabel })
+                  : t("accounts.switchedToast", { label: successLabel }),
           );
         }
       } catch (err) {
@@ -138,8 +142,87 @@ export const QuotaFailoverStrip = memo(function QuotaFailoverStrip({
     }
   }, [agentId, allSlots, busyKey, failover, hostId, quotas]);
 
-  if (!failover || failover.status === "idle") {
+  if (!failover) {
     return null;
+  }
+
+  if (failover.status === "idle") {
+    const pendingSlotId = failover.pending_switch_slot_id;
+    if (!pendingSlotId) return null;
+    const pendingSlot = allSlots.find((sl) => sl.slot_id === pendingSlotId) ?? null;
+    const pendingLabel = pendingSlot
+      ? pendingSlot.label || pendingSlot.account_email || defaultAccountLabel
+      : pendingSlotId;
+    return (
+      <div className={cn("pb-2", compact ? "px-3" : "px-[24px]")}>
+        <div
+          data-slot="quota-failover-strip"
+          className="composer-queue-surface border-border-default bg-surface-raised mx-auto flex w-full max-w-[var(--orbit-stage-max-w,740px)] flex-wrap items-center justify-between gap-3 rounded-2xl border px-3.5 py-2"
+        >
+          <span className="text-ink-primary text-[12.5px] font-medium">
+            {t("accounts.switchPendingBanner", { label: pendingLabel })}
+          </span>
+          <div className="flex items-center gap-1.5">
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={Boolean(busyKey)}
+              onClick={async () => {
+                setBusyKey("pending:now");
+                try {
+                  const res = await orbitIpc.switchConversationAccount(
+                    hostId,
+                    agentId,
+                    pendingSlotId,
+                    false,
+                    "interrupt_now",
+                  );
+                  if (res) {
+                    orbitActions.showToast(
+                      res.transfer_tier === "tier2_tail_handoff"
+                        ? t("accounts.switchedRestoredToast", { label: pendingLabel })
+                        : t("accounts.switchedToast", { label: pendingLabel }),
+                    );
+                  }
+                } catch (err) {
+                  orbitActions.showToast(String(err));
+                } finally {
+                  setBusyKey(null);
+                }
+              }}
+            >
+              {t("accounts.switchNowAction")}
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={Boolean(busyKey)}
+              onClick={async () => {
+                setBusyKey("pending:cancel");
+                try {
+                  const res = await orbitIpc.switchConversationAccount(
+                    hostId,
+                    agentId,
+                    null,
+                    false,
+                    "cancel_pending",
+                  );
+                  if (res?.transfer_tier === "cancelled_pending") {
+                    orbitActions.showToast(t("accounts.switchCancelledToast"));
+                  }
+                } catch (err) {
+                  orbitActions.showToast(String(err));
+                } finally {
+                  setBusyKey(null);
+                }
+              }}
+            >
+              {t("accounts.cancelSwitchAction")}
+            </Button>
+          </div>
+        </div>
+      </div>
+    );
   }
 
   const providerLabel = formatProviderLabel(failover.provider);

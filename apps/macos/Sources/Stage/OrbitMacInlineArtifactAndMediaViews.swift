@@ -160,10 +160,8 @@ struct OrbitMacInlineArtifactCard: View {
             .padding(.vertical, 9)
             .frame(maxWidth: 440, alignment: .leading)
             .orbitLiquidGlassSurface(cornerRadius: 11, interactive: true)
-            .scaleEffect(isHovered ? 1.005 : 1.0)
-            .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: isHovered)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OrbitMacTactilePlainButtonStyle())
         .onHover { hovering in
             if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
                 return

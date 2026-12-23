@@ -104,6 +104,7 @@ pub struct FfiConversationFailoverState {
     pub generation: u64,
     pub burst_retries: u8,
     pub pending_msg_id: Option<String>,
+    pub pending_switch_slot_id: Option<String>,
     pub candidates: Vec<FfiFailoverCandidateSummary>,
     pub earliest_reset_at_rfc3339: Option<String>,
     pub partial_turn_summary: Option<String>,

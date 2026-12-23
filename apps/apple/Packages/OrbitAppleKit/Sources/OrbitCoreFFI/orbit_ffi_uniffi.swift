@@ -3573,6 +3573,8 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     
     func switchConversationAccountJson(hostId: String, agentId: String, targetSlotId: String?, resumePartialTurn: Bool) throws  -> String
     
+    func switchConversationAccountWithTimingJson(hostId: String, agentId: String, targetSlotId: String?, resumePartialTurn: Bool, timing: String?) throws  -> String
+    
     func syncComposerDraft(hostId: String, scopeKey: String, text: String, config: FfiComposerDraftConfig?, immediate: Bool) 
     
     func syncedComposerDraft(hostId: String, scopeKey: String)  -> FfiComposerDraftState?
@@ -5961,6 +5963,20 @@ open func switchConversationAccountJson(hostId: String, agentId: String, targetS
         FfiConverterString.lower(agentId),
         FfiConverterOptionString.lower(targetSlotId),
         FfiConverterBool.lower(resumePartialTurn),uniffiCallStatus
+    )
+})
+}
+    
+open func switchConversationAccountWithTimingJson(hostId: String, agentId: String, targetSlotId: String?, resumePartialTurn: Bool, timing: String?)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_switch_conversation_account_with_timing_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(agentId),
+        FfiConverterOptionString.lower(targetSlotId),
+        FfiConverterBool.lower(resumePartialTurn),
+        FfiConverterOptionString.lower(timing),uniffiCallStatus
     )
 })
 }
@@ -11966,6 +11982,7 @@ public struct FfiConversationFailoverState: Equatable, Hashable {
     public var generation: UInt64
     public var burstRetries: UInt8
     public var pendingMsgId: String?
+    public var pendingSwitchSlotId: String?
     public var candidates: [FfiFailoverCandidateSummary]
     public var earliestResetAtRfc3339: String?
     public var partialTurnSummary: String?
@@ -11976,7 +11993,7 @@ public struct FfiConversationFailoverState: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(agentId: String, provider: FfiProviderKind, currentSlotId: String?, status: FfiConversationFailoverStatus, epoch: UInt64, generation: UInt64, burstRetries: UInt8, pendingMsgId: String?, candidates: [FfiFailoverCandidateSummary], earliestResetAtRfc3339: String?, partialTurnSummary: String?, detail: String?, defaultCredentialChanged: Bool, detectedDefaultAccount: String?, updatedAtRfc3339: String) {
+    public init(agentId: String, provider: FfiProviderKind, currentSlotId: String?, status: FfiConversationFailoverStatus, epoch: UInt64, generation: UInt64, burstRetries: UInt8, pendingMsgId: String?, pendingSwitchSlotId: String?, candidates: [FfiFailoverCandidateSummary], earliestResetAtRfc3339: String?, partialTurnSummary: String?, detail: String?, defaultCredentialChanged: Bool, detectedDefaultAccount: String?, updatedAtRfc3339: String) {
         self.agentId = agentId
         self.provider = provider
         self.currentSlotId = currentSlotId
@@ -11985,6 +12002,7 @@ public struct FfiConversationFailoverState: Equatable, Hashable {
         self.generation = generation
         self.burstRetries = burstRetries
         self.pendingMsgId = pendingMsgId
+        self.pendingSwitchSlotId = pendingSwitchSlotId
         self.candidates = candidates
         self.earliestResetAtRfc3339 = earliestResetAtRfc3339
         self.partialTurnSummary = partialTurnSummary
@@ -12018,6 +12036,7 @@ public struct FfiConverterTypeFfiConversationFailoverState: FfiConverterRustBuff
                 generation: FfiConverterUInt64.read(from: &buf), 
                 burstRetries: FfiConverterUInt8.read(from: &buf), 
                 pendingMsgId: FfiConverterOptionString.read(from: &buf), 
+                pendingSwitchSlotId: FfiConverterOptionString.read(from: &buf), 
                 candidates: FfiConverterSequenceTypeFfiFailoverCandidateSummary.read(from: &buf), 
                 earliestResetAtRfc3339: FfiConverterOptionString.read(from: &buf), 
                 partialTurnSummary: FfiConverterOptionString.read(from: &buf), 
@@ -12037,6 +12056,7 @@ public struct FfiConverterTypeFfiConversationFailoverState: FfiConverterRustBuff
         FfiConverterUInt64.write(value.generation, into: &buf)
         FfiConverterUInt8.write(value.burstRetries, into: &buf)
         FfiConverterOptionString.write(value.pendingMsgId, into: &buf)
+        FfiConverterOptionString.write(value.pendingSwitchSlotId, into: &buf)
         FfiConverterSequenceTypeFfiFailoverCandidateSummary.write(value.candidates, into: &buf)
         FfiConverterOptionString.write(value.earliestResetAtRfc3339, into: &buf)
         FfiConverterOptionString.write(value.partialTurnSummary, into: &buf)
@@ -43304,6 +43324,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_switch_conversation_account_json() != 47580) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_switch_conversation_account_with_timing_json() != 22960) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_sync_composer_draft() != 26482) {

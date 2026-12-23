@@ -317,7 +317,7 @@ struct OrbitMacMenuBarHUDView: View {
             .frame(minHeight: 22)
         }
         .padding(9)
-        .orbitLiquidGlassSurface(cornerRadius: 10, interactive: true)
+        .orbitLiquidGlassSurface(cornerRadius: 10, interactive: false)
     }
 
     private func hydratePendingApprovals(for attention: [FfiSidebarConversation]) async {

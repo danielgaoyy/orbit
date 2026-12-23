@@ -276,51 +276,146 @@ struct OrbitLiquidGlassGroup<Content: View>: View {
     }
 }
 
-extension View {
-    /// Applies native macOS 26+ Liquid Glass (`glassEffect`) for floating surfaces such as the
-    /// Composer, autocomplete popover, and floating approval cards, with a clean `.regularMaterial`
-    /// fallback on macOS 14–15 whose shadow is attached strictly to the backing shape layer
-    /// (analytic CoreAnimation shadow — zero offscreen GPU alpha-mask pass over child text/controls).
-    @ViewBuilder
-    func orbitLiquidGlassSurface(cornerRadius: CGFloat = 20, interactive: Bool = false) -> some View {
-        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        if #available(macOS 26.0, *) {
-            self.glassEffect(interactive ? .regular.interactive() : .regular, in: shape)
+private struct OrbitLiquidGlassSurfaceModifier<S: InsettableShape>: ViewModifier {
+    let shape: S
+    let interactive: Bool
+    let fallbackShadowRadius: CGFloat
+    let fallbackShadowY: CGFloat
+    let fallbackShadowOpacity: Double
+    let fallbackBorderOpacity: Double
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var isEnabled
+    @State private var isHovered: Bool = false
+
+    func body(content: Content) -> some View {
+        let showHover = interactive && isHovered && isEnabled
+        let hoverFill = colorScheme == .dark
+            ? Color.white.opacity(showHover ? 0.085 : 0.0)
+            : Color.black.opacity(showHover ? 0.045 : 0.0)
+        let hoverRim = colorScheme == .dark
+            ? Color.white.opacity(showHover ? 0.22 : 0.0)
+            : Color.white.opacity(showHover ? 0.55 : 0.0)
+
+        let base: AnyView = {
+            if #available(macOS 26.0, *) {
+                return AnyView(
+                    content
+                        .overlay {
+                            if interactive {
+                                shape
+                                    .fill(hoverFill)
+                                    .allowsHitTesting(false)
+                            }
+                        }
+                        .overlay {
+                            if interactive {
+                                shape
+                                    .strokeBorder(hoverRim, lineWidth: 0.75)
+                                    .allowsHitTesting(false)
+                            }
+                        }
+                        .contentShape(shape)
+                        .glassEffect(interactive ? .regular.interactive() : .regular, in: shape)
+                )
+            } else {
+                let borderOpacity = showHover ? min(0.92, fallbackBorderOpacity + 0.26) : fallbackBorderOpacity
+                return AnyView(
+                    content
+                        .background(
+                            shape
+                                .fill(.regularMaterial)
+                                .shadow(
+                                    color: Color.black.opacity(fallbackShadowOpacity),
+                                    radius: fallbackShadowRadius,
+                                    x: 0,
+                                    y: fallbackShadowY
+                                )
+                        )
+                        .overlay {
+                            if interactive {
+                                shape
+                                    .fill(hoverFill)
+                                    .allowsHitTesting(false)
+                            }
+                        }
+                        .overlay(
+                            shape
+                                .strokeBorder(Color(nsColor: .separatorColor).opacity(borderOpacity), lineWidth: 0.5)
+                                .allowsHitTesting(false)
+                        )
+                        .contentShape(shape)
+                )
+            }
+        }()
+
+        if interactive {
+            base
+                .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: showHover)
+                .onHover { hovering in
+                    if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                        return
+                    }
+                    if isHovered != hovering {
+                        isHovered = hovering
+                    }
+                }
+                .onDisappear {
+                    isHovered = false
+                }
         } else {
-            self
-                .background(
-                    shape
-                        .fill(.regularMaterial)
-                        .shadow(color: Color.black.opacity(0.16), radius: 14, x: 0, y: 6)
-                )
-                .overlay(
-                    shape.strokeBorder(Color(nsColor: .separatorColor).opacity(0.65), lineWidth: 0.5)
-                )
+            base
         }
     }
+}
 
-    /// Applies native macOS 26+ interactive Liquid Glass (`glassEffect(..., in: Capsule())`)
-    /// for pill buttons (such as Sidebar footer Settings & Hosts controls), falling back cleanly
-    /// to a crisp `.regularMaterial` capsule on macOS 14–15.
-    @ViewBuilder
+extension View {
+    /// Applies native macOS 26+ Liquid Glass (`glassEffect`) for floating surfaces such as the
+    /// Composer, autocomplete popover, and floating approval cards, with a unified interactive
+    /// hover specular/tint overlay when `interactive == true` (single-action glass controls only).
+    /// Multi-button bars and card containers should pass `interactive: false`.
+    func orbitLiquidGlassSurface(cornerRadius: CGFloat = 20, interactive: Bool = false) -> some View {
+        modifier(
+            OrbitLiquidGlassSurfaceModifier(
+                shape: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous),
+                interactive: interactive,
+                fallbackShadowRadius: 14,
+                fallbackShadowY: 6,
+                fallbackShadowOpacity: 0.16,
+                fallbackBorderOpacity: 0.65
+            )
+        )
+    }
+
+    /// Applies native macOS 26+ Liquid Glass (`glassEffect(..., in: Capsule())`) for pill buttons
+    /// and floating capsules, with a unified hover specular/tint overlay when `interactive == true`.
     func orbitLiquidGlassCapsule(interactive: Bool = true) -> some View {
-        if #available(macOS 26.0, *) {
-            self
-                .contentShape(Capsule())
-                .glassEffect(interactive ? .regular.interactive() : .regular, in: Capsule())
-        } else {
-            self
-                .background(
-                    Capsule()
-                        .fill(.regularMaterial)
-                        .shadow(color: Color.black.opacity(0.10), radius: 6, x: 0, y: 2)
-                )
-                .overlay(
-                    Capsule()
-                        .strokeBorder(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 0.5)
-                )
-                .contentShape(Capsule())
-        }
+        modifier(
+            OrbitLiquidGlassSurfaceModifier(
+                shape: Capsule(),
+                interactive: interactive,
+                fallbackShadowRadius: 6,
+                fallbackShadowY: 2,
+                fallbackShadowOpacity: 0.10,
+                fallbackBorderOpacity: 0.60
+            )
+        )
+    }
+
+    /// Applies native macOS 26+ Liquid Glass (`glassEffect(..., in: Circle())`) for circular
+    /// icon buttons (such as Jump to latest), sharing the exact same hover/press contract.
+    func orbitLiquidGlassCircle(interactive: Bool = true) -> some View {
+        modifier(
+            OrbitLiquidGlassSurfaceModifier(
+                shape: Circle(),
+                interactive: interactive,
+                fallbackShadowRadius: 6,
+                fallbackShadowY: 2,
+                fallbackShadowOpacity: 0.14,
+                fallbackBorderOpacity: 0.60
+            )
+        )
     }
 
     /// Applies macOS 26+ soft scroll-edge feathering inside Liquid Glass panels so scrolled rows

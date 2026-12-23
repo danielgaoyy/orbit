@@ -41,7 +41,6 @@ struct OrbitMacMarkdownBlockRow: View, Equatable {
     let baseFontSize: CGFloat
     let codeFontSize: CGFloat
     let bodyLineSpacing: CGFloat
-    let listLineSpacing: CGFloat
     let compact: Bool
     let isBubble: Bool
     var isMutedTrace: Bool = false
@@ -61,6 +60,7 @@ struct OrbitMacMarkdownBlockRow: View, Equatable {
             && lhs.isMutedTrace == rhs.isMutedTrace
             && lhs.baseFontSize == rhs.baseFontSize
             && lhs.codeFontSize == rhs.codeFontSize
+            && lhs.bodyLineSpacing == rhs.bodyLineSpacing
             && lhs.palette.isDark == rhs.palette.isDark
             && lhs.highlightQuery == rhs.highlightQuery
             && lhs.subagentKeyTag == rhs.subagentKeyTag
@@ -184,7 +184,7 @@ struct OrbitMacMarkdownBlockRow: View, Equatable {
                     baseSize: baseFontSize,
                     baseWeight: .regular,
                     codeSize: codeFontSize,
-                    lineSpacing: listLineSpacing,
+                    lineSpacing: bodyLineSpacing,
                     foregroundColor: proseInk,
                     palette: palette,
                     highlightQuery: highlightQuery,
@@ -209,7 +209,7 @@ struct OrbitMacMarkdownBlockRow: View, Equatable {
                     baseSize: baseFontSize,
                     baseWeight: .regular,
                     codeSize: codeFontSize,
-                    lineSpacing: listLineSpacing,
+                    lineSpacing: bodyLineSpacing,
                     foregroundColor: palette.fgSecondary,
                     palette: palette,
                     highlightQuery: highlightQuery,

@@ -334,7 +334,7 @@ struct OrbitMacUserPromptPillView<BadgeView: View>: View {
         let nsAttr = OrbitMacStageMarkdownView.buildPlainProseNSAttributedString(
             text,
             fontSize: fontSize,
-            lineSpacing: 5.5,
+            lineSpacing: OrbitMacStageMarkdownView.bodyLineSpacing(compact: false),
             inkColor: ink,
             highlightQuery: highlightQuery
         )

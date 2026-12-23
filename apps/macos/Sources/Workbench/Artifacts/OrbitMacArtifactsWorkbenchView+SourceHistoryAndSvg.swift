@@ -761,7 +761,7 @@ struct OrbitSafeSvgArtifactView: View {
             .foregroundStyle(palette.fgPrimary)
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
-            .orbitLiquidGlassSurface(cornerRadius: 14, interactive: true)
+            .orbitLiquidGlassSurface(cornerRadius: 14, interactive: false)
             .padding(12)
         }
         .task(id: contentKey) {

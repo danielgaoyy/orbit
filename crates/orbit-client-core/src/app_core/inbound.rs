@@ -1809,12 +1809,15 @@ impl OrbitAppCore {
                     to_slot_id,
                     generation,
                     transfer_tier,
+                    deferred,
                     state: fstate,
                 } => {
                     state
                         .active_failovers
                         .retain(|f| f.agent_id != fstate.agent_id);
-                    if fstate.status != ConversationFailoverStatus::Idle {
+                    if fstate.status != ConversationFailoverStatus::Idle
+                        || fstate.pending_switch_slot_id.is_some()
+                    {
                         state.active_failovers.push(*fstate.clone());
                     }
                     notify_host = true;
@@ -1825,6 +1828,7 @@ impl OrbitAppCore {
                             to_slot_id,
                             generation,
                             transfer_tier,
+                            deferred,
                             state: *fstate,
                         }
                     });
@@ -1836,7 +1840,9 @@ impl OrbitAppCore {
                     state
                         .active_failovers
                         .retain(|f| f.agent_id != fstate.agent_id);
-                    if fstate.status != ConversationFailoverStatus::Idle {
+                    if fstate.status != ConversationFailoverStatus::Idle
+                        || fstate.pending_switch_slot_id.is_some()
+                    {
                         state.active_failovers.push(*fstate.clone());
                     }
                     notify_host = true;

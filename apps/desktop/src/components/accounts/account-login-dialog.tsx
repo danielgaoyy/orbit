@@ -197,13 +197,19 @@ export const AccountLoginDialog = memo(function AccountLoginDialog({
       if (autoSwitchAgentId) {
         setSwitchingAfterLogin(true);
         try {
-          await orbitIpc.switchConversationAccount(
+          const res = await orbitIpc.switchConversationAccount(
             hostId,
             autoSwitchAgentId,
             liveSession.slot_id,
             resumePartialTurn,
           );
-          orbitActions.showToast(t("accounts.switchedToast", { label: accountLabel }));
+          if (res?.deferred) {
+            orbitActions.showToast(t("accounts.switchDeferredToast", { label: accountLabel }));
+          } else if (res?.transfer_tier === "tier2_tail_handoff") {
+            orbitActions.showToast(t("accounts.switchedRestoredToast", { label: accountLabel }));
+          } else {
+            orbitActions.showToast(t("accounts.switchedToast", { label: accountLabel }));
+          }
           onCompleted?.(liveSession);
           if (mountedRef.current) {
             onOpenChange(false);

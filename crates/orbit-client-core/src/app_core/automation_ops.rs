@@ -330,7 +330,9 @@ impl OrbitAppCore {
         pub async fn set_account_failover_policy_on_host(self: &Arc<Self>, host_id: &str, policy: AccountFailoverPolicy) -> AccountSlotsSnapshotView
             [host_id, 15, "update failover policy"] => |request_id| WireMessage::SetAccountFailoverPolicy { request_id, policy };
         pub async fn switch_conversation_account_on_host(self: &Arc<Self>, host_id: &str, agent_id: &str, target_slot_id: Option<String>, resume_partial_turn: bool) -> ConversationAccountSwitchedView
-            [host_id, 45, "switch conversation account"] own(agent_id) => |request_id| WireMessage::SwitchConversationAccount { request_id, agent_id, target_slot_id, resume_partial_turn };
+            [host_id, 45, "switch conversation account"] own(agent_id) => |request_id| WireMessage::SwitchConversationAccount { request_id, agent_id, target_slot_id, resume_partial_turn, timing: None };
+        pub async fn switch_conversation_account_with_timing_on_host(self: &Arc<Self>, host_id: &str, agent_id: &str, target_slot_id: Option<String>, resume_partial_turn: bool, timing: Option<orbit_protocol::AccountSwitchTiming>) -> ConversationAccountSwitchedView
+            [host_id, 45, "switch conversation account"] own(agent_id) => |request_id| WireMessage::SwitchConversationAccount { request_id, agent_id, target_slot_id, resume_partial_turn, timing };
         pub async fn reconcile_conversation_failover_on_host(self: &Arc<Self>, host_id: &str, agent_id: &str, action: FailoverReconcileAction) -> ConversationFailoverState
             [host_id, 15, "reconcile failover"] own(agent_id) => |request_id| WireMessage::ReconcileConversationFailover { request_id, agent_id, action };
         pub async fn submit_account_slot_login_code_on_host(

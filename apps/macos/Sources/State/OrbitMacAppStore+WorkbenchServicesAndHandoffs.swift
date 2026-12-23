@@ -496,6 +496,9 @@ extension OrbitMacAppStore {
         let targetCwd = Self.nonEmptyPath(cwd) ?? activeCwd
         let normalized = Self.normalizeWorkspaceFilePath(trimmed, cwd: targetCwd)
         let effectivePath = normalized.isEmpty ? trimmed : normalized
+        if openImagePreviewIfImage(path: effectivePath, hostId: hostId, cwd: targetCwd) {
+            return
+        }
         let fileName = OrbitPathLogic.basename(effectivePath)
         openInspectorTab(
             .fileViewer,

@@ -243,12 +243,45 @@ extension OrbitMacAppStore {
 
     // MARK: - Account Switch / Default Mutation / Login Sheet Actions
 
+    public struct OrbitSessionSwitchActivity: Equatable, Sendable {
+        public let isBusy: Bool
+        public let isAwaitingApproval: Bool
+        public let isBackgroundWaiting: Bool
+
+        public init(isBusy: Bool, isAwaitingApproval: Bool, isBackgroundWaiting: Bool) {
+            self.isBusy = isBusy
+            self.isAwaitingApproval = isAwaitingApproval
+            self.isBackgroundWaiting = isBackgroundWaiting
+        }
+    }
+
+    public func sessionActivityForAccountSwitch(
+        hostId: String,
+        agentId: String?
+    ) -> OrbitSessionSwitchActivity {
+        guard !hostId.isEmpty, let agentId, !agentId.isEmpty else {
+            return OrbitSessionSwitchActivity(isBusy: false, isAwaitingApproval: false, isBackgroundWaiting: false)
+        }
+        let scope = OrbitSessionScopeKey(hostId: hostId, agentId: agentId)
+        let card = stagePool.existingStore(for: scope)?.agentCard
+            ?? fleet.hostDetailsById[hostId]?.agents.first(where: { $0.agentId == agentId })
+        let isForeground = card?.isForegroundRunning ?? false
+        let isApproval = card?.isAwaitingPermission ?? false
+        let isWaiting = card?.isBackgroundWaiting ?? false
+        return OrbitSessionSwitchActivity(
+            isBusy: isForeground || isApproval || isWaiting,
+            isAwaitingApproval: isApproval,
+            isBackgroundWaiting: isWaiting
+        )
+    }
+
     @discardableResult
     public func switchConversationAccountSlot(
         hostId: String,
         agentId: String,
         targetSlot: OrbitAccountSlotRecord,
-        resumePartialTurn: Bool = false
+        resumePartialTurn: Bool = false,
+        timing: String = "defer_if_busy"
     ) async -> Bool {
         guard !hostId.isEmpty, !agentId.isEmpty, let core = session?.core else { return false }
         let displayName = OrbitAccountsQuotaLogic.formatAccountDisplayName(
@@ -256,15 +289,17 @@ extension OrbitMacAppStore {
             defaultLabel: OrbitL10n.tr("Default")
         )
         do {
-            _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try core.switchConversationAccountJson(
+            let rawJson: String = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
+                try core.switchConversationAccountWithTimingJson(
                     hostId: hostId,
                     agentId: agentId,
                     targetSlotId: targetSlot.slotId,
-                    resumePartialTurn: resumePartialTurn
+                    resumePartialTurn: resumePartialTurn,
+                    timing: timing
                 )
             }
             guard session != nil else { return true }
+            let decoded = OrbitStageFailoverLogic.decodeSwitchResult(fromJson: rawJson)
             let scope = OrbitSessionScopeKey(hostId: hostId, agentId: agentId)
             await OrbitCoreExecutor.shared.run(lane: .utility) {
                 _ = try? core.refreshQuotas(hostId: hostId)
@@ -275,10 +310,64 @@ extension OrbitMacAppStore {
             }
             await fleet.refreshSidebar(core: core)
             syncDerivedActiveState()
-            showToast(
-                OrbitL10n.fmt("Switched conversation to %@", displayName),
-                style: .success
-            )
+            if decoded?.deferred == true {
+                showToast(
+                    OrbitL10n.fmt("Will switch to %@ after this turn", displayName),
+                    style: .info
+                )
+            } else if decoded?.transferTier == "cancelled_pending" {
+                showToast(
+                    OrbitL10n.tr("Cancelled pending account switch"),
+                    style: .info
+                )
+            } else if decoded?.transferTier == "no_pending_switch" {
+                // Switch already completed or was cancelled before this request arrived.
+            } else if decoded?.transferTier == "tier2_credential_reload" {
+                showToast(
+                    OrbitL10n.tr("Reloaded provider credentials"),
+                    style: .success
+                )
+            } else if decoded?.transferTier == "tier2_tail_handoff" {
+                showToast(
+                    OrbitL10n.fmt("Switched conversation to %@ (context restored)", displayName),
+                    style: .success
+                )
+            } else {
+                showToast(
+                    OrbitL10n.fmt("Switched conversation to %@", displayName),
+                    style: .success
+                )
+            }
+            return true
+        } catch {
+            lastActionError = error.localizedDescription
+            showToast(error.localizedDescription, style: .error)
+            return false
+        }
+    }
+
+    @discardableResult
+    public func cancelPendingAccountSwitch(
+        hostId: String,
+        agentId: String
+    ) async -> Bool {
+        guard !hostId.isEmpty, !agentId.isEmpty, let core = session?.core else { return false }
+        do {
+            let rawJson: String = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
+                try core.switchConversationAccountWithTimingJson(
+                    hostId: hostId,
+                    agentId: agentId,
+                    targetSlotId: nil,
+                    resumePartialTurn: false,
+                    timing: "cancel_pending"
+                )
+            }
+            guard session != nil else { return true }
+            let decoded = OrbitStageFailoverLogic.decodeSwitchResult(fromJson: rawJson)
+            await refreshAndReconcileHostDetail(hostId: hostId, core: core)
+            if decoded?.transferTier == "cancelled_pending" {
+                showToast(OrbitL10n.tr("Cancelled pending account switch"), style: .info)
+            }
             return true
         } catch {
             lastActionError = error.localizedDescription

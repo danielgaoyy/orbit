@@ -623,6 +623,7 @@ fn typed_account_slots_and_telemetry_records_roundtrip_without_json() {
             generation: 5,
             burst_retries: 1,
             pending_msg_id: Some("msg_9".into()),
+            pending_switch_slot_id: None,
             candidates: vec![FailoverCandidateSummary {
                 slot_id: "slot_2".into(),
                 label: "Work Gmail".into(),

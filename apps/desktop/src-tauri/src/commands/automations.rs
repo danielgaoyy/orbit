@@ -23,7 +23,7 @@ use orbit_client_core::contract::{
 use orbit_client_core::personal_agent::PersonalAgentBriefingView;
 use orbit_protocol::{
     AccountFailoverPolicy, AccountIsolationKind, AccountLoginSession, AccountSwitchMigrationScope,
-    AcpAgentAvailability, AcpAgentSpec, AcpProbeResult, ArtifactDetail, ArtifactSummary,
+    AccountSwitchTiming, AcpAgentAvailability, AcpAgentSpec, AcpProbeResult, ArtifactDetail, ArtifactSummary,
     BestOfNCandidateSpec, BrowserActionRequest, BrowserPolicyConfig, BrowserSessionSummary,
     CliHarnessStatus, CliHarnessUpdateReport, ConditionalTimerRecord, ConversationFailoverState,
     DagStepSpec, EventTriggerDelivery, ExternalMcpServerRecord, FailoverReconcileAction,
@@ -285,12 +285,14 @@ core_async! {
         host_id: String,
         agent_id: String,
         target_slot_id: Option<String>,
-        resume_partial_turn: Option<bool>
-    ) -> ConversationAccountSwitchedView => |c| c.switch_conversation_account_on_host(
+        resume_partial_turn: Option<bool>,
+        timing: Option<AccountSwitchTiming>
+    ) -> ConversationAccountSwitchedView => |c| c.switch_conversation_account_with_timing_on_host(
         &host_id,
         &agent_id,
         target_slot_id,
         resume_partial_turn.unwrap_or(false),
+        timing,
     );
     reconcile_conversation_failover(
         host_id: String,

@@ -650,7 +650,7 @@ struct OrbitMacMediaPreviewSheetView: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
-            .orbitLiquidGlassCapsule(interactive: true)
+            .orbitLiquidGlassCapsule(interactive: false)
         }
     }
 }

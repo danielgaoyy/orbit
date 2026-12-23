@@ -1768,15 +1768,21 @@ Probe $cmd $sid $local scm-migrate
                         explicit_listen: false,
                         relay_url: persisted.relay_url,
                     };
-                    orbit_daemon::run_daemon_until(config, exporter, async move {
-                        let _ = rx.await;
-                        let _ = report_status(
-                            handler,
-                            ServiceState::StopPending,
-                            0,
-                            Duration::from_secs(15),
-                        );
-                    })
+                    orbit_daemon::run_daemon_until_with_maintenance(
+                        config,
+                        exporter,
+                        None,
+                        async move {
+                            let _ = rx.await;
+                            let _ = report_status(
+                                handler,
+                                ServiceState::StopPending,
+                                0,
+                                Duration::from_secs(15),
+                            );
+                        },
+                        crate::cli::relay_recovery::maintain,
+                    )
                     .await
                 }
                 ServiceRole::Relay => {

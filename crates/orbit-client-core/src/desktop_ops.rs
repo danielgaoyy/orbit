@@ -1392,13 +1392,32 @@ pub fn provision_cloudflare_tunnel_relay_with_home(
     };
 
     let repo = orbit_protocol::configured_github_repo();
+    // Older SSH targets still understand relay up. Prefer the target's native
+    // supervisor when available so it survives the desktop and the SSH session.
+    let managed_quick = if clean_hostname.is_none() {
+        format!(
+            "if orbit relay tunnel --help 2>&1 | grep -q 'fleet-token-stdin'; then\n\
+               orbit relay tunnel --port {relay_port} {pubkey_flags} --fleet-token-stdin > /dev/null <<'ORBIT_FT_EOF'\n\
+{fleet_token}\n\
+ORBIT_FT_EOF\n\
+               printf 'ORBIT_CF_URL=https://%s\\n' \"$(cat \"$HOME/.orbit/quick-tunnel.ready\")\"\n\
+               exit 0\n\
+             fi\n"
+        )
+    } else {
+        // On hosts without systemd the old PID-managed supervisor would
+        // otherwise continue to rotate the previous Quick Tunnel in parallel.
+        "if [ -f \"$HOME/.orbit/orbit-quick-tunnel.pid\" ] && orbit relay tunnel --help 2>&1 | grep -q 'fleet-token-stdin'; then\n\
+           orbit relay down >/dev/null\n\
+         fi\n".to_owned()
+    };
     let remote_script = format!(
         "set -eu\n\
          export PATH=\"$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:$PATH\"\n\
          if ! command -v orbit >/dev/null 2>&1 || orbit --version 2>&1 | grep -q 'GLIBC_' || ! orbit relay up --help 2>&1 | grep -q 'fleet-token-stdin'; then\n\
            curl -fsSL https://raw.githubusercontent.com/{repo}/main/deploy/install.sh | ORBIT_GITHUB_REPO='{repo}' sh\n\
          fi\n\
-         orbit relay up --listen 127.0.0.1:{relay_port} {pubkey_flags} --fleet-token-stdin <<'ORBIT_FT_EOF'\n\
+         {managed_quick}orbit relay up --listen 127.0.0.1:{relay_port} {pubkey_flags} --fleet-token-stdin <<'ORBIT_FT_EOF'\n\
 {fleet_token}\n\
 ORBIT_FT_EOF\n\
          mkdir -p \"$HOME/.local/bin\"\n\

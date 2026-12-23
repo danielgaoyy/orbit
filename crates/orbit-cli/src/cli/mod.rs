@@ -5,7 +5,9 @@ pub mod connection;
 pub mod daemon_cmd;
 pub mod doctor_cmd;
 pub mod output;
+mod quick_tunnel;
 pub mod relay_cmd;
+pub(crate) mod relay_recovery;
 
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};

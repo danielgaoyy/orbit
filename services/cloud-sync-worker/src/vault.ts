@@ -149,17 +149,35 @@ export async function handlePutVault(
     ? Math.max(requestedRev, (existing?.revision ?? 0) + 1)
     : (existing?.revision ?? 0) + 1;
 
-  await env.DB.prepare(
-    `INSERT INTO vaults (user_id, envelope_json, etag, revision, updated_at_ms)
-     VALUES (?1, ?2, ?3, ?4, ?5)
-     ON CONFLICT(user_id) DO UPDATE SET
-       envelope_json = excluded.envelope_json,
-       etag = excluded.etag,
-       revision = excluded.revision,
-       updated_at_ms = excluded.updated_at_ms`,
-  )
-    .bind(session.userId, envelopeJson, etag, nextRevision, now)
-    .run();
+  // PATCH is reserved for conditional background rotations. Legacy workers
+  // reject this method, so an old deployment cannot silently ignore If-Match.
+  const expected = request.headers.get("If-Match");
+  if (request.method === "PATCH" && !expected) {
+    return jsonResponse({ error: "precondition_required" }, 428);
+  }
+  if (expected !== null) {
+    const result = await env.DB.prepare(
+      `UPDATE vaults SET envelope_json = ?2, etag = ?3, revision = ?4, updated_at_ms = ?5
+       WHERE user_id = ?1 AND etag = ?6`,
+    )
+      .bind(session.userId, envelopeJson, etag, nextRevision, now, expected)
+      .run();
+    if (result.meta?.changes !== 1) {
+      return jsonResponse({ error: "vault_changed" }, 412);
+    }
+  } else {
+    await env.DB.prepare(
+      `INSERT INTO vaults (user_id, envelope_json, etag, revision, updated_at_ms)
+       VALUES (?1, ?2, ?3, ?4, ?5)
+       ON CONFLICT(user_id) DO UPDATE SET
+         envelope_json = excluded.envelope_json,
+         etag = excluded.etag,
+         revision = excluded.revision,
+         updated_at_ms = excluded.updated_at_ms`,
+    )
+      .bind(session.userId, envelopeJson, etag, nextRevision, now)
+      .run();
+  }
 
   return jsonResponse(
     {

@@ -333,6 +333,26 @@ test("GitHub OAuth login issues 1-year multi-device sessions, revokes upstream G
     );
     assert.equal(notModResp.status, 304);
 
+    const rotate = (etag?: string) =>
+      handleRequest(
+        new Request("https://orbit-sync.example.workers.dev/v1/vault", {
+          method: "PATCH",
+          headers: {
+            Authorization: `Bearer ${tokens[0]}`,
+            ...(etag ? { "If-Match": etag } : {}),
+          },
+          body: JSON.stringify({
+            envelope: { ...SAMPLE_ENVELOPE, ciphertext_b64: "cm90YXRlZA==" },
+            revision: 2,
+          }),
+        }),
+        env,
+        ctx,
+      );
+    assert.equal((await rotate()).status, 428);
+    assert.equal((await rotate(putVault.etag)).status, 200);
+    assert.equal((await rotate(putVault.etag)).status, 412);
+
     // Deleting auto-unlock key (manual passphrase mode) removes it cleanly
     const delKeyResp = await handleRequest(
       new Request("https://orbit-sync.example.workers.dev/v1/vault/key", {

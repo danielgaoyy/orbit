@@ -30,6 +30,8 @@ Peer daemons joining an Auto-Scoped Fleet Mesh authenticate using per-mesh `Stor
 
 ### Relay Admission & Tunnel Hardening
 
+- The public `x-orbit-instance` health header is a per-process routing check. It confers no authority. Quick Tunnel discovery accepts only a single DNS label below `trycloudflare.com`, uses HTTPS without redirects and requires the same fleet token before an admission probe. Cloud rotations are encrypted and conditional on the prior vault ETag. Normal relay and Noise authentication still apply.
+
 - `orbit relay` enforces `--allow-pubkey` allowlisting and optional constant-time `fleet_token` Bearer admission (`Authorization: Bearer` or `--fleet-token-stdin` persisted `0600`, always redacted from `?ft=` / `&ft=` query parameters in logs and UI) before WebSocket upgrade.
 - Daemon control channels authenticate via 1-RTT `Noise_NK` Proof-of-Possession (`orbit-relay-pop/1`), and `/v1/daemon/tunnel` attachment authenticates via HMAC-SHA256.
 - For firewalled/intranet hosts (`orbit relay tunnel`), `orbit relay` binds strictly to `127.0.0.1:<port>` behind an outbound-only `cloudflared` tunnel (Named Tunnel tokens stored `0600` in `$ORBIT_HOME/cloudflared-tunnel.env`). `orbit daemon` validates matching `fleet_token`/allowlists before engaging loopback Relay fallback.
@@ -58,6 +60,8 @@ A host can configure `sandbox_policy` in `$ORBIT_HOME/config.json` or via the au
 - **OS backends**: macOS uses Seatbelt (`sandbox-exec`); Linux requires working `bubblewrap` user and network namespaces; Windows strips credential environment variables and isolates workspace-local temp directories (cooperative filesystem/network policy). `orbit doctor` reports active backend and kernel enforcement.
 
 ### Default-On `/btw` Side-Session Sandbox
+
+- macOS side sessions deny new top-level entries in the provider runtime root. Existing runtime subdirectories retain their scoped permissions. The live sandbox test runs from the same workspace directory as the provider launcher.
 
 `/btw` side sessions automatically enable an OS-level workspace-read-only / copy-on-write sandbox (intersecting with any configured host `sandbox_policy`):
 

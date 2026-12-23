@@ -508,8 +508,25 @@ struct ClientConnectQuery {
 }
 
 fn build_relay_router(state: RelayState) -> Router {
+    // Non-secret, per-process correlation tag. A tunnel must lead back to this exact
+    // listener before the supervisor can advertise it. Never use it as authorization.
+    let instance = rand_hex_256();
     Router::new()
-        .route("/healthz", get(|| async { "ok" }))
+        .route(
+            "/healthz",
+            get(move || {
+                let tag = instance.clone();
+                async move {
+                    (
+                        [
+                            ("x-orbit-instance", tag),
+                            ("cache-control", "no-store".to_string()),
+                        ],
+                        "ok",
+                    )
+                }
+            }),
+        )
         .route("/v1/daemon/probe", get(http_daemon_probe))
         .route("/v1/daemon/control", get(ws_daemon_control))
         .route("/v1/daemon/tunnel", get(ws_daemon_tunnel))

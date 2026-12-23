@@ -108,8 +108,8 @@ pub(crate) use server::upgrade::{
 pub use server::{
     DAEMON_ADDR_FILENAME, DAEMON_LOCK_FILENAME, DAEMON_PID_FILENAME, DAEMON_RELAY_FILENAME,
     read_live_daemon_addr, read_live_daemon_port, read_live_daemon_relay, run_daemon,
-    run_daemon_until, run_daemon_until_with_web, run_daemon_with_web, spawn_embedded_daemon,
-    wait_daemon_shutdown_signal,
+    run_daemon_until, run_daemon_until_with_maintenance, run_daemon_until_with_web,
+    run_daemon_with_web, spawn_embedded_daemon, wait_daemon_shutdown_signal,
 };
 
 #[cfg(test)]

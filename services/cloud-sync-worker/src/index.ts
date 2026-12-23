@@ -92,7 +92,7 @@ export async function handleRequest(
       if (method === "GET" && path === "/v1/vault") {
         return await handleGetVault(request, env, session);
       }
-      if (method === "PUT" && path === "/v1/vault") {
+      if ((method === "PUT" || method === "PATCH") && path === "/v1/vault") {
         return await handlePutVault(request, env, session);
       }
       if (method === "GET" && path === "/v1/vault/key") {

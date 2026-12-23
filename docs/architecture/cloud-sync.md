@@ -50,6 +50,12 @@ orbit sync --mesh
 ### 2. Sync on Desktop / iOS / Android / HarmonyOS
 Open **Settings → Cloud Sync** and click **Continue with GitHub** or **Continue with Google** (Orbit opens your browser, completes sign-in automatically once approved, and brings Desktop back to focus) — or expand **Import from signed-in device** to scan/paste an `orbit://sync-login?v=2&p=...` Device Link URI. With Instant Unlock enabled by default, all paired hosts, pinned projects, manual order, and preferences appear automatically (or enter your **Sync Passphrase** / **Recovery Key** if manual passphrase mode is enabled).
 
+## Quick Tunnel address recovery
+
+A CLI supervisor with auto-sync, an authenticated Orbit Cloud session and a cached unlock key can publish a verified Quick Tunnel successor without a running desktop. The previous primary must belong to its own recorded tunnel history and match the fleet admission token. Rotation preserves unknown vault fields, unrelated relay addresses, deleted hosts and direct-only or SSH-only profiles. The desktop and mobile connection paths coalesce a refresh on selected failed dials using their existing auto-sync scheduler.
+
+The publisher sends encrypted envelopes using `PATCH /v1/vault` and the last strong ETag in `If-Match`. A single conditional database update rejects stale writers with 412. A missing precondition returns 428. Older Workers reject the method, so the publisher retries without falling back to an unconditional overwrite. Existing interactive sync continues to use PUT. Deploy the Worker before enabling unattended publishing. See the [relay setup guide](../../deploy/README.md) for the initial migration and login requirements.
+
 ## Mobile replica storage
 
 Keyed opens authenticate the master key and atomically migrate plaintext `client_hosts.pairing_secret`, the Cloud Sync `session_token` and cached vault key in `client_kv.cloud_sync_config_v1`, and pending outbox payloads. The AES-256-GCM envelope uses a fresh nonce and authenticates the field and owner. Its stored representation is `enc:v1:<base64(nonce || ciphertext)>`. The existing Orbit vault codec compresses the plaintext before encryption. A database enrolled with a key requires that same key on subsequent opens. Unkeyed desktop databases keep their existing format.

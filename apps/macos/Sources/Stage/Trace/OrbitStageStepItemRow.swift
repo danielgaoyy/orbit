@@ -281,7 +281,7 @@ struct OrbitMacStepItemRow: View, Equatable {
                                 highlightQuery: highlightQuery
                             )
                         )
-                        .lineSpacing(4)
+                        .lineSpacing(OrbitMacStageMarkdownView.bodyLineSpacing(compact: true))
                         .foregroundStyle(OrbitStageTraceHierarchy.stepDetailBodyForeground(in: palette))
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.trailing, 26)

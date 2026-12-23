@@ -7586,14 +7586,15 @@ final class OrbitMacTests: XCTestCase {
         let code = FfiRichBlock.codeBlock(language: "swift", rawCode: "let x = 1", lines: [], diagramKind: nil, contentHash: "h")
         let quote = FfiRichBlock.blockQuote(spans: [span])
 
-        // Consecutive list items group cleanly with inter-item gap exceeding intra-item line spacing,
-        // tighter when nested or inside a prompt bubble, and natural lead-in attachment after a paragraph.
-        XCTAssertEqual(OrbitMacStageMarkdownView.interBlockSpacing(previous: list0, current: list0, compact: false, isBubble: false), 8.0)
-        XCTAssertEqual(OrbitMacStageMarkdownView.interBlockSpacing(previous: list0, current: list1, compact: false, isBubble: false), 6.0)
-        XCTAssertEqual(OrbitMacStageMarkdownView.interBlockSpacing(previous: list0, current: list0, compact: false, isBubble: true), 4.5)
-        XCTAssertEqual(OrbitMacStageMarkdownView.interBlockSpacing(previous: list0, current: list0, compact: true, isBubble: false), 4.5)
-        XCTAssertEqual(OrbitMacStageMarkdownView.interBlockSpacing(previous: para, current: list0, compact: false, isBubble: false), 9.0)
-        XCTAssertEqual(OrbitMacStageMarkdownView.interBlockSpacing(previous: list0, current: para, compact: false, isBubble: false), 10.0)
+        // Consecutive list items group cleanly with inter-item gap exceeding intra-item line spacing
+        // (after subtracting `minimumLineHeight`'s baked extra leading), tighter when nested or inside
+        // a prompt bubble, and natural lead-in attachment after a paragraph.
+        XCTAssertEqual(OrbitMacStageMarkdownView.interBlockSpacing(previous: list0, current: list0, compact: false, isBubble: false), 10.0)
+        XCTAssertEqual(OrbitMacStageMarkdownView.interBlockSpacing(previous: list0, current: list1, compact: false, isBubble: false), 8.0)
+        XCTAssertEqual(OrbitMacStageMarkdownView.interBlockSpacing(previous: list0, current: list0, compact: false, isBubble: true), 7.5)
+        XCTAssertEqual(OrbitMacStageMarkdownView.interBlockSpacing(previous: list0, current: list0, compact: true, isBubble: false), 5.0)
+        XCTAssertEqual(OrbitMacStageMarkdownView.interBlockSpacing(previous: para, current: list0, compact: false, isBubble: false), 10.0)
+        XCTAssertEqual(OrbitMacStageMarkdownView.interBlockSpacing(previous: list0, current: para, compact: false, isBubble: false), 11.0)
 
         // Headings attach closely to following body while opening generous space above.
         XCTAssertEqual(OrbitMacStageMarkdownView.interBlockSpacing(previous: h2, current: para, compact: false, isBubble: false), 6.0)
@@ -7604,7 +7605,7 @@ final class OrbitMacTests: XCTestCase {
         // Heavy blocks (code, tables, math, media) get extra breathing room around prose.
         XCTAssertEqual(OrbitMacStageMarkdownView.interBlockSpacing(previous: para, current: code, compact: false, isBubble: false), 14.0)
         XCTAssertEqual(OrbitMacStageMarkdownView.interBlockSpacing(previous: code, current: para, compact: false, isBubble: false), 14.0)
-        XCTAssertEqual(OrbitMacStageMarkdownView.interBlockSpacing(previous: para, current: quote, compact: false, isBubble: false), 12.0)
+        XCTAssertEqual(OrbitMacStageMarkdownView.interBlockSpacing(previous: para, current: quote, compact: false, isBubble: false), 13.0)
 
         // Paragraphs breathe at 12pt in main stage, 8pt in user prompt bubbles, and 6pt in compact traces.
         XCTAssertEqual(OrbitMacStageMarkdownView.interBlockSpacing(previous: para, current: para, compact: false, isBubble: false), 12.0)
@@ -11905,8 +11906,7 @@ final class OrbitMacTests: XCTestCase {
             blocks: proseBlocks,
             baseFontSize: 15,
             codeFontSize: 13,
-            bodyLineSpacing: 6.2,
-            listLineSpacing: 5.0,
+            bodyLineSpacing: OrbitMacStageMarkdownView.bodyLineSpacing(compact: false),
             compact: false,
             isBubble: false,
             isMutedTrace: false,
@@ -13972,8 +13972,7 @@ final class OrbitMacTests: XCTestCase {
                 blocks: [proseBlock],
                 baseSize: baseFontSize,
                 codeSize: codeFontSize,
-                bodyLineSpacing: 6.2,
-                listLineSpacing: 5.0,
+                bodyLineSpacing: OrbitMacStageMarkdownView.bodyLineSpacing(compact: false),
                 inkTag: inkTag,
                 isDark: false,
                 highlightQuery: "",
@@ -13999,8 +13998,7 @@ final class OrbitMacTests: XCTestCase {
             blocks: [proseBlock],
             baseFontSize: baseFontSize,
             codeFontSize: codeFontSize,
-            bodyLineSpacing: 6.2,
-            listLineSpacing: 5.0,
+            bodyLineSpacing: OrbitMacStageMarkdownView.bodyLineSpacing(compact: false),
             compact: false,
             isBubble: false,
             isMutedTrace: false,
@@ -14014,8 +14012,7 @@ final class OrbitMacTests: XCTestCase {
             blocks: [proseBlock],
             baseFontSize: baseFontSize,
             codeFontSize: codeFontSize,
-            bodyLineSpacing: 6.2,
-            listLineSpacing: 5.0,
+            bodyLineSpacing: OrbitMacStageMarkdownView.bodyLineSpacing(compact: false),
             compact: false,
             isBubble: false,
             isMutedTrace: false,
@@ -14031,6 +14028,155 @@ final class OrbitMacTests: XCTestCase {
             ),
             "Prewarmer must populate sharedMeasuredSizeCache for prose runs before prepend commit"
         )
+    }
+
+    @MainActor
+    func testProseListAndBlockQuoteShareExactLineMetricsAndInterItemSeparation() {
+        func span(_ text: String) -> FfiInlineSpan {
+            FfiInlineSpan(
+                text: text,
+                bold: false,
+                italic: false,
+                strikethrough: false,
+                inlineCode: false,
+                linkUrl: nil,
+                mathMl: nil,
+                mathUnicode: nil
+            )
+        }
+        let blocks: [FfiRichBlock] = [
+            .paragraph(spans: [span("PARA_TOKEN")]),
+            .listItem(ordered: false, index: 1, checked: nil, depth: 0, spans: [span("BULLET_ZERO")]),
+            .listItem(ordered: false, index: 2, checked: nil, depth: 0, spans: [span("BULLET_SECOND")]),
+            .listItem(ordered: false, index: 1, checked: nil, depth: 1, spans: [span("BULLET_NESTED")]),
+            .listItem(ordered: true, index: 1, checked: nil, depth: 0, spans: [span("ORDERED_ITEM")]),
+            .listItem(ordered: false, index: 1, checked: true, depth: 0, spans: [span("CHECK_ITEM")]),
+            .blockQuote(spans: [span("QUOTE_TOKEN")]),
+        ]
+        for compact in [false, true] {
+            let lineSpacing = OrbitMacStageMarkdownView.bodyLineSpacing(compact: compact)
+            for size: CGFloat in [13, 15, 18, 22] {
+                let doc = OrbitStageProseDocumentBuilder.buildAttributedString(
+                    blocks: blocks,
+                    baseFontSize: size,
+                    codeFontSize: max(12, size - 2),
+                    bodyLineSpacing: lineSpacing,
+                    compact: compact,
+                    isBubble: false,
+                    isMutedTrace: false,
+                    palette: .light,
+                    highlightQuery: "",
+                    subagentMatcher: nil,
+                    subagentKeyTag: 0
+                )
+                let ns = doc.string as NSString
+                func metrics(for token: String) -> (NSParagraphStyle, CGFloat) {
+                    let range = ns.range(of: token)
+                    XCTAssertNotEqual(range.location, NSNotFound, "Missing token \(token)")
+                    let style = doc.attribute(.paragraphStyle, at: range.location, effectiveRange: nil) as? NSParagraphStyle
+                    let baseline = (doc.attribute(.baselineOffset, at: range.location, effectiveRange: nil) as? CGFloat) ?? 0
+                    XCTAssertNotNil(style)
+                    return (style!, baseline)
+                }
+                let (paraStyle, paraBaseline) = metrics(for: "PARA_TOKEN")
+                for token in ["BULLET_ZERO", "BULLET_SECOND", "BULLET_NESTED", "ORDERED_ITEM", "CHECK_ITEM", "QUOTE_TOKEN"] {
+                    let (style, baseline) = metrics(for: token)
+                    XCTAssertEqual(
+                        style.minimumLineHeight,
+                        paraStyle.minimumLineHeight,
+                        accuracy: 0.01,
+                        "\(token) must share paragraph minimumLineHeight (compact=\(compact), size=\(size))"
+                    )
+                    XCTAssertEqual(
+                        baseline,
+                        paraBaseline,
+                        accuracy: 0.01,
+                        "\(token) must share paragraph baselineOffset (compact=\(compact), size=\(size))"
+                    )
+                    XCTAssertEqual(style.lineSpacing, 0)
+                }
+                let (secondStyle, _) = metrics(for: "BULLET_SECOND")
+                let (nestedStyle, _) = metrics(for: "BULLET_NESTED")
+                XCTAssertGreaterThan(
+                    secondStyle.paragraphSpacingBefore,
+                    0,
+                    "Top-level list item spacing must remain strictly taller than intra-item line height (compact=\(compact), size=\(size))"
+                )
+                XCTAssertGreaterThan(
+                    nestedStyle.paragraphSpacingBefore,
+                    0,
+                    "Nested list item spacing must remain strictly taller than intra-item line height (compact=\(compact), size=\(size))"
+                )
+            }
+        }
+        // Legacy/CoreText builder keeps prose, list items, blockquotes, and prompts aligned too.
+        let reply = FfiTimelineItem.assistantMessage(
+            seq: 1,
+            itemId: "msg_spacing",
+            text: "",
+            streaming: false,
+            blocks: [
+                .paragraph(spans: [span("P")]),
+                .listItem(ordered: false, index: 1, checked: nil, depth: 0, spans: [span("L")]),
+                .blockQuote(spans: [span("Q")]),
+            ],
+            timestampMs: 1_700_000_001
+        )
+        let dummyTurn = FfiStageTurn(
+            key: "t",
+            turnIndex: 0,
+            anchorSeq: 1,
+            userPrompt: nil,
+            agentMessage: nil,
+            isCompactionCommand: false,
+            foldedSteps: [],
+            workCounts: FfiTurnWorkCounts(
+                editedFileCount: 0,
+                createdFileCount: 0,
+                commandCount: 0,
+                readFileCount: 0,
+                searchCount: 0,
+                subagentCount: 0,
+                mcpServerCount: 0,
+                otherToolCount: 0,
+                thoughtCount: 0,
+                narrationCount: 0,
+                actionSteps: 0,
+                totalSteps: 0,
+                failedCount: 0,
+                deniedCount: 0,
+                unrecoveredFailureCount: 0,
+                additions: 0,
+                deletions: 0
+            ),
+            workSummaryLabel: "",
+            workSummaryLiveLabel: "",
+            workSummaryLiveDetail: nil,
+            workSummaryIncludesFailure: false,
+            thoughtDurationMs: nil,
+            workDurationMs: nil,
+            turnDurationMs: nil,
+            terminalReply: reply,
+            lastAssistantReply: nil,
+            notices: [],
+            compactions: [],
+            liveSegments: [],
+            turnDiffs: [],
+            hasError: false,
+            hasUnrecoveredError: false,
+            hasActiveItem: false,
+            startedAtMs: 1_700_000_001,
+            completedAtMs: 1_700_000_002,
+            latestActivityMs: 1_700_000_002,
+            latestVisibleProgressMs: 1_700_000_002
+        )
+        let entries = OrbitStageRichTextBuilder.buildEntries(turns: [dummyTurn], isDark: false, density: .macOSPointerDefault)
+        XCTAssertEqual(entries.count, 3)
+        let expected = OrbitMacStageMarkdownView.bodyLineSpacing(compact: false)
+        for entry in entries {
+            let pStyle = entry.attributedText.attribute(.paragraphStyle, at: entry.attributedText.length - 1, effectiveRange: nil) as? NSParagraphStyle
+            XCTAssertEqual(pStyle?.lineSpacing ?? -1, expected, accuracy: 0.01)
+        }
     }
 
     @MainActor

@@ -8,7 +8,7 @@
 #
 # Usage:
 #   bash scripts/package-macos-native.sh [--channel beta|ga] [--dmg-name <file.dmg>]
-#                                        [--output-dir <dir>] [--skip-rust]
+#                                        [--output-dir <dir>] [--skip-rust] [--skip-bindgen]
 #                                        [--cli-bin <path>] [--notarize]
 #                                        [--appcast-dir <dir>]
 
@@ -19,6 +19,7 @@ CHANNEL="beta"
 DMG_NAME_OVERRIDE=""
 OUTPUT_DIR="$ROOT_DIR/apps/macos/dist"
 SKIP_RUST=0
+SKIP_BINDGEN=0
 CLI_BIN=""
 DO_NOTARIZE=0
 APPCAST_DIR=""
@@ -39,6 +40,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --skip-rust)
       SKIP_RUST=1
+      shift
+      ;;
+    --skip-bindgen)
+      SKIP_BINDGEN=1
       shift
       ;;
     --cli-bin)
@@ -114,8 +119,12 @@ trap 'rm -rf "$STAGE_DIR"' EXIT
 
 # 1. Build Release OrbitCoreFFI.xcframework + `orbit` CLI sidecar (aarch64-apple-darwin).
 if [ "$SKIP_RUST" -eq 0 ]; then
+  XCF_ARGS=(--platform macos --profile release)
+  if [ "$SKIP_BINDGEN" -eq 1 ]; then
+    XCF_ARGS+=(--skip-bindgen)
+  fi
   echo "==> Building Release OrbitCoreFFI.xcframework (macos-arm64)..."
-  bash "$ROOT_DIR/scripts/build-apple-xcframework.sh" --platform macos --profile release
+  bash "$ROOT_DIR/scripts/build-apple-xcframework.sh" "${XCF_ARGS[@]}"
   if [ -z "$CLI_BIN" ]; then
     echo "==> Building Release orbit CLI sidecar (aarch64-apple-darwin)..."
     cargo build --release -p orbit-cli --target aarch64-apple-darwin --manifest-path "$ROOT_DIR/Cargo.toml"

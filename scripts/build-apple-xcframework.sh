@@ -11,13 +11,15 @@ set -euo pipefail
 # `module orbit_ffi_uniffiFFI` redefinitions.
 #
 # Usage:
-#   scripts/build-apple-xcframework.sh [--platform all|macos|ios|ios-sim|ios-both] [--profile release|ci-sim|dev] [--out-xcframework <path>] [--out-swift-dir <dir>] [--out-c-dir <dir>]
+#   scripts/build-apple-xcframework.sh [--platform all|macos|ios|ios-sim|ios-both] [--profile release|ci-sim|dev] [--skip-rust] [--skip-bindgen] [--out-xcframework <path>] [--out-swift-dir <dir>] [--out-c-dir <dir>]
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 PLATFORM="all"
 CARGO_PROFILE="release"
+SKIP_RUST=0
+SKIP_BINDGEN=0
 OUT_XCFRAMEWORK="$REPO_ROOT/apps/apple/Frameworks/OrbitCoreFFI.xcframework"
 OUT_SWIFT_DIR="$REPO_ROOT/apps/apple/Packages/OrbitAppleKit/Sources/OrbitCoreFFI"
 OUT_C_DIR="$REPO_ROOT/apps/apple/Packages/OrbitAppleKit/Sources/orbit_ffi_uniffiFFI/include"
@@ -34,6 +36,14 @@ while [ "$#" -gt 0 ]; do
       CARGO_PROFILE="${2:?--profile requires release|ci-sim|dev}"
       shift 2
       ;;
+    --skip-rust)
+      SKIP_RUST=1
+      shift
+      ;;
+    --skip-bindgen)
+      SKIP_BINDGEN=1
+      shift
+      ;;
     --out-xcframework)
       OUT_XCFRAMEWORK="${2:?--out-xcframework requires a path}"
       shift 2
@@ -48,7 +58,7 @@ while [ "$#" -gt 0 ]; do
       ;;
     *)
       echo "Unknown argument: $1" >&2
-      echo "Usage: $0 [--platform all|macos|ios|ios-sim|ios-both] [--profile release|ci-sim|dev] [--out-xcframework <path>] [--out-swift-dir <dir>] [--out-c-dir <dir>]" >&2
+      echo "Usage: $0 [--platform all|macos|ios|ios-sim|ios-both] [--profile release|ci-sim|dev] [--skip-rust] [--skip-bindgen] [--out-xcframework <path>] [--out-swift-dir <dir>] [--out-c-dir <dir>]" >&2
       exit 2
       ;;
   esac
@@ -95,31 +105,56 @@ case "$PLATFORM" in
     ;;
 esac
 
-rustup target add "${TARGETS[@]}"
-
 cd "$REPO_ROOT"
 TARGET_BASE="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 BINDGEN_LIB=""
 
-for target in "${TARGETS[@]}"; do
-  cargo build "${PROFILE_FLAGS[@]}" -p orbit-ffi-uniffi --features desktop-ffi --target "$target"
-  lib_path="$TARGET_BASE/$target/$PROFILE_DIR/liborbit_ffi_uniffi.a"
-  if [ -z "$BINDGEN_LIB" ]; then
-    BINDGEN_LIB="$lib_path"
-  fi
-done
+if [ "$SKIP_RUST" -eq 0 ]; then
+  rustup target add "${TARGETS[@]}"
+  for target in "${TARGETS[@]}"; do
+    cargo build "${PROFILE_FLAGS[@]}" -p orbit-ffi-uniffi --features desktop-ffi --target "$target"
+    lib_path="$TARGET_BASE/$target/$PROFILE_DIR/liborbit_ffi_uniffi.a"
+    if [ -z "$BINDGEN_LIB" ]; then
+      BINDGEN_LIB="$lib_path"
+    fi
+  done
+else
+  for target in "${TARGETS[@]}"; do
+    lib_path="$TARGET_BASE/$target/$PROFILE_DIR/liborbit_ffi_uniffi.a"
+    if [ ! -f "$lib_path" ]; then
+      echo "error: --skip-rust specified but missing static library: $lib_path" >&2
+      exit 1
+    fi
+    if [ -z "$BINDGEN_LIB" ]; then
+      BINDGEN_LIB="$lib_path"
+    fi
+  done
+fi
 
-BINDGEN_TMP="$(mktemp -d)"
-trap 'rm -rf "$BINDGEN_TMP"' EXIT
-cargo run -p orbit-uniffi-bindgen --bin uniffi-bindgen -- generate \
-  --library "$BINDGEN_LIB" \
-  --language swift \
-  --out-dir "$BINDGEN_TMP"
+if [ "$SKIP_BINDGEN" -eq 0 ]; then
+  BINDGEN_TMP="$(mktemp -d)"
+  trap 'rm -rf "$BINDGEN_TMP"' EXIT
+  cargo run -p orbit-uniffi-bindgen --bin uniffi-bindgen -- generate \
+    --library "$BINDGEN_LIB" \
+    --language swift \
+    --out-dir "$BINDGEN_TMP"
 
-mkdir -p "$OUT_SWIFT_DIR" "$OUT_C_DIR"
-cp "$BINDGEN_TMP/orbit_ffi_uniffi.swift" "$OUT_SWIFT_DIR/orbit_ffi_uniffi.swift"
-cp "$BINDGEN_TMP/orbit_ffi_uniffiFFI.h" "$OUT_C_DIR/orbit_ffi_uniffiFFI.h"
-cp "$BINDGEN_TMP/orbit_ffi_uniffiFFI.modulemap" "$OUT_C_DIR/module.modulemap"
+  mkdir -p "$OUT_SWIFT_DIR" "$OUT_C_DIR"
+  cp "$BINDGEN_TMP/orbit_ffi_uniffi.swift" "$OUT_SWIFT_DIR/orbit_ffi_uniffi.swift"
+  cp "$BINDGEN_TMP/orbit_ffi_uniffiFFI.h" "$OUT_C_DIR/orbit_ffi_uniffiFFI.h"
+  cp "$BINDGEN_TMP/orbit_ffi_uniffiFFI.modulemap" "$OUT_C_DIR/module.modulemap"
+else
+  for checked_in in \
+    "$OUT_SWIFT_DIR/orbit_ffi_uniffi.swift" \
+    "$OUT_C_DIR/orbit_ffi_uniffiFFI.h" \
+    "$OUT_C_DIR/module.modulemap"; do
+    if [ ! -f "$checked_in" ]; then
+      echo "error: --skip-bindgen specified but missing checked-in binding: $checked_in" >&2
+      exit 1
+    fi
+  done
+  echo "Skipping uniffi-bindgen (--skip-bindgen); reusing checked-in Swift/C bindings."
+fi
 
 XCFRAMEWORK_ARGS=()
 for target in "${TARGETS[@]}"; do

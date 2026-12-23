@@ -67,11 +67,13 @@ jobs:
           node-version: "24"
       - name: Fast static, governance, version & cross-platform contract guards
         run: |
-          bash -n deploy/install.sh deploy/install-desktop-linux.sh scripts/verify-release-artifacts.sh
+          bash -n deploy/install.sh deploy/install-desktop-linux.sh scripts/verify-release-artifacts.sh scripts/package-macos-native.sh scripts/build-apple-xcframework.sh scripts/build-ghostty-xcframework.sh apps/ios/scripts/build-rust-xcframework.sh
           sh -n deploy/install.sh deploy/install-desktop-linux.sh
           bash scripts/verify-release-artifacts.sh install-ps1 deploy/install.ps1 scripts/windows-sign.ps1 scripts/windows-release-smoke.ps1
           bash -n scripts/check-docs-index.sh
           bash scripts/check-docs-index.sh
+          python3 -m py_compile scripts/ci-detect-changes.py scripts/prune-gh-caches.py scripts/verify-release-gate.py scripts/test-ci-scripts.py
+          python3 scripts/test-ci-scripts.py
           node scripts/check-version-sync.mjs
           node scripts/check-desktop-guards.mjs
           node scripts/check-windows-guards.mjs
@@ -110,7 +112,7 @@ jobs:
         run: |
           cargo metadata --format-version 1 --locked >/dev/null
           cargo metadata --manifest-path apps/desktop/src-tauri/Cargo.toml --format-version 1 --locked >/dev/null
-          echo "Pure release version bump verified (--locked metadata + 15-file sync + all static guards); full unit & E2E suites run on release tag." >> "$GITHUB_STEP_SUMMARY"
+          echo "Pure release version bump verified (--locked metadata + 18-file sync + all static guards); full unit & E2E suites run on release tag." >> "$GITHUB_STEP_SUMMARY"
       - name: Clippy (--workspace --all-targets -D warnings & desktop-ffi)
         if: needs.detect-changes.outputs.rust_core == 'true'
         run: |
@@ -236,8 +238,9 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 20
     env:
-      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
-      CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
+      # Disable debuginfo on macOS CI to keep rust-cache compact (1.36 GiB -> ~0.4 GiB) and link faster.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -264,8 +267,11 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 75
     env:
-      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
-      CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
+      # Share target dir between workspace and src-tauri + disable debuginfo to cut Windows rust-cache
+      # from ~2.5 GiB to <1 GiB and compile shared crates once.
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - name: Skip Windows check when no Windows-relevant files changed
         if: (needs.detect-changes.outputs.windows_rust != 'true' && needs.detect-changes.outputs.windows_frontend != 'true') || needs.detect-changes.outputs.release_bump_push == 'true'
@@ -288,9 +294,17 @@ jobs:
         if: (needs.detect-changes.outputs.windows_rust == 'true' || needs.detect-changes.outputs.windows_frontend == 'true') && needs.detect-changes.outputs.release_bump_push != 'true'
         with:
           node-version: "22"
-      - name: Restore npm cache (Windows, read-only)
-        if: (needs.detect-changes.outputs.windows_rust == 'true' || needs.detect-changes.outputs.windows_frontend == 'true') && needs.detect-changes.outputs.release_bump_push != 'true'
+      - name: Restore npm cache (Windows, read-only on PRs)
+        if: (needs.detect-changes.outputs.windows_rust == 'true' || needs.detect-changes.outputs.windows_frontend == 'true') && needs.detect-changes.outputs.release_bump_push != 'true' && github.ref != 'refs/heads/main'
         uses: actions/cache/restore@v4
+        with:
+          path: ~/AppData/Local/npm-cache
+          key: npm-Windows-${{ hashFiles('apps/desktop/package-lock.json') }}
+          restore-keys: |
+            npm-Windows-
+      - name: Restore & save npm cache (Windows, main only)
+        if: (needs.detect-changes.outputs.windows_rust == 'true' || needs.detect-changes.outputs.windows_frontend == 'true') && needs.detect-changes.outputs.release_bump_push != 'true' && github.ref == 'refs/heads/main'
+        uses: actions/cache@v4
         with:
           path: ~/AppData/Local/npm-cache
           key: npm-Windows-${{ hashFiles('apps/desktop/package-lock.json') }}
@@ -316,7 +330,7 @@ jobs:
           shared-key: "orbit-rust-windows-desktop"
           workspaces: |
             . -> target
-            apps/desktop/src-tauri -> target
+            apps/desktop/src-tauri -> ../../../target
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Cargo clippy (--workspace --all-targets) & cross-platform tests on Windows
         if: needs.detect-changes.outputs.windows_rust == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
@@ -365,8 +379,8 @@ jobs:
             cd apps/desktop
             npx tauri bundle --debug --bundles nsis,msi --config '{"bundle":{"externalBin":["binaries/orbit"]}}'
           )
-          NSIS_FILE="$(find apps/desktop/src-tauri/target/debug/bundle/nsis -maxdepth 2 -type f -name '*.exe' | head -n 1)"
-          MSI_FILE="$(find apps/desktop/src-tauri/target/debug/bundle/msi -maxdepth 2 -type f -name '*.msi' | head -n 1)"
+          NSIS_FILE="$(find "$CARGO_TARGET_DIR/debug/bundle/nsis" -maxdepth 2 -type f -name '*.exe' | head -n 1)"
+          MSI_FILE="$(find "$CARGO_TARGET_DIR/debug/bundle/msi" -maxdepth 2 -type f -name '*.msi' | head -n 1)"
           if [ -z "$NSIS_FILE" ] || [ -z "$MSI_FILE" ]; then
             echo "::error::Failed to locate unsigned Windows NSIS/MSI bundles in PR CI"
             exit 1

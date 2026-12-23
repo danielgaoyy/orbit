@@ -126,6 +126,7 @@ struct OrbitMacSidebarView: View {
     private let nativeMetrics = OrbitMacNativeSidebarMetrics.shared
     @State private var indexCache = OrbitMacSidebarIndexCache()
     @State private var actionRouter = OrbitMacSidebarActionRouter()
+    @State private var inlineDragController = OrbitMacSidebarInlineDragController()
     @State private var presentedRemoteFolderItem: OrbitRemoteFolderPickerSheetItem?
 
     var body: some View {
@@ -179,8 +180,18 @@ struct OrbitMacSidebarView: View {
             isProjectCollapsed: { store.isProjectCollapsed($0) },
             isWorkspaceExpanded: { store.isWorkspaceExpandedInSidebar($0) }
         )
+        let displayFlatRows = OrbitMacSidebarDragGeometry.applyOptimisticOrder(
+            rows: flatRows,
+            pinnedThreadKeys: inlineDragController.optimisticPinnedKeys,
+            projectIds: inlineDragController.optimisticProjectIds
+        )
+        let _ = {
+            actionRouter.inlineDragController = inlineDragController
+            actionRouter.currentFlatRows = displayFlatRows
+            actionRouter.currentSizing = sizing
+        }()
         let visibleNavItems = store.ui.isSidebarFilterOpen
-            ? OrbitMacSidebarPresentation.visibleNavigationItems(from: flatRows)
+            ? OrbitMacSidebarPresentation.visibleNavigationItems(from: displayFlatRows)
             : []
 
         VStack(spacing: 0) {
@@ -210,7 +221,31 @@ struct OrbitMacSidebarView: View {
             ScrollViewReader { scrollProxy in
                 ScrollView(.vertical, showsIndicators: true) {
                     LazyVStack(alignment: .leading, spacing: sizing.rowSpacing) {
-                        ForEach(flatRows) { row in
+                        ForEach(displayFlatRows) { row in
+                            let isDragged = inlineDragController.isRowDragged(row)
+                            let isSettling = inlineDragController.isRowSettling(row)
+                            let isProjectHeaderDrag: Bool = {
+                                if case .projectHeader = row { return true }
+                                return false
+                            }()
+                            let isProjectBlockChild: Bool = {
+                                guard isDragged, !isProjectHeaderDrag,
+                                      case .projectBlock = inlineDragController.session?.kind else {
+                                    return false
+                                }
+                                return true
+                            }()
+                            let isCrossScopeTarget = inlineDragController.isCrossScopeHighlightRow(row)
+                            let rowOffsetY = inlineDragController.rowOffsetY(for: row)
+                            let cornerRadius: CGFloat = {
+                                switch row {
+                                case .workspaceEmptyHint, .projectEmptyFiltered, .projectShowMore, .projectShowLess:
+                                    return sizing.secondaryCornerRadius
+                                default:
+                                    return sizing.rowCornerRadius
+                                }
+                            }()
+
                             flatRowView(
                                 row,
                                 sizing: sizing,
@@ -218,6 +253,49 @@ struct OrbitMacSidebarView: View {
                                 palette: palette
                             )
                             .id(row.id)
+                            .background {
+                                if isProjectBlockChild {
+                                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                                        .fill(palette.elevated.opacity(0.96))
+                                }
+                            }
+                            .orbitLiveSwapLiftSurface(
+                                isDragged: isDragged && !isProjectBlockChild,
+                                isSettling: isSettling,
+                                cornerRadius: cornerRadius,
+                                palette: palette
+                            )
+                            .overlay {
+                                if isCrossScopeTarget {
+                                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                                        .strokeBorder(palette.accentSky, lineWidth: 1.5)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                                                .fill(palette.accentSky.opacity(0.09))
+                                        )
+                                        .allowsHitTesting(false)
+                                }
+                            }
+                            .offset(y: rowOffsetY)
+                            .zIndex(isDragged ? (isProjectHeaderDrag ? 11 : 10) : 0)
+                            .animation(
+                                isDragged
+                                    ? nil
+                                    : OrbitMotion.resolve(
+                                        OrbitLiveSwapMath.neighborSpring,
+                                        reduceMotion: reduceMotion
+                                    ),
+                                value: inlineDragController.session?.overIndex
+                            )
+                            .animation(
+                                isDragged
+                                    ? nil
+                                    : OrbitMotion.resolve(
+                                        OrbitLiveSwapMath.neighborSpring,
+                                        reduceMotion: reduceMotion
+                                    ),
+                                value: inlineDragController.session?.crossScopeTarget
+                            )
                         }
                     }
                     .padding(.horizontal, sizing.horizontalOuterPadding)
@@ -263,12 +341,16 @@ struct OrbitMacSidebarView: View {
             syncRemoteFolderPickerPresentation(hostsById: structuralIndex.hostsById)
         }
         .onDisappear {
+            inlineDragController.resetForDisappear()
             actionRouter.clearActiveDragPayload()
             if presentedRemoteFolderItem != nil {
                 presentedRemoteFolderItem = nil
                 sheetHostState?.releaseSlot(Self.remoteFolderPickerSlot)
             }
             OrbitSidebarRelativeClock.shared.sidebarDidDisappear()
+        }
+        .onChange(of: sidebarSnapshotVersion) { _, nextVersion in
+            inlineDragController.syncSnapshotVersion(nextVersion)
         }
         .onChange(of: store.remoteFolderPickerHostId, initial: true) { _, _ in
             syncRemoteFolderPickerPresentation(hostsById: structuralIndex.hostsById)

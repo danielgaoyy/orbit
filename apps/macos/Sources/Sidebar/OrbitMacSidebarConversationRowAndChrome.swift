@@ -10,9 +10,9 @@ struct OrbitMacConversationRow: View, Equatable {
     let router: OrbitMacSidebarActionRouter
 
     @Environment(\.orbitPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovered: Bool = false
     @State private var isPressed: Bool = false
-    @State private var isDropTargeted: Bool = false
     @State private var lazyTooltip: String = ""
 
     static func == (lhs: OrbitMacConversationRow, rhs: OrbitMacConversationRow) -> Bool {
@@ -25,7 +25,7 @@ struct OrbitMacConversationRow: View, Equatable {
     var body: some View {
         let isEmphasized = model.isSelected || model.isUnread
         let btnSize = sizing.actionButtonSize
-        let resolvedDropPosition = isDropTargeted ? router.dropPosition(ontoConversation: model) : nil
+        let isAnyDragging = router.inlineDragController?.isAnyDragging == true
 
         let rowContent = HStack(spacing: 6) {
             HStack(spacing: 7) {
@@ -127,8 +127,8 @@ struct OrbitMacConversationRow: View, Equatable {
         rowContent
             .orbitNativeSidebarRowSurface(
                 isSelected: model.isSelected,
-                isHovered: isRenaming ? false : isHovered,
-                isPressed: isRenaming ? false : isPressed,
+                isHovered: isRenaming || isAnyDragging ? false : isHovered,
+                isPressed: isRenaming || isAnyDragging ? false : isPressed,
                 cornerRadius: sizing.rowCornerRadius
             )
             .overlay {
@@ -136,6 +136,7 @@ struct OrbitMacConversationRow: View, Equatable {
                     OrbitMacSidebarClickDragBridge(
                         isEnabled: true,
                         canDrag: canDragRow,
+                        usesInlineDrag: true,
                         dragTitle: model.title,
                         tooltip: effectiveTooltip,
                         onPressChanged: { pressed in
@@ -156,6 +157,27 @@ struct OrbitMacConversationRow: View, Equatable {
                         },
                         onEndDrag: {
                             router.clearActiveDragPayload()
+                        },
+                        onInlineDragChanged: { deltaY, sourceView in
+                            router.inlineDragController?.handleConversationDragChanged(
+                                model: model,
+                                rawTranslationY: deltaY,
+                                rows: router.currentFlatRows,
+                                sizing: router.currentSizing,
+                                sourceView: sourceView
+                            )
+                        },
+                        onInlineDragEnded: { deltaY in
+                            guard let store = router.store else { return }
+                            router.inlineDragController?.handleDragEnded(
+                                draggedId: model.threadKey,
+                                rawTranslationY: deltaY,
+                                store: store,
+                                reduceMotion: reduceMotion
+                            )
+                        },
+                        onInlineDragCancelled: {
+                            router.inlineDragController?.cancelActiveDrag(reduceMotion: reduceMotion)
                         }
                     )
                 }
@@ -167,20 +189,11 @@ struct OrbitMacConversationRow: View, Equatable {
                         .allowsHitTesting(false)
                 }
             }
-            .overlay(alignment: resolvedDropPosition == .after ? .bottom : .top) {
-                if resolvedDropPosition != nil {
-                    RoundedRectangle(cornerRadius: 1, style: .continuous)
-                        .fill(palette.accentSky)
-                        .frame(height: 2)
-                        .padding(.horizontal, 6)
-                        .allowsHitTesting(false)
-                }
-            }
             .overlay(alignment: .trailing) {
                 // Mount trailing Archive & `⋯` controls lazily ONLY while hovered. Clicking `⋯` opens
                 // the unified AppKit `NSMenu` decoupled from `isHovered`. Layered ABOVE the click-drag
                 // overlay so front-to-back hit testing routes clicks on action buttons straight to them.
-                if isHovered && !isRenaming {
+                if isHovered && !isRenaming && !isAnyDragging {
                     HStack(spacing: 2) {
                         if model.canQuickArchive {
                             Button {
@@ -232,11 +245,6 @@ struct OrbitMacConversationRow: View, Equatable {
                 router.cancelHoverPrewarm(hostId: model.hostId, agentId: model.agentId)
             }
             .help(effectiveTooltip)
-            .dropDestination(for: String.self) { items, _ in
-                router.handleDrop(wireStrings: items, ontoConversation: model)
-            } isTargeted: { targeted in
-                isDropTargeted = targeted
-            }
             .orbitNativeContextMenu(isEnabled: !isRenaming) {
                 OrbitMacSidebarNativeMenuController.shared.buildConversationMenu(
                     model: model,
@@ -556,17 +564,24 @@ final class OrbitMacSidebarClickDragNSView: NSView, NSDraggingSource {
 
     var isEnabled: Bool = true
     var canDrag: Bool = false
+    var usesInlineDrag: Bool = false
     var dragTitle: String = ""
     var onPressChanged: ((Bool) -> Void)?
     var onPointerDown: (() -> Void)?
     var onSelect: (() -> Void)?
     var onBeginDragPayload: (() -> String)?
     var onEndDrag: (() -> Void)?
+    var onInlineDragChanged: ((CGFloat, OrbitMacSidebarClickDragNSView) -> Void)?
+    var onInlineDragEnded: ((CGFloat) -> Void)?
+    var onInlineDragCancelled: (() -> Void)?
 
     private var isTrackingMouse: Bool = false
     private var didStartDrag: Bool = false
+    private var didCancelInlineDrag: Bool = false
+    private var didPushGrabbingCursor: Bool = false
     private var lastReportedPressed: Bool = false
     private var mouseDownPoint: NSPoint = .zero
+    private var mouseDownWindowY: CGFloat = 0
     private var mouseDownEvent: NSEvent?
 
     override var isFlipped: Bool { true }
@@ -599,16 +614,25 @@ final class OrbitMacSidebarClickDragNSView: NSView, NSDraggingSource {
             return
         }
         mouseDownPoint = convert(event.locationInWindow, from: nil)
+        mouseDownWindowY = event.locationInWindow.y
         mouseDownEvent = event
         isTrackingMouse = true
         didStartDrag = false
+        didCancelInlineDrag = false
         setPressed(true)
         onPointerDown?()
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard isTrackingMouse else {
-            super.mouseDragged(with: event)
+        guard isTrackingMouse, !didCancelInlineDrag else {
+            if !didCancelInlineDrag {
+                super.mouseDragged(with: event)
+            }
+            return
+        }
+        if didStartDrag && usesInlineDrag {
+            let deltaY = mouseDownWindowY - event.locationInWindow.y
+            onInlineDragChanged?(deltaY, self)
             return
         }
         let pt = convert(event.locationInWindow, from: nil)
@@ -616,8 +640,18 @@ final class OrbitMacSidebarClickDragNSView: NSView, NSDraggingSource {
             let distance = hypot(pt.x - mouseDownPoint.x, pt.y - mouseDownPoint.y)
             if distance >= Self.dragThresholdPt {
                 didStartDrag = true
-                isTrackingMouse = false
                 setPressed(false)
+                if usesInlineDrag {
+                    mouseDownEvent = nil
+                    if !didPushGrabbingCursor {
+                        NSCursor.closedHand.push()
+                        didPushGrabbingCursor = true
+                    }
+                    let deltaY = mouseDownWindowY - event.locationInWindow.y
+                    onInlineDragChanged?(deltaY, self)
+                    return
+                }
+                isTrackingMouse = false
                 let startEvent = mouseDownEvent ?? event
                 mouseDownEvent = nil
                 startNativeDragSession(event: startEvent)
@@ -629,6 +663,15 @@ final class OrbitMacSidebarClickDragNSView: NSView, NSDraggingSource {
     }
 
     override func mouseUp(with event: NSEvent) {
+        if didCancelInlineDrag {
+            didCancelInlineDrag = false
+            isTrackingMouse = false
+            didStartDrag = false
+            mouseDownEvent = nil
+            popGrabbingCursorIfNeeded()
+            setPressed(false)
+            return
+        }
         guard isTrackingMouse else {
             super.mouseUp(with: event)
             return
@@ -637,21 +680,50 @@ final class OrbitMacSidebarClickDragNSView: NSView, NSDraggingSource {
         isTrackingMouse = false
         didStartDrag = false
         mouseDownEvent = nil
+        popGrabbingCursorIfNeeded()
         setPressed(false)
-        guard !wasDrag else { return }
+        if wasDrag {
+            if usesInlineDrag {
+                let deltaY = mouseDownWindowY - event.locationInWindow.y
+                onInlineDragEnded?(deltaY)
+            }
+            return
+        }
         let pt = convert(event.locationInWindow, from: nil)
         if bounds.insetBy(dx: -4, dy: -4).contains(pt) {
             onSelect?()
         }
     }
 
+    func cancelActiveInlineDragFromExternal() {
+        popGrabbingCursorIfNeeded()
+        guard isTrackingMouse || didStartDrag else { return }
+        didCancelInlineDrag = true
+        isTrackingMouse = false
+        didStartDrag = false
+        mouseDownEvent = nil
+        setPressed(false)
+    }
+
+    private func popGrabbingCursorIfNeeded() {
+        guard didPushGrabbingCursor else { return }
+        didPushGrabbingCursor = false
+        NSCursor.pop()
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window == nil && isTrackingMouse {
+        if window == nil && (isTrackingMouse || didStartDrag) {
+            let wasInlineDragging = didStartDrag && usesInlineDrag && !didCancelInlineDrag
             isTrackingMouse = false
             didStartDrag = false
+            didCancelInlineDrag = false
             mouseDownEvent = nil
+            popGrabbingCursorIfNeeded()
             setPressed(false)
+            if wasInlineDragging {
+                onInlineDragCancelled?()
+            }
         }
     }
 
@@ -748,6 +820,7 @@ final class OrbitMacSidebarClickDragNSView: NSView, NSDraggingSource {
 struct OrbitMacSidebarClickDragBridge: NSViewRepresentable {
     let isEnabled: Bool
     let canDrag: Bool
+    var usesInlineDrag: Bool = false
     let dragTitle: String
     let tooltip: String
     let onPressChanged: (Bool) -> Void
@@ -755,6 +828,9 @@ struct OrbitMacSidebarClickDragBridge: NSViewRepresentable {
     let onSelect: () -> Void
     let onBeginDragPayload: () -> String
     let onEndDrag: () -> Void
+    var onInlineDragChanged: ((CGFloat, OrbitMacSidebarClickDragNSView) -> Void)? = nil
+    var onInlineDragEnded: ((CGFloat) -> Void)? = nil
+    var onInlineDragCancelled: (() -> Void)? = nil
 
     func makeNSView(context: Context) -> OrbitMacSidebarClickDragNSView {
         let view = OrbitMacSidebarClickDragNSView(frame: .zero)
@@ -769,6 +845,7 @@ struct OrbitMacSidebarClickDragBridge: NSViewRepresentable {
     private func apply(to view: OrbitMacSidebarClickDragNSView) {
         view.isEnabled = isEnabled
         view.canDrag = canDrag
+        view.usesInlineDrag = usesInlineDrag
         view.dragTitle = dragTitle
         let nextTip: String? = tooltip.isEmpty ? nil : tooltip
         if view.toolTip != nextTip {
@@ -779,6 +856,9 @@ struct OrbitMacSidebarClickDragBridge: NSViewRepresentable {
         view.onSelect = onSelect
         view.onBeginDragPayload = onBeginDragPayload
         view.onEndDrag = onEndDrag
+        view.onInlineDragChanged = onInlineDragChanged
+        view.onInlineDragEnded = onInlineDragEnded
+        view.onInlineDragCancelled = onInlineDragCancelled
     }
 }
 

@@ -28,7 +28,7 @@ struct OrbitMacInspectorView: View {
     static let minSplitContainerWidth: CGFloat = 680
     static let minSplitPaneWidth: CGFloat = 320
     static let narrowHeaderCollapseThreshold: CGFloat = 380
-    static let tabDragPayloadPrefix: String = "orbit-inspector-tab::"
+    static let tabDragCoordinateSpaceName: String = "orbitInspectorTabStripSpace"
 
     @Bindable var store: OrbitMacAppStore
     @Bindable var preferences: OrbitMacWindowPreferences
@@ -39,9 +39,9 @@ struct OrbitMacInspectorView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @State var draggedTabId: String?
-    @State var dropTargetTabId: String?
-    @State var dropInsertAfter: Bool = true
+    @State var tabDragSession: InspectorTabDragSession? = nil
+    @State var tabDragEpoch: UInt64 = 0
+    @State var tabDragInterruptMonitor = OrbitLiveSwapInterruptMonitor()
     @State var tabWidthStore = OrbitInspectorTabWidthStore()
     @State var pendingUnsavedCloseQueue: [PendingDirtyTabClose] = []
     @State var isSavingPendingDirtyTab: Bool = false
@@ -49,6 +49,16 @@ struct OrbitMacInspectorView: View {
     /// open animations and live divider drags never re-evaluate the entire Inspector body.
     @State var isNarrowHeader: Bool = false
     @State var canSplitTabs: Bool = true
+
+    struct InspectorTabDragSession: Equatable {
+        let tabId: String
+        let fromIndex: Int
+        var overIndex: Int
+        var translationX: CGFloat
+        let slots: [OrbitLiveSwapSlot]
+        let orderedTabIds: [String]
+        var isSettling: Bool = false
+    }
 
     struct PendingDirtyTabClose: Identifiable, Equatable {
         var id: String { tab.id }
@@ -331,7 +341,22 @@ struct OrbitMacInspectorView: View {
                             .frame(height: 24)
                             .background(palette.activeRowFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                         } else {
-                            ForEach(openTabs) { tab in
+                            ForEach(Array(openTabs.enumerated()), id: \.element.id) { idx, tab in
+                                let isDragged = tabDragSession?.tabId == tab.id
+                                let isSettling = isDragged && (tabDragSession?.isSettling == true)
+                                let tabOffsetX: CGFloat = {
+                                    guard let session = tabDragSession else { return 0 }
+                                    if session.tabId == tab.id {
+                                        return session.translationX
+                                    }
+                                    return OrbitLiveSwapMath.neighborOffset(
+                                        index: idx,
+                                        fromIndex: session.fromIndex,
+                                        overIndex: session.overIndex,
+                                        slots: session.slots
+                                    )
+                                }()
+
                                 tabPill(
                                     tab: tab,
                                     isSelected: !isLaunchpadVisible && activeTab?.id == tab.id,
@@ -339,13 +364,48 @@ struct OrbitMacInspectorView: View {
                                     isUnseen: store.sidePanel.unseenTabIDs.contains(tab.id),
                                     openTabCount: openTabs.count,
                                     scopeKey: scopeKey,
-                                    palette: palette
+                                    palette: palette,
+                                    openTabs: openTabs,
+                                    isDragged: isDragged,
+                                    isSettling: isSettling
                                 )
                                 .id(tab.id)
+                                .offset(x: tabOffsetX)
+                                .zIndex(isDragged ? 10 : 0)
+                                .animation(
+                                    isDragged
+                                        ? nil
+                                        : OrbitMotion.resolve(
+                                            OrbitLiveSwapMath.neighborSpring,
+                                            reduceMotion: reduceMotion
+                                        ),
+                                    value: tabDragSession?.overIndex
+                                )
                             }
                         }
                     }
+                    .coordinateSpace(name: Self.tabDragCoordinateSpaceName)
                     .padding(.vertical, 1)
+                }
+                .onChange(of: tabDragSession != nil) { _, isDraggingNow in
+                    if isDraggingNow {
+                        tabDragInterruptMonitor.activate {
+                            rollbackActiveTabDrag()
+                        }
+                    } else {
+                        tabDragInterruptMonitor.deactivate()
+                    }
+                }
+                .onChange(of: scopeKey) { _, _ in
+                    cancelTabDragImmediately()
+                }
+                .onChange(of: openTabs.map(\.id)) { _, nextIds in
+                    if let session = tabDragSession, Set(session.orderedTabIds) != Set(nextIds) {
+                        cancelTabDragImmediately()
+                    }
+                }
+                .onDisappear {
+                    cancelTabDragImmediately()
                 }
                 .onAppear {
                     if let currentId = activeTab?.id, !isLaunchpadVisible {
@@ -492,9 +552,12 @@ struct OrbitMacInspectorView: View {
         isUnseen: Bool,
         openTabCount: Int,
         scopeKey: String,
-        palette: OrbitPalette
+        palette: OrbitPalette,
+        openTabs: [OrbitSidePanelTab],
+        isDragged: Bool,
+        isSettling: Bool
     ) -> some View {
-        let isDropTarget = dropTargetTabId == tab.id && draggedTabId != tab.id
+        let canDragTab = openTabs.count > 1
 
         OrbitInspectorCompactTabPill(
             isSelected: isSelected,
@@ -504,6 +567,7 @@ struct OrbitMacInspectorView: View {
         ) { isHovered in
             HStack(spacing: 4) {
                 Button {
+                    guard tabDragSession == nil else { return }
                     let optionHeld = NSEvent.modifierFlags.contains(.option)
                     if optionHeld && openTabCount > 1 {
                         store.workbench.isLaunchpadActiveByScopeKey[scopeKey] = false
@@ -588,51 +652,30 @@ struct OrbitMacInspectorView: View {
                     .onChange(of: geo.size.width) { _, w in tabWidthStore.widthsById[tab.id] = w }
             }
         )
-        .overlay(alignment: dropInsertAfter ? .trailing : .leading) {
-            if isDropTarget {
-                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                    .fill(palette.link)
-                    .frame(width: 2.5, height: 18)
-                    .offset(x: dropInsertAfter ? 2 : -2)
-            }
-        }
+        .orbitLiveSwapLiftSurface(
+            isDragged: isDragged,
+            isSettling: isSettling,
+            cornerRadius: 6,
+            palette: palette
+        )
+        .orbitGrabCursor(enabled: canDragTab, isDragging: isDragged && !isSettling)
         .overlay(
             OrbitMiddleClickCatcher {
-                if !tab.isPinned {
+                if !tab.isPinned && tabDragSession == nil {
                     requestCloseWorkbenchTab(tab)
                 }
             }
         )
-        .onDrag {
-            draggedTabId = tab.id
-            return NSItemProvider(object: "\(Self.tabDragPayloadPrefix)\(tab.id)" as NSString)
-        } preview: {
-            HStack(spacing: 6) {
-                Image(systemName: Self.iconName(for: tab))
-                    .font(.system(size: 11))
-                Text(tab.title)
-                    .font(.system(size: 11, weight: .medium))
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(palette.elevated, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-        }
-        .onDrop(
-            of: [.plainText, .utf8PlainText, .text],
-            delegate: OrbitInspectorTabDropDelegate(
-                targetTabId: tab.id,
-                tabWidth: tabWidthStore.width(for: tab.id),
-                tabWidthProvider: { [tabWidthStore, tabId = tab.id] in
-                    tabWidthStore.width(for: tabId)
-                },
-                payloadPrefix: Self.tabDragPayloadPrefix,
-                draggedTabId: $draggedTabId,
-                dropTargetTabId: $dropTargetTabId,
-                dropInsertAfter: $dropInsertAfter,
-                onReorder: { sourceId, targetId, insertAfter in
-                    store.sidePanel.reorderTabs(sourceId: sourceId, targetId: targetId, insertAfter: insertAfter)
+        .simultaneousGesture(
+            DragGesture(minimumDistance: OrbitLiveSwapMath.dragThresholdPt, coordinateSpace: .named(Self.tabDragCoordinateSpaceName))
+                .onChanged { value in
+                    guard canDragTab else { return }
+                    handleTabDragChanged(tabId: tab.id, rawTranslationX: value.translation.width, openTabs: openTabs)
                 }
-            )
+                .onEnded { value in
+                    guard canDragTab else { return }
+                    handleTabDragEnded(tabId: tab.id, rawTranslationX: value.translation.width)
+                }
         )
         .contextMenu {
             Button(tab.isPinned ? OrbitL10n.tr("Unpin Tab") : OrbitL10n.tr("Pin Tab")) {
@@ -882,6 +925,116 @@ struct OrbitMacInspectorView: View {
                 paneSlot: slot
             )
         }
+    }
+
+    private func handleTabDragChanged(
+        tabId: String,
+        rawTranslationX: CGFloat,
+        openTabs: [OrbitSidePanelTab]
+    ) {
+        if var active = tabDragSession {
+            guard active.tabId == tabId, !active.isSettling else { return }
+            let clamped = OrbitLiveSwapMath.clampDelta(rawTranslationX, fromIndex: active.fromIndex, slots: active.slots)
+            active.translationX = clamped
+            active.overIndex = OrbitLiveSwapMath.targetIndex(fromIndex: active.fromIndex, delta: clamped, slots: active.slots)
+            tabDragSession = active
+            return
+        }
+        guard openTabs.count > 1,
+              let fromIdx = openTabs.firstIndex(where: { $0.id == tabId }) else {
+            return
+        }
+        tabDragEpoch &+= 1
+        let slots = OrbitLiveSwapMath.variableSlots(
+            openTabs.map { ($0.id, tabWidthStore.width(for: $0.id)) },
+            spacing: 4
+        )
+        let clamped = OrbitLiveSwapMath.clampDelta(rawTranslationX, fromIndex: fromIdx, slots: slots)
+        let overIdx = OrbitLiveSwapMath.targetIndex(fromIndex: fromIdx, delta: clamped, slots: slots)
+        tabDragSession = InspectorTabDragSession(
+            tabId: tabId,
+            fromIndex: fromIdx,
+            overIndex: overIdx,
+            translationX: clamped,
+            slots: slots,
+            orderedTabIds: openTabs.map(\.id),
+            isSettling: false
+        )
+    }
+
+    private func handleTabDragEnded(tabId: String, rawTranslationX: CGFloat) {
+        guard var current = tabDragSession, current.tabId == tabId, !current.isSettling else { return }
+        let clamped = OrbitLiveSwapMath.clampDelta(rawTranslationX, fromIndex: current.fromIndex, slots: current.slots)
+        let targetIdx = OrbitLiveSwapMath.targetIndex(fromIndex: current.fromIndex, delta: clamped, slots: current.slots)
+        current.overIndex = targetIdx
+
+        let epoch = tabDragEpoch &+ 1
+        tabDragEpoch = epoch
+        let finalize: @MainActor () -> Void = {
+            guard tabDragEpoch == epoch else { return }
+            var tx = Transaction()
+            tx.disablesAnimations = true
+            withTransaction(tx) {
+                tabDragSession = nil
+            }
+            if targetIdx != current.fromIndex,
+               current.orderedTabIds.indices.contains(targetIdx) {
+                store.sidePanel.reorderTabs(
+                    sourceId: current.tabId,
+                    targetId: current.orderedTabIds[targetIdx],
+                    insertAfter: targetIdx > current.fromIndex
+                )
+            }
+        }
+
+        if targetIdx == current.fromIndex {
+            rollbackActiveTabDrag()
+            return
+        }
+        if reduceMotion {
+            finalize()
+            return
+        }
+        current.translationX = OrbitLiveSwapMath.settleDelta(
+            fromIndex: current.fromIndex,
+            targetIndex: targetIdx,
+            slots: current.slots
+        )
+        current.isSettling = true
+        withAnimation(.easeOut(duration: OrbitLiveSwapMath.settleDuration), completionCriteria: .removed) {
+            tabDragSession = current
+        } completion: {
+            MainActor.assumeIsolated {
+                finalize()
+            }
+        }
+    }
+
+    private func rollbackActiveTabDrag() {
+        guard var current = tabDragSession, !current.isSettling else { return }
+        let epoch = tabDragEpoch &+ 1
+        tabDragEpoch = epoch
+        if reduceMotion {
+            tabDragSession = nil
+            return
+        }
+        current.overIndex = current.fromIndex
+        current.translationX = 0
+        current.isSettling = true
+        withAnimation(.easeOut(duration: OrbitLiveSwapMath.rollbackDuration), completionCriteria: .removed) {
+            tabDragSession = current
+        } completion: {
+            MainActor.assumeIsolated {
+                guard tabDragEpoch == epoch else { return }
+                tabDragSession = nil
+            }
+        }
+    }
+
+    private func cancelTabDragImmediately() {
+        tabDragEpoch &+= 1
+        tabDragInterruptMonitor.deactivate()
+        tabDragSession = nil
     }
 
     static func iconName(for kind: OrbitSidePanelTabKind) -> String {

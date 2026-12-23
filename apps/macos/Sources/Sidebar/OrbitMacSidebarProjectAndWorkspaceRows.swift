@@ -13,7 +13,6 @@ struct OrbitMacProjectHeaderRow: View, Equatable {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovered: Bool = false
     @State private var isPressed: Bool = false
-    @State private var isDropTargeted: Bool = false
 
     static func == (lhs: OrbitMacProjectHeaderRow, rhs: OrbitMacProjectHeaderRow) -> Bool {
         lhs.router === rhs.router
@@ -24,7 +23,7 @@ struct OrbitMacProjectHeaderRow: View, Equatable {
 
     var body: some View {
         let btnSize = sizing.actionButtonSize
-        let resolvedDropPosition = isDropTargeted ? router.dropPosition(ontoProject: model) : nil
+        let isAnyDragging = router.inlineDragController?.isAnyDragging == true
 
         let rowContent = HStack(spacing: 6) {
             HStack(spacing: 7) {
@@ -130,8 +129,8 @@ struct OrbitMacProjectHeaderRow: View, Equatable {
         rowContent
             .orbitNativeSidebarRowSurface(
                 isSelected: isRenaming ? false : model.collapsedHasSelectedChild,
-                isHovered: isRenaming ? false : isHovered,
-                isPressed: isRenaming ? false : isPressed,
+                isHovered: isRenaming || isAnyDragging ? false : isHovered,
+                isPressed: isRenaming || isAnyDragging ? false : isPressed,
                 cornerRadius: sizing.rowCornerRadius
             )
             .overlay {
@@ -139,6 +138,7 @@ struct OrbitMacProjectHeaderRow: View, Equatable {
                     OrbitMacSidebarClickDragBridge(
                         isEnabled: true,
                         canDrag: model.canReorder,
+                        usesInlineDrag: true,
                         dragTitle: model.name,
                         tooltip: projectTooltip,
                         onPressChanged: { pressed in
@@ -157,13 +157,34 @@ struct OrbitMacProjectHeaderRow: View, Equatable {
                         },
                         onEndDrag: {
                             router.clearActiveDragPayload()
+                        },
+                        onInlineDragChanged: { deltaY, sourceView in
+                            router.inlineDragController?.handleProjectDragChanged(
+                                model: model,
+                                rawTranslationY: deltaY,
+                                rows: router.currentFlatRows,
+                                sizing: router.currentSizing,
+                                sourceView: sourceView
+                            )
+                        },
+                        onInlineDragEnded: { deltaY in
+                            guard let store = router.store else { return }
+                            router.inlineDragController?.handleDragEnded(
+                                draggedId: model.projectId,
+                                rawTranslationY: deltaY,
+                                store: store,
+                                reduceMotion: reduceMotion
+                            )
+                        },
+                        onInlineDragCancelled: {
+                            router.inlineDragController?.cancelActiveDrag(reduceMotion: reduceMotion)
                         }
                     )
                 }
             }
             .help(projectTooltip)
             .overlay(alignment: .trailing) {
-                if !isRenaming && (isHovered || model.isHostDisconnected) {
+                if !isRenaming && !isAnyDragging && (isHovered || model.isHostDisconnected) {
                     HStack(spacing: 2) {
                         if model.isHostDisconnected {
                             Button {
@@ -208,15 +229,6 @@ struct OrbitMacProjectHeaderRow: View, Equatable {
                     .padding(.trailing, sizing.horizontalInnerPadding)
                 }
             }
-            .overlay(alignment: resolvedDropPosition == .after ? .bottom : .top) {
-                if resolvedDropPosition != nil {
-                    RoundedRectangle(cornerRadius: 1, style: .continuous)
-                        .fill(palette.accentSky)
-                        .frame(height: 2)
-                        .padding(.horizontal, 6)
-                        .allowsHitTesting(false)
-                }
-            }
             .onHover { hovering in
                 if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
                     return
@@ -230,11 +242,6 @@ struct OrbitMacProjectHeaderRow: View, Equatable {
             }
             .onDisappear {
                 if isPressed { isPressed = false }
-            }
-            .dropDestination(for: String.self) { items, _ in
-                router.handleDrop(wireStrings: items, ontoProject: model)
-            } isTargeted: { targeted in
-                isDropTargeted = targeted
             }
             .orbitNativeContextMenu(isEnabled: !isRenaming) {
                 OrbitMacSidebarNativeMenuController.shared.buildProjectMenu(
@@ -308,7 +315,6 @@ struct OrbitMacWorkspaceHeaderRow: View, Equatable {
     @Environment(\.orbitPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovered: Bool = false
-    @State private var isDropTargeted: Bool = false
     @State private var isPeerPopoverPresented: Bool = false
 
     static func == (lhs: OrbitMacWorkspaceHeaderRow, rhs: OrbitMacWorkspaceHeaderRow) -> Bool {
@@ -480,17 +486,6 @@ struct OrbitMacWorkspaceHeaderRow: View, Equatable {
                 .padding(.trailing, sizing.horizontalInnerPadding)
             }
         }
-        .overlay {
-            if isDropTargeted {
-                RoundedRectangle(cornerRadius: sizing.rowCornerRadius, style: .continuous)
-                    .strokeBorder(palette.accentSky, lineWidth: 1.5)
-                    .background(
-                        RoundedRectangle(cornerRadius: sizing.rowCornerRadius, style: .continuous)
-                            .fill(palette.accentSky.opacity(0.09))
-                    )
-                    .allowsHitTesting(false)
-            }
-        }
         .onHover { hovering in
             if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
                 return
@@ -498,11 +493,6 @@ struct OrbitMacWorkspaceHeaderRow: View, Equatable {
             if isHovered != hovering {
                 isHovered = hovering
             }
-        }
-        .dropDestination(for: String.self) { items, _ in
-            router.handleDrop(wireStrings: items, ontoWorkspace: model)
-        } isTargeted: { targeted in
-            isDropTargeted = targeted
         }
         .help(workspaceTooltip())
         .orbitNativeContextMenu(isEnabled: !isRenaming) {
@@ -568,7 +558,6 @@ struct OrbitMacWorkspaceEmptyHintRow: View, Equatable {
     let router: OrbitMacSidebarActionRouter
 
     @Environment(\.orbitPalette) private var palette
-    @State private var isDropTargeted: Bool = false
 
     static func == (lhs: OrbitMacWorkspaceEmptyHintRow, rhs: OrbitMacWorkspaceEmptyHintRow) -> Bool {
         lhs.router === rhs.router
@@ -587,7 +576,7 @@ struct OrbitMacWorkspaceEmptyHintRow: View, Equatable {
                     : OrbitL10n.tr("Empty group")
             )
             .font(.system(size: sizing.secondaryFontSize))
-            .foregroundStyle(isDropTargeted ? palette.accentSky : palette.fgFaint)
+            .foregroundStyle(palette.fgFaint)
             .lineLimit(1)
             Spacer()
         }
@@ -595,26 +584,6 @@ struct OrbitMacWorkspaceEmptyHintRow: View, Equatable {
         .padding(.trailing, sizing.horizontalInnerPadding)
         .frame(height: sizing.secondaryRowHeight)
         .contentShape(Rectangle())
-        .overlay {
-            if isDropTargeted {
-                RoundedRectangle(cornerRadius: sizing.secondaryCornerRadius, style: .continuous)
-                    .strokeBorder(palette.accentSky, lineWidth: 1.5)
-                    .background(
-                        RoundedRectangle(cornerRadius: sizing.secondaryCornerRadius, style: .continuous)
-                            .fill(palette.accentSky.opacity(0.09))
-                    )
-                    .allowsHitTesting(false)
-            }
-        }
-        .dropDestination(for: String.self) { items, _ in
-            router.handleDropIntoEmptyWorkspace(
-                wireStrings: items,
-                projectId: projectId,
-                workspaceId: workspaceId
-            )
-        } isTargeted: { targeted in
-            isDropTargeted = targeted
-        }
     }
 }
 

@@ -565,6 +565,15 @@ export interface CliHarnessStatusDto {
   can_update: boolean;
   update_command_preview?: string | null;
   install_hint?: string | null;
+  auth_status?: string | null;
+  can_guided_login?: boolean;
+  login_hint?: string | null;
+  can_install?: boolean;
+  install_method?: string;
+  install_preview?: string | null;
+  requires_runtime_bootstrap?: boolean;
+  managed_by_orbit?: boolean;
+  can_uninstall?: boolean;
 }
 
 export interface CliHarnessUpdateItemResultDto {

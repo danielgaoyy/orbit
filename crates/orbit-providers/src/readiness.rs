@@ -10,7 +10,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use orbit_protocol::ProviderKind;
-use serde::{Deserialize, Serialize};
+pub use orbit_protocol::{ProviderAuthStatus, ProviderReadinessInfo};
 use serde_json::Value;
 
 #[cfg(test)]
@@ -30,27 +30,6 @@ pub const PRIMARY_READINESS_PROVIDERS: [ProviderKind; 7] = [
     ProviderKind::OpenCode,
     ProviderKind::Copilot,
 ];
-
-/// Coarse local authentication/session readiness status for a coding agent CLI.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProviderAuthStatus {
-    Authenticated,
-    Unauthenticated,
-    Unknown,
-}
-
-/// Snapshot of a local coding agent CLI's installation and login readiness.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProviderReadinessInfo {
-    pub kind: ProviderKind,
-    pub display_name: String,
-    pub installed: bool,
-    pub executable_path: Option<String>,
-    pub auth_status: ProviderAuthStatus,
-    pub install_hint: String,
-    pub login_hint: String,
-}
 
 /// Fast, non-blocking local readiness probe covering primary native providers plus any
 /// additional installed native providers on this machine.
@@ -746,8 +725,8 @@ impl HintTargetOs {
 }
 
 /// Return OS-appropriate `(install_hint, login_hint)` onboarding commands for `kind`.
-/// Windows never recommends `brew install` or `curl ... | bash`, returning native PowerShell,
-/// `npm`, `winget`, or `uv` commands instead.
+/// Windows never recommends `brew install` or `curl ... | bash`; Linux never recommends
+/// macOS-centric `brew install`.
 pub fn provider_hints_for_os(kind: ProviderKind, os: HintTargetOs) -> (&'static str, &'static str) {
     match os {
         HintTargetOs::Windows => match kind {
@@ -756,16 +735,19 @@ pub fn provider_hints_for_os(kind: ProviderKind, os: HintTargetOs) -> (&'static 
                 "claude auth login",
             ),
             ProviderKind::Codex => ("npm install -g @openai/codex", "codex login"),
-            ProviderKind::Antigravity => ("winget install Google.Antigravity", "agy auth login"),
+            ProviderKind::Antigravity => (
+                "irm https://antigravity.google/cli/install.ps1 | iex",
+                "agy login",
+            ),
             ProviderKind::GeminiCli => ("npm install -g @google/gemini-cli", "gemini"),
             ProviderKind::CursorAgent => (
-                "irm https://cursor.com/install.ps1 | iex",
+                "irm 'https://cursor.com/install?win32=true' | iex",
                 "cursor-agent login",
             ),
             ProviderKind::OpenCode => ("npm install -g opencode-ai", "opencode auth login"),
             ProviderKind::Copilot => ("npm install -g @github/copilot", "copilot login"),
             ProviderKind::Goose => (
-                "irm https://github.com/block/goose/releases/download/stable/download_cli.ps1 | iex",
+                "irm https://github.com/aaif-goose/goose/releases/download/stable/download_cli.ps1 | iex",
                 "goose configure",
             ),
             ProviderKind::Pi => ("npm install -g @mariozechner/pi-coding-agent", "pi"),
@@ -775,13 +757,13 @@ pub fn provider_hints_for_os(kind: ProviderKind, os: HintTargetOs) -> (&'static 
             ProviderKind::Augment => ("npm install -g @augmentcode/auggie", "auggie login"),
             ProviderKind::Acp => ("", ""),
         },
-        HintTargetOs::MacOs | HintTargetOs::Linux => match kind {
+        HintTargetOs::MacOs => match kind {
             ProviderKind::ClaudeCode => (
-                "npm install -g @anthropic-ai/claude-code",
+                "curl -fsSL https://claude.ai/install.sh | bash",
                 "claude auth login",
             ),
             ProviderKind::Codex => ("npm install -g @openai/codex", "codex login"),
-            ProviderKind::Antigravity => ("brew install antigravity-cli", "agy auth login"),
+            ProviderKind::Antigravity => ("brew install antigravity-cli", "agy login"),
             ProviderKind::GeminiCli => ("npm install -g @google/gemini-cli", "gemini"),
             ProviderKind::CursorAgent => (
                 "curl https://cursor.com/install -fsS | bash",
@@ -790,6 +772,37 @@ pub fn provider_hints_for_os(kind: ProviderKind, os: HintTargetOs) -> (&'static 
             ProviderKind::OpenCode => ("brew install opencode", "opencode auth login"),
             ProviderKind::Copilot => ("npm install -g @github/copilot", "copilot login"),
             ProviderKind::Goose => ("brew install block-goose-cli", "goose configure"),
+            ProviderKind::Pi => ("npm install -g @mariozechner/pi-coding-agent", "pi"),
+            ProviderKind::Kimi => ("uv tool install kimi-cli", "kimi login"),
+            ProviderKind::Cline => ("npm install -g cline", "cline auth"),
+            ProviderKind::MistralVibe => ("uv tool install mistral-vibe", "vibe"),
+            ProviderKind::Augment => ("npm install -g @augmentcode/auggie", "auggie login"),
+            ProviderKind::Acp => ("", ""),
+        },
+        HintTargetOs::Linux => match kind {
+            ProviderKind::ClaudeCode => (
+                "curl -fsSL https://claude.ai/install.sh | bash",
+                "claude auth login",
+            ),
+            ProviderKind::Codex => ("npm install -g @openai/codex", "codex login"),
+            ProviderKind::Antigravity => (
+                "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+                "agy login",
+            ),
+            ProviderKind::GeminiCli => ("npm install -g @google/gemini-cli", "gemini"),
+            ProviderKind::CursorAgent => (
+                "curl https://cursor.com/install -fsS | bash",
+                "cursor-agent login",
+            ),
+            ProviderKind::OpenCode => (
+                "curl -fsSL https://opencode.ai/install | bash",
+                "opencode auth login",
+            ),
+            ProviderKind::Copilot => ("npm install -g @github/copilot", "copilot login"),
+            ProviderKind::Goose => (
+                "curl -fsSL https://github.com/aaif-goose/goose/releases/download/stable/download_cli.sh | bash",
+                "goose configure",
+            ),
             ProviderKind::Pi => ("npm install -g @mariozechner/pi-coding-agent", "pi"),
             ProviderKind::Kimi => ("uv tool install kimi-cli", "kimi login"),
             ProviderKind::Cline => ("npm install -g cline", "cline auth"),
@@ -1639,16 +1652,39 @@ mod tests {
                 !mac_login.is_empty(),
                 "macOS login hint missing for {kind:?}"
             );
+            let (linux_install, linux_login) = provider_hints_for_os(kind, HintTargetOs::Linux);
+            assert!(
+                !linux_install.is_empty(),
+                "Linux install hint missing for {kind:?}"
+            );
+            assert!(
+                !linux_login.is_empty(),
+                "Linux login hint missing for {kind:?}"
+            );
+            assert!(
+                !linux_install.to_ascii_lowercase().contains("brew install"),
+                "Linux install hint for {kind:?} must never recommend brew: {linux_install}"
+            );
         }
 
-        // Spot-check specific Windows vs macOS differences
+        // Spot-check specific Windows vs macOS vs Linux differences and accurate login commands
         assert_eq!(
-            provider_hints_for_os(ProviderKind::Antigravity, HintTargetOs::Windows).0,
-            "winget install Google.Antigravity"
+            provider_hints_for_os(ProviderKind::Antigravity, HintTargetOs::Windows),
+            (
+                "irm https://antigravity.google/cli/install.ps1 | iex",
+                "agy login"
+            )
         );
         assert_eq!(
-            provider_hints_for_os(ProviderKind::Antigravity, HintTargetOs::MacOs).0,
-            "brew install antigravity-cli"
+            provider_hints_for_os(ProviderKind::Antigravity, HintTargetOs::MacOs),
+            ("brew install antigravity-cli", "agy login")
+        );
+        assert_eq!(
+            provider_hints_for_os(ProviderKind::Antigravity, HintTargetOs::Linux),
+            (
+                "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+                "agy login"
+            )
         );
         assert_eq!(
             provider_hints_for_os(ProviderKind::OpenCode, HintTargetOs::Windows).0,
@@ -1659,8 +1695,12 @@ mod tests {
             "brew install opencode"
         );
         assert_eq!(
+            provider_hints_for_os(ProviderKind::OpenCode, HintTargetOs::Linux).0,
+            "curl -fsSL https://opencode.ai/install | bash"
+        );
+        assert_eq!(
             provider_hints_for_os(ProviderKind::CursorAgent, HintTargetOs::Windows).0,
-            "irm https://cursor.com/install.ps1 | iex"
+            "irm 'https://cursor.com/install?win32=true' | iex"
         );
         assert_eq!(
             provider_hints_for_os(ProviderKind::CursorAgent, HintTargetOs::MacOs).0,

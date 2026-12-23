@@ -477,7 +477,7 @@ async fn probe_claude_initialize_models(executable: &Path) -> Option<ProviderMod
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
-        crate::shell_snapshot::apply_cached_shell_env(&mut cmd);
+        crate::shell_snapshot::apply_login_shell_env_async(&mut cmd).await;
         let mut child = cmd.spawn().ok()?;
 
         let mut stdin = child.stdin.take()?;
@@ -534,7 +534,7 @@ pub async fn probe_claude_models(executable: Option<&Path>) -> ProviderModelCata
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
-        crate::shell_snapshot::apply_cached_shell_env(&mut cmd);
+        crate::shell_snapshot::apply_login_shell_env_async(&mut cmd).await;
         let child = cmd.spawn().ok()?;
         let out = child.wait_with_output().await.ok()?;
         parse_semver_prefix(&String::from_utf8_lossy(&out.stdout))

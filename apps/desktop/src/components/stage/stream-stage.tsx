@@ -11,8 +11,10 @@ import {
   type CSSProperties,
 } from "react";
 import { type ReactVirtualizer } from "@tanstack/react-virtual";
-import { GitBranch, RotateCcw } from "lucide-react";
+import { GitBranch, Laptop, Plus, RefreshCw, RotateCcw } from "lucide-react";
 import { ComposerGoalShelf } from "@/components/composer/composer-goal-shelf";
+import { LaunchpadCliInstallCard } from "@/components/onboarding/cli-setup-card";
+import { Button } from "@/components/ui/button";
 import { ComposerPlanShelf } from "@/components/composer/composer-plan-shelf";
 import {
   planSourceTurn,
@@ -45,6 +47,8 @@ import {
   type StageTurnView,
   type TimelineItemView,
   isAgentForegroundRunning,
+  isTauriRuntime,
+  orbitIpc,
 } from "@/lib/orbit-ipc";
 import { useFileDrop } from "@/lib/drag/use-file-drop";
 import { useI18n } from "@/lib/i18n";
@@ -129,6 +133,16 @@ function stageDroppedComposerFiles(files: File[], container: HTMLElement | null)
 const NewSessionLaunchpad = memo(function NewSessionLaunchpad() {
   const { t } = useI18n();
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const selectedHostId = useOrbitSelector((s) => s.selectedHostId);
+  const showZeroCliInstallCard = useOrbitSelector((s) => {
+    if (!s.selectedHostId) return false;
+    const detail = s.hostDetails[s.selectedHostId];
+    const card = detail?.host ?? s.fleet.hosts.find((h) => h.host_id === s.selectedHostId);
+    if (!card || !card.connection_state.startsWith("online")) return false;
+    if (card.available_providers.length > 0) return false;
+    const hasInstalledAcp = Boolean(detail?.acp_agents?.some((a) => a.installed && a.spec.enabled));
+    return !hasInstalledAcp;
+  });
   const { isDraggingFiles, dropHandlers } = useFileDrop({
     onDropFiles: (files) => stageDroppedComposerFiles(files, containerRef.current),
   });
@@ -142,7 +156,11 @@ const NewSessionLaunchpad = memo(function NewSessionLaunchpad() {
         <h1 className="text-ink-primary px-1 text-center text-[24px] font-medium tracking-[-0.02em]">
           {t("composer.heroTitle")}
         </h1>
-        <OmniComposer variant="hero" stageDraggingFiles={isDraggingFiles} externalDropSurface />
+        {showZeroCliInstallCard && selectedHostId ? (
+          <LaunchpadCliInstallCard hostId={selectedHostId} />
+        ) : (
+          <OmniComposer variant="hero" stageDraggingFiles={isDraggingFiles} externalDropSurface />
+        )}
       </div>
       <FileDropOverlay visible={isDraggingFiles} label={t("composer.dropToAttach")} />
     </div>
@@ -293,6 +311,9 @@ export function StreamStage() {
   const isAgentRunning = isAgentForegroundRunning(currentAgent);
   const fleetHydrated = useOrbitSelector((s) => s.fleetHydrated);
   const bootstrapError = useOrbitSelector((s) => s.bootstrapError);
+  const localBootstrapStage = useOrbitSelector((s) => s.fleet.local_bootstrap?.stage ?? "idle");
+  const localBootstrapError = useOrbitSelector((s) => s.fleet.local_bootstrap?.error ?? null);
+  const localBootstrapOptedOut = useOrbitSelector((s) => Boolean(s.fleet.local_bootstrap?.opted_out));
 
   const stageTurns = stageView?.turns ?? EMPTY_TURNS;
   const latestTurn = stageTurns.at(-1) ?? null;
@@ -1501,9 +1522,73 @@ export function StreamStage() {
     if (!fleetHydrated) {
       return <StageHydratingFallback bootstrapError={bootstrapError} />;
     }
+    if (!isTauriRuntime()) {
+      return (
+        <div className="text-muted-foreground flex flex-1 items-center justify-center text-[13px]">
+          {t("stage.selectHost")}
+        </div>
+      );
+    }
+    const isStartingLocal =
+      !localBootstrapOptedOut &&
+      (localBootstrapStage === "installing_runtime" ||
+        localBootstrapStage === "starting_daemon" ||
+        localBootstrapStage === "connecting" ||
+        localBootstrapStage === "idle");
+    if (isStartingLocal) {
+      const label =
+        localBootstrapStage === "installing_runtime"
+          ? t("onboarding.localInstalling")
+          : localBootstrapStage === "connecting"
+            ? t("onboarding.localConnecting")
+            : t("onboarding.localStarting");
+      return (
+        <div className="text-muted-foreground flex flex-1 flex-col items-center justify-center gap-3 px-6 text-center text-[13px]">
+          <OrbitSpinner size={18} />
+          <span>{label}</span>
+        </div>
+      );
+    }
     return (
-      <div className="text-muted-foreground flex flex-1 items-center justify-center text-[13px]">
-        {t("stage.selectHost")}
+      <div className="flex flex-1 flex-col items-center justify-center gap-4 px-6 text-center">
+        <div className="bg-surface-recessed border-border-subtle text-ink-secondary inline-flex size-10 items-center justify-center rounded-xl border">
+          <Laptop className="size-4.5 stroke-[1.75]" />
+        </div>
+        <div className="max-w-[380px] space-y-1">
+          <div className="text-ink-primary text-[14px] font-medium">
+            {localBootstrapStage === "failed"
+              ? t("onboarding.localFailed")
+              : t("onboarding.localOptedOut")}
+          </div>
+          {localBootstrapError && (
+            <div className="text-signal-danger text-[12px]">{localBootstrapError}</div>
+          )}
+        </div>
+        <div className="flex flex-wrap items-center justify-center gap-2">
+          <Button
+            type="button"
+            size="sm"
+            onClick={() => {
+              void orbitIpc.retryLocalBootstrap();
+            }}
+          >
+            <RefreshCw className="size-3.5" />
+            <span>
+              {localBootstrapOptedOut
+                ? t("onboarding.connectThisMachine")
+                : t("onboarding.retryLocal")}
+            </span>
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() => orbitActions.openSettings("add_host")}
+          >
+            <Plus className="size-3.5" />
+            <span>{t("onboarding.addRemoteHost")}</span>
+          </Button>
+        </div>
       </div>
     );
   }

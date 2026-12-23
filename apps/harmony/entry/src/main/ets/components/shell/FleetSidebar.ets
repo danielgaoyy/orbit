@@ -1904,27 +1904,13 @@ export struct FleetSidebar {
               .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgSecondary, FontWeight.Normal))
               .lineHeight(OrbitTokens.LINE_HEIGHT_CODE)
 
-            Button($r('app.string.sidebar_connectLocalDaemon'), { type: ButtonType.Capsule, stateEffect: true })
+            Button($r('app.string.settings_scan_qr_code'), { type: ButtonType.Capsule, stateEffect: true })
               .attributeModifier(
                 orbitButtonSubhead(ORBIT_COLOR.onAccent, ORBIT_COLOR.accentPrimaryFill)
               )
               .width('100%')
               .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
               .margin({ top: OrbitTokens.SPACE_XS })
-              .onClick((): void => {
-                if (this.store.shellStore.shouldSuppressSidebarTap()) {
-                  return;
-                }
-                this.store.triggerHapticPreset('action');
-                this.store.discoverAndPairLocalDaemon();
-              }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
-
-            Button($r('app.string.sidebar_pairRemoteHost'), { type: ButtonType.Capsule, stateEffect: true })
-              .attributeModifier(
-                orbitButtonSubhead(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.subtleSurface)
-              )
-              .width('100%')
-              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
               .onClick((): void => {
                 if (this.store.shellStore.shouldSuppressSidebarTap()) {
                   return;

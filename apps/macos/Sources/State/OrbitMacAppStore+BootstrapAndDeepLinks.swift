@@ -50,27 +50,13 @@ extension OrbitMacAppStore {
                 }
             }
 
-            #if !DEBUG
             let desktop = opened.session.desktop
-            let syncResult: FfiLocalDaemonSyncResult? = await OrbitCoreExecutor.shared.run(lane: .utility) {
-                let res = try? desktop.syncLocalDaemon(force: false)
-                if let res, res.status != "skipped_dev" {
-                    let hasLocalHost = core.fleetOverview().hosts.contains(where: \.isLocal)
-                    if !hasLocalHost {
-                        _ = try? desktop.pairLocalHost()
-                    }
-                }
-                return res
-            }
-            guard self.session != nil, self.sessionGeneration == bootGeneration else {
-                slashCommandsTask.cancel()
-                return
-            }
-            self.localDaemonSyncResult = syncResult
-            #endif
-
             await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
                 core.connectAllHosts()
+                // Unified non-blocking local daemon bootstrap: stages bundled runtime if needed,
+                // attaches with 0ms restart if already healthy, or starts `orbit daemon up`
+                // while honoring user opt-out if the local host was explicitly removed.
+                try? desktop.ensureLocalDaemonReady(forceRetry: false)
             }
             guard self.session != nil, self.sessionGeneration == bootGeneration else {
                 slashCommandsTask.cancel()

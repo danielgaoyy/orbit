@@ -1578,6 +1578,68 @@ private struct OrbitStageEmptyStateView: View {
                             Color.clear
                                 .frame(width: 1, height: 1)
                         }
+                    } else if store.fleet.hosts.isEmpty {
+                        let bootstrap = store.fleet.localBootstrap
+                        let stage = bootstrap?.stage ?? "idle"
+                        let optedOut = bootstrap?.optedOut ?? false
+                        if !optedOut && (stage == "installing_runtime" || stage == "starting_daemon" || stage == "connecting" || stage == "idle") {
+                            OrbitMacActivitySpinner(.compact)
+                            Text(
+                                stage == "installing_runtime"
+                                    ? OrbitL10n.tr("Preparing local Orbit runtime…")
+                                    : (stage == "connecting"
+                                        ? OrbitL10n.tr("Connecting to this Mac…")
+                                        : OrbitL10n.tr("Starting local Orbit engine…"))
+                            )
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(palette.fgSecondary)
+                        } else {
+                            Image(systemName: "laptopcomputer")
+                                .font(.system(size: 22, weight: .light))
+                                .foregroundStyle(palette.fgMuted)
+                            Text(
+                                stage == "failed"
+                                    ? OrbitL10n.tr("Couldn't start local Orbit engine")
+                                    : OrbitL10n.tr("This Mac is disconnected")
+                            )
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(palette.fgPrimary)
+                            if let err = bootstrap?.error, !err.isEmpty {
+                                Text(err)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(palette.danger)
+                                    .multilineTextAlignment(.center)
+                                    .frame(maxWidth: 400)
+                            }
+                            HStack(spacing: 10) {
+                                Button(optedOut ? OrbitL10n.tr("Connect This Mac") : OrbitL10n.tr("Retry")) {
+                                    if let desktop = store.session?.desktop {
+                                        Task.detached(priority: .userInitiated) {
+                                            try? desktop.ensureLocalDaemonReady(forceRetry: true)
+                                        }
+                                    }
+                                }
+                                .buttonStyle(OrbitMacProminentCapsuleButtonStyle())
+                                .orbitPointingHandCursor()
+
+                                Button(OrbitL10n.tr("Add Remote Host")) {
+                                    onOpenSettings()
+                                }
+                                .controlSize(.small)
+                                .orbitPointingHandCursor()
+                            }
+                            .padding(.top, 4)
+                        }
+                    } else if store.isDraftNewSession,
+                              let activeHost = store.activeHost,
+                              (activeHost.connectionState == .onlineDirect || activeHost.connectionState == .onlineRelay),
+                              activeHost.availableProviders.isEmpty,
+                              (store.fleet.detail(forHostId: activeHost.hostId)?.acpAgents.contains(where: { $0.installed && $0.spec.enabled }) != true) {
+                        OrbitMacZeroCliInstallCard(
+                            store: store,
+                            hostId: activeHost.hostId,
+                            palette: palette
+                        )
                     } else {
                         Image(systemName: "sparkles")
                             .font(.system(size: 20, weight: .light))

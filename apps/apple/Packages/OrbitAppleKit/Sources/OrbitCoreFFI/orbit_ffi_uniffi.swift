@@ -1082,6 +1082,13 @@ public protocol OrbitDesktopCoreProtocol: AnyObject, Sendable {
     
     func applyRelayToAllHosts(rawRelayUrl: String) throws  -> UInt32
     
+    /**
+     * Trigger non-blocking automatic local daemon startup, runtime staging, and loopback attach.
+     */
+    func ensureLocalDaemonReady(forceRetry: Bool) throws 
+    
+    func getLocalBootstrapStatus() throws  -> FfiLocalBootstrapStatus
+    
     func getLocalMachineInfo() throws  -> FfiLocalMachineInfo
     
     /**
@@ -1494,6 +1501,27 @@ open func applyRelayToAllHosts(rawRelayUrl: String)throws  -> UInt32  {
     uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_apply_relay_to_all_hosts(
             self.uniffiCloneHandle(),
         FfiConverterString.lower(rawRelayUrl),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Trigger non-blocking automatic local daemon startup, runtime staging, and loopback attach.
+     */
+open func ensureLocalDaemonReady(forceRetry: Bool)throws   {try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_ensure_local_daemon_ready(
+            self.uniffiCloneHandle(),
+        FfiConverterBool.lower(forceRetry),uniffiCallStatus
+    )
+}
+}
+    
+open func getLocalBootstrapStatus()throws  -> FfiLocalBootstrapStatus  {
+    return try  FfiConverterTypeFfiLocalBootstrapStatus_lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitdesktopcore_get_local_bootstrap_status(
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
 }
@@ -3221,6 +3249,8 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     
     func buildSideQuestionContext(hostId: String, agentId: String, maxChars: UInt32?)  -> String
     
+    func cancelCliHarnessInstall(hostId: String, jobId: String) throws 
+    
     func cancelConditionalTimer(hostId: String, timerId: String) throws  -> FfiConditionalTimerRecord
     
     func cancelSideQuestion(hostId: String, requestId: String) throws 
@@ -3355,6 +3385,8 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     
     func hostDetail(hostId: String)  -> FfiHostDetail?
     
+    func installCliHarnessJson(hostId: String, harnessId: String, exposeInLocalBin: Bool) throws  -> String
+    
     func interruptAgent(hostId: String, agentId: String) 
     
     func interruptAgentAndContinue(hostId: String, agentId: String) 
@@ -3446,6 +3478,8 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     func refreshAcpRegistry(hostId: String, registryUrl: String?) throws  -> FfiAcpRegistryRefreshResult
     
     func refreshHost(hostId: String) 
+    
+    func refreshHostCapabilitiesJson(hostId: String, force: Bool) throws  -> String
     
     func refreshPendingPermissions(hostId: String) 
     
@@ -3592,6 +3626,8 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     func uiPreferencesJson()  -> String
     
     func unarchiveAgent(hostId: String, agentId: String) 
+    
+    func uninstallCliHarness(hostId: String, harnessId: String) throws  -> Bool
     
     func unregisterPushDevice(hostId: String, deviceId: String) throws  -> FfiPushDevicesSnapshot
     
@@ -4058,6 +4094,16 @@ open func buildSideQuestionContext(hostId: String, agentId: String, maxChars: UI
         FfiConverterOptionUInt32.lower(maxChars),uniffiCallStatus
     )
 })
+}
+    
+open func cancelCliHarnessInstall(hostId: String, jobId: String)throws   {try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_cancel_cli_harness_install(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(jobId),uniffiCallStatus
+    )
+}
 }
     
 open func cancelConditionalTimer(hostId: String, timerId: String)throws  -> FfiConditionalTimerRecord  {
@@ -4785,6 +4831,18 @@ open func hostDetail(hostId: String) -> FfiHostDetail?  {
 })
 }
     
+open func installCliHarnessJson(hostId: String, harnessId: String, exposeInLocalBin: Bool)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_install_cli_harness_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(harnessId),
+        FfiConverterBool.lower(exposeInLocalBin),uniffiCallStatus
+    )
+})
+}
+    
 open func interruptAgent(hostId: String, agentId: String)  {try! rustCall() {
         uniffiCallStatus in
     uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_interrupt_agent(
@@ -5269,6 +5327,17 @@ open func refreshHost(hostId: String)  {try! rustCall() {
         FfiConverterString.lower(hostId),uniffiCallStatus
     )
 }
+}
+    
+open func refreshHostCapabilitiesJson(hostId: String, force: Bool)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_refresh_host_capabilities_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterBool.lower(force),uniffiCallStatus
+    )
+})
 }
     
 open func refreshPendingPermissions(hostId: String)  {try! rustCall() {
@@ -6069,6 +6138,17 @@ open func unarchiveAgent(hostId: String, agentId: String)  {try! rustCall() {
         FfiConverterString.lower(agentId),uniffiCallStatus
     )
 }
+}
+    
+open func uninstallCliHarness(hostId: String, harnessId: String)throws  -> Bool  {
+    return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_uninstall_cli_harness(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(harnessId),uniffiCallStatus
+    )
+})
 }
     
 open func unregisterPushDevice(hostId: String, deviceId: String)throws  -> FfiPushDevicesSnapshot  {
@@ -13458,15 +13538,17 @@ public struct FfiFleetOverview: Equatable, Hashable {
     public var hosts: [FfiHostCard]
     public var projects: [FfiClientProject]
     public var projectOrder: [String]
+    public var localBootstrap: FfiLocalBootstrapStatus?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(revision: UInt64, totalPendingApprovals: UInt32, hosts: [FfiHostCard], projects: [FfiClientProject], projectOrder: [String]) {
+    public init(revision: UInt64, totalPendingApprovals: UInt32, hosts: [FfiHostCard], projects: [FfiClientProject], projectOrder: [String], localBootstrap: FfiLocalBootstrapStatus? = nil) {
         self.revision = revision
         self.totalPendingApprovals = totalPendingApprovals
         self.hosts = hosts
         self.projects = projects
         self.projectOrder = projectOrder
+        self.localBootstrap = localBootstrap
     }
 
     
@@ -13489,7 +13571,8 @@ public struct FfiConverterTypeFfiFleetOverview: FfiConverterRustBuffer {
                 totalPendingApprovals: FfiConverterUInt32.read(from: &buf), 
                 hosts: FfiConverterSequenceTypeFfiHostCard.read(from: &buf), 
                 projects: FfiConverterSequenceTypeFfiClientProject.read(from: &buf), 
-                projectOrder: FfiConverterSequenceString.read(from: &buf)
+                projectOrder: FfiConverterSequenceString.read(from: &buf), 
+                localBootstrap: FfiConverterOptionTypeFfiLocalBootstrapStatus.read(from: &buf)
         )
     }
 
@@ -13499,6 +13582,7 @@ public struct FfiConverterTypeFfiFleetOverview: FfiConverterRustBuffer {
         FfiConverterSequenceTypeFfiHostCard.write(value.hosts, into: &buf)
         FfiConverterSequenceTypeFfiClientProject.write(value.projects, into: &buf)
         FfiConverterSequenceString.write(value.projectOrder, into: &buf)
+        FfiConverterOptionTypeFfiLocalBootstrapStatus.write(value.localBootstrap, into: &buf)
     }
 }
 
@@ -14655,10 +14739,11 @@ public struct FfiHostCard: Equatable, Hashable {
     public var boardCasSupported: Bool
     public var composerDraftSyncSupported: Bool
     public var supportsRichSideSessions: Bool
+    public var supportsCliInstall: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(hostId: String, displayName: String, hostname: String, customName: String?, sshAlias: String?, routeMode: FfiHostRouteMode, remoteDaemonPort: UInt16, customDirectEndpoint: String?, viaSshTunnel: Bool, lastPingMs: UInt32?, daemonVersion: String?, daemonProtocolVersion: UInt32?, clientProtocolVersion: UInt32, osArch: String?, daemonPubkeyB64: String, directEndpoints: [String], relayUrl: String?, connectionState: FfiConnectionState, lastError: String?, availableProviders: [FfiProviderKind], workspaceCount: UInt32, agentCount: UInt32, pendingApprovalCount: UInt32, supportsServerQueue: Bool, isLocal: Bool, meshParticipate: Bool, supportsSafeQueueFlush: Bool = false, boardCasSupported: Bool = false, composerDraftSyncSupported: Bool = false, supportsRichSideSessions: Bool = false) {
+    public init(hostId: String, displayName: String, hostname: String, customName: String?, sshAlias: String?, routeMode: FfiHostRouteMode, remoteDaemonPort: UInt16, customDirectEndpoint: String?, viaSshTunnel: Bool, lastPingMs: UInt32?, daemonVersion: String?, daemonProtocolVersion: UInt32?, clientProtocolVersion: UInt32, osArch: String?, daemonPubkeyB64: String, directEndpoints: [String], relayUrl: String?, connectionState: FfiConnectionState, lastError: String?, availableProviders: [FfiProviderKind], workspaceCount: UInt32, agentCount: UInt32, pendingApprovalCount: UInt32, supportsServerQueue: Bool, isLocal: Bool, meshParticipate: Bool, supportsSafeQueueFlush: Bool = false, boardCasSupported: Bool = false, composerDraftSyncSupported: Bool = false, supportsRichSideSessions: Bool = false, supportsCliInstall: Bool = false) {
         self.hostId = hostId
         self.displayName = displayName
         self.hostname = hostname
@@ -14689,6 +14774,7 @@ public struct FfiHostCard: Equatable, Hashable {
         self.boardCasSupported = boardCasSupported
         self.composerDraftSyncSupported = composerDraftSyncSupported
         self.supportsRichSideSessions = supportsRichSideSessions
+        self.supportsCliInstall = supportsCliInstall
     }
 
     
@@ -14736,7 +14822,8 @@ public struct FfiConverterTypeFfiHostCard: FfiConverterRustBuffer {
                 supportsSafeQueueFlush: FfiConverterBool.read(from: &buf), 
                 boardCasSupported: FfiConverterBool.read(from: &buf), 
                 composerDraftSyncSupported: FfiConverterBool.read(from: &buf), 
-                supportsRichSideSessions: FfiConverterBool.read(from: &buf)
+                supportsRichSideSessions: FfiConverterBool.read(from: &buf), 
+                supportsCliInstall: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -14771,6 +14858,7 @@ public struct FfiConverterTypeFfiHostCard: FfiConverterRustBuffer {
         FfiConverterBool.write(value.boardCasSupported, into: &buf)
         FfiConverterBool.write(value.composerDraftSyncSupported, into: &buf)
         FfiConverterBool.write(value.supportsRichSideSessions, into: &buf)
+        FfiConverterBool.write(value.supportsCliInstall, into: &buf)
     }
 }
 
@@ -14821,10 +14909,12 @@ public struct FfiHostDetail: Equatable, Hashable {
     public var workspaceScripts: [String: [FfiWorkspaceScriptInfo]]?
     public var accountSlotsSnapshotJson: String?
     public var accountSlotsSnapshot: FfiAccountSlotsSnapshot?
+    public var providerReadinessJson: String?
+    public var cliInstallJobsJson: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(revision: UInt64, host: FfiHostCard, discoveredProjects: [FfiDiscoveredProject], directoryListing: FfiDirectoryListing?, providerCatalogs: [FfiProviderModelCatalog], workspaces: [FfiWorkspaceSummary], agents: [FfiAgentCard], archivedAgents: [FfiAgentCard], lastCreatedAgentId: String?, replacedOptimisticAgents: [String: String], quotas: [FfiProviderQuota], terminals: [FfiTerminalSummary], activeTerminalId: String?, activeTerminalSlot: UInt8, schedules: [FfiScheduleSpec], providerSubagents: [String: [FfiProviderSubagentDescriptor]], gitReposByCwd: [String: FfiGitReposInspection], workspaceBoards: [String: FfiWorkspaceBoardSnapshot], workspaceEvents: [String: [FfiWorkspaceEvent]], workspaceOrganizeStatus: [String: FfiWorkspaceOrganizeStatus], acpAgents: [FfiAcpAgentAvailability], artifacts: [FfiArtifactSummary], conditionalTimers: [FfiConditionalTimerRecord], goalRuns: [FfiGoalRunRecord], monitorWatches: [FfiMonitorWatchRecord], workflowRuns: [FfiWorkflowRunRecord], archivedWorkspaces: [FfiWorkspaceSummary] = [], workspaceScripts: [String: [FfiWorkspaceScriptInfo]]? = nil, accountSlotsSnapshotJson: String? = nil, accountSlotsSnapshot: FfiAccountSlotsSnapshot? = nil) {
+    public init(revision: UInt64, host: FfiHostCard, discoveredProjects: [FfiDiscoveredProject], directoryListing: FfiDirectoryListing?, providerCatalogs: [FfiProviderModelCatalog], workspaces: [FfiWorkspaceSummary], agents: [FfiAgentCard], archivedAgents: [FfiAgentCard], lastCreatedAgentId: String?, replacedOptimisticAgents: [String: String], quotas: [FfiProviderQuota], terminals: [FfiTerminalSummary], activeTerminalId: String?, activeTerminalSlot: UInt8, schedules: [FfiScheduleSpec], providerSubagents: [String: [FfiProviderSubagentDescriptor]], gitReposByCwd: [String: FfiGitReposInspection], workspaceBoards: [String: FfiWorkspaceBoardSnapshot], workspaceEvents: [String: [FfiWorkspaceEvent]], workspaceOrganizeStatus: [String: FfiWorkspaceOrganizeStatus], acpAgents: [FfiAcpAgentAvailability], artifacts: [FfiArtifactSummary], conditionalTimers: [FfiConditionalTimerRecord], goalRuns: [FfiGoalRunRecord], monitorWatches: [FfiMonitorWatchRecord], workflowRuns: [FfiWorkflowRunRecord], archivedWorkspaces: [FfiWorkspaceSummary] = [], workspaceScripts: [String: [FfiWorkspaceScriptInfo]]? = nil, accountSlotsSnapshotJson: String? = nil, accountSlotsSnapshot: FfiAccountSlotsSnapshot? = nil, providerReadinessJson: String? = nil, cliInstallJobsJson: String? = nil) {
         self.revision = revision
         self.host = host
         self.discoveredProjects = discoveredProjects
@@ -14855,6 +14945,8 @@ public struct FfiHostDetail: Equatable, Hashable {
         self.workspaceScripts = workspaceScripts
         self.accountSlotsSnapshotJson = accountSlotsSnapshotJson
         self.accountSlotsSnapshot = accountSlotsSnapshot
+        self.providerReadinessJson = providerReadinessJson
+        self.cliInstallJobsJson = cliInstallJobsJson
     }
 
     
@@ -14902,7 +14994,9 @@ public struct FfiConverterTypeFfiHostDetail: FfiConverterRustBuffer {
                 archivedWorkspaces: FfiConverterSequenceTypeFfiWorkspaceSummary.read(from: &buf), 
                 workspaceScripts: FfiConverterOptionDictionaryStringSequenceTypeFfiWorkspaceScriptInfo.read(from: &buf), 
                 accountSlotsSnapshotJson: FfiConverterOptionString.read(from: &buf), 
-                accountSlotsSnapshot: FfiConverterOptionTypeFfiAccountSlotsSnapshot.read(from: &buf)
+                accountSlotsSnapshot: FfiConverterOptionTypeFfiAccountSlotsSnapshot.read(from: &buf), 
+                providerReadinessJson: FfiConverterOptionString.read(from: &buf), 
+                cliInstallJobsJson: FfiConverterOptionString.read(from: &buf)
         )
     }
 
@@ -14937,6 +15031,8 @@ public struct FfiConverterTypeFfiHostDetail: FfiConverterRustBuffer {
         FfiConverterOptionDictionaryStringSequenceTypeFfiWorkspaceScriptInfo.write(value.workspaceScripts, into: &buf)
         FfiConverterOptionString.write(value.accountSlotsSnapshotJson, into: &buf)
         FfiConverterOptionTypeFfiAccountSlotsSnapshot.write(value.accountSlotsSnapshot, into: &buf)
+        FfiConverterOptionString.write(value.providerReadinessJson, into: &buf)
+        FfiConverterOptionString.write(value.cliInstallJobsJson, into: &buf)
     }
 }
 
@@ -15217,6 +15313,64 @@ public func FfiConverterTypeFfiLaunchpadProject_lift(_ buf: RustBuffer) throws -
 #endif
 public func FfiConverterTypeFfiLaunchpadProject_lower(_ value: FfiLaunchpadProject) -> RustBuffer {
     return FfiConverterTypeFfiLaunchpadProject.lower(value)
+}
+
+
+public struct FfiLocalBootstrapStatus: Equatable, Hashable {
+    public var stage: String
+    public var error: String?
+    public var optedOut: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(stage: String, error: String?, optedOut: Bool) {
+        self.stage = stage
+        self.error = error
+        self.optedOut = optedOut
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiLocalBootstrapStatus: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiLocalBootstrapStatus: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiLocalBootstrapStatus {
+        return
+            try FfiLocalBootstrapStatus(
+                stage: FfiConverterString.read(from: &buf), 
+                error: FfiConverterOptionString.read(from: &buf), 
+                optedOut: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiLocalBootstrapStatus, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.stage, into: &buf)
+        FfiConverterOptionString.write(value.error, into: &buf)
+        FfiConverterBool.write(value.optedOut, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiLocalBootstrapStatus_lift(_ buf: RustBuffer) throws -> FfiLocalBootstrapStatus {
+    return try FfiConverterTypeFfiLocalBootstrapStatus.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiLocalBootstrapStatus_lower(_ value: FfiLocalBootstrapStatus) -> RustBuffer {
+    return FfiConverterTypeFfiLocalBootstrapStatus.lower(value)
 }
 
 
@@ -37914,6 +38068,30 @@ fileprivate struct FfiConverterOptionTypeFfiHostDetail: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeFfiLocalBootstrapStatus: FfiConverterRustBuffer {
+    typealias SwiftType = FfiLocalBootstrapStatus?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiLocalBootstrapStatus.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiLocalBootstrapStatus.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeFfiMcpProbeResult: FfiConverterRustBuffer {
     typealias SwiftType = FfiMcpProbeResult?
 
@@ -42778,6 +42956,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_build_side_question_context() != 42218) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cancel_cli_harness_install() != 54533) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cancel_conditional_timer() != 49397) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -42979,6 +43160,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_host_detail() != 38542) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_install_cli_harness_json() != 42933) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_interrupt_agent() != 55703) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -43115,6 +43299,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_refresh_host() != 36414) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_refresh_host_capabilities_json() != 51552) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_refresh_pending_permissions() != 27535) {
@@ -43334,6 +43521,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_unarchive_agent() != 593) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_uninstall_cli_harness() != 54832) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_unregister_push_device() != 4938) {
@@ -43646,6 +43836,12 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_apply_relay_to_all_hosts() != 8915) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_ensure_local_daemon_ready() != 29296) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_get_local_bootstrap_status() != 58852) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitdesktopcore_get_local_machine_info() != 2583) {

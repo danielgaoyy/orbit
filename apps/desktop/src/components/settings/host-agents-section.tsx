@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowUpCircle, CloudDownload, KeyRound, Plus, RotateCcw, RotateCw, Trash2 } from "lucide-react";
+import { ArrowUpCircle, CloudDownload, Download, KeyRound, Plus, RotateCcw, RotateCw, Trash2, X } from "lucide-react";
+import { AccountLoginDialog } from "@/components/accounts/account-login-dialog";
 import { HostPersonalRouterSection } from "./host-personal-router-section";
 import {
   buildTaskRoutingPresetPolicy,
@@ -42,6 +43,7 @@ import {
   formatProviderLabel,
   orbitIpc,
   type AgentProfile,
+  type CliHarnessInstallJob,
   type CliHarnessStatus,
   type CliHarnessUpdateItemResult,
   type EffectiveTaskRouteView,
@@ -49,6 +51,7 @@ import {
   type OrchestrationConfig,
   type ProviderKind,
   type ProviderModelCatalog,
+  type ProviderReadinessInfo,
   type TaskRoutingPolicy,
   type TaskRoutingPolicySnapshotView,
   type TaskRoutingPreset,
@@ -58,6 +61,8 @@ import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
 
 const EMPTY_PROVIDERS: readonly ProviderKind[] = [];
 const EMPTY_PROFILES: readonly AgentProfile[] = [];
+const EMPTY_INSTALL_JOBS: readonly CliHarnessInstallJob[] = [];
+const EMPTY_READINESS: readonly ProviderReadinessInfo[] = [];
 const MODEL_PROBE_TTL_MS = 5 * 60_000;
 const lastModelProbeByHost = new Map<string, number>();
 const EMPTY_CATALOGS: readonly ProviderModelCatalog[] = [];
@@ -213,6 +218,16 @@ const HostAgentControls = memo(function HostAgentControls({ hostId }: { hostId: 
   const awake = useOrbitSelector((s) => s.hostDetails[hostId]?.keep_awake_status);
   const profiles = useOrbitSelector((s) => s.hostDetails[hostId]?.profiles ?? EMPTY_PROFILES);
   const providerCatalogs = useOrbitSelector((s) => s.hostDetails[hostId]?.provider_catalogs);
+  const cliInstallJobs = useOrbitSelector(
+    (s) => s.hostDetails[hostId]?.cli_install_jobs ?? EMPTY_INSTALL_JOBS,
+  );
+  const providerReadiness = useOrbitSelector(
+    (s) => s.hostDetails[hostId]?.provider_readiness ?? EMPTY_READINESS,
+  );
+  const hostSupportsInstall = useOrbitSelector((s) => {
+    const card = s.hostDetails[hostId]?.host ?? s.fleet.hosts.find((c) => c.host_id === hostId);
+    return card?.supports_cli_install !== false;
+  });
   const hermesModels = useOrbitSelector((s) =>
     s.hostDetails[hostId]?.acp_agents?.find((item) => item.spec.id === "hermes")?.available_models?.length ?? 0,
   );
@@ -221,6 +236,12 @@ const HostAgentControls = memo(function HostAgentControls({ hostId }: { hostId: 
   const updateSeqRef = useRef(0);
   const [editor, setEditor] = useState<AgentProfile | "new" | null>(null);
   const [deleting, setDeleting] = useState<AgentProfile | null>(null);
+  const [uninstallingHarness, setUninstallingHarness] = useState<{
+    harnessId: string;
+    name: string;
+  } | null>(null);
+  const [loginProvider, setLoginProvider] = useState<ProviderKind | null>(null);
+  const [startingInstallIds, setStartingInstallIds] = useState<Record<string, boolean>>({});
   const [routingBusy, setRoutingBusy] = useState(false);
   const [refreshingModels, setRefreshingModels] = useState(false);
   const [updatingAllClis, setUpdatingAllClis] = useState(false);
@@ -276,7 +297,73 @@ const HostAgentControls = memo(function HostAgentControls({ hostId }: { hostId: 
     return map;
   }, [cliHarnesses]);
 
-  const hermes = cliHarnesses.find((item) => item.harness_id === "acp:hermes" && item.installed);
+  const hermes = cliHarnesses.find((item) => item.harness_id === "acp:hermes");
+  const hermesInstalled = Boolean(hermes?.installed);
+  const installJobByHarness = useMemo(() => {
+    const map = new Map<string, CliHarnessInstallJob>();
+    for (const j of cliInstallJobs) map.set(j.harness_id, j);
+    return map;
+  }, [cliInstallJobs]);
+  const readinessByProvider = useMemo(() => {
+    const map = new Map<ProviderKind, ProviderReadinessInfo>();
+    for (const r of providerReadiness) map.set(r.kind, r);
+    return map;
+  }, [providerReadiness]);
+  const prevInstallStagesRef = useRef<Record<string, string>>({});
+  useEffect(() => {
+    let anyDone = false;
+    const prev = prevInstallStagesRef.current;
+    for (const j of cliInstallJobs) {
+      if (prev[j.harness_id] !== j.stage) {
+        const old = prev[j.harness_id];
+        prev[j.harness_id] = j.stage;
+        if (old && j.stage === "completed") {
+          anyDone = true;
+          orbitActions.showToast(t("onboarding.cliInstalledToast", { name: j.display_name }));
+        } else if (old && j.stage === "failed" && j.error) {
+          orbitActions.showToast(t("onboarding.cliInstallFailed", { error: j.error }));
+        }
+      }
+    }
+    if (anyDone) {
+      void orbitIpc
+        .listCliHarnesses(hostId, false)
+        .then((next) => {
+          if (mountedRef.current && activeHostRef.current === hostId) setCliHarnesses(next);
+        })
+        .catch(() => null);
+      void orbitActions.reloadHostDetail(hostId, true);
+    }
+  }, [cliInstallJobs, hostId, setCliHarnesses, t]);
+
+  const handleInstallHarness = useCallback(
+    async (harnessId: string) => {
+      const reqHost = hostId;
+      setStartingInstallIds((prev) => ({ ...prev, [harnessId]: true }));
+      try {
+        await orbitIpc.installCliHarness(reqHost, harnessId, true);
+        void orbitActions.reloadHostDetail(reqHost, false);
+      } catch (err) {
+        if (mountedRef.current && activeHostRef.current === reqHost) {
+          orbitActions.showToast(
+            t("onboarding.cliInstallFailed", {
+              error: err instanceof Error ? err.message : String(err),
+            }),
+          );
+        }
+      } finally {
+        if (mountedRef.current && activeHostRef.current === reqHost) {
+          setStartingInstallIds((prev) => {
+            const next = { ...prev };
+            delete next[harnessId];
+            return next;
+          });
+        }
+      }
+    },
+    [hostId, t],
+  );
+
   const hasUpdatableCli = useMemo(
     () => cliHarnesses.some((h) => h.installed && h.can_update),
     [cliHarnesses],
@@ -287,6 +374,7 @@ const HostAgentControls = memo(function HostAgentControls({ hostId }: { hostId: 
     const reqHost = hostId;
     setRefreshingModels(true);
     try {
+      await orbitActions.refreshHostCapabilities(reqHost, true);
       const catalogs = await orbitIpc.refreshProviderModelsNow(reqHost, true);
       if (!mountedRef.current || activeHostRef.current !== reqHost) return;
       const totalModels = catalogs.reduce((acc, c) => acc + c.models.length, 0);
@@ -506,8 +594,10 @@ const HostAgentControls = memo(function HostAgentControls({ hostId }: { hostId: 
   }, [hostId, routingBusy, setRoutingSnap]);
 
   const installed = PROVIDER_LIST.filter((p) => available.includes(p.id) || cliHarnessByProvider.get(p.id)?.installed);
-  const cliRows = [...(showAll || (!installed.length && !hermes) ? PROVIDER_LIST : installed)];
-  if (hermes) cliRows.push({ id: "acp", bin: hermes.binary_name, label: "Hermes", shortLabel: "Hermes" });
+  const cliRows = [...(showAll || (!installed.length && !hermesInstalled) ? PROVIDER_LIST : installed)];
+  if (hermes && (hermesInstalled || showAll || !installed.length)) {
+    cliRows.push({ id: "acp", bin: hermes.binary_name, label: "Hermes", shortLabel: "Hermes" });
+  }
   const effectiveConfig = pendingConfig ?? config;
 
   async function update(patch: Partial<OrchestrationConfig>) {
@@ -575,7 +665,21 @@ const HostAgentControls = memo(function HostAgentControls({ hostId }: { hostId: 
               : providerCatalogs?.find((c) => c.provider === provider.id)?.models.length ?? 0;
             const harness = provider.id === "acp" ? hermes : cliHarnessByProvider.get(provider.id);
             const harnessId = harness?.harness_id ?? provider.id;
-            const isInstalled = available.includes(provider.id) || Boolean(harness?.installed);
+            const isInstalled =
+              provider.id === "acp"
+                ? hermesInstalled
+                : available.includes(provider.id) || Boolean(harness?.installed);
+            const liveReady = provider.id !== "acp" ? readinessByProvider.get(provider.id) : undefined;
+            const authStatus = liveReady?.auth_status ?? harness?.auth_status ?? "unknown";
+            const installJob = installJobByHarness.get(harnessId);
+            const rowInstalling =
+              Boolean(startingInstallIds[harnessId]) ||
+              Boolean(
+                installJob &&
+                  installJob.stage !== "completed" &&
+                  installJob.stage !== "failed" &&
+                  installJob.stage !== "cancelled",
+              );
             const rowUpdating = Boolean(updatingCliIds[harnessId]);
             const outcome = cliUpdateResults[harnessId];
             const elapsedTag =
@@ -586,11 +690,86 @@ const HostAgentControls = memo(function HostAgentControls({ hostId }: { hostId: 
                 : null;
             const versionTag = harness?.installed_version ? `v${harness.installed_version}` : null;
             const description =
-              outcome?.status === "failed" && outcome.error
-                ? `${provider.bin} · ${outcome.error}`
-                : versionTag
-                  ? `${provider.bin} · ${versionTag}`
-                  : provider.bin;
+              rowInstalling && installJob?.stage_detail
+                ? `${installJob.stage_detail}${typeof installJob.progress_pct === "number" ? ` (${installJob.progress_pct}%)` : ""}`
+                : installJob?.stage === "failed" && installJob.error
+                  ? installJob.error
+                  : outcome?.status === "failed" && outcome.error
+                    ? `${provider.bin} · ${outcome.error}`
+                    : versionTag
+                      ? `${provider.bin} · ${versionTag}${harness?.managed_by_orbit ? ` · ${t("onboarding.managedByOrbit")}` : ""}`
+                      : provider.bin;
+            const installAction = !isInstalled ? (
+              rowInstalling ? (
+                <div className="flex items-center gap-1">
+                  <Badge variant="secondary" className="gap-1.5 text-[11px] tabular-nums">
+                    <OrbitSpinner size={11} />
+                    <span>
+                      {typeof installJob?.progress_pct === "number"
+                        ? `${installJob.progress_pct}%`
+                        : t("onboarding.installingCli")}
+                    </span>
+                  </Badge>
+                  {installJob && (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="ghost"
+                      className="size-6 p-0"
+                      aria-label={t("common.cancel")}
+                      onClick={() =>
+                        void orbitIpc.cancelCliHarnessInstall(hostId, installJob.job_id).catch(() => null)
+                      }
+                    >
+                      <X className="size-3.5" />
+                    </Button>
+                  )}
+                </div>
+              ) : hostSupportsInstall && harness?.can_install ? (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  onClick={() => void handleInstallHarness(harnessId)}
+                >
+                  <Download data-icon="inline-start" />
+                  {t("onboarding.installCli")}
+                </Button>
+              ) : null
+            ) : null;
+            const signInAction =
+              isInstalled &&
+              provider.id !== "acp" &&
+              authStatus === "unauthenticated" &&
+              harness?.can_guided_login ? (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  onClick={() => setLoginProvider(provider.id)}
+                >
+                  <KeyRound data-icon="inline-start" />
+                  {t("onboarding.signInCli")}
+                </Button>
+              ) : null;
+            const uninstallAction =
+              isInstalled && harness?.managed_by_orbit && harness?.can_uninstall ? (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="ghost"
+                  aria-label={t("onboarding.uninstallCli")}
+                  title={t("onboarding.uninstallCli")}
+                  onClick={() =>
+                    setUninstallingHarness({
+                      harnessId,
+                      name: provider.label,
+                    })
+                  }
+                >
+                  <Trash2 className="size-3.5" />
+                </Button>
+              ) : null;
             const updateAction = isInstalled ? (
               rowUpdating ? (
                 <Badge variant="secondary" className="gap-1.5 text-[11px]">
@@ -665,17 +844,20 @@ const HostAgentControls = memo(function HostAgentControls({ hostId }: { hostId: 
                     : t("settings.agentNotInstalled")
                 }
                 action={
-                  hermesAccountsAction || updateAction ? (
+                  hermesAccountsAction || signInAction || updateAction || installAction || uninstallAction ? (
                     <div className="flex items-center gap-1.5">
                       {hermesAccountsAction}
+                      {signInAction}
                       {updateAction}
+                      {installAction}
+                      {uninstallAction}
                     </div>
                   ) : undefined
                 }
               />
             );
           })}
-          {(installed.length > 0 || hermes) && installed.length < PROVIDER_LIST.length && (
+          {(installed.length > 0 || hermesInstalled) && installed.length < PROVIDER_LIST.length && (
             <Button variant="ghost" className="w-full" onClick={() => setShowAll((v) => !v)}>
               {t(showAll ? "common.hide" : "settings.agentShowAll")}
             </Button>
@@ -1025,6 +1207,47 @@ const HostAgentControls = memo(function HostAgentControls({ hostId }: { hostId: 
         tone="danger"
         onConfirm={async () => { if (deleting) await orbitIpc.deleteProfile(hostId, deleting.profile_id); }}
       />
+      <ConfirmDialog
+        open={Boolean(uninstallingHarness)}
+        onOpenChange={(open) => { if (!open) setUninstallingHarness(null); }}
+        title={t("onboarding.uninstallCliConfirmTitle", { name: uninstallingHarness?.name ?? "" })}
+        description={t("onboarding.uninstallCliConfirmDesc")}
+        confirmLabel={t("onboarding.uninstallCli")}
+        tone="danger"
+        onConfirm={async () => {
+          if (!uninstallingHarness) return;
+          const target = uninstallingHarness;
+          const removed = await orbitIpc.uninstallCliHarness(hostId, target.harnessId);
+          if (removed) {
+            orbitActions.showToast(t("onboarding.cliUninstalledToast", { name: target.name }));
+          }
+          const next = await orbitIpc.listCliHarnesses(hostId, false).catch(() => null);
+          if (mountedRef.current && activeHostRef.current === hostId && next) {
+            setCliHarnesses(next);
+          }
+          await orbitActions.reloadHostDetail(hostId, true);
+        }}
+      />
+      {loginProvider && (
+        <AccountLoginDialog
+          open
+          hostId={hostId}
+          provider={loginProvider}
+          onOpenChange={(open) => {
+            if (!open) setLoginProvider(null);
+          }}
+          onCompleted={() => {
+            setLoginProvider(null);
+            void orbitActions.refreshHostCapabilities(hostId, true);
+            void orbitIpc
+              .listCliHarnesses(hostId, false)
+              .then((next) => {
+                if (mountedRef.current && activeHostRef.current === hostId) setCliHarnesses(next);
+              })
+              .catch(() => null);
+          }}
+        />
+      )}
     </div>
   );
 });

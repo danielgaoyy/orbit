@@ -5,10 +5,11 @@
 use std::sync::Arc;
 
 use orbit_client_core::app_core::{
-    GuardianConfigSnapshotView, ImChannelTestResultView, ImChannelsSnapshotView,
-    ImportManagedSkillRequest, LifecycleHooksSnapshotView, ManagedSkillContentView,
-    PushDevicesSnapshotView, PushTestResultView, UpdatePushPreferencesRequest,
-    UpsertImChannelRequest, UpsertManagedSkillRequest,
+    CliHarnessInstallStartedView, GuardianConfigSnapshotView, HostCapabilitiesSnapshotView,
+    ImChannelTestResultView, ImChannelsSnapshotView, ImportManagedSkillRequest,
+    LifecycleHooksSnapshotView, ManagedSkillContentView, PushDevicesSnapshotView,
+    PushTestResultView, UpdatePushPreferencesRequest, UpsertImChannelRequest,
+    UpsertManagedSkillRequest,
 };
 use orbit_client_core::contract::{
     AccountSlotCreatedView, AccountSlotsSnapshotView, AcpRegistryRefreshView,
@@ -253,6 +254,22 @@ core_async! {
             include_acp.unwrap_or(false),
             refresh_models.unwrap_or(true),
         );
+    refresh_host_capabilities(host_id: String, force: Option<bool>) -> HostCapabilitiesSnapshotView
+        => |c| c.refresh_host_capabilities_on_host(&host_id, force.unwrap_or(false));
+    install_cli_harness(
+        host_id: String,
+        harness_id: String,
+        expose_in_local_bin: Option<bool>
+    ) -> CliHarnessInstallStartedView
+        => |c| c.install_cli_harness_on_host(
+            &host_id,
+            harness_id,
+            expose_in_local_bin.unwrap_or(true),
+        );
+    cancel_cli_harness_install(host_id: String, job_id: String) -> ()
+        => |c| c.cancel_cli_harness_install_on_host(&host_id, job_id);
+    uninstall_cli_harness(host_id: String, harness_id: String) -> bool
+        => |c| c.uninstall_cli_harness_on_host(&host_id, harness_id);
     refresh_provider_models_now(host_id: String, force_refresh: Option<bool>) -> Vec<ProviderModelCatalog>
         => |c| c.refresh_provider_models_now_on_host(&host_id, force_refresh.unwrap_or(true));
     list_account_slots(host_id: String) -> AccountSlotsSnapshotView

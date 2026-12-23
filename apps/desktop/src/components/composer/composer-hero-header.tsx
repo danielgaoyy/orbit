@@ -366,7 +366,10 @@ export const ComposerHeroHeader = memo(function ComposerHeroHeader() {
 
   const activeRepoBranch = selectedNestedRepo?.git_branch ?? rootRepoBranch;
 
-  const activeProjectLabel = activeHeroProject?.name || basenameOfCwd(selectedCwd);
+  const isQuickChatSelected = isBareHomeDir(selectedCwd);
+  const activeProjectLabel = isQuickChatSelected
+    ? t("composer.quickChat")
+    : activeHeroProject?.name || basenameOfCwd(selectedCwd);
   const curatedWorkspacesForProject = useMemo(() => {
     const sidebarProj = sidebarView?.projects.find(
       (p) =>
@@ -577,6 +580,27 @@ export const ComposerHeroHeader = memo(function ComposerHeroHeader() {
             )}
 
             <div className="bg-border-subtle -mx-1.5 my-1.5 h-px" />
+            {selectedHostId && (
+              <button
+                type="button"
+                onClick={() => {
+                  orbitActions.selectProjectWorkspace(selectedHostId, "~");
+                  setProjectPickerOpen(false);
+                }}
+                className={cn(
+                  "flex w-full cursor-pointer items-center justify-between gap-2 rounded-[9px] px-2.5 py-1.5 text-left text-[13px] transition-colors",
+                  isQuickChatSelected
+                    ? "bg-accent/70 text-ink-primary font-medium"
+                    : "text-ink-secondary hover:bg-accent hover:text-ink-primary",
+                )}
+              >
+                <span className="flex min-w-0 items-center gap-2">
+                  <Folder className="text-ink-muted size-4 shrink-0 stroke-[1.75]" />
+                  <span className="truncate">{t("composer.quickChat")}</span>
+                </span>
+                {isQuickChatSelected && <Check className="text-ink-primary size-3.5 shrink-0 stroke-[2]" />}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
@@ -725,15 +749,8 @@ export const ComposerHeroHeader = memo(function ComposerHeroHeader() {
         )}
       </div>
 
-      {/* 2. Right: Clean Execution Environment Menu (Non-Git Guard + Nested Git Repo Worktree Picker) */}
-      {!canUseWorktree ? (
-        <SimpleTooltip label={t("composer.heroNotGitRepoTooltip")} side="top">
-          <div className="text-ink-muted inline-flex h-8 items-center gap-1.5 rounded-full px-2.5 text-[13px] select-none">
-            <Laptop className="size-3.5 shrink-0 stroke-[1.75] opacity-75" />
-            <span>{t("composer.heroLocal")}</span>
-          </div>
-        </SimpleTooltip>
-      ) : (
+      {/* 2. Right: Clean Execution Environment Menu (Hidden when not in a Git repo) */}
+      {!canUseWorktree ? null : (
         <DropdownMenu>
           <SimpleTooltip
             label={

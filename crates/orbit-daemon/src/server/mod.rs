@@ -431,6 +431,7 @@ pub(crate) async fn bind_daemon_listener(
     home_dir: &Path,
     self_host_id: &str,
     persisted_listen_addr: Option<SocketAddr>,
+    explicit_listen: bool,
     retry_attempts: usize,
     retry_delay: Duration,
 ) -> anyhow::Result<tokio::net::TcpListener> {
@@ -450,6 +451,12 @@ pub(crate) async fn bind_daemon_listener(
             }
             Err(e) => return Err(e.into()),
         }
+    }
+
+    if explicit_listen {
+        anyhow::bail!(
+            "explicit daemon listen address {requested} is already occupied by another process ({last_err})"
+        );
     }
 
     // Only persist an auto-isolated fallback port into `config.json` for brand-new multi-user
@@ -513,6 +520,7 @@ pub async fn run_daemon_until_with_web(
         &config.home_dir,
         &runtime.host_info.host_id,
         persisted.listen_addr,
+        config.explicit_listen,
         PORT_BIND_RETRY_ATTEMPTS,
         PORT_BIND_RETRY_DELAY,
     )

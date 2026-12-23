@@ -18,33 +18,34 @@ use orbit_protocol::{
     AccountFailoverPolicy, AccountIsolationKind, AccountLoginSession, AccountSwitchMigrationScope,
     AcpAgentAvailability, AcpAgentSpec, AcpProbeResult, ActiveTurnBehavior, AgentProfile,
     AgentStatus, AgentSummary, ArtifactDetail, ArtifactSummary, AttentionState,
-    BrowserPolicyConfig, BrowserSessionSummary, CliHarnessStatus, CliHarnessUpdateReport,
-    ConditionalTimerRecord, ConditionalTimerState, ConnectedHostSummary, ContextOccupancyBreakdown,
-    ConversationFailoverState, ConversationFailoverStatus, DiscoveredProject,
-    EffectiveTaskRouteView, EventTriggerDelivery, ExternalMcpServerRecord, FailoverReconcileAction,
-    FimConfig, GitBranchListResult, GitCheckoutBranchResult, GitCollabQueryResult, GitCommitResult,
-    GitConflictListResult, GitConflictResolution, GitCreatePrResult, GitGeneratedCommitMessage,
-    GitMutationOutcome, GitPrStatus, GitPushResult, GitRebaseActionResult, GitRebaseStatus,
-    GitResolveConflictResult, GitStashListResult, GitStashMutationResult, GitStatusSnapshot,
-    GoalRunRecord, GuardianAuditEntry, GuardianPolicyConfig, HookExecutionRecord, HookScope,
-    HostProjectEntry, HostSyncState, ImChannelRecord, ImPlatform, ImThreadBinding, InlineEditInput,
-    InlineEditResult, KeepAwakeStatus, LifecycleHookRule, LspCodeAction, LspCompletionItem,
-    LspDiagnostic, LspHoverInfo, LspLocation, LspReferenceLocation, LspServerStatus, LspSymbolInfo,
+    BrowserPolicyConfig, BrowserSessionSummary, CliHarnessInstallJob, CliHarnessStatus,
+    CliHarnessUpdateReport, ConditionalTimerRecord, ConditionalTimerState, ConnectedHostSummary,
+    ContextOccupancyBreakdown, ConversationFailoverState, ConversationFailoverStatus,
+    DiscoveredProject, EffectiveTaskRouteView, EventTriggerDelivery, ExternalMcpServerRecord,
+    FailoverReconcileAction, FimConfig, GitBranchListResult, GitCheckoutBranchResult,
+    GitCollabQueryResult, GitCommitResult, GitConflictListResult, GitConflictResolution,
+    GitCreatePrResult, GitGeneratedCommitMessage, GitMutationOutcome, GitPrStatus, GitPushResult,
+    GitRebaseActionResult, GitRebaseStatus, GitResolveConflictResult, GitStashListResult,
+    GitStashMutationResult, GitStatusSnapshot, GoalRunRecord, GuardianAuditEntry,
+    GuardianPolicyConfig, HookExecutionRecord, HookScope, HostProjectEntry, HostSyncState,
+    ImChannelRecord, ImPlatform, ImThreadBinding, InlineEditInput, InlineEditResult,
+    KeepAwakeStatus, LifecycleHookRule, LspCodeAction, LspCompletionItem, LspDiagnostic,
+    LspHoverInfo, LspLocation, LspReferenceLocation, LspServerStatus, LspSymbolInfo,
     LspWorkspaceEdit, LspWorkspaceEditResult, ManagedSkillRecord, McpProbeResult,
     McpResourceContent, McpToolCallOutcome, MeshMemberSpec, MeshScope, ModelOption,
     MonitorWatchRecord, OrchestrationConfig, OrchestrationSkillInfo, PathScopedRule,
     PendingPermissionSummary, PermissionRuleRecord, PlanApprovalAction, PrPatrolReport,
     PromptBadge, ProviderAccountSlot, ProviderKind, ProviderModelCatalog,
-    ProviderMultiAccountCapability, ProviderQuotaSnapshot, ProviderSubagentDescriptor,
-    ProviderSubagentEvent, PushDeviceRecord, PushPreferences, QueuedPromptView, ReasoningEffort,
-    ResolvePermissionsBatchResult, RuleTriggerMode, ScheduleRunRecord, ScheduleSpec,
-    ScheduleTarget, SessionMode, SessionTelemetrySnapshot, SkillWriteScope, TaskRole,
-    TaskRouteDecision, TaskRoutingPolicy, TerminalBinaryFrame, TerminalSummary, TimelineEvent,
-    TimelineOutlinePrompt, TimelinePayload, TimerCondition, ToolCallDetail, ToolCallStatus,
-    UpsertPermissionRuleInput, UsageInsightsSnapshot, WireMessage, WorkflowRunRecord,
-    WorkspaceBoardSnapshot, WorkspaceEventKind, WorkspaceEventRecord, WorkspaceIsolation,
-    WorkspaceOrganizeEvent, WorkspaceScriptInfo, WorkspaceSummary, WorktreeCreateMode,
-    WorktreeHandoffOutcome, WorktreeHandoffPreview,
+    ProviderMultiAccountCapability, ProviderQuotaSnapshot, ProviderReadinessInfo,
+    ProviderSubagentDescriptor, ProviderSubagentEvent, PushDeviceRecord, PushPreferences,
+    QueuedPromptView, ReasoningEffort, ResolvePermissionsBatchResult, RuleTriggerMode,
+    ScheduleRunRecord, ScheduleSpec, ScheduleTarget, SessionMode, SessionTelemetrySnapshot,
+    SkillWriteScope, TaskRole, TaskRouteDecision, TaskRoutingPolicy, TerminalBinaryFrame,
+    TerminalSummary, TimelineEvent, TimelineOutlinePrompt, TimelinePayload, TimerCondition,
+    ToolCallDetail, ToolCallStatus, UpsertPermissionRuleInput, UsageInsightsSnapshot, WireMessage,
+    WorkflowRunRecord, WorkspaceBoardSnapshot, WorkspaceEventKind, WorkspaceEventRecord,
+    WorkspaceIsolation, WorkspaceOrganizeEvent, WorkspaceScriptInfo, WorkspaceSummary,
+    WorktreeCreateMode, WorktreeHandoffOutcome, WorktreeHandoffPreview,
 };
 use orbit_protocol::{
     AuditChainVerification, InstalledPluginView, MemoryCategory, MemoryStatus, MigrationConflict,
@@ -92,16 +93,19 @@ pub use crate::contract::{
 use crate::contract::{GitReposInspectionView, SpawnWorkspacePeerRequest};
 use crate::viewmodel::*;
 pub use crate::viewmodel::{
-    AgentCardView, AskSideQuestionRequest, ClientProjectView, DirectoryListingView,
-    FleetOverviewView, GitReviewView, HostCardView, HostDetailView, PromoteSideQuestionRequest,
+    AgentCardView, AskSideQuestionRequest, CliHarnessInstallStartedView, ClientProjectView,
+    DirectoryListingView, FleetOverviewView, GitReviewView, HostCapabilitiesSnapshotView,
+    HostCardView, HostDetailView, LocalBootstrapStatusView, PromoteSideQuestionRequest,
     SideQuestionEntryView, SideQuestionThreadView, TimelineItemView, WarmSideSessionRequest,
     WarmSideSessionResultView,
 };
 
 use crate::desktop_ops::{
     StagedAttachmentInfo, bootstrap_ssh_host_and_pair, discover_local_daemon_pairing_uri,
-    extract_ws_port, normalize_relay_input, provision_ssh_tunnel_relay_with_home,
-    read_local_daemon_identity, read_local_daemon_relay_url, resolve_orbit_home_dir,
+    discover_local_daemon_pairing_uri_checked, extract_ws_port, normalize_relay_input,
+    provision_ssh_tunnel_relay_with_home, read_local_daemon_identity,
+    read_local_daemon_pairing_offer_readonly, read_local_daemon_pairing_secret_in,
+    read_local_daemon_port, read_local_daemon_relay_url, resolve_orbit_home_dir,
     stage_local_attachment,
 };
 use crate::render::{
@@ -122,6 +126,7 @@ const CLOUD_SYNC_ETAG_POLL_INTERVAL_SECS: u64 = 120;
 const MAX_PENDING_GIT_DIFF_REQUESTS: usize = 512;
 const MAX_PENDING_GIT_STATUS_REQUESTS: usize = 256;
 const KV_LOCAL_FLEET_ID: &str = "orbit_local_fleet_id_v1";
+const KV_LOCAL_HOST_OPT_OUT: &str = "orbit_local_host_opt_out_v1";
 const KV_MESH_TOKEN_CACHE: &str = "orbit_mesh_token_cache_v1";
 const KV_MESH_OPT_OUT_TOMBSTONES: &str = "orbit_mesh_opt_out_tombstones_v1";
 const KV_PENDING_MESH_MIGRATIONS: &str = "orbit_pending_mesh_migrations_v1";
@@ -635,6 +640,8 @@ pub struct OrbitAppCore {
     last_route_was_relay: Arc<RwLock<HashMap<String, bool>>>,
     cloud_sync_poll_eligible: Arc<AtomicBool>,
     usage_insights_cache: UsageInsightsCache,
+    local_bootstrap_status: Arc<RwLock<LocalBootstrapStatusView>>,
+    local_bootstrap_in_flight: Arc<AtomicBool>,
     configured_worker_threads: usize,
     /// Handle to the owned Tokio runtime (cheaply cloneable, safe to use from any thread).
     runtime: tokio::runtime::Handle,
@@ -1044,9 +1051,15 @@ impl OrbitAppCore {
             }
         }
 
+        let local_host_opted_out = store
+            .get_client_kv(KV_LOCAL_HOST_OPT_OUT)
+            .ok()
+            .flatten()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true"));
+
         if auto_discover_local_daemon
-            && let Some(uri) = discover_local_daemon_pairing_uri()
-            && let Ok(offer) = PairingOffer::from_qr_uri(&uri)
+            && !local_host_opted_out
+            && let Some(offer) = read_local_daemon_pairing_offer_readonly()
         {
             let local_port = extract_ws_port(&offer.direct_endpoints).unwrap_or(6868);
             let offer_label = offer.normalized_label();
@@ -1240,6 +1253,12 @@ impl OrbitAppCore {
             last_route_was_relay: Arc::new(RwLock::new(HashMap::new())),
             cloud_sync_poll_eligible: Arc::new(AtomicBool::new(initial_cloud_sync_poll_eligible)),
             usage_insights_cache: Arc::new(Mutex::new(HashMap::new())),
+            local_bootstrap_status: Arc::new(RwLock::new(LocalBootstrapStatusView {
+                stage: "idle".to_string(),
+                error: None,
+                opted_out: local_host_opted_out,
+            })),
+            local_bootstrap_in_flight: Arc::new(AtomicBool::new(false)),
             configured_worker_threads: worker_threads,
         });
         {
@@ -1511,7 +1530,171 @@ impl OrbitAppCore {
             .read()
             .map(|g| g.clone())
             .unwrap_or_default();
-        project_fleet_overview(rev, cards, projects, order)
+        let mut view = project_fleet_overview(rev, cards, projects, order);
+        view.local_bootstrap = self.local_bootstrap_status();
+        view
+    }
+
+    pub fn is_local_host_opted_out(&self) -> bool {
+        self.store
+            .get_client_kv(KV_LOCAL_HOST_OPT_OUT)
+            .ok()
+            .flatten()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true"))
+    }
+
+    pub fn set_local_host_opted_out(&self, opted_out: bool) {
+        let _ = self.store.set_client_kv(
+            KV_LOCAL_HOST_OPT_OUT,
+            if opted_out { "1" } else { "0" },
+            now_unix_ms(),
+        );
+        if let Ok(mut guard) = self.local_bootstrap_status.write() {
+            guard.opted_out = opted_out;
+            if opted_out {
+                guard.stage = "idle".to_string();
+                guard.error = None;
+            }
+        }
+    }
+
+    pub fn local_bootstrap_status(&self) -> LocalBootstrapStatusView {
+        self.local_bootstrap_status
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn set_local_bootstrap_status(&self, stage: &str, error: Option<String>) {
+        let changed = if let Ok(mut guard) = self.local_bootstrap_status.write() {
+            let next_stage = stage.to_string();
+            if guard.stage != next_stage || guard.error != error {
+                guard.stage = next_stage;
+                guard.error = error;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if changed {
+            self.emit(|revision| CoreNotification::FleetChanged { revision });
+        }
+    }
+
+    /// Non-blocking unified local daemon bootstrap for Desktop & native macOS:
+    /// stages the bundled `orbit` runtime if needed, attaches with 0ms restart if the local daemon
+    /// is already healthy, or starts `orbit daemon up`, then upserts and dials the local host.
+    ///
+    /// Honors `KV_LOCAL_HOST_OPT_OUT` unless `force_retry` is `true` (explicit user retry/re-add).
+    pub fn ensure_local_daemon_ready_async(self: &Arc<Self>, force_retry: bool) {
+        let is_desktop = cfg!(any(
+            target_os = "macos",
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "windows"
+        ));
+        let is_ios_simulator =
+            cfg!(target_os = "ios") && std::env::var_os("SIMULATOR_HOST_HOME").is_some();
+        if !is_desktop && !is_ios_simulator {
+            return;
+        }
+        if force_retry {
+            self.set_local_host_opted_out(false);
+        } else if self.is_local_host_opted_out() {
+            return;
+        }
+        if self
+            .local_bootstrap_in_flight
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+
+        let core = Arc::clone(self);
+        self.runtime.spawn(async move {
+            struct BootstrapFlightGuard(Arc<AtomicBool>);
+            impl Drop for BootstrapFlightGuard {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::SeqCst);
+                }
+            }
+            let _flight_guard = BootstrapFlightGuard(Arc::clone(&core.local_bootstrap_in_flight));
+
+            let stage_core = Arc::clone(&core);
+            let daemon_res = crate::local_daemon::ensure_local_daemon_running(move |stage| {
+                stage_core.set_local_bootstrap_status(stage, None);
+            })
+            .await;
+
+            if let Err(err) = daemon_res {
+                // Even if `orbit` binary wasn't found, a manually started daemon might already
+                // have persisted its credentials on disk. Check read-only before failing.
+                if read_local_daemon_pairing_offer_readonly().is_none() {
+                    tracing::warn!(error = %err, "Local daemon auto-bootstrap failed");
+                    core.set_local_bootstrap_status("failed", Some(err));
+                    return;
+                }
+            }
+
+            let offer = match read_local_daemon_pairing_offer_readonly() {
+                Some(offer) => offer,
+                None => match tokio::task::spawn_blocking(discover_local_daemon_pairing_uri_checked)
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .and_then(|uri| PairingOffer::from_qr_uri(&uri).ok())
+                {
+                    Some(offer) => offer,
+                    None => {
+                        core.set_local_bootstrap_status(
+                            "failed",
+                            Some(
+                                "Local Orbit daemon started, but pairing credentials were not found in $ORBIT_HOME."
+                                    .to_string(),
+                            ),
+                        );
+                        return;
+                    }
+                },
+            };
+
+            let Ok(uri) = offer.to_qr_uri() else {
+                core.set_local_bootstrap_status(
+                    "failed",
+                    Some("Failed to encode local Orbit daemon pairing offer.".to_string()),
+                );
+                return;
+            };
+
+            let already_online = core
+                .hosts
+                .read()
+                .ok()
+                .and_then(|g| {
+                    g.get(&offer.host_id).map(|h| {
+                        h.is_local
+                            && h.session.is_some()
+                            && h.profile.state != HostConnectionState::Disconnected
+                            && h.profile.pairing_secret == offer.pairing_secret
+                            && h.profile.remote_daemon_port
+                                == extract_ws_port(&offer.direct_endpoints).unwrap_or(6868)
+                    })
+                })
+                .unwrap_or(false);
+
+            if already_online {
+                core.set_local_bootstrap_status("ready", None);
+                return;
+            }
+
+            core.set_local_bootstrap_status("connecting", None);
+            if let Err(err) = core.pair_host_internal(&uri, None) {
+                tracing::warn!(error = %err, "Failed to register local daemon host after bootstrap");
+                core.set_local_bootstrap_status("failed", Some(err.to_string()));
+            }
+        });
     }
 
     pub fn host_detail(&self, host_id: &str) -> Option<HostDetailView> {
@@ -1592,6 +1775,8 @@ impl OrbitAppCore {
             account_failover_policy: state.account_failover_policy.clone(),
             active_failovers: state.active_failovers.clone(),
             active_account_logins: state.active_account_logins.clone(),
+            provider_readiness: state.provider_readiness.clone(),
+            cli_install_jobs: state.cli_install_jobs.clone(),
         })
     }
 
@@ -2608,13 +2793,10 @@ impl OrbitAppCore {
     }
 
     /// Explicitly ensure the local Orbit daemon is running and pair this machine into the fleet.
-    /// Never called automatically on startup; invoked only on explicit user opt-in.
     pub fn pair_local_host_blocking(self: &Arc<Self>) -> Result<HostCardView, ClientCoreError> {
-        let uri = discover_local_daemon_pairing_uri().ok_or_else(|| {
-            ClientCoreError::Handshake(
-                "Local Orbit daemon is not installed or failed to start. Install `orbit` CLI or run `orbit daemon up`.".to_string(),
-            )
-        })?;
+        self.set_local_host_opted_out(false);
+        let uri =
+            discover_local_daemon_pairing_uri_checked().map_err(ClientCoreError::Handshake)?;
         self.pair_host_internal(&uri, None)
     }
 
@@ -2811,12 +2993,18 @@ impl OrbitAppCore {
         self.record_cloud_meta_mutation(|meta| meta.record_host_deleted(host_id, now_ms));
         Self::invalidate_cached_mesh_tokens_for_host(&self.store, host_id);
         let mesh_id = self.active_mesh_id();
-        let (peer_sessions, mesh_label_changed_hosts): (Vec<HostSessionHandle>, Vec<String>) = {
+        let (peer_sessions, mesh_label_changed_hosts, removed_was_local): (
+            Vec<HostSessionHandle>,
+            Vec<String>,
+            bool,
+        ) = {
             let mut guard = self
                 .hosts
                 .write()
                 .map_err(|_| ClientCoreError::LockPoisoned)?;
+            let mut was_local = false;
             if let Some(mut removed) = guard.remove(host_id) {
+                was_local = removed.is_local;
                 if let Some(abort) = removed.connect_abort.take() {
                     abort.abort();
                 }
@@ -2830,8 +3018,11 @@ impl OrbitAppCore {
                 .filter(|(hid, _)| hid.as_str() != host_id)
                 .filter_map(|(_, h)| h.session.clone())
                 .collect();
-            (sessions, changed)
+            (sessions, changed, was_local)
         };
+        if removed_was_local {
+            self.set_local_host_opted_out(true);
+        }
         if let Ok(mut projs) = self.projects.write() {
             projs.retain(|_, p| p.host_id != host_id);
         }

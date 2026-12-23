@@ -223,4 +223,53 @@ impl OrbitHarmonyCore {
             facade.refresh_provider_models_now_json(&host_id, force_refresh)
         })
     }
+
+    #[napi]
+    pub fn refresh_host_capabilities_json(
+        &self,
+        env: Env,
+        host_id: String,
+        force: bool,
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
+            facade.refresh_host_capabilities_json(&host_id, force)
+        })
+    }
+
+    #[napi]
+    pub fn install_cli_harness_json(
+        &self,
+        env: Env,
+        host_id: String,
+        harness_id: String,
+        expose_in_local_bin: bool,
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
+            facade.install_cli_harness_json(&host_id, &harness_id, expose_in_local_bin)
+        })
+    }
+
+    #[napi]
+    pub fn cancel_cli_harness_install(
+        &self,
+        env: Env,
+        host_id: String,
+        job_id: String,
+    ) -> Result<PromiseRaw<'_, ()>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
+            facade.cancel_cli_harness_install(&host_id, &job_id)
+        })
+    }
+
+    #[napi]
+    pub fn uninstall_cli_harness(
+        &self,
+        env: Env,
+        host_id: String,
+        harness_id: String,
+    ) -> Result<PromiseRaw<'_, bool>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
+            facade.uninstall_cli_harness(&host_id, &harness_id)
+        })
+    }
 }

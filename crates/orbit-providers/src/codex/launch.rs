@@ -119,7 +119,7 @@ pub async fn spawn_codex_session(
 
         let mut env = cfg.extra_env.clone();
         env.insert("NO_COLOR".into(), "1".into());
-        crate::shell_snapshot::merge_cached_shell_env_into_map(&mut env);
+        crate::shell_snapshot::merge_login_shell_env_into_map_async(&mut env).await;
 
         let launch = crate::resolve_executable_for_launch(&cfg.executable);
         let codex_args = build_codex_launch_args(cfg.fast_mode, &cfg.mode);

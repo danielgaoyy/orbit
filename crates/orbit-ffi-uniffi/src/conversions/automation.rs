@@ -192,6 +192,8 @@ impl From<HostDetailView> for FfiHostDetail {
                 }
                 .into(),
             ),
+            provider_readiness_json: serde_json::to_string(&v.provider_readiness).ok(),
+            cli_install_jobs_json: serde_json::to_string(&v.cli_install_jobs).ok(),
         }
     }
 }

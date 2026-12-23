@@ -71,6 +71,7 @@ pub enum DaemonAction {
     Up {
         /// Run as LocalService for headless hosts. User provider PATH and OAuth are unavailable.
         #[arg(long)]
+        #[cfg_attr(not(windows), arg(hide = true))]
         service: bool,
         /// Explicit TCP port to bind the local daemon (fails if occupied by another process).
         #[arg(long)]
@@ -126,6 +127,9 @@ pub struct PairArgs {
     /// Rotate the host's persisted pairing secret (`$ORBIT_HOME/pairing-secret`) before printing the URI.
     #[arg(long)]
     pub rotate_secret: bool,
+    /// Suppress rendering the terminal QR code (still prints the `orbit://pair/...` URI).
+    #[arg(long)]
+    pub no_qr: bool,
 }
 
 #[derive(clap::Args)]
@@ -215,6 +219,7 @@ pub async fn cmd_daemon(
                 DaemonConfig {
                     home_dir,
                     listen_addr: effective_listen,
+                    explicit_listen: listen.is_some(),
                     relay_url: effective_relay,
                 },
                 exporter,
@@ -660,6 +665,129 @@ fn secure_identity(home: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub async fn cmd_status(home_dir: &Path, json_mode: bool) -> anyhow::Result<()> {
+    let identity = read_local_host_identity(home_dir);
+    let persisted = DaemonPersistedConfig::load(home_dir);
+    let base_addr = persisted.listen_addr.unwrap_or_else(default_daemon_listen);
+    let live_addr = orbit_daemon::read_live_daemon_addr(home_dir);
+    let fallback_addr = live_addr.unwrap_or(base_addr);
+
+    let (daemon_running, effective_addr, host_id) = match identity {
+        Some((hid, _)) => {
+            let active_addr = find_live_daemon_addr_for_host(&hid, fallback_addr).await;
+            let live_port = active_addr.port();
+            let is_mine = probe_daemon_addr(active_addr, &hid).await == PortOwnership::Mine;
+            let effective_ip = if is_mine
+                && let Some(la) = live_addr
+                && la.port() == live_port
+            {
+                la.ip()
+            } else if is_mine {
+                active_addr.ip()
+            } else {
+                base_addr.ip()
+            };
+            (is_mine, SocketAddr::new(effective_ip, live_port), Some(hid))
+        }
+        None => (false, base_addr, None),
+    };
+
+    if home_dir.join("shell_snapshots").is_dir() {
+        orbit_providers::set_snapshot_orbit_home(home_dir);
+        let _ = orbit_providers::resolve_login_shell_env_cached();
+    }
+    let providers = orbit_providers::discover_installed_providers();
+    let provider_names: Vec<String> = providers
+        .iter()
+        .map(|p| p.kind.display_name().to_string())
+        .collect();
+    let effective_relay = persisted
+        .relay_url
+        .or_else(|| orbit_daemon::read_live_daemon_relay(home_dir));
+    let redacted_relay = effective_relay.as_deref().map(redact_relay_url);
+
+    if json_mode {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "daemon_running": daemon_running,
+                "listen_addr": effective_addr.to_string(),
+                "host_id": host_id,
+                "relay_url": redacted_relay,
+                "installed_providers": provider_names,
+            }))?
+        );
+        return Ok(());
+    }
+
+    println!(
+        "Orbit Daemon : {} ({})",
+        if daemon_running { "RUNNING" } else { "STOPPED" },
+        effective_addr
+    );
+    if providers.is_empty() {
+        println!("Coding CLIs  : none installed");
+    } else {
+        println!("Coding CLIs  : {}", provider_names.join(", "));
+    }
+    if let Some(relay) = redacted_relay {
+        println!("Relay        : {relay}");
+    }
+    if !daemon_running {
+        println!("\nNext: run `orbit daemon up` to start the local Orbit engine.");
+    } else if providers.is_empty() {
+        println!(
+            "\nNext: install a coding agent CLI with `orbit harness install claude_code` (or run `orbit harness list`)."
+        );
+    } else {
+        println!("\nReady! Try `orbit run \"summarize this repo\"` or `orbit pair`.");
+    }
+    Ok(())
+}
+
+/// Render a compact UTF-8 half-block QR code suitable for dark & light terminal emulators.
+pub(crate) fn render_terminal_qr(payload: &str) -> Option<String> {
+    use qrcode::{Color, QrCode};
+
+    let code = QrCode::new(payload.as_bytes()).ok()?;
+    let width = code.width();
+    let colors = code.to_colors();
+    let at = |x: isize, y: isize| -> bool {
+        if x < 0 || y < 0 || x >= width as isize || y >= width as isize {
+            false
+        } else {
+            colors[(y as usize) * width + (x as usize)] == Color::Dark
+        }
+    };
+    let quiet: isize = 2;
+    let total = width as isize + quiet * 2;
+    let mut out = String::new();
+    let mut y = -quiet;
+    while y < width as isize + quiet {
+        for x in -quiet..(width as isize + quiet) {
+            // Invert (light background with dark modules -> inverted block characters work cleanly
+            // across dark terminals using white quiet zone).
+            let top = !at(x, y);
+            let bottom = if y + 1 < width as isize + quiet {
+                !at(x, y + 1)
+            } else {
+                true
+            };
+            let ch = match (top, bottom) {
+                (true, true) => '█',
+                (true, false) => '▀',
+                (false, true) => '▄',
+                (false, false) => ' ',
+            };
+            out.push(ch);
+        }
+        let _ = total;
+        out.push('\n');
+        y += 2;
+    }
+    Some(out)
+}
+
 pub async fn cmd_pair(home_dir: &Path, args: PairArgs, json_mode: bool) -> anyhow::Result<()> {
     #[cfg(windows)]
     secure_identity(home_dir)?;
@@ -668,6 +796,7 @@ pub async fn cmd_pair(home_dir: &Path, args: PairArgs, json_mode: bool) -> anyho
         endpoints: explicit_endpoints,
         relay: explicit_relay,
         rotate_secret,
+        no_qr,
     } = args;
     let (host_id, hostname, daemon_pubkey_b64, pairing_secret) = if rotate_secret {
         // Rotating the secret also revokes active mesh tokens and records a signed audit entry.
@@ -724,6 +853,7 @@ pub async fn cmd_pair(home_dir: &Path, args: PairArgs, json_mode: bool) -> anyho
         find_live_daemon_addr_for_host(&host_id, fallback_addr).await
     };
     let port = active_addr.port();
+    let daemon_running = probe_daemon_addr(active_addr, &host_id).await == PortOwnership::Mine;
     let bind_ip = if let Some(la) = live_addr
         && la.port() == port
         && probe_daemon_addr(la, &host_id).await == PortOwnership::Mine
@@ -762,6 +892,7 @@ pub async fn cmd_pair(home_dir: &Path, args: PairArgs, json_mode: bool) -> anyho
         let payload = serde_json::json!({
             "host_id": host_id,
             "hostname": hostname,
+            "daemon_running": daemon_running,
             "daemon_pubkey_b64": offer.daemon_pubkey_b64,
             "direct_endpoints": endpoints,
             "relay_url": relay.as_deref().map(redact_relay_url),
@@ -770,9 +901,22 @@ pub async fn cmd_pair(home_dir: &Path, args: PairArgs, json_mode: bool) -> anyho
         });
         println!("{}", serde_json::to_string_pretty(&payload)?);
     } else {
-        let relay_summary = relay.as_deref().map(redact_relay_url).unwrap_or_else(|| {
-            "none (LAN only — run `orbit use-relay <HOST:PORT>` for remote)".into()
+        let is_loopback_only = endpoints.iter().all(|ep| {
+            ep.contains("://127.0.0.1:") || ep.contains("://[::1]:") || ep.contains("://localhost:")
         });
+        let relay_summary = relay.as_deref().map(redact_relay_url).unwrap_or_else(|| {
+            if is_loopback_only {
+                "none (local loopback only — run `orbit use-relay <HOST:PORT>` for remote/mobile)"
+                    .into()
+            } else {
+                "none (LAN/Tailscale only — run `orbit use-relay <HOST:PORT>` for remote)".into()
+            }
+        });
+        if !daemon_running {
+            eprintln!(
+                "[!] Orbit Daemon is currently STOPPED — run `orbit daemon up` before pairing from another device."
+            );
+        }
         eprintln!(
             "Host `{}` ({}) | Direct: {} | Relay: {}",
             hostname,
@@ -780,6 +924,12 @@ pub async fn cmd_pair(home_dir: &Path, args: PairArgs, json_mode: bool) -> anyho
             endpoints.join(", "),
             relay_summary
         );
+        if !no_qr
+            && std::io::stderr().is_terminal()
+            && let Some(qr) = render_terminal_qr(&pairing_uri)
+        {
+            eprintln!("\n{qr}");
+        }
         println!("{pairing_uri}");
     }
     Ok(())

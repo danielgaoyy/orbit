@@ -20,7 +20,7 @@ use crate::desktop::{
     FfiSshDaemonUpgradeResult, FfiSshHostItem, FfiStagedAttachmentInfo, OrbitDesktopCore,
     require_desktop_platform,
 };
-use crate::{FfiExportOptions, FfiHostCard, FfiOrbitError};
+use crate::{FfiExportOptions, FfiHostCard, FfiLocalBootstrapStatus, FfiOrbitError};
 
 #[uniffi::export]
 impl OrbitDesktopCore {
@@ -55,6 +55,18 @@ impl OrbitDesktopCore {
             .pair_local_host_blocking()
             .map(Into::into)
             .map_err(ffi_core_err)
+    }
+
+    /// Trigger non-blocking automatic local daemon startup, runtime staging, and loopback attach.
+    pub fn ensure_local_daemon_ready(&self, force_retry: bool) -> Result<(), FfiOrbitError> {
+        require_desktop_platform("ensure_local_daemon_ready")?;
+        self.inner.ensure_local_daemon_ready_async(force_retry);
+        Ok(())
+    }
+
+    pub fn get_local_bootstrap_status(&self) -> Result<FfiLocalBootstrapStatus, FfiOrbitError> {
+        require_desktop_platform("get_local_bootstrap_status")?;
+        Ok(self.inner.local_bootstrap_status().into())
     }
 
     pub fn pair_ssh_host(

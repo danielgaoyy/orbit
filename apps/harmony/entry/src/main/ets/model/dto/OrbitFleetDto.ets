@@ -104,8 +104,15 @@ export interface HostCardDto {
   board_cas_supported?: boolean;
   composer_draft_sync_supported?: boolean;
   supports_rich_side_sessions?: boolean;
+  supports_cli_install?: boolean;
   is_local?: boolean;
   mesh_participate?: boolean;
+}
+
+export interface LocalBootstrapStatusDto {
+  stage: string;
+  error?: string | null;
+  opted_out?: boolean;
 }
 
 export interface FleetOverviewDto {
@@ -114,6 +121,7 @@ export interface FleetOverviewDto {
   hosts: HostCardDto[];
   projects: ClientProjectDto[];
   project_order?: string[];
+  local_bootstrap?: LocalBootstrapStatusDto;
 }
 
 export interface HostProjectEntryDto {
@@ -130,6 +138,32 @@ export interface HostSyncStateDto {
   project_order: string[];
   project_sort_mode?: string | null;
   updated_at_ms: number;
+}
+
+export interface ProviderReadinessInfoDto {
+  kind: string;
+  display_name: string;
+  installed: boolean;
+  executable_path?: string | null;
+  auth_status: string;
+  install_hint: string;
+  login_hint: string;
+}
+
+export interface CliHarnessInstallJobDto {
+  job_id: string;
+  harness_id: string;
+  display_name: string;
+  stage: string;
+  progress_pct?: number | null;
+  bytes_downloaded?: number;
+  bytes_total?: number | null;
+  stage_detail?: string | null;
+  installed_version?: string | null;
+  executable_path?: string | null;
+  user_bin_link?: string | null;
+  can_guided_login?: boolean;
+  error?: string | null;
 }
 
 export interface HostDetailDto {
@@ -177,6 +211,8 @@ export interface HostDetailDto {
   account_failover_policy?: AccountFailoverPolicyDto;
   active_failovers?: ConversationFailoverStateDto[];
   active_account_logins?: AccountLoginSessionDto[];
+  provider_readiness?: ProviderReadinessInfoDto[];
+  cli_install_jobs?: CliHarnessInstallJobDto[];
 }
 
 export interface FleetSidebarRequestDto {

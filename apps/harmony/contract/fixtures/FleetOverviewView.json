@@ -1,5 +1,9 @@
 {
   "hosts": [],
+  "local_bootstrap": {
+    "opted_out": false,
+    "stage": "idle"
+  },
   "project_order": [],
   "projects": [],
   "revision": 1,

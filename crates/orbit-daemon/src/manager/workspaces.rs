@@ -72,7 +72,7 @@ impl AgentOrchestrator {
         let (final_path, is_worktree, created_branch) = if use_worktree {
             if resolve_git_scope(&src_path).await.is_none() {
                 anyhow::bail!(
-                    "not_a_git_repo: `{}` is not a Git repository. Switch to Local mode or pick a nested Git repository inside this project.",
+                    "not_a_git_repo: `{}` is not a Git repository. Omit `--worktree` (use standard directory mode) or pick a nested Git repository inside this project.",
                     src_path.display()
                 );
             }

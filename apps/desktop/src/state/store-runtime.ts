@@ -93,6 +93,7 @@ export interface OrbitCrossSliceActions {
   }): Promise<void>;
   reloadFleetAndHosts(initialBootstrap?: boolean, fleetOverviewOnly?: boolean): Promise<void>;
   reloadHostDetail(hostId: string, includeFleetOverview?: boolean): Promise<void>;
+  refreshHostCapabilities(hostId: string, force?: boolean): Promise<void>;
   pullStageDelta(hostId: string, agentId: string, forceFull?: boolean): Promise<void>;
   loadEarlierStageTurns(
     hostId: string,

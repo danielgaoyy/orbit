@@ -335,7 +335,7 @@ pub fn read_local_daemon_relay_url() -> Option<String> {
     read_local_daemon_relay_url_in(&orbit_dir)
 }
 
-fn read_local_daemon_port(orbit_dir: &Path) -> u16 {
+pub fn read_local_daemon_port(orbit_dir: &Path) -> u16 {
     if let Ok(raw) = fs::read_to_string(orbit_dir.join("daemon.addr"))
         && let Ok(addr) = raw.trim().parse::<std::net::SocketAddr>()
         && addr.port() > 0
@@ -413,8 +413,9 @@ fn daemon_binary(
     candidates.push(home.join(".cargo/bin").join(&name));
     if suffix.is_empty() {
         candidates.extend([
-            PathBuf::from("/usr/local/bin/orbit"),
             PathBuf::from("/opt/homebrew/bin/orbit"),
+            PathBuf::from("/usr/local/bin/orbit"),
+            PathBuf::from("/usr/bin/orbit"),
         ]);
     }
     if let Some(bin) = candidates
@@ -429,11 +430,17 @@ fn daemon_binary(
         stage_runtime(&bundled, &stable).ok()?;
         return Some(stable);
     }
+    #[cfg(unix)]
+    if crate::local_daemon::atomic_install_executable(&bundled, &stable).is_ok() {
+        return Some(stable);
+    }
     Some(bundled)
 }
 
-/// Explicitly ensure and obtain the local Orbit Daemon pairing URI on Desktop (or Xcode iOS Simulator).
-pub fn discover_local_daemon_pairing_uri() -> Option<String> {
+/// Pure read-only construction of a local `PairingOffer` from `$ORBIT_HOME` on disk.
+/// Never spawns subprocesses or creates files; returns `None` if the local daemon has not been
+/// initialized yet or on non-desktop platforms.
+pub fn read_local_daemon_pairing_offer_readonly() -> Option<orbit_crypto::PairingOffer> {
     let is_desktop = cfg!(any(
         target_os = "macos",
         all(target_os = "linux", not(target_env = "ohos")),
@@ -444,11 +451,48 @@ pub fn discover_local_daemon_pairing_uri() -> Option<String> {
     if !is_desktop && !is_ios_simulator {
         return None;
     }
-    let home = resolve_user_home()?;
+    let orbit_dir = resolve_orbit_home_dir()?;
+    let keypair_path = orbit_dir.join("host-keypair.json");
+    if !keypair_path.is_file() {
+        return None;
+    }
+    let pairing_secret = read_local_daemon_pairing_secret_in(&orbit_dir)?;
+    let raw = fs::read_to_string(&keypair_path).ok()?;
+    let kp: orbit_crypto::HostIdentityKeypair = serde_json::from_str(&raw).ok()?;
+    let host_id = kp.host_id().ok()?;
+    let hostname = detect_system_hostname();
+    let port = read_local_daemon_port(&orbit_dir);
+    let relay_url = read_local_daemon_relay_url_in(&orbit_dir);
+    Some(orbit_crypto::PairingOffer {
+        host_id,
+        hostname,
+        label: None,
+        daemon_pubkey_b64: kp.public_key_b64,
+        direct_endpoints: vec![format!("ws://127.0.0.1:{port}/ws")],
+        relay_url,
+        pairing_secret,
+    })
+}
+
+/// Explicitly ensure and obtain the local Orbit Daemon pairing URI on Desktop (or Xcode iOS
+/// Simulator), returning a detailed error instead of silently swallowing `orbit daemon up` stderr.
+pub fn discover_local_daemon_pairing_uri_checked() -> Result<String, String> {
+    let is_desktop = cfg!(any(
+        target_os = "macos",
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "windows"
+    ));
+    let is_ios_simulator =
+        cfg!(target_os = "ios") && std::env::var_os("SIMULATOR_HOST_HOME").is_some();
+    if !is_desktop && !is_ios_simulator {
+        return Err("Local daemon discovery is only supported on desktop platforms.".to_string());
+    }
+    let home =
+        resolve_user_home().ok_or_else(|| "Unable to resolve user home directory.".to_string())?;
     let suffix = std::env::consts::EXE_SUFFIX;
     let sidecar = std::env::current_exe().ok().and_then(|exe| {
         let path = exe.parent()?.join(format!("orbit{suffix}"));
-        (path != exe).then_some(path)
+        (!crate::local_daemon::refers_to_same_file(&path, &exe)).then_some(path)
     });
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     if is_desktop && let Some(orbit_bin) = daemon_binary(&home, local.as_deref(), sidecar, suffix) {
@@ -461,9 +505,22 @@ pub fn discover_local_daemon_pairing_uri() -> Option<String> {
             .map(|o| String::from_utf8_lossy(&o.stdout).contains("RUNNING"))
             .unwrap_or(false);
         if !already_running {
-            let _ = headless_cmd(&orbit_bin).args(["daemon", "up"]).output();
+            let up_out = headless_cmd(&orbit_bin)
+                .args(["daemon", "up"])
+                .output()
+                .map_err(|e| format!("Failed to launch `orbit daemon up`: {e}"))?;
+            if !up_out.status.success() {
+                let stderr = String::from_utf8_lossy(&up_out.stderr).trim().to_string();
+                let stdout = String::from_utf8_lossy(&up_out.stdout).trim().to_string();
+                let detail = if !stderr.is_empty() { stderr } else { stdout };
+                return Err(if detail.is_empty() {
+                    format!("`orbit daemon up` exited with {}", up_out.status)
+                } else {
+                    format!("`orbit daemon up` failed: {detail}")
+                });
+            }
         }
-        if let Ok(out) = headless_cmd(orbit_bin).arg("pair").output()
+        if let Ok(out) = headless_cmd(&orbit_bin).arg("pair").output()
             && out.status.success()
         {
             let stdout = String::from_utf8_lossy(&out.stdout);
@@ -472,34 +529,24 @@ pub fn discover_local_daemon_pairing_uri() -> Option<String> {
                 .map(str::trim)
                 .find(|line| line.starts_with("orbit://pair/"))
             {
-                return Some(uri.to_owned());
+                return Ok(uri.to_owned());
             }
         }
     }
 
     // Pure-Rust direct fallback when running from source without a globally installed `orbit` binary
-    let orbit_dir = resolve_orbit_home_dir()?;
-    let keypair_path = orbit_dir.join("host-keypair.json");
-    if !keypair_path.is_file() {
-        return None;
-    }
-    let pairing_secret = read_local_daemon_pairing_secret()?;
-    let raw = fs::read_to_string(&keypair_path).ok()?;
-    let kp: orbit_crypto::HostIdentityKeypair = serde_json::from_str(&raw).ok()?;
-    let host_id = kp.host_id().ok()?;
-    let hostname = detect_system_hostname();
-    let port = read_local_daemon_port(&orbit_dir);
-    let relay_url = read_local_daemon_relay_url_in(&orbit_dir);
-    let offer = orbit_crypto::PairingOffer {
-        host_id,
-        hostname,
-        label: None,
-        daemon_pubkey_b64: kp.public_key_b64,
-        direct_endpoints: vec![format!("ws://127.0.0.1:{port}/ws")],
-        relay_url,
-        pairing_secret,
-    };
-    offer.to_qr_uri().ok()
+    let offer = read_local_daemon_pairing_offer_readonly().ok_or_else(|| {
+        "Local Orbit daemon is not initialized yet. Install `orbit` CLI or run `orbit daemon up`."
+            .to_string()
+    })?;
+    offer
+        .to_qr_uri()
+        .map_err(|e| format!("Failed to encode local pairing URI: {e}"))
+}
+
+/// Explicitly ensure and obtain the local Orbit Daemon pairing URI on Desktop (or Xcode iOS Simulator).
+pub fn discover_local_daemon_pairing_uri() -> Option<String> {
+    discover_local_daemon_pairing_uri_checked().ok()
 }
 
 /// Parse `~/.ssh/config` (and `Include` files up to depth 3) for concrete remote servers.

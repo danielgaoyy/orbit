@@ -24,7 +24,8 @@ use crate::cli::agent_cmd::{
 use crate::cli::connection::resolve_server_url;
 use crate::cli::daemon_cmd::{
     AuditAction, DaemonArgs, MigrateArgs, PairArgs, UpgradeArgs, UseRelayArgs, cmd_audit,
-    cmd_daemon, cmd_migrate, cmd_pair, cmd_use_relay, run_internal_pre_tool_use, run_shim_command,
+    cmd_daemon, cmd_migrate, cmd_pair, cmd_status, cmd_use_relay, run_internal_pre_tool_use,
+    run_shim_command,
 };
 use crate::cli::doctor_cmd::{ReviewPrArgs, cmd_doctor, cmd_quotas, cmd_review_pr};
 use crate::cli::relay_cmd::{RelayArgs, cmd_relay};
@@ -41,18 +42,24 @@ use crate::service::self_upgrade_cli;
 
 #[cfg(windows)]
 const HELP_EXAMPLES: &str = "Examples (PowerShell)
+  orbit status
   orbit daemon up
+  orbit harness install claude_code
+  orbit run \"explain this repo\"
   orbit completions powershell | Out-String | Invoke-Expression";
 #[cfg(not(windows))]
 const HELP_EXAMPLES: &str = "Examples
+  orbit status
   orbit daemon up
-  orbit completions bash > orbit.bash
-  orbit completions zsh > _orbit";
+  orbit harness install claude_code
+  orbit run \"explain this repo\"
+  orbit pair";
 
 #[derive(Parser)]
 #[command(
     name = "orbit",
     version,
+    arg_required_else_help = true,
     after_help = HELP_EXAMPLES,
     about = "Ultra-fast Multi-Host AI Coding Agent Orchestrator (13 Native Coding Agents)"
 )]
@@ -106,6 +113,8 @@ enum Commands {
     },
     /// Review a pull request or a local three-dot commit range with Orbit Patrol.
     ReviewPr(ReviewPrArgs),
+    /// Show a quick overview of the local Orbit daemon, installed coding CLIs, and next steps.
+    Status,
     /// Inspect current host environment, identity keypair, Relay attachment, and installed AI CLIs.
     Doctor {
         /// Export a redacted diagnostic JSON bundle to this path (`0o600`).
@@ -238,7 +247,7 @@ enum Commands {
         #[command(subcommand)]
         action: AcpAction,
     },
-    /// Inspect, one-click update coding agent CLI harnesses, and refresh live model catalogs (`orbit harness list | update | refresh-models`).
+    /// Inspect, one-click install/update coding agent CLI harnesses, and refresh live model catalogs (`orbit harness list | install | update | uninstall | refresh-models`).
     Harness {
         #[command(subcommand)]
         action: HarnessAction,
@@ -402,6 +411,7 @@ async fn run_cli(cli: Cli, home_from_cli: bool, server_from_cli: bool) -> anyhow
         Commands::Audit { action } => cmd_audit(h, action).await?,
         Commands::Voice { action } => voice_cli::run(&ctx.connect().await?, action, j).await?,
         Commands::ReviewPr(a) => cmd_review_pr(&ctx, a).await?,
+        Commands::Status => cmd_status(h, j).await?,
         Commands::Doctor { bundle } => cmd_doctor(h, bundle, j).await?,
         Commands::Upgrade(a) => self_upgrade_cli(h, a.force, a.all, a.mesh_id.as_deref()).await?,
         Commands::Quotas => cmd_quotas(h, j).await?,
@@ -536,8 +546,48 @@ mod tests {
         let send_short =
             Cli::try_parse_from(["orbit", "send", "-y", "ag_1", "go"]).expect("send short");
         assert!(matches!(send_short.command, Commands::Send(ref s) if s.auto_approve));
-        let pair_rot = Cli::try_parse_from(["orbit", "pair", "--rotate-secret"]).expect("pair rot");
-        assert!(matches!(pair_rot.command, Commands::Pair(ref p) if p.rotate_secret));
+        let pair_rot =
+            Cli::try_parse_from(["orbit", "pair", "--rotate-secret", "--no-qr"]).expect("pair rot");
+        assert!(matches!(pair_rot.command, Commands::Pair(ref p) if p.rotate_secret && p.no_qr));
+        assert!(matches!(
+            Cli::try_parse_from(["orbit", "status"])
+                .expect("status")
+                .command,
+            Commands::Status
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["orbit", "harness", "install", "claude_code"])
+                .expect("harness install")
+                .command,
+            Commands::Harness {
+                action: HarnessAction::Install {
+                    no_local_bin: false,
+                    ..
+                }
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["orbit", "harness", "uninstall", "claude_code"])
+                .expect("harness uninstall")
+                .command,
+            Commands::Harness {
+                action: HarnessAction::Uninstall { .. }
+            }
+        ));
+        let help = Cli::command().render_help().to_string();
+        assert!(
+            !help.contains("sandbox-bridge"),
+            "internal subcommand leaked"
+        );
+        assert!(
+            !help.contains("internal-pre-tool-use"),
+            "internal subcommand leaked"
+        );
+        assert!(!help.contains("term-relay"), "internal subcommand leaked");
+        assert!(
+            crate::cli::daemon_cmd::render_terminal_qr("orbit://pair/test").is_some(),
+            "terminal QR renderer must produce half-block glyphs"
+        );
         assert!(Cli::try_parse_from(["orbit", "shim", "--socket", "/tmp/test.sock"]).is_ok());
         assert!(
             Cli::try_parse_from([

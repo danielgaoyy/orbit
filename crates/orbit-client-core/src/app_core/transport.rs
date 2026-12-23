@@ -322,6 +322,56 @@ impl OrbitAppCore {
     }
 
     pub fn reconnect_host_async(self: &Arc<Self>, host_id: String) {
+        let is_local = self
+            .hosts
+            .read()
+            .ok()
+            .and_then(|g| g.get(&host_id).map(|h| h.is_local))
+            .unwrap_or(false);
+        if is_local && !self.is_ephemeral_memory {
+            let core = Arc::clone(self);
+            let hid = host_id.clone();
+            self.runtime.spawn(async move {
+                // Refresh port/secret from `$ORBIT_HOME` and ensure the local daemon is running
+                // before preemptively reconnecting.
+                let _ = crate::local_daemon::ensure_local_daemon_running(|_| {}).await;
+                if let Some(orbit_dir) = crate::desktop_ops::resolve_orbit_home_dir() {
+                    let fresh_port = read_local_daemon_port(&orbit_dir);
+                    let fresh_secret = read_local_daemon_pairing_secret_in(&orbit_dir);
+                    let mut maybe_stored = None;
+                    if let Ok(mut guard) = core.hosts.write()
+                        && let Some(h) = guard.get_mut(&hid)
+                    {
+                        let mut changed = false;
+                        if h.profile.remote_daemon_port != fresh_port {
+                            h.profile.remote_daemon_port = fresh_port;
+                            let loopback = format!("ws://127.0.0.1:{fresh_port}/ws");
+                            h.profile
+                                .direct_endpoints
+                                .retain(|ep| !is_loopback_endpoint(ep));
+                            h.profile.direct_endpoints.insert(0, loopback);
+                            changed = true;
+                        }
+                        if let Some(sec) = fresh_secret
+                            && !sec.is_empty()
+                            && h.profile.pairing_secret != sec
+                        {
+                            h.profile.pairing_secret = sec;
+                            h.profile.pairing_secret_updated_at_ms = now_unix_ms();
+                            changed = true;
+                        }
+                        if changed {
+                            maybe_stored = Some(h.to_stored_host());
+                        }
+                    }
+                    if let Some(stored) = maybe_stored {
+                        let _ = core.store.upsert_client_host(&stored);
+                    }
+                }
+                core.connect_host_async_with_options(hid, true);
+            });
+            return;
+        }
         self.connect_host_async_with_options(host_id, true);
     }
 
@@ -1061,6 +1111,12 @@ impl OrbitAppCore {
                         })
                         .await;
                     let _ = tier2_handle
+                        .send_wire(WireMessage::RefreshHostCapabilities {
+                            request_id: Uuid::new_v4(),
+                            force: false,
+                        })
+                        .await;
+                    let _ = tier2_handle
                         .send_wire(WireMessage::ListProviderModels {
                             request_id: Uuid::new_v4(),
                             force_refresh: false,
@@ -1131,7 +1187,10 @@ impl OrbitAppCore {
     ) {
         tracing::warn!(host_id = %host_id, error = %err, "Host connection attempt failed");
         let is_identity_mismatch = matches!(err, ClientCoreError::HostIdentityMismatch { .. });
+        let is_auth_err = err.is_auth_error();
         let mut ssh_self_heal_alias: Option<String> = None;
+        let mut local_self_heal_needed = false;
+        let mut local_self_heal_auth_only = false;
         let mut backoff_ms = None;
         let mut stale_dial = false;
         if let Ok(mut guard) = self.hosts.write()
@@ -1194,7 +1253,16 @@ impl OrbitAppCore {
                     h.latest_git_status_by_repo_root.clear();
                 }
 
-                if cfg!(all(
+                if h.is_local
+                    && !self.is_ephemeral_memory
+                    && !self.is_local_host_opted_out()
+                    && h.local_heal_last_attempt
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(15))
+                {
+                    h.local_heal_last_attempt = Some(std::time::Instant::now());
+                    local_self_heal_needed = true;
+                    local_self_heal_auth_only = is_auth_err;
+                } else if cfg!(all(
                     any(target_os = "macos", target_os = "linux"),
                     not(target_env = "ohos")
                 )) && !h.ssh_heal_attempted
@@ -1249,10 +1317,99 @@ impl OrbitAppCore {
             host_id: host_id.to_string(),
         });
 
-        // Zero-touch Multi-User SSH Self-Healing:
-        // Automatically upgrades remote CLI/Daemon, isolates onto a conflict-free per-user port,
-        // updates local port & endpoint metadata, and reconnects immediately!
-        if let Some(alias) = ssh_self_heal_alias {
+        // Local Daemon Self-Healing:
+        // Re-read `$ORBIT_HOME/{pairing-secret,daemon.addr}` on 401 or port shift (6868 -> 6869),
+        // and revive a stopped/crashed local daemon automatically without manual intervention.
+        if local_self_heal_needed {
+            let heal_core = Arc::clone(self);
+            let owned_id = host_id.to_string();
+            self.runtime.spawn(async move {
+                let mut refreshed_disk = false;
+                if let Some(orbit_dir) = crate::desktop_ops::resolve_orbit_home_dir() {
+                    let fresh_port = read_local_daemon_port(&orbit_dir);
+                    let fresh_secret = read_local_daemon_pairing_secret_in(&orbit_dir);
+                    let mut maybe_stored = None;
+                    if let Ok(mut guard) = heal_core.hosts.write()
+                        && let Some(h) = guard.get_mut(&owned_id)
+                    {
+                        if h.profile.remote_daemon_port != fresh_port {
+                            h.profile.remote_daemon_port = fresh_port;
+                            let loopback = format!("ws://127.0.0.1:{fresh_port}/ws");
+                            h.profile
+                                .direct_endpoints
+                                .retain(|ep| !is_loopback_endpoint(ep));
+                            h.profile.direct_endpoints.insert(0, loopback);
+                            refreshed_disk = true;
+                        }
+                        if let Some(sec) = fresh_secret
+                            && !sec.is_empty()
+                            && h.profile.pairing_secret != sec
+                        {
+                            h.profile.pairing_secret = sec;
+                            h.profile.pairing_secret_updated_at_ms = now_unix_ms();
+                            refreshed_disk = true;
+                        }
+                        if refreshed_disk {
+                            maybe_stored = Some(h.to_stored_host());
+                        }
+                    }
+                    if let Some(stored) = maybe_stored {
+                        let _ = heal_core.store.upsert_client_host(&stored);
+                        heal_core.emit(|revision| CoreNotification::FleetChanged { revision });
+                        heal_core.emit(|revision| CoreNotification::HostChanged {
+                            revision,
+                            host_id: owned_id.clone(),
+                        });
+                    }
+                }
+                if refreshed_disk {
+                    heal_core.connect_host_async(owned_id);
+                    return;
+                }
+                if !local_self_heal_auth_only
+                    && crate::local_daemon::ensure_local_daemon_running(|_| {})
+                        .await
+                        .is_ok()
+                {
+                    if let Some(orbit_dir) = crate::desktop_ops::resolve_orbit_home_dir() {
+                        let fresh_port = read_local_daemon_port(&orbit_dir);
+                        let fresh_secret = read_local_daemon_pairing_secret_in(&orbit_dir);
+                        let mut maybe_stored = None;
+                        if let Ok(mut guard) = heal_core.hosts.write()
+                            && let Some(h) = guard.get_mut(&owned_id)
+                        {
+                            let mut changed = false;
+                            if h.profile.remote_daemon_port != fresh_port {
+                                h.profile.remote_daemon_port = fresh_port;
+                                let loopback = format!("ws://127.0.0.1:{fresh_port}/ws");
+                                h.profile
+                                    .direct_endpoints
+                                    .retain(|ep| !is_loopback_endpoint(ep));
+                                h.profile.direct_endpoints.insert(0, loopback);
+                                changed = true;
+                            }
+                            if let Some(sec) = fresh_secret
+                                && !sec.is_empty()
+                                && h.profile.pairing_secret != sec
+                            {
+                                h.profile.pairing_secret = sec;
+                                h.profile.pairing_secret_updated_at_ms = now_unix_ms();
+                                changed = true;
+                            }
+                            if changed {
+                                maybe_stored = Some(h.to_stored_host());
+                            }
+                        }
+                        if let Some(stored) = maybe_stored {
+                            let _ = heal_core.store.upsert_client_host(&stored);
+                        }
+                    }
+                    heal_core.connect_host_async(owned_id);
+                    return;
+                }
+                heal_core.schedule_reconnect(owned_id, 3000);
+            });
+        } else if let Some(alias) = ssh_self_heal_alias {
             let heal_core = Arc::clone(self);
             let owned_id = host_id.to_string();
             self.runtime.spawn(async move {

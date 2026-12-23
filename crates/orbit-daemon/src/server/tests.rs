@@ -4287,6 +4287,7 @@ utun6: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
             home_dir: home.clone(),
             listen_addr: "127.0.0.1:0".parse().expect("addr"),
             relay_url: None,
+            explicit_listen: false,
         };
         // Caller-provided shutdown future never fires: only the RPC can stop the daemon.
         let daemon = tokio::spawn(run_daemon_until(config, None, std::future::pending()));
@@ -4400,6 +4401,7 @@ utun6: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
             &home_retry,
             "host_self",
             None,
+            false,
             6,
             Duration::from_millis(50),
         )
@@ -4430,6 +4432,7 @@ utun6: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
             &home_foreign,
             "host_self",
             None,
+            false,
             2,
             Duration::from_millis(20),
         )
@@ -4472,6 +4475,7 @@ utun6: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
             &home_multi,
             "host_self",
             None,
+            false,
             2,
             Duration::from_millis(20),
         )
@@ -4502,6 +4506,7 @@ utun6: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
             &home_explicit,
             "host_self",
             Some(other_orbit_addr),
+            false,
             2,
             Duration::from_millis(20),
         )
@@ -4512,6 +4517,24 @@ utun6: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
             crate::DaemonPersistedConfig::load(&home_explicit).listen_addr,
             Some(other_orbit_addr),
             "explicitly persisted listen_addr must never be overwritten on fallback"
+        );
+
+        // 5. Explicit CLI `--listen` flag (`explicit_listen == true`) MUST fail fast instead of
+        //    silently hijacking 6868..=6999.
+        let explicit_err = super::bind_daemon_listener(
+            other_orbit_addr,
+            &home_explicit,
+            "host_self",
+            Some(other_orbit_addr),
+            true,
+            1,
+            Duration::from_millis(10),
+        )
+        .await
+        .expect_err("explicit --listen on occupied port must fail fast");
+        assert!(
+            explicit_err.to_string().contains("already occupied"),
+            "unexpected error: {explicit_err}"
         );
 
         server_handle.abort();
@@ -4588,5 +4611,53 @@ utun6: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
             remote_routed.get(LABEL_SESSION_TIER).map(String::as_str),
             Some(SESSION_TIER_CONVERSATION)
         );
+    }
+
+    #[tokio::test]
+    async fn refresh_host_capabilities_updates_live_host_info_and_broadcasts() {
+        let tmp = std::env::temp_dir().join(format!(
+            "orbit-cap-refresh-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let runtime = DaemonRuntime::bootstrap(&tmp)
+            .await
+            .expect("bootstrap runtime");
+        let mut rx = runtime.orchestrator.broadcast_tx.subscribe();
+
+        // Force live capability refresh and ensure effective_host_info advertises CLI install
+        // and broadcasts HostCapabilitiesUpdated when forced.
+        let (providers, readiness, _changed) = runtime.refresh_host_capabilities(true).await;
+        let info = runtime.effective_host_info().await;
+        assert!(
+            info.supports_cli_install,
+            "daemon HostInfo must advertise supports_cli_install: true"
+        );
+        assert_eq!(info.available_providers, providers);
+        assert!(
+            !readiness.is_empty(),
+            "readiness snapshot should enumerate native providers"
+        );
+
+        let mut saw_caps_broadcast = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let crate::manager::DaemonBroadcast::HostCapabilitiesUpdated {
+                available_providers,
+                readiness: b_readiness,
+                acp_installed_count: _,
+            } = ev
+            {
+                assert_eq!(available_providers, providers);
+                assert_eq!(b_readiness.len(), readiness.len());
+                saw_caps_broadcast = true;
+                break;
+            }
+        }
+        assert!(
+            saw_caps_broadcast,
+            "forced refresh_host_capabilities must broadcast HostCapabilitiesUpdated"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

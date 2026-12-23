@@ -93,6 +93,18 @@ pub(crate) fn is_blocked_acp_env_key(key: &str) -> bool {
     upper.starts_with("ORBIT_") || BLOCKED_ACP_ENV_KEYS.contains(&upper.as_str())
 }
 
+/// Cached platform binary archive distribution metadata preserved from the remote ACP registry
+/// (`distribution.binary.<os-arch>.archive`), used by one-click CLI installation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpBinaryArchiveDist {
+    pub archive_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
 /// Persisted host-local ACP registry state stored at `$ORBIT_HOME/acp_registry.json`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PersistedAcpRegistry {
@@ -100,10 +112,18 @@ pub struct PersistedAcpRegistry {
     pub custom_agents: Vec<AcpAgentSpec>,
     #[serde(default)]
     pub remote_catalog: Vec<AcpAgentSpec>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub remote_binary_archives: HashMap<String, AcpBinaryArchiveDist>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_refreshed_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_registry_url: Option<String>,
+}
+
+/// Resolve cached official binary archive distribution metadata for an ACP registry agent ID.
+pub fn resolve_acp_binary_archive(home_dir: &Path, agent_id: &str) -> Option<AcpBinaryArchiveDist> {
+    let persisted = load_persisted_acp_registry(home_dir);
+    persisted.remote_binary_archives.get(agent_id).cloned()
 }
 
 fn builtin_entry(
@@ -1064,8 +1084,11 @@ fn current_platform_key() -> String {
 }
 
 /// Parse an official `agentclientprotocol/registry` JSON document (or flat array of specs) into
-/// validated `AcpAgentSpec` entries tagged with `AcpAgentSource::RemoteRegistry`.
-pub fn parse_remote_registry_json(bytes: &[u8]) -> Result<Vec<AcpAgentSpec>, String> {
+/// validated `AcpAgentSpec` entries tagged with `AcpAgentSource::RemoteRegistry` plus platform
+/// binary archive download metadata.
+pub fn parse_remote_registry_json_with_archives(
+    bytes: &[u8],
+) -> Result<(Vec<AcpAgentSpec>, HashMap<String, AcpBinaryArchiveDist>), String> {
     if bytes.len() > MAX_REMOTE_REGISTRY_BYTES {
         return Err(format!(
             "remote ACP registry exceeds {} MiB size cap",
@@ -1085,6 +1108,7 @@ pub fn parse_remote_registry_json(bytes: &[u8]) -> Result<Vec<AcpAgentSpec>, Str
 
     let plat = current_platform_key();
     let mut parsed = Vec::new();
+    let mut binary_archives: HashMap<String, AcpBinaryArchiveDist> = HashMap::new();
     for item in entries {
         let Some(id) = item
             .get("id")
@@ -1144,6 +1168,7 @@ pub fn parse_remote_registry_json(bytes: &[u8]) -> Result<Vec<AcpAgentSpec>, Str
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
+        let mut archive_dist: Option<AcpBinaryArchiveDist> = None;
 
         // Parse official ACP Registry `distribution` schema (`binary`, `npx`, `uvx`)
         if command.is_none()
@@ -1171,6 +1196,27 @@ pub fn parse_remote_registry_json(bytes: &[u8]) -> Result<Vec<AcpAgentSpec>, Str
                         .filter_map(Value::as_str)
                         .map(ToOwned::to_owned)
                         .collect();
+                }
+                if let Some(exact_plat) = bin_map.get(&plat).and_then(Value::as_object)
+                    && let Some(archive_url) = exact_plat
+                        .get("archive")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|u| u.starts_with("https://"))
+                {
+                    let sha256 = exact_plat
+                        .get("sha256")
+                        .or_else(|| exact_plat.get("checksum"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                    archive_dist = Some(AcpBinaryArchiveDist {
+                        archive_url: archive_url.to_string(),
+                        sha256,
+                        command: bin_name.to_string(),
+                        version: version.clone(),
+                    });
                 }
             } else if let Some(npx_obj) = dist.get("npx").and_then(Value::as_object)
                 && let Some(pkg) = npx_obj
@@ -1229,10 +1275,19 @@ pub fn parse_remote_registry_json(bytes: &[u8]) -> Result<Vec<AcpAgentSpec>, Str
             enabled: true,
         };
         if validate_acp_agent_spec(&spec).is_ok() {
+            if let Some(dist) = archive_dist {
+                binary_archives.insert(spec.id.clone(), dist);
+            }
             parsed.push(spec);
         }
     }
-    Ok(parsed)
+    Ok((parsed, binary_archives))
+}
+
+/// Parse an official `agentclientprotocol/registry` JSON document (or flat array of specs) into
+/// validated `AcpAgentSpec` entries tagged with `AcpAgentSource::RemoteRegistry`.
+pub fn parse_remote_registry_json(bytes: &[u8]) -> Result<Vec<AcpAgentSpec>, String> {
+    parse_remote_registry_json_with_archives(bytes).map(|(agents, _)| agents)
 }
 
 /// Fetch and cache the remote ACP registry overlay with strict HTTPS/SSRF validation, DNS pinning,
@@ -1367,8 +1422,8 @@ pub async fn refresh_acp_registry(
                                 .to_string(),
                         );
                     } else {
-                        match parse_remote_registry_json(&body) {
-                            Ok(remote_agents) if !remote_agents.is_empty() => {
+                        match parse_remote_registry_json_with_archives(&body) {
+                            Ok((remote_agents, binary_archives)) if !remote_agents.is_empty() => {
                                 let home_owned = home_dir.to_path_buf();
                                 let url_owned = url_str.clone();
                                 let save_res = tokio::task::spawn_blocking(move || {
@@ -1377,6 +1432,7 @@ pub async fn refresh_acp_registry(
                                     let mut persisted =
                                         load_persisted_acp_registry_strict_unlocked(&home_owned)?;
                                     persisted.remote_catalog = remote_agents;
+                                    persisted.remote_binary_archives = binary_archives;
                                     persisted.remote_refreshed_at = Some(Utc::now());
                                     persisted.remote_registry_url = Some(url_owned);
                                     save_persisted_acp_registry_unlocked(&home_owned, &persisted)

@@ -420,6 +420,10 @@ pub(crate) fn classify_wire_rpc(req: &WireMessage) -> RpcAccessPolicy<'_> {
         | WireMessage::RefreshRecommendedTaskRouting { request_id, .. }
         | WireMessage::ListCliHarnesses { request_id, .. }
         | WireMessage::UpdateCliHarnesses { request_id, .. }
+        | WireMessage::RefreshHostCapabilities { request_id, .. }
+        | WireMessage::InstallCliHarness { request_id, .. }
+        | WireMessage::CancelCliHarnessInstall { request_id, .. }
+        | WireMessage::UninstallCliHarness { request_id, .. }
         | WireMessage::ResolveTaskRoute { request_id, .. }
         | WireMessage::ListAccountSlots { request_id, .. }
         | WireMessage::CreateAccountSlot { request_id, .. }
@@ -764,6 +768,10 @@ pub(crate) fn classify_wire_rpc(req: &WireMessage) -> RpcAccessPolicy<'_> {
         | WireMessage::TaskRoutingPolicySnapshot { .. }
         | WireMessage::CliHarnessesSnapshot { .. }
         | WireMessage::CliHarnessesUpdated { .. }
+        | WireMessage::HostCapabilitiesUpdated { .. }
+        | WireMessage::CliHarnessInstallStarted { .. }
+        | WireMessage::CliHarnessInstallUpdated { .. }
+        | WireMessage::CliHarnessUninstalled { .. }
         | WireMessage::TaskRouteResolved { .. }
         | WireMessage::AccountSlotsSnapshot { .. }
         | WireMessage::AccountSlotCreated { .. }

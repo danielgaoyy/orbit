@@ -43,6 +43,15 @@ pub struct FfiHostCard {
     pub composer_draft_sync_supported: bool,
     #[uniffi(default = false)]
     pub supports_rich_side_sessions: bool,
+    #[uniffi(default = false)]
+    pub supports_cli_install: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiLocalBootstrapStatus {
+    pub stage: String,
+    pub error: Option<String>,
+    pub opted_out: bool,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -52,6 +61,8 @@ pub struct FfiFleetOverview {
     pub hosts: Vec<FfiHostCard>,
     pub projects: Vec<FfiClientProject>,
     pub project_order: Vec<String>,
+    #[uniffi(default = None)]
+    pub local_bootstrap: Option<FfiLocalBootstrapStatus>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]

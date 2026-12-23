@@ -864,7 +864,22 @@ export interface HostCardView {
   board_cas_supported?: boolean;
   composer_draft_sync_supported?: boolean;
   supports_rich_side_sessions?: boolean;
+  supports_cli_install?: boolean;
   mesh_participate?: boolean;
+}
+
+export type LocalBootstrapStage =
+  | "idle"
+  | "installing_runtime"
+  | "starting_daemon"
+  | "connecting"
+  | "ready"
+  | "failed";
+
+export interface LocalBootstrapStatusView {
+  stage: LocalBootstrapStage | string;
+  error?: string | null;
+  opted_out?: boolean;
 }
 
 export interface FleetOverviewView {
@@ -873,6 +888,7 @@ export interface FleetOverviewView {
   hosts: HostCardView[];
   projects?: ClientProjectView[];
   project_order?: string[];
+  local_bootstrap?: LocalBootstrapStatusView;
 }
 
 export interface ConversationSearchHit {
@@ -1569,6 +1585,8 @@ export interface HostDetailView {
   account_failover_policy?: AccountFailoverPolicy;
   active_failovers?: ConversationFailoverState[];
   active_account_logins?: AccountLoginSession[];
+  provider_readiness?: ProviderReadinessInfo[];
+  cli_install_jobs?: CliHarnessInstallJob[];
 }
 
 export type CanonicalTaskRole =
@@ -1687,6 +1705,52 @@ export type CliUpdateOutcomeStatus =
   | "unsupported"
   | "skipped_not_installed";
 
+export type CliInstallMethod =
+  | "native_binary"
+  | "acp_registry_archive"
+  | "npm_user_prefix"
+  | "uv_tool"
+  | "unsupported";
+
+export type CliInstallStage =
+  | "pending"
+  | "resolving"
+  | "bootstrapping_runtime"
+  | "downloading"
+  | "verifying"
+  | "extracting"
+  | "installing"
+  | "probing"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export interface CliHarnessInstallJob {
+  job_id: string;
+  harness_id: string;
+  display_name: string;
+  stage: CliInstallStage;
+  progress_pct?: number | null;
+  bytes_downloaded?: number;
+  bytes_total?: number | null;
+  stage_detail?: string | null;
+  installed_version?: string | null;
+  executable_path?: string | null;
+  user_bin_link?: string | null;
+  can_guided_login?: boolean;
+  error?: string | null;
+}
+
+export interface CliHarnessInstallStartedView {
+  job_id: string;
+  harness_id: string;
+}
+
+export interface HostCapabilitiesSnapshotView {
+  available_providers: ProviderKind[];
+  readiness: ProviderReadinessInfo[];
+}
+
 export interface CliHarnessStatus {
   harness_id: string;
   provider?: ProviderKind | null;
@@ -1700,6 +1764,15 @@ export interface CliHarnessStatus {
   can_update: boolean;
   update_command_preview?: string | null;
   install_hint?: string | null;
+  auth_status?: "authenticated" | "unauthenticated" | "unknown" | null;
+  can_guided_login?: boolean;
+  login_hint?: string | null;
+  can_install?: boolean;
+  install_method?: CliInstallMethod;
+  install_preview?: string | null;
+  requires_runtime_bootstrap?: boolean;
+  managed_by_orbit?: boolean;
+  can_uninstall?: boolean;
 }
 
 export interface CliHarnessUpdateItemResult {

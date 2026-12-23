@@ -4223,6 +4223,7 @@ async fn fail_closed_guardian_verdict_marks_human_only_and_rejects_router_and_ag
         supports_rich_side_sessions: true,
         supports_exact_create_mode: true,
         supports_media_preview: true,
+        supports_cli_install: true,
     };
     let connected = crate::connected_hosts::ConnectedHostsManager::new(
         host_info.host_id.clone(),

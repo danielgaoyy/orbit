@@ -162,6 +162,12 @@ public struct OrbitMacSettingsProvidersAndRuntimesView: View {
                                     onCopyInstallHint: { hint in
                                         OrbitSettingsPasteboard.copy(hint)
                                         store.showToast(OrbitL10n.tr("Copied install command"), style: .info)
+                                    },
+                                    onInstallHarness: { harnessId in
+                                        Task { @MainActor in await installHarness(hostId: hid, harnessId: harnessId) }
+                                    },
+                                    onUninstallHarness: { harnessId in
+                                        Task { @MainActor in await uninstallHarness(hostId: hid, harnessId: harnessId) }
                                     }
                                 )
                             case .acpAndProfiles:
@@ -586,11 +592,52 @@ public struct OrbitMacSettingsProvidersAndRuntimesView: View {
         }
         do {
             _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try core.refreshProviderModelsNowJson(hostId: capturedHostId, forceRefresh: true)
+                _ = try? core.refreshHostCapabilitiesJson(hostId: capturedHostId, force: true)
+                return try core.refreshProviderModelsNowJson(hostId: capturedHostId, forceRefresh: true)
             }
             await store.fleet.refreshHostDetail(hostId: capturedHostId, core: core)
             guard isCurrentHost(capturedHostId) else { return }
             store.showToast(OrbitL10n.tr("Refreshed provider model catalogs"), style: .success)
+        } catch {
+            guard isCurrentHost(capturedHostId) else { return }
+            errorMessage = error.localizedDescription
+            store.showToast(error.localizedDescription, style: .error)
+        }
+    }
+
+    private func installHarness(hostId: String, harnessId: String) async {
+        let capturedHostId = hostId
+        guard let core = store.session?.core else { return }
+        do {
+            _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
+                try core.installCliHarnessJson(
+                    hostId: capturedHostId,
+                    harnessId: harnessId,
+                    exposeInLocalBin: true
+                )
+            }
+            await store.fleet.refreshHostDetail(hostId: capturedHostId, core: core)
+            guard isCurrentHost(capturedHostId) else { return }
+            store.showToast(OrbitL10n.tr("Started installing CLI harness"), style: .info)
+        } catch {
+            guard isCurrentHost(capturedHostId) else { return }
+            errorMessage = error.localizedDescription
+            store.showToast(error.localizedDescription, style: .error)
+        }
+    }
+
+    private func uninstallHarness(hostId: String, harnessId: String) async {
+        let capturedHostId = hostId
+        guard let core = store.session?.core else { return }
+        do {
+            let removed = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
+                try core.uninstallCliHarness(hostId: capturedHostId, harnessId: harnessId)
+            }
+            await reloadAllFromHost(hostId: capturedHostId)
+            guard isCurrentHost(capturedHostId) else { return }
+            if removed {
+                store.showToast(OrbitL10n.tr("Uninstalled Orbit-managed CLI harness"), style: .success)
+            }
         } catch {
             guard isCurrentHost(capturedHostId) else { return }
             errorMessage = error.localizedDescription

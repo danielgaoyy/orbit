@@ -439,7 +439,7 @@ pub async fn probe_codex_models(executable: Option<&Path>) -> ProviderModelCatal
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
-        crate::shell_snapshot::apply_cached_shell_env(&mut cmd);
+        crate::shell_snapshot::apply_login_shell_env_async(&mut cmd).await;
         let mut child = cmd.spawn().map_err(|e| e.to_string())?;
 
         let Some(mut stdin) = child.stdin.take() else {

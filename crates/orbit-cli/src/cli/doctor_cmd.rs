@@ -211,6 +211,34 @@ pub async fn cmd_doctor(
     let redacted_relay = effective_relay.as_deref().map(redact_relay_url);
     let fleet_mesh_diag = inspect_local_fleet_mesh(home_dir);
     let providers = discover_installed_providers();
+    let daemon_live_providers: Option<Vec<orbit_protocol::ProviderKind>> = if daemon_live {
+        let sock = SocketAddr::new(connectable_ip_for_bind(active_addr.ip()), active_port);
+        let addr = format!("ws://{sock}/ws");
+        if let Ok(client) = OrbitClient::connect(home_dir, &addr, false).await {
+            let cap_req = Uuid::new_v4();
+            match client
+                .rpc(
+                    cap_req,
+                    WireMessage::RefreshHostCapabilities {
+                        request_id: cap_req,
+                        force: false,
+                    },
+                    Duration::from_secs(5),
+                )
+                .await
+            {
+                Ok(WireMessage::HostCapabilitiesUpdated {
+                    available_providers,
+                    ..
+                }) => Some(available_providers),
+                _ => client.welcome_host().map(|h| h.available_providers.clone()),
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let ssh_hosts = discover_ssh_hosts();
 
     #[cfg(windows)]
@@ -283,6 +311,7 @@ pub async fn cmd_doctor(
                 "kernel_enforced": side_probe.kernel_enforced,
             },
             "providers": providers_json,
+            "daemon_providers": daemon_live_providers,
             "ssh_hosts": ssh_json,
         });
         #[cfg(windows)]
@@ -323,6 +352,9 @@ pub async fn cmd_doctor(
     );
     match &redacted_relay {
         Some(r) => println!("Relay Route  : {r} (Noise NK E2EE)"),
+        None if active_addr.ip().is_loopback() => println!(
+            "Relay Route  : (not configured — local loopback only; run `orbit use-relay <HOST:PORT>` for remote/mobile)"
+        ),
         None => println!(
             "Relay Route  : (not configured — LAN/Tailscale only; run `orbit use-relay <HOST:PORT>`)"
         ),
@@ -369,14 +401,30 @@ pub async fn cmd_doctor(
     );
     println!("\nDiscovered Coding Agent CLIs:");
     if providers.is_empty() {
-        println!("  (none detected in PATH / ~/.local/bin)");
+        println!("  (none detected in PATH / ~/.local/bin / Orbit managed tools)");
+        println!(
+            "  Tip: install one with `orbit harness install claude_code` (or run `orbit harness list`)."
+        );
     } else {
-        for p in providers {
+        for p in &providers {
             println!(
                 "  [✓] {:<15} -> {} ({})",
                 p.kind.display_name(),
                 p.executable_path.display(),
                 p.protocol_transport
+            );
+        }
+    }
+    if let Some(ref daemon_provs) = daemon_live_providers {
+        let missing_in_daemon: Vec<&str> = providers
+            .iter()
+            .filter(|p| !daemon_provs.contains(&p.kind))
+            .map(|p| p.kind.display_name())
+            .collect();
+        if !missing_in_daemon.is_empty() {
+            println!(
+                "\n[!] Notice: local shell detects {}, but the running daemon does not yet see them. Run `orbit harness refresh-models` or `orbit daemon restart`.",
+                missing_in_daemon.join(", ")
             );
         }
     }
@@ -440,6 +488,13 @@ pub async fn cmd_quotas(home_dir: &Path, json_mode: bool) -> anyhow::Result<()> 
     let snapshots = probe_all_provider_quotas().await;
     if json_mode {
         println!("{}", serde_json::to_string_pretty(&snapshots)?);
+        return Ok(());
+    }
+    if snapshots.is_empty() {
+        println!("No quota-enabled coding agent CLIs detected on this host.");
+        println!(
+            "Install one with `orbit harness install claude_code` (or `codex`) and sign in to view live usage quotas."
+        );
         return Ok(());
     }
     for snap in snapshots {

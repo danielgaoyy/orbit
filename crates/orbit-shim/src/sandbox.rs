@@ -1598,6 +1598,15 @@ fn side_bubblewrap_args(
             mount_active_account_slot_bwrap(&mut args, spec, slot_canon, &cwd_canon, scratch_root)?;
         }
 
+        let managed_tools_dir = orbit_home_canon.join("tools");
+        if managed_tools_dir.is_dir() && managed_tools_dir != cwd_canon {
+            args.extend([
+                "--ro-bind".into(),
+                managed_tools_dir.as_os_str().into(),
+                managed_tools_dir.as_os_str().into(),
+            ]);
+        }
+
         args.extend(["--remount-ro".into(), orbit_home_canon.as_os_str().into()]);
     } else if cwd_is_orbit_home {
         // Bizarre edge case where `cwd == $ORBIT_HOME`: hide every individual secret entry.
@@ -2018,6 +2027,17 @@ fn side_sbpl(spec: &SideSandboxSpec, port: Option<u16>) -> io::Result<String> {
                     sbpl_escape_literal(e)?
                 );
             }
+        }
+    }
+    let managed_tools_dir = orbit_home_canon.join("tools");
+    if managed_tools_dir.is_dir() {
+        let raw_tools = spec.orbit_home.join("tools");
+        for t in [&raw_tools, &managed_tools_dir] {
+            let _ = writeln!(
+                p,
+                "(allow file-read* (subpath {}))",
+                sbpl_escape_literal(t)?
+            );
         }
     }
     if let Some(slot_canon) = validated_slot_canon {

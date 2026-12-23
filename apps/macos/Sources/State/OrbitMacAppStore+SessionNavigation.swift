@@ -774,6 +774,9 @@ extension OrbitMacAppStore {
                   self.composer.activeDraftKey == draftKey else { return }
             self.hydrateComposerScopeStateAfterSwitch(forDraftKey: draftKey)
             if let core, let resolvedHost, !resolvedHost.isEmpty {
+                Task.detached(priority: .utility) {
+                    _ = try? core.refreshHostCapabilitiesJson(hostId: resolvedHost, force: false)
+                }
                 await self.pullAndApplySingleSyncedComposerDraft(
                     hostId: resolvedHost,
                     scopeKey: OrbitComposerDomainStore.newSessionWireScope,

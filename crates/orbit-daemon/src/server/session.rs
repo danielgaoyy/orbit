@@ -1718,6 +1718,21 @@ async fn run_client_session_loop(
                             catalogs,
                         })
                     }
+                    DaemonBroadcast::HostCapabilitiesUpdated {
+                        available_providers,
+                        readiness,
+                        acp_installed_count,
+                    } => Some(WireMessage::HostCapabilitiesUpdated {
+                        request_id: None,
+                        available_providers,
+                        readiness: if is_mesh { Vec::new() } else { readiness },
+                        acp_installed_count,
+                    }),
+                    DaemonBroadcast::CliHarnessInstallUpdated(job) => {
+                        (!is_mesh).then_some(WireMessage::CliHarnessInstallUpdated {
+                            job: Box::new(job),
+                        })
+                    }
                     DaemonBroadcast::SessionTelemetryUpdated(telemetry) => (!is_mesh
                         && subscribed_agents
                             .lock()

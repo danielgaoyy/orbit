@@ -85,9 +85,9 @@ pub async fn cmd_ls(
 
 #[derive(clap::Args)]
 pub struct RunOptions {
-    /// Coding agent provider to spawn.
-    #[arg(short, long, value_enum, default_value = "antigravity")]
-    pub provider: CliProvider,
+    /// Coding agent provider to spawn (auto-selects an installed CLI if omitted).
+    #[arg(short, long, value_enum)]
+    pub provider: Option<CliProvider>,
     /// ACP registry agent ID when `--provider acp` is selected (e.g. `opencode`, `gemini-cli`, or custom ID).
     #[arg(long)]
     pub acp_agent: Option<String>,
@@ -317,14 +317,57 @@ pub async fn cmd_run(
         is_interactive_tty,
     )?;
 
-    let effective_provider = if opts.acp_agent.is_some() {
-        ProviderKind::Acp
-    } else {
-        opts.provider.into()
-    };
-
     let client = OrbitClient::connect(home_dir, server, via_relay).await?;
     let mut sub_rx = client.subscribe();
+
+    let effective_provider = if opts.acp_agent.is_some() {
+        ProviderKind::Acp
+    } else if let Some(explicit) = opts.provider {
+        explicit.into()
+    } else {
+        let mut available = client
+            .welcome_host()
+            .map(|h| h.available_providers.clone())
+            .unwrap_or_default();
+        if available.is_empty() {
+            let cap_req = Uuid::new_v4();
+            if let Ok(WireMessage::HostCapabilitiesUpdated {
+                available_providers,
+                ..
+            }) = client
+                .rpc(
+                    cap_req,
+                    WireMessage::RefreshHostCapabilities {
+                        request_id: cap_req,
+                        force: false,
+                    },
+                    Duration::from_secs(10),
+                )
+                .await
+            {
+                available = available_providers;
+            }
+        }
+        let preferred = [
+            ProviderKind::ClaudeCode,
+            ProviderKind::Codex,
+            ProviderKind::Antigravity,
+        ];
+        if let Some(chosen) = preferred
+            .into_iter()
+            .find(|p| available.contains(p))
+            .or_else(|| available.first().copied())
+        {
+            chosen
+        } else if opts.profile.is_some() {
+            // Allow saved Agent Profile to supply provider when none was passed explicitly.
+            ProviderKind::ClaudeCode
+        } else {
+            anyhow::bail!(
+                "No coding agent CLIs are installed on this host. Install one with `orbit harness install claude_code` (or `codex`, `opencode`, `pi`), or run `orbit harness list`."
+            );
+        }
+    };
 
     let caller_is_router = if let Some(ref cid) = caller_ctx.agent_id
         && opts.conversation
@@ -965,6 +1008,7 @@ where
     let mut saw_running = false;
     let mut terminal_seen = false;
     let mut final_status: Option<&'static str> = None;
+    let mut last_error_message: Option<String> = None;
     let mut pending_ack_deadline: Option<tokio::time::Instant> = None;
     let mut pending_permissions: VecDeque<PendingPermission> = VecDeque::new();
     let mut active_prompt: Option<PendingPermission> = None;
@@ -1233,6 +1277,9 @@ where
                                             let _ = writeln!(err_writer, "\n[Agent Error] {message}");
                                             let _ = err_writer.flush();
                                         }
+                                        if !message.trim().is_empty() {
+                                            last_error_message = Some(message);
+                                        }
                                         terminal_seen = true;
                                         final_status = Some("error");
                                         active_prompt = None;
@@ -1251,6 +1298,26 @@ where
                                         }
                                     }
                                     _ => {}
+                                }
+                            }
+                            TimelinePayload::Notice { level, message } => {
+                                if json_mode {
+                                    write_ndjson_line(
+                                        out_writer,
+                                        &json!({
+                                            "type": "notice",
+                                            "seq": event.seq,
+                                            "agent_id": agent_id,
+                                            "level": level,
+                                            "message": message,
+                                        }),
+                                    )?;
+                                } else if level == "error" || level == "warn" {
+                                    let _ = writeln!(err_writer, "  [{level}] {message}");
+                                    let _ = err_writer.flush();
+                                }
+                                if level == "error" && !message.trim().is_empty() {
+                                    last_error_message = Some(message);
                                 }
                             }
                             _ => {}
@@ -1356,6 +1423,11 @@ where
                 "status": final_status.unwrap_or("idle"),
             }),
         )?;
+    }
+    if final_status == Some("error") {
+        let detail = last_error_message
+            .unwrap_or_else(|| format!("agent `{agent_id}` terminated with error"));
+        anyhow::bail!("{detail}");
     }
     Ok(())
 }

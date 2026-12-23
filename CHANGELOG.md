@@ -10,6 +10,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.16.9] - 2026-12-23
+
+### Changed
+- **Consolidated macOS CI & Release Pipelines (`.github/workflows/`, `docs/`)**: merged parallel macOS jobs into single sequential `apple-ci-checks` (`ci.yml`) and `build-apple-release` (`release.yml`) jobs, eliminating runner queue starvation and reusing the compiled `orbit` CLI sidecar across both macOS DMGs ([#367](https://github.com/danielgaoyy/orbit/pull/367)).
+- **Unified Native macOS Live-Swap Drag Reorder (`apps/macos`)**: extracted shared `OrbitLiveSwapMath`, `OrbitLiveSwapInterruptMonitor`, and `.orbitLiveSwapLiftSurface(...)` in `OrbitLiveSwapDrag.swift` and unified drag-to-reorder across the Composer Queue Strip, Sidebar (pinned conversations, same-scope conversations, and contiguous expanded project blocks while preserving cross-workspace drops), and horizontal Inspector Tabs ([#368](https://github.com/danielgaoyy/orbit/pull/368)).
+- **Native macOS `/btw` & Subagent Main-Stage Parity (`apps/macos`)**: aligned `/btw` and Subagent toolbars, placeholders, and goal shelves with Main Stage by removing bespoke chrome (`Send to Main`, empty prompt cards, `...` menu, `Inherit session` chip, read-only bottom glass pill, and blocked recovery banner) ([#368](https://github.com/danielgaoyy/orbit/pull/368)).
+
+### Fixed
+- **Native macOS Update Check Fallback (`apps/macos`)**: falls back to a zero-rate-limit GitHub Releases 302 redirect check when Sparkle is not linked, replacing the placeholder `updates.orbit.dev` unavailable toast across Settings, Main Menu, Menu Bar HUD, and Command Palette via shared `store.checkForUpdatesWithFeedback()` ([#367](https://github.com/danielgaoyy/orbit/pull/367)).
+- **Auto-Failover Mid-Switch Race (`orbit-daemon`)**: treated `ConversationFailoverStatus::Switching` alongside `is_quota_blocked()` in `switch_conversation_account_inner` and `propagate_global_account_switch` so automatic quota failover never misclassifies an in-flight quota switch as interrupting a healthy turn ([#367](https://github.com/danielgaoyy/orbit/pull/367)).
+- **Cold `"default"` Slot Auth Fallback for `/btw` (`orbit-daemon`)**: fixed `Authentication required` when a conversation persisted `orbit.account_slot_id == "default"` on a cold host without a detected default slot while keeping live `"default"` shims authoritative ([#368](https://github.com/danielgaoyy/orbit/pull/368)).
+- **Toolbar Status Dot Scaling Regression (`apps/macos`)**: kept native `isTemplate = true` SF Symbols untouched and overlaid a non-interactive `6×6` `OrbitToolbarToggleDotView` layer so status dots on Overview (`list.bullet`) and Inspector (`sidebar.right`) no longer shrink toolbar icons ([#368](https://github.com/danielgaoyy/orbit/pull/368)).
+- **Mid-Turn Auto-Compaction Context Occupancy Refresh (`apps/macos`, `apps/desktop`, `orbit-providers`)**: tracked `latestCompactionSeqByScopeKey` plus a 10s visible foreground-running refresh loop on macOS, added `latestCompactionSeq` to Desktop `ContextOccupancyPill`'s `agentContextKey`, and emitted `usage_tracker.reset_context()` on Codex `contextCompaction` completion so Composer context usage updates immediately instead of staying stuck at 100% ([#368](https://github.com/danielgaoyy/orbit/pull/368)).
+
+---
+
 ## [0.16.8] - 2026-12-23
 
 ### Changed

@@ -1631,7 +1631,7 @@ private struct OrbitStageEmptyStateView: View {
                             .padding(.top, 4)
                         }
                     } else if store.isDraftNewSession,
-                              let activeHost = store.activeHost,
+                              let activeHost = store.fleet.activeHost,
                               (activeHost.connectionState == .onlineDirect || activeHost.connectionState == .onlineRelay),
                               activeHost.availableProviders.isEmpty,
                               (store.fleet.detail(forHostId: activeHost.hostId)?.acpAgents.contains(where: { $0.installed && $0.spec.enabled }) != true) {

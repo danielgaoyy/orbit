@@ -925,11 +925,16 @@ impl AgentOrchestrator {
                     && message_ids.len() == 1
                 {
                     let steer_key = (agent_id.to_string(), message_ids[0].clone());
-                    let should_promote_mid_turn =
-                        tracker.awaiting_ack.get(&steer_key).is_some_and(|entry| {
-                            entry.acked.load(Ordering::Acquire)
-                                && !entry.barrier_emitted.load(Ordering::Acquire)
-                        });
+                    // `acknowledge_without_activating` (used by native mid-turn steers) and
+                    // `acknowledge_deferred_in_queue` both set `barrier_emitted = true` without
+                    // emitting `DriverEvent::TurnActivated`. Promote solely on `acked == true` so
+                    // `PromptDeliveryUpdated` winning the race against `confirm_awaiting_ack`
+                    // still buffers behind its own unfinalized `UserPrompt` without switching
+                    // `active_turn_by_agent`.
+                    let should_promote_mid_turn = tracker
+                        .awaiting_ack
+                        .get(&steer_key)
+                        .is_some_and(|entry| entry.acked.load(Ordering::Acquire));
                     if should_promote_mid_turn
                         && let Some(awaiting) = tracker.awaiting_ack.remove(&steer_key)
                     {

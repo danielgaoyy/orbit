@@ -360,3 +360,208 @@ async fn interactive_child_normalizes_background_across_direct_orchestrator_crea
     let _ = orch.stop_and_wait_driver(&child.agent_id).await;
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn mid_turn_steer_delivery_update_winning_ack_race_buffers_behind_user_prompt() {
+    use orbit_protocol::{AgentMessageDeliveryStatus, TimelinePayload};
+    use orbit_providers::driver::{DriverEvent, PromptDeliveryReceipt};
+
+    let (dir, store, orch) = test_orchestrator("steer_delivery_race").await;
+    let now = Utc::now();
+    store
+        .upsert_workspace(&WorkspaceSummary {
+            workspace_id: "ws_steer_race".into(),
+            title: "Steer Race".into(),
+            cwd: dir.to_string_lossy().to_string(),
+            git_branch: None,
+            is_worktree: false,
+            updated_at: now,
+            source_cwd: None,
+            base_ref: None,
+            parent_workspace_id: None,
+            archived_at: None,
+            background: false,
+            setup_status: WorkspaceSetupStatus::Idle,
+            mission_goal: None,
+            project_root: None,
+            board_revision: 0,
+            title_locked: false,
+            auto_clustered: false,
+            is_curated: false,
+        })
+        .expect("upsert workspace");
+    let aid = "ag_steer_race";
+    store
+        .upsert_agent(
+            &AgentSummary {
+                agent_id: aid.into(),
+                workspace_id: "ws_steer_race".into(),
+                cwd: dir.to_string_lossy().to_string(),
+                title: "Codex Steer".into(),
+                provider: ProviderKind::Codex,
+                model: None,
+                effort: None,
+                fast_mode: false,
+                mode: SessionMode::FullAccess,
+                status: AgentStatus::Running {
+                    turn_id: "turn_base".into(),
+                },
+                parent_agent_id: None,
+                parent_host_id: None,
+                latest_seq: 0,
+                timeline_epoch: 0,
+                created_at: now,
+                updated_at: now,
+                archived_at: None,
+                background: false,
+                auto_archive: false,
+                profile_id: None,
+                labels: HashMap::new(),
+                attention: orbit_protocol::AttentionState::None,
+                last_activity_at: Some(now),
+                last_human_prompt_at: None,
+                queued_prompts: Vec::new(),
+                read_seq: 0,
+                is_pinned: false,
+                pinned_order: 0,
+                handle: None,
+                cluster_suggestion: None,
+                task_summary: None,
+                forked_from_agent_id: None,
+                forked_at_seq: None,
+                acp_agent_id: None,
+                has_pending_async_work: false,
+                waiting_on: None,
+                foreground_started_at_ms: None,
+                foreground_phase: None,
+            },
+            None,
+        )
+        .expect("upsert agent");
+
+    let driver_gen = orch.bump_generation(aid).await;
+    let (evt_tx, _evt_rx) = tokio::sync::mpsc::channel(8);
+    let (receipt, _receipt_rx) = PromptDeliveryReceipt::pair_with_event_stream(
+        "turn_steer".into(),
+        Some("u_steer".into()),
+        evt_tx.downgrade(),
+    );
+    let acked_flag = receipt.acked_flag();
+    let barrier_emitted_flag = receipt.barrier_emitted_flag();
+    {
+        let mut tracker = orch.unfinalized_prompts.write().await;
+        tracker
+            .current_live_turn_by_agent
+            .insert(aid.into(), "turn_base".into());
+        tracker.begin_awaiting_ack(
+            aid,
+            "u_steer",
+            UnfinalizedSentPrompt {
+                turn_id: "turn_steer".into(),
+                visible_text: "ECHO=AFTER_RESTART".into(),
+                badges: Vec::new(),
+                tree_oid: None,
+                deferred_driver_prompt: None,
+            },
+            acked_flag,
+            barrier_emitted_flag,
+            true,
+        );
+    }
+
+    // Simulate `confirm_mid_turn_injection`: sets BOTH `barrier_emitted = true` and `acked = true`
+    // and emits `PromptDeliveryUpdated` under the running turn before `confirm_awaiting_ack` runs.
+    receipt.acknowledge_without_activating(Some("u_steer".into()));
+    assert!(
+        receipt
+            .barrier_emitted_flag()
+            .load(std::sync::atomic::Ordering::Acquire)
+    );
+
+    orch.ingest_driver_event(
+        aid,
+        driver_gen,
+        DriverEvent::PromptDeliveryUpdated {
+            turn_id: "turn_base".into(),
+            message_ids: vec!["u_steer".into()],
+            status: AgentMessageDeliveryStatus::Dispatched,
+            blocking_turn_id: None,
+        },
+    )
+    .await;
+
+    {
+        let (events, _) = store
+            .fetch_timeline_since(aid, 0, 50)
+            .expect("fetch timeline");
+        assert!(
+            !events.iter().any(|e| matches!(
+                e.payload,
+                TimelinePayload::AgentMessageDeliveryUpdated { .. }
+            )),
+            "delivery update must remain buffered until UserPrompt commits; got: {events:?}"
+        );
+        let tracker = orch.unfinalized_prompts.read().await;
+        assert_eq!(
+            tracker
+                .current_live_turn_by_agent
+                .get(aid)
+                .map(String::as_str),
+            Some("turn_base"),
+            "promoting mid-turn steer must not steal current_live_turn_by_agent"
+        );
+        assert!(
+            !tracker.active_turn_by_agent.contains_key(aid),
+            "promoting mid-turn steer must not overwrite active_turn_by_agent"
+        );
+    }
+
+    // Commit UserPrompt and drain buffered events; delivery must strictly follow UserPrompt.
+    let _ = store
+        .finalize_prompt_dispatch_step_c1(orbit_store::ProtectiveQueueCommitRequest {
+            agent_id: aid,
+            queue_id: "",
+            turn_id: "turn_steer",
+            message_id: "u_steer",
+            visible_text: "ECHO=AFTER_RESTART",
+            badges: Vec::new(),
+            tree_oid: None,
+        })
+        .expect("commit user prompt");
+    let _ = orch
+        .drain_buffered_events_strict(aid, "u_steer")
+        .await
+        .expect("drain buffered events");
+
+    let (events, _) = store
+        .fetch_timeline_since(aid, 0, 50)
+        .expect("fetch timeline");
+    let prompt_seq = events
+        .iter()
+        .find_map(|e| match &e.payload {
+            TimelinePayload::UserPrompt { message_id, .. } if message_id == "u_steer" => {
+                Some(e.seq)
+            }
+            _ => None,
+        })
+        .expect("UserPrompt seq");
+    let delivery_seq = events
+        .iter()
+        .find_map(|e| match &e.payload {
+            TimelinePayload::AgentMessageDeliveryUpdated {
+                message_id,
+                status: AgentMessageDeliveryStatus::Dispatched,
+                delivery_turn_id,
+                ..
+            } if message_id == "u_steer" && delivery_turn_id.as_deref() == Some("turn_base") => {
+                Some(e.seq)
+            }
+            _ => None,
+        })
+        .expect("AgentMessageDeliveryUpdated seq");
+    assert!(
+        delivery_seq > prompt_seq,
+        "delivery ({delivery_seq}) must commit strictly after prompt ({prompt_seq})"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}

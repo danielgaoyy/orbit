@@ -23,19 +23,19 @@ use orbit_client_core::contract::{
 use orbit_client_core::personal_agent::PersonalAgentBriefingView;
 use orbit_protocol::{
     AccountFailoverPolicy, AccountIsolationKind, AccountLoginSession, AccountSwitchMigrationScope,
-    AccountSwitchTiming, AcpAgentAvailability, AcpAgentSpec, AcpProbeResult, ArtifactDetail, ArtifactSummary,
-    BestOfNCandidateSpec, BrowserActionRequest, BrowserPolicyConfig, BrowserSessionSummary,
-    CliHarnessStatus, CliHarnessUpdateReport, ConditionalTimerRecord, ConversationFailoverState,
-    DagStepSpec, EventTriggerDelivery, ExternalMcpServerRecord, FailoverReconcileAction,
-    GoalControlAction, GoalRunRecord, GuardianPolicyConfig, HermesBridgeBundle,
-    HookExecutionRecord, HookScope, InstalledPluginView, LifecycleHookRule, ManagedSkillRecord,
-    McpProbeResult, McpResourceContent, McpToolCallOutcome, MonitorKind, MonitorWatchRecord,
-    OrbitPluginUiSlot, OrbitPluginUiSpec, OrchestrationConfig, PermissionRuleRecord,
-    PersonalAgentActivityEntry, PersonalRouterConfig, PrimaryRouterSelection, ProviderKind,
-    ProviderModelCatalog, RouterHostCapabilities, RouterStatusSnapshot, ScheduleRunRecord,
-    ScheduleTarget, SessionMode, SkillWriteScope, TaskRoutingPolicy, TimerCondition,
-    UpsertPermissionRuleInput, UsageInsightsSnapshot, VoiceApprovalSafety, VoiceConfig,
-    VoiceConfigState, VoiceSpeechResult, VoiceTranscriptionResult, WorkflowRunRecord,
+    AccountSwitchTiming, AcpAgentAvailability, AcpAgentSpec, AcpProbeResult, ArtifactDetail,
+    ArtifactSummary, BestOfNCandidateSpec, BrowserActionRequest, BrowserPolicyConfig,
+    BrowserSessionSummary, CliHarnessStatus, CliHarnessUpdateReport, ConditionalTimerRecord,
+    ConversationFailoverState, DagStepSpec, EventTriggerDelivery, ExternalMcpServerRecord,
+    FailoverReconcileAction, GoalControlAction, GoalRunRecord, GuardianPolicyConfig,
+    HermesBridgeBundle, HookExecutionRecord, HookScope, InstalledPluginView, LifecycleHookRule,
+    ManagedSkillRecord, McpProbeResult, McpResourceContent, McpToolCallOutcome, MonitorKind,
+    MonitorWatchRecord, OrbitPluginUiSlot, OrbitPluginUiSpec, OrchestrationConfig,
+    PermissionRuleRecord, PersonalAgentActivityEntry, PersonalRouterConfig, PrimaryRouterSelection,
+    ProviderKind, ProviderModelCatalog, RouterHostCapabilities, RouterStatusSnapshot,
+    ScheduleRunRecord, ScheduleTarget, SessionMode, SkillWriteScope, TaskRoutingPolicy,
+    TimerCondition, UpsertPermissionRuleInput, UsageInsightsSnapshot, VoiceApprovalSafety,
+    VoiceConfig, VoiceConfigState, VoiceSpeechResult, VoiceTranscriptionResult, WorkflowRunRecord,
 };
 use tauri::{AppHandle, State};
 

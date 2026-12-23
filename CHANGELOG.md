@@ -10,6 +10,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.16.10] - 2026-12-23
+
+### Added
+- **Zero-Click Local Auto-Connect, Live CLI Hot-Reload & One-Click User-Directory CLI Installer (`orbit-protocol`, `orbit-providers`, `orbit-shim`, `orbit-daemon`, `orbit-client-core`, `orbit-cli`, `apps/desktop`, `apps/macos`, `apps/ios`, `apps/android`, `apps/harmony`)**: end-to-end onboarding and post-install CLI friction elimination across the entire Orbit stack ([#366](https://github.com/danielgaoyy/orbit/pull/366)):
+  - **Zero-Click Local Auto-Bootstrap & Transport Self-Healing**: added unified non-blocking `OrbitAppCore::ensure_local_daemon_ready_async` and `LocalBootstrapStatusView` across Tauri Desktop and Native macOS — attaches immediately to healthy loopback daemons with zero restarts, or atomically stages the bundled sidecar and runs `orbit daemon up`, while respecting explicit local-host removal (`KV_LOCAL_HOST_OPT_OUT`) and self-healing 401 secret rotations, port shifts, and crashed local daemons.
+  - **Live Post-Connect CLI Discovery & Hot-Reload**: added `RefreshHostCapabilities` / `HostCapabilitiesUpdated` wire RPCs, binary-fingerprint model catalog cache invalidation, single-watcher CLI install directory detection, cross-host Fleet mesh capability broadcasts, stale-while-revalidate login-shell snapshots (`setsid -w` Bash `SIGTTIN`/`SIGTTOU` fix + guarded `~/.bashrc` sourcing), and expanded version-manager PATH discovery (`nvm`, `fnm`, `volta`, `bun`, `pnpm`, `mise`, `asdf`, `pyenv`, `go`, `deno`, `linuxbrew`, `nix`, managed tools) so CLIs installed after connecting load into new sessions with zero daemon or app restarts.
+  - **Pure-Rust One-Click User-Directory CLI Installer**: installs Tier-A native binaries/archives (including official ACP Registry archives) and Tier-B isolated npm/uv CLIs (with private Node 22 / `uv` bootstrap) into `~/.local/share/orbit/tools` (`%LOCALAPPDATA%\Orbit\tools` on Windows, `<orbit_home>/tools` for isolated `--home`) with non-clobbering `~/.local/bin` links enabled by default, HTTPS + public-IP SSRF checks, SHA-256 verification, Zip-Slip/symlink-escape guards, streaming progress, cancellation, clean uninstall, and read-only sandbox re-exposure in `orbit-shim`.
+  - **Minimalist 1-Step Welcome Guide, Inline Launchpad 0-CLI Install Card & CLI Polish**: replaced multi-step onboarding wizards with a 1-step Welcome Guide plus an inline 0-CLI Install Card on the main Launchpad and inline `[Install]`/`[Cancel]`/`[Uninstall]`/`[Sign in]` controls in Settings on Desktop & Native macOS; removed fabricated 3-provider empty-state placeholders; upgraded `orbit` CLI (`orbit status`, `orbit harness install [--no-local-bin]` / `uninstall`, hidden internal subcommands, real TTY UTF-8 QR code on `orbit pair`, optional `--provider` auto-selection & non-zero error exit on `orbit run`, fail-fast explicit `--listen`, persistent PATH in `deploy/install.sh`); fixed Composer `Quick Chat` & non-Git `"Local"` pill, macOS single-account Claude sign-in gating, Personal Agent 0-CLI guard, trilingual i18n, and removed dead HarmonyOS local-discovery buttons.
+
+---
+
 ## [0.16.9] - 2026-12-23
 
 ### Changed

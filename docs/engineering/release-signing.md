@@ -6,7 +6,7 @@ Orbit's GitHub Actions pipelines (`.github/workflows/release.yml` and `.github/w
 
 ## 1. macOS Developer ID Signing & Apple Notarization
 
-The `build-macos-desktop` job in [`.github/workflows/release.yml`](../../.github/workflows/release.yml) integrates Tauri v2 signing with Hardened Runtime, Apple Notarization, and `.app` / `.dmg` stapling (`apps/desktop/src-tauri/tauri.conf.json`).
+The Tauri macOS phase of `build-apple-release` in [`.github/workflows/release.yml`](../../.github/workflows/release.yml) integrates Tauri v2 signing with Hardened Runtime, Apple Notarization, and `.app` / `.dmg` stapling (`apps/desktop/src-tauri/tauri.conf.json`).
 
 ### Required Certificate Secrets
 
@@ -55,7 +55,7 @@ xattr -dr com.apple.quarantine /Applications/Orbit.app
 
 ### Native macOS (`apps/macos`) Dual-Track Packaging & Sparkle 2 EdDSA
 
-[`.github/workflows/release.yml`](../../.github/workflows/release.yml) runs `build-macos-native-desktop` in parallel with `build-macos-desktop` (Tauri v2), publishing **both** `Orbit-macOS-AppleSilicon.dmg` (`dev.orbit.desktop`, macOS 11+ Tauri) and `Orbit-macOS-Native-AppleSilicon.dmg` (`dev.orbit.desktop.beta`, macOS 14+ Native AppKit/SwiftUI) in every `v*` release with shared optional Developer ID / notarization secrets and ad-hoc fallback.
+[`.github/workflows/release.yml`](../../.github/workflows/release.yml) builds both macOS tracks sequentially inside `build-apple-release`, publishing **both** `Orbit-macOS-AppleSilicon.dmg` (`dev.orbit.desktop`, macOS 11+ Tauri) and `Orbit-macOS-Native-AppleSilicon.dmg` (`dev.orbit.desktop.beta`, macOS 14+ Native AppKit/SwiftUI) in every `v*` release with shared optional Developer ID / notarization secrets and ad-hoc fallback.
 
 [`scripts/package-macos-native.sh`](../../scripts/package-macos-native.sh) packages the native macOS 14+ (`arm64`) client (`OrbitApp` GUI executable + bundled `Contents/MacOS/orbit` CLI sidecar) for `--channel beta` (`dev.orbit.desktop.beta`, default `Orbit-macOS-Native-AppleSilicon.dmg`) or `--channel ga` (`dev.orbit.desktop`, `Orbit-macOS-AppleSilicon.dmg`):
 
@@ -67,7 +67,7 @@ xattr -dr com.apple.quarantine /Applications/Orbit.app
 
 ## 2. iOS TestFlight Distribution
 
-[`.github/workflows/testflight.yml`](../../.github/workflows/testflight.yml) handles manual (`workflow_dispatch`) cloud-side signing and TestFlight upload via the App Store Connect API — no local `.p12` or provisioning profile export is required. On `v*` release tags, `build-ios-ipa` in [`.github/workflows/release.yml`](../../.github/workflows/release.yml) automatically reuses its built `OrbitCoreFFI.xcframework` to upload to TestFlight in the same macOS job whenever these secrets are configured.
+[`.github/workflows/testflight.yml`](../../.github/workflows/testflight.yml) handles manual (`workflow_dispatch`) cloud-side signing and TestFlight upload via the App Store Connect API — no local `.p12` or provisioning profile export is required. On `v*` release tags, `build-apple-release` in [`.github/workflows/release.yml`](../../.github/workflows/release.yml) automatically reuses its built iOS `OrbitCoreFFI.xcframework` to upload to TestFlight in the same macOS job whenever these secrets are configured.
 
 1. Register a unique **App ID** (for example `com.yourname.orbit`) in Apple Developer Identifiers and create the matching iOS app in App Store Connect.
 2. Create an **App Store Connect API** `.p8` key (Admin or App Manager role) and note its **Issuer ID** and **Key ID**.
@@ -87,7 +87,7 @@ gh variable set IOS_BUNDLE_ID --repo <OWNER>/orbit --body "com.yourname.orbit"
 gh workflow run testflight.yml --repo <OWNER>/orbit -f bundle_id="com.yourname.orbit"
 ```
 
-Subsequent `v*` release tags trigger TestFlight uploads automatically inside `release.yml`'s `build-ios-ipa` job (reusing the built XCFramework with no extra macOS runner) whenever these secrets are configured.
+Subsequent `v*` release tags trigger TestFlight uploads automatically inside `release.yml`'s `build-apple-release` job (reusing the built XCFramework with no extra macOS runner) whenever these secrets are configured.
 
 ---
 

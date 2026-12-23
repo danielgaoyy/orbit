@@ -4517,9 +4517,10 @@ impl AgentOrchestrator {
             anyhow::bail!("conversation is already running on `{to_slot_id}`");
         }
 
-        let is_quota_blocked = failover_state
-            .as_ref()
-            .is_some_and(|s| s.status.is_quota_blocked());
+        let is_quota_blocked = failover_state.as_ref().is_some_and(|s| {
+            s.status.is_quota_blocked()
+                || s.status == orbit_protocol::ConversationFailoverStatus::Switching
+        });
         let is_errored = matches!(summary.status, AgentStatus::Error { .. });
         let is_actively_running_healthy = !is_quota_blocked
             && !is_errored
@@ -5035,9 +5036,10 @@ impl AgentOrchestrator {
                 && effective_current
                     .as_deref()
                     .is_none_or(|s| s == orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID);
-            let is_quota_blocked = failover_state
-                .as_ref()
-                .is_some_and(|s| s.status.is_quota_blocked());
+            let is_quota_blocked = failover_state.as_ref().is_some_and(|s| {
+                s.status.is_quota_blocked()
+                    || s.status == orbit_protocol::ConversationFailoverStatus::Switching
+            });
             let aid_goal = aid.clone();
             let has_auto_paused_goal = self
                 .try_store(move |s| s.get_active_goal_for_agent(&aid_goal))

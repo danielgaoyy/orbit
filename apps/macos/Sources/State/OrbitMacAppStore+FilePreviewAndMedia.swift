@@ -643,6 +643,31 @@ extension OrbitMacAppStore {
         }
     }
 
+    public func checkForUpdatesWithFeedback() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            guard let result = await self.updater.checkForUpdatesAsync(userInitiated: true) else {
+                return
+            }
+            switch result {
+            case let .updateAvailable(version):
+                self.showToast(OrbitL10n.fmt("Orbit v%@ is available", version), style: .info)
+            case .upToDate:
+                if self.updater.currentVersion.isEmpty {
+                    self.showToast(OrbitL10n.tr("You're up to date"), style: .success)
+                } else {
+                    self.showToast(OrbitL10n.fmt("You're up to date (v%@)", self.updater.currentVersion), style: .success)
+                }
+            case let .failed(message):
+                self.showToast(OrbitL10n.fmt("Failed to check for updates: %@", message), style: .error)
+            case let .unavailable(detail):
+                self.showToast(detail, style: .info)
+            case .idle, .checking, .upgradingRemoteFleet, .pausedWithFailures, .readyToRelaunch:
+                break
+            }
+        }
+    }
+
     public func runRemoteFirstFleetUpgradePreflight(targetVersion: String? = nil) async {
         guard let core = session?.core else {
             showToast(OrbitL10n.tr("Orbit Core is not ready yet"))

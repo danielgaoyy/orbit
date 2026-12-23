@@ -231,28 +231,37 @@ jobs:
           npm ci --prefer-offline
           npm run build
 
-  tauri-rust-check:
-    name: Tauri Desktop Rust Clippy & Tests (macOS)
+  apple-ci-checks:
+    name: Apple CI (Tauri, macOS Native & iOS)
     needs: detect-changes
-    if: needs.detect-changes.outputs.tauri_rust == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
+    if: (needs.detect-changes.outputs.tauri_rust == 'true' || needs.detect-changes.outputs.ios == 'true' || needs.detect-changes.outputs.macos_native == 'true') && needs.detect-changes.outputs.release_bump_push != 'true'
     runs-on: macos-latest
-    timeout-minutes: 20
+    timeout-minutes: 75
     env:
-      # Disable debuginfo on macOS CI to keep rust-cache compact (1.36 GiB -> ~0.4 GiB) and link faster.
+      # Single sequential macOS runner avoids parallel Mac queue starvation/cancellations and shares
+      # one Cargo target dir + rust-cache across Tauri, macOS Native, and iOS checks.
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+          targets: aarch64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "orbit-rust-macos-desktop"
+          shared-key: "orbit-ci-apple"
           workspaces: |
-            apps/desktop/src-tauri -> target
+            . -> target
+            apps/desktop/src-tauri -> ../../../target
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Format, Clippy & Test Tauri Desktop Rust crate
+        id: tauri-rust-check
+        if: needs.detect-changes.outputs.tauri_rust == 'true'
+        continue-on-error: true
         env:
           CARGO_INCREMENTAL: "0"
         run: |
@@ -260,6 +269,197 @@ jobs:
           cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml -- --check
           cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
           cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+      - name: Run OrbitAppleKit SwiftPM Unit Tests & Typecheck OrbitAppleCore (Fresh-Clone Safe, Zero Rust Needed)
+        id: apple-kit-tests
+        if: needs.detect-changes.outputs.ios == 'true' || needs.detect-changes.outputs.macos_native == 'true'
+        continue-on-error: true
+        run: |
+          swift test --package-path apps/apple/Packages/OrbitAppleKit
+          swift build --package-path apps/apple/Packages/OrbitAppleKit --target OrbitAppleCore
+      - name: Ensure XcodeGen installed
+        if: needs.detect-changes.outputs.ios == 'true' || needs.detect-changes.outputs.macos_native == 'true'
+        run: brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
+      - name: Build & Test Native macOS App (OrbitMacTests + 1,000-Turn Stage Benchmark)
+        id: macos-native-tests
+        if: needs.detect-changes.outputs.macos_native == 'true'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          trap 'rm -rf apps/macos/build/DerivedData' EXIT
+          bash scripts/build-apple-xcframework.sh --platform macos --profile ci-sim
+          (cd apps/macos && xcodegen generate)
+          xcodebuild \
+            -project apps/macos/OrbitMac.xcodeproj \
+            -scheme OrbitMac \
+            -configuration Debug \
+            -destination 'platform=macOS,arch=arm64' \
+            -derivedDataPath apps/macos/build/DerivedData \
+            CODE_SIGN_IDENTITY='-' \
+            DEVELOPMENT_TEAM='' \
+            test
+      - name: iOS Simulator Logic Tests & Multi-Mode Launch Smoke
+        id: ios-sim-tests
+        if: needs.detect-changes.outputs.ios == 'true'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          trap 'rm -rf apps/ios/build/SimDerivedData' EXIT
+          ./apps/ios/scripts/build-rust-xcframework.sh --sim-only --profile ci-sim
+          (cd apps/ios && xcodegen generate)
+          SIM_UDID="$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          for runtime, devices in sorted(data.get("devices", {}).items(), reverse=True):
+              if "iOS" not in runtime:
+                  continue
+              for d in devices:
+                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
+                      print(d["udid"])
+                      sys.exit(0)
+          sys.exit(1)
+          ')"
+          echo "Selected Simulator UDID: $SIM_UDID"
+          # Kick off Simulator boot in background while Xcode compiles Swift sources.
+          xcrun simctl boot "$SIM_UDID" || true
+
+          xcodebuild \
+            -project apps/ios/OrbitMobile.xcodeproj \
+            -scheme OrbitMobile \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=$SIM_UDID" \
+            -derivedDataPath apps/ios/build/SimDerivedData \
+            -only-testing:OrbitMobileLogicTests \
+            CODE_SIGNING_ALLOWED=NO \
+            build-for-testing
+
+          xcrun simctl bootstatus "$SIM_UDID" -b
+
+          xcodebuild \
+            -project apps/ios/OrbitMobile.xcodeproj \
+            -scheme OrbitMobile \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=$SIM_UDID" \
+            -derivedDataPath apps/ios/build/SimDerivedData \
+            -only-testing:OrbitMobileLogicTests \
+            CODE_SIGNING_ALLOWED=NO \
+            test-without-building
+
+          APP_PATH="apps/ios/build/SimDerivedData/Build/Products/Debug-iphonesimulator/OrbitMobile.app"
+          BUNDLE_ID="dev.orbit.app"
+          xcrun simctl install "$SIM_UDID" "$APP_PATH"
+          mkdir -p /tmp/ios-sim-screenshots
+
+          SMOKE_START_MARKER="/tmp/orbit-ios-smoke-start"
+          touch "$SMOKE_START_MARKER"
+
+          assert_ios_app_alive() {
+            local label="$1"
+            local pid="$2"
+            if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
+              echo "::error::OrbitMobile crashed or exited during launch smoke mode '$label' (pid=${pid:-unknown})"
+              if [ -d "$HOME/Library/Logs/DiagnosticReports" ]; then
+                find "$HOME/Library/Logs/DiagnosticReports" -maxdepth 2 -type f -name 'OrbitMobile*.ips' -newer "$SMOKE_START_MARKER" -print -exec head -n 120 {} \; || true
+              fi
+              exit 1
+            fi
+          }
+
+          # Exercise all primary sheets against populated demo workspace/stage (no 14m daemon rebuild).
+          for mode in stage drawer settings automations sidequestion files; do
+            xcrun simctl terminate "$SIM_UDID" "$BUNDLE_ID" >/dev/null 2>&1 || true
+            if [ "$mode" = "stage" ]; then
+              LAUNCH_OUT="$(xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID" -orbitTheme dark -orbitDemoChat)"
+            else
+              LAUNCH_OUT="$(xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID" -orbitTheme dark -orbitDemoChat -orbitOpenSheet "$mode")"
+            fi
+            echo "$LAUNCH_OUT"
+            APP_PID="$(printf '%s\n' "$LAUNCH_OUT" | awk -F': ' -v bid="$BUNDLE_ID" '$1 == bid {print $2}' | tail -n 1 | tr -d '[:space:]')"
+            sleep 2
+            assert_ios_app_alive "$mode" "$APP_PID"
+            xcrun simctl io "$SIM_UDID" screenshot "/tmp/ios-sim-screenshots/${mode}.png"
+          done
+
+          # Exercise light theme demo + cold unpaired dark startup
+          for label_args in "demo-chat-light:-orbitTheme light -orbitDemoChat" "cold-unpaired:-orbitTheme dark -orbitResetData"; do
+            label="${label_args%%:*}"
+            extra="${label_args#*:}"
+            xcrun simctl terminate "$SIM_UDID" "$BUNDLE_ID" >/dev/null 2>&1 || true
+            # shellcheck disable=SC2086
+            LAUNCH_OUT="$(xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID" $extra)"
+            echo "$LAUNCH_OUT"
+            APP_PID="$(printf '%s\n' "$LAUNCH_OUT" | awk -F': ' -v bid="$BUNDLE_ID" '$1 == bid {print $2}' | tail -n 1 | tr -d '[:space:]')"
+            sleep 2
+            assert_ios_app_alive "$label" "$APP_PID"
+            xcrun simctl io "$SIM_UDID" screenshot "/tmp/ios-sim-screenshots/${label}.png"
+          done
+
+          if [ -d "$HOME/Library/Logs/DiagnosticReports" ]; then
+            NEW_CRASHES="$(find "$HOME/Library/Logs/DiagnosticReports" -maxdepth 2 -type f -name 'OrbitMobile*.ips' -newer "$SMOKE_START_MARKER" 2>/dev/null || true)"
+            if [ -n "$NEW_CRASHES" ]; then
+              echo "::error::Detected iOS crash report(s) during simulator smoke test:"
+              printf '%s\n' "$NEW_CRASHES"
+              while IFS= read -r crash_file; do
+                [ -n "$crash_file" ] || continue
+                echo "=== $crash_file ==="
+                head -n 120 "$crash_file" || true
+              done <<< "$NEW_CRASHES"
+              exit 1
+            fi
+          fi
+          ls -la /tmp/ios-sim-screenshots
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.ios-sim-tests.outcome != 'skipped'
+        with:
+          name: ios-simulator-screenshots
+          path: /tmp/ios-sim-screenshots
+      - name: iOS Device Release Build & Mach-O Weak-Capture Guard
+        id: ios-device-guard
+        if: needs.detect-changes.outputs.ios == 'true'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          trap 'rm -rf apps/ios/build/ReleaseDerivedData' EXIT
+          ./apps/ios/scripts/build-rust-xcframework.sh --device-only
+          (
+            cd apps/ios
+            xcodegen generate
+            xcodebuild \
+              -project OrbitMobile.xcodeproj \
+              -scheme OrbitMobile \
+              -configuration Release \
+              -destination 'generic/platform=iOS' \
+              -derivedDataPath build/ReleaseDerivedData \
+              CODE_SIGNING_ALLOWED=NO \
+              build
+            python3 scripts/check-ios-release-binary.py \
+              build/ReleaseDerivedData/Build/Products/Release-iphoneos/OrbitMobile.app/OrbitMobile
+          )
+      - name: Verify all executed Apple CI checks passed
+        if: always()
+        env:
+          TAURI_OUTCOME: ${{ steps.tauri-rust-check.outcome }}
+          APPKIT_OUTCOME: ${{ steps.apple-kit-tests.outcome }}
+          MACOS_OUTCOME: ${{ steps.macos-native-tests.outcome }}
+          IOS_SIM_OUTCOME: ${{ steps.ios-sim-tests.outcome }}
+          IOS_DEV_OUTCOME: ${{ steps.ios-device-guard.outcome }}
+        run: |
+          set -euo pipefail
+          failed=0
+          for pair in \
+            "tauri-rust-check:${TAURI_OUTCOME}" \
+            "apple-kit-tests:${APPKIT_OUTCOME}" \
+            "macos-native-tests:${MACOS_OUTCOME}" \
+            "ios-sim-tests:${IOS_SIM_OUTCOME}" \
+            "ios-device-guard:${IOS_DEV_OUTCOME}"; do
+            label="${pair%%:*}"
+            outcome="${pair#*:}"
+            echo "${label}: ${outcome}"
+            if [ "$outcome" != "success" ] && [ "$outcome" != "skipped" ]; then
+              echo "::error::Apple CI suite '${label}' ended with outcome '${outcome}'"
+              failed=1
+            fi
+          done
+          exit "$failed"
 
   windows-rust-and-desktop-check:
     name: Windows Rust Check, Tests & Tauri Desktop Build
@@ -386,218 +586,6 @@ jobs:
             exit 1
           fi
           bash scripts/verify-release-artifacts.sh windows-installer "$NSIS_FILE" "$MSI_FILE"
-
-  ios-device-release-guard:
-    name: Native iOS Device Release Build & Mach-O Guard
-    needs: detect-changes
-    if: needs.detect-changes.outputs.ios == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
-    runs-on: macos-latest
-    timeout-minutes: 30
-    env:
-      HOMEBREW_NO_AUTO_UPDATE: "1"
-      HOMEBREW_NO_INSTALL_CLEANUP: "1"
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-ios
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: "orbit-rust-ios"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Build Device-Only OrbitCoreFFI.xcframework & Generate Xcode Project
-        run: |
-          brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
-          ./apps/ios/scripts/build-rust-xcframework.sh --device-only
-          cd apps/ios && xcodegen generate
-      - name: Build iOS Device Target (Release, Unsigned) & Verify Mach-O Weak-Capture Guard
-        working-directory: apps/ios
-        run: |
-          xcodebuild \
-            -project OrbitMobile.xcodeproj \
-            -scheme OrbitMobile \
-            -configuration Release \
-            -destination 'generic/platform=iOS' \
-            -derivedDataPath build/ReleaseDerivedData \
-            CODE_SIGNING_ALLOWED=NO \
-            build
-          python3 scripts/check-ios-release-binary.py \
-            build/ReleaseDerivedData/Build/Products/Release-iphoneos/OrbitMobile.app/OrbitMobile
-
-  ios-simulator-tests-and-smoke:
-    name: Native iOS Simulator Logic Tests & Launch Smoke
-    needs: detect-changes
-    if: needs.detect-changes.outputs.ios == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
-    runs-on: macos-latest
-    timeout-minutes: 30
-    env:
-      HOMEBREW_NO_AUTO_UPDATE: "1"
-      HOMEBREW_NO_INSTALL_CLEANUP: "1"
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-ios-sim
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: "orbit-rust-ios-sim"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Run OrbitAppleKit SwiftPM Unit Tests & Typecheck OrbitAppleCore (Fresh-Clone Safe, Zero Rust Needed)
-        run: |
-          swift test --package-path apps/apple/Packages/OrbitAppleKit
-          swift build --package-path apps/apple/Packages/OrbitAppleKit --target OrbitAppleCore
-      - name: Build Simulator-Only OrbitCoreFFI.xcframework (ci-sim profile) & Generate Xcode Project
-        run: |
-          set -euo pipefail
-          brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
-          ./apps/ios/scripts/build-rust-xcframework.sh --sim-only --profile ci-sim
-          cd apps/ios && xcodegen generate
-      - name: Boot Simulator, Run OrbitMobileLogicTests & Multi-Mode Launch Smoke
-        run: |
-          set -euo pipefail
-          SIM_UDID="$(xcrun simctl list devices available -j | python3 -c '
-          import json, sys
-          data = json.load(sys.stdin)
-          for runtime, devices in sorted(data.get("devices", {}).items(), reverse=True):
-              if "iOS" not in runtime:
-                  continue
-              for d in devices:
-                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
-                      print(d["udid"])
-                      sys.exit(0)
-          sys.exit(1)
-          ')"
-          echo "Selected Simulator UDID: $SIM_UDID"
-          # Kick off Simulator boot in background while Xcode compiles Swift sources.
-          xcrun simctl boot "$SIM_UDID" || true
-
-          xcodebuild \
-            -project apps/ios/OrbitMobile.xcodeproj \
-            -scheme OrbitMobile \
-            -configuration Debug \
-            -destination "platform=iOS Simulator,id=$SIM_UDID" \
-            -derivedDataPath apps/ios/build/SimDerivedData \
-            -only-testing:OrbitMobileLogicTests \
-            CODE_SIGNING_ALLOWED=NO \
-            build-for-testing
-
-          xcrun simctl bootstatus "$SIM_UDID" -b
-
-          xcodebuild \
-            -project apps/ios/OrbitMobile.xcodeproj \
-            -scheme OrbitMobile \
-            -configuration Debug \
-            -destination "platform=iOS Simulator,id=$SIM_UDID" \
-            -derivedDataPath apps/ios/build/SimDerivedData \
-            -only-testing:OrbitMobileLogicTests \
-            CODE_SIGNING_ALLOWED=NO \
-            test-without-building
-
-          APP_PATH="apps/ios/build/SimDerivedData/Build/Products/Debug-iphonesimulator/OrbitMobile.app"
-          BUNDLE_ID="dev.orbit.app"
-          xcrun simctl install "$SIM_UDID" "$APP_PATH"
-          mkdir -p /tmp/ios-sim-screenshots
-
-          SMOKE_START_MARKER="/tmp/orbit-ios-smoke-start"
-          touch "$SMOKE_START_MARKER"
-
-          assert_ios_app_alive() {
-            local label="$1"
-            local pid="$2"
-            if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
-              echo "::error::OrbitMobile crashed or exited during launch smoke mode '$label' (pid=${pid:-unknown})"
-              if [ -d "$HOME/Library/Logs/DiagnosticReports" ]; then
-                find "$HOME/Library/Logs/DiagnosticReports" -maxdepth 2 -type f -name 'OrbitMobile*.ips' -newer "$SMOKE_START_MARKER" -print -exec head -n 120 {} \; || true
-              fi
-              exit 1
-            fi
-          }
-
-          # Exercise all primary sheets against populated demo workspace/stage (no 14m daemon rebuild).
-          for mode in stage drawer settings automations sidequestion files; do
-            xcrun simctl terminate "$SIM_UDID" "$BUNDLE_ID" >/dev/null 2>&1 || true
-            if [ "$mode" = "stage" ]; then
-              LAUNCH_OUT="$(xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID" -orbitTheme dark -orbitDemoChat)"
-            else
-              LAUNCH_OUT="$(xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID" -orbitTheme dark -orbitDemoChat -orbitOpenSheet "$mode")"
-            fi
-            echo "$LAUNCH_OUT"
-            APP_PID="$(printf '%s\n' "$LAUNCH_OUT" | awk -F': ' -v bid="$BUNDLE_ID" '$1 == bid {print $2}' | tail -n 1 | tr -d '[:space:]')"
-            sleep 2
-            assert_ios_app_alive "$mode" "$APP_PID"
-            xcrun simctl io "$SIM_UDID" screenshot "/tmp/ios-sim-screenshots/${mode}.png"
-          done
-
-          # Exercise light theme demo + cold unpaired dark startup
-          for label_args in "demo-chat-light:-orbitTheme light -orbitDemoChat" "cold-unpaired:-orbitTheme dark -orbitResetData"; do
-            label="${label_args%%:*}"
-            extra="${label_args#*:}"
-            xcrun simctl terminate "$SIM_UDID" "$BUNDLE_ID" >/dev/null 2>&1 || true
-            # shellcheck disable=SC2086
-            LAUNCH_OUT="$(xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID" $extra)"
-            echo "$LAUNCH_OUT"
-            APP_PID="$(printf '%s\n' "$LAUNCH_OUT" | awk -F': ' -v bid="$BUNDLE_ID" '$1 == bid {print $2}' | tail -n 1 | tr -d '[:space:]')"
-            sleep 2
-            assert_ios_app_alive "$label" "$APP_PID"
-            xcrun simctl io "$SIM_UDID" screenshot "/tmp/ios-sim-screenshots/${label}.png"
-          done
-
-          if [ -d "$HOME/Library/Logs/DiagnosticReports" ]; then
-            NEW_CRASHES="$(find "$HOME/Library/Logs/DiagnosticReports" -maxdepth 2 -type f -name 'OrbitMobile*.ips' -newer "$SMOKE_START_MARKER" 2>/dev/null || true)"
-            if [ -n "$NEW_CRASHES" ]; then
-              echo "::error::Detected iOS crash report(s) during simulator smoke test:"
-              printf '%s\n' "$NEW_CRASHES"
-              while IFS= read -r crash_file; do
-                [ -n "$crash_file" ] || continue
-                echo "=== $crash_file ==="
-                head -n 120 "$crash_file" || true
-              done <<< "$NEW_CRASHES"
-              exit 1
-            fi
-          fi
-          ls -la /tmp/ios-sim-screenshots
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: ios-simulator-screenshots
-          path: /tmp/ios-sim-screenshots
-
-  macos-native-tests:
-    name: Native macOS App Build & Unit Tests
-    needs: detect-changes
-    if: needs.detect-changes.outputs.macos_native == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
-    runs-on: macos-latest
-    timeout-minutes: 30
-    env:
-      HOMEBREW_NO_AUTO_UPDATE: "1"
-      HOMEBREW_NO_INSTALL_CLEANUP: "1"
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: "orbit-rust-macos-native"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Build macOS OrbitCoreFFI.xcframework (ci-sim profile) & Generate Xcode Project
-        run: |
-          set -euo pipefail
-          brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
-          bash scripts/build-apple-xcframework.sh --platform macos --profile ci-sim
-          (cd apps/macos && xcodegen generate)
-      - name: Run OrbitMacTests (Unit + 1,000-Turn Stage Benchmark)
-        run: |
-          set -euo pipefail
-          xcodebuild \
-            -project apps/macos/OrbitMac.xcodeproj \
-            -scheme OrbitMac \
-            -configuration Debug \
-            -destination 'platform=macOS,arch=arm64' \
-            -derivedDataPath apps/macos/build/DerivedData \
-            CODE_SIGN_IDENTITY='-' \
-            DEVELOPMENT_TEAM='' \
-            test
 
   android-build-check:
     name: Native Android UniFFI & Debug APK Build

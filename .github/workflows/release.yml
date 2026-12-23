@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       warm_caches_only:
-        description: "Only build & save the 4 critical-path macOS/Windows Release Rust caches on main (no publish)"
+        description: "Only build & save the 3 critical-path Apple/Windows Release Rust caches on main (no publish)"
         type: boolean
         default: false
 
@@ -262,37 +262,74 @@ jobs:
           name: ${{ matrix.deb_artifact }}
           path: apps/${{ matrix.deb_artifact }}
 
-  build-macos-native-desktop:
-    name: Build, Bundle & Sign macOS Native Desktop + CLI (Orbit-macOS-Native.dmg)
+  build-apple-release:
+    name: Build, Bundle & Sign Apple Release (macOS Native + Tauri + iOS)
     runs-on: macos-latest
-    timeout-minutes: 40
+    timeout-minutes: 95
     outputs:
-      notarized: ${{ steps.macos-native-signing.outputs.notarized }}
+      notarized: ${{ steps.macos-signing.outputs.notarized }}
+      native_notarized: ${{ steps.macos-native-signing.outputs.notarized }}
     env:
+      # One sequential macOS runner eliminates parallel Mac queue cancellations, reuses the compiled
+      # `orbit` CLI binary across both macOS DMGs, and shares one Cargo target dir + rust-cache.
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
       HOMEBREW_NO_AUTO_UPDATE: "1"
       HOMEBREW_NO_INSTALL_CLEANUP: "1"
       CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        if: ${{ inputs.warm_caches_only != true }}
+        with:
+          node-version: "22"
+      - name: Restore npm cache (macOS, read-only on tags)
+        if: ${{ inputs.warm_caches_only != true && github.ref != 'refs/heads/main' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.npm
+          key: npm-macOS-${{ hashFiles('apps/desktop/package-lock.json') }}
+          restore-keys: |
+            npm-macOS-
+      - name: Restore & save npm cache (macOS, main only)
+        if: ${{ inputs.warm_caches_only != true && github.ref == 'refs/heads/main' }}
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: npm-macOS-${{ hashFiles('apps/desktop/package-lock.json') }}
+          restore-keys: |
+            npm-macOS-
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-darwin
+          targets: aarch64-apple-darwin,aarch64-apple-ios
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "orbit-rel-macos-native"
+          shared-key: "orbit-rel-apple"
+          workspaces: |
+            . -> target
+            apps/desktop/src-tauri -> ../../../target
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build Release OrbitCoreFFI & orbit CLI together (shared deps)
         run: |
           set -euo pipefail
-          # Compile both crates in one Cargo graph so ~85% of dependencies build once.
+          # Compile both crates in one Cargo graph so ~85% of dependencies build once and Tauri
+          # reuses the resulting `orbit` sidecar without rebuilding it.
           cargo build --release --target aarch64-apple-darwin \
             -p orbit-ffi-uniffi \
             -p orbit-cli \
             --features orbit-ffi-uniffi/desktop-ffi
-      - name: Stop after cache warm
+      - name: Warm Tauri desktop & iOS release crate caches (warm_caches_only)
         if: ${{ inputs.warm_caches_only == true }}
-        run: echo "Warmed orbit-rel-macos-native release cache." >> "$GITHUB_STEP_SUMMARY"
-      - name: Install XcodeGen & Assemble Headerless XCFramework (skip bindgen)
+        run: |
+          set -euo pipefail
+          mkdir -p apps/desktop/dist
+          printf '<!doctype html><title>Orbit Cache Warm</title>\n' > apps/desktop/dist/index.html
+          cargo build --release --manifest-path apps/desktop/src-tauri/Cargo.toml --target aarch64-apple-darwin
+          IPHONEOS_DEPLOYMENT_TARGET=17.0 cargo build --release --target aarch64-apple-ios \
+            -p orbit-ffi-uniffi --features desktop-ffi
+          echo "Warmed orbit-rel-apple release cache (macOS Native + Tauri + iOS)." >> "$GITHUB_STEP_SUMMARY"
+
+      # --- Phase 1: Native macOS Desktop + standalone CLI ---
+      - name: Install XcodeGen & Assemble macOS Headerless XCFramework (skip bindgen)
         if: ${{ inputs.warm_caches_only != true }}
         run: |
           set -euo pipefail
@@ -387,7 +424,7 @@ jobs:
           NOTARIZE_MODE: ${{ steps.macos-native-signing.outputs.notarize }}
         run: |
           set -euo pipefail
-          CLI_BIN="$PWD/target/aarch64-apple-darwin/release/orbit"
+          CLI_BIN="$CARGO_TARGET_DIR/aarch64-apple-darwin/release/orbit"
           chmod 755 "$CLI_BIN"
           PKG_ARGS=(
             --channel beta
@@ -409,6 +446,7 @@ jobs:
           if [ -f "$KEYCHAIN_PATH" ]; then
             security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true
           fi
+          security list-keychains -d user -s login.keychain-db 2>/dev/null || true
           rm -rf "$RUNNER_TEMP/orbit-native-sign"
       - uses: actions/upload-artifact@v4
         if: ${{ inputs.warm_caches_only != true }}
@@ -420,60 +458,18 @@ jobs:
         with:
           name: orbit-cli-macos-arm64
           path: apps/macos/dist/orbit-cli-macos-arm64
+      - name: Reclaim macOS Native Xcode DerivedData disk space
+        if: ${{ inputs.warm_caches_only != true }}
+        run: rm -rf apps/macos/build/DerivedData
 
-  build-macos-desktop:
-    name: Build, Bundle & Sign macOS Tauri v2 Desktop App (Orbit.dmg)
-    runs-on: macos-latest
-    timeout-minutes: 40
-    outputs:
-      notarized: ${{ steps.macos-signing.outputs.notarized }}
-    env:
-      CARGO_TARGET_DIR: ${{ github.workspace }}/target
-      CARGO_INCREMENTAL: "0"
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-      - name: Restore npm cache (macOS, read-only on tags)
-        if: github.ref != 'refs/heads/main'
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/.npm
-          key: npm-macOS-${{ hashFiles('apps/desktop/package-lock.json') }}
-          restore-keys: |
-            npm-macOS-
-      - name: Restore & save npm cache (macOS, main only)
-        if: github.ref == 'refs/heads/main'
-        uses: actions/cache@v4
-        with:
-          path: ~/.npm
-          key: npm-macOS-${{ hashFiles('apps/desktop/package-lock.json') }}
-          restore-keys: |
-            npm-macOS-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: "orbit-rel-macos-tauri"
-          workspaces: |
-            . -> target
-            apps/desktop/src-tauri -> ../../../target
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Build macOS CLI sidecar (shared target dir)
+      # --- Phase 2: Tauri v2 macOS Desktop App (reuses built `orbit` CLI sidecar) ---
+      - name: Stage prebuilt macOS CLI sidecar for Tauri
+        if: ${{ inputs.warm_caches_only != true }}
         run: |
           set -euo pipefail
-          cargo build --release -p orbit-cli --target aarch64-apple-darwin
           mkdir -p apps/desktop/src-tauri/binaries
           cp "$CARGO_TARGET_DIR/aarch64-apple-darwin/release/orbit" apps/desktop/src-tauri/binaries/orbit-aarch64-apple-darwin
           chmod 755 apps/desktop/src-tauri/binaries/orbit-aarch64-apple-darwin
-      - name: Warm Tauri desktop release crate cache (warm_caches_only)
-        if: ${{ inputs.warm_caches_only == true }}
-        run: |
-          mkdir -p apps/desktop/dist
-          printf '<!doctype html><title>Orbit Cache Warm</title>\n' > apps/desktop/dist/index.html
-          cargo build --release --manifest-path apps/desktop/src-tauri/Cargo.toml --target aarch64-apple-darwin
       - name: Prepare macOS Signing & Notarization
         if: ${{ inputs.warm_caches_only != true }}
         id: macos-signing
@@ -631,6 +627,91 @@ jobs:
         with:
           name: Orbit-macOS-AppleSilicon.dmg
           path: apps/desktop/Orbit-macOS-AppleSilicon.dmg
+      - name: Reclaim Tauri bundle disk space (preserve Cargo target cache)
+        if: ${{ inputs.warm_caches_only != true }}
+        run: rm -rf "$CARGO_TARGET_DIR/aarch64-apple-darwin/release/bundle" apps/desktop/Orbit-macOS-AppleSilicon.dmg
+
+      # --- Phase 3: Native iOS App (+ Optional TestFlight Upload) ---
+      - name: Build iOS OrbitCoreFFI.xcframework (skip bindgen) & Generate Xcode Project
+        if: ${{ inputs.warm_caches_only != true }}
+        run: |
+          set -euo pipefail
+          ./apps/ios/scripts/build-rust-xcframework.sh --device-only --skip-bindgen
+          (cd apps/ios && xcodegen generate)
+      - name: Build Unsigned Native iOS IPA
+        if: ${{ inputs.warm_caches_only != true }}
+        working-directory: apps/ios
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project OrbitMobile.xcodeproj \
+            -scheme OrbitMobile \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+          python3 scripts/check-ios-release-binary.py \
+            build/DerivedData/Build/Products/Release-iphoneos/OrbitMobile.app/OrbitMobile
+          mkdir -p Payload
+          cp -R build/DerivedData/Build/Products/Release-iphoneos/OrbitMobile.app Payload/
+          zip -r -9 Orbit-iOS-sideload.ipa Payload
+      - uses: actions/upload-artifact@v4
+        if: ${{ inputs.warm_caches_only != true }}
+        with:
+          name: Orbit-iOS-sideload.ipa
+          path: apps/ios/Orbit-iOS-sideload.ipa
+      - name: Probe TestFlight credentials (reuse already-built XCFramework, zero extra Mac runner)
+        if: ${{ inputs.warm_caches_only != true }}
+        id: tf-creds
+        env:
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          APP_STORE_CONNECT_KEY_IDENTIFIER: ${{ secrets.APP_STORE_CONNECT_KEY_IDENTIFIER }}
+          APP_STORE_CONNECT_PRIVATE_KEY: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY }}
+          CERTIFICATE_PRIVATE_KEY: ${{ secrets.CERTIFICATE_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_STORE_CONNECT_ISSUER_ID" ] && [ -n "$APP_STORE_CONNECT_KEY_IDENTIFIER" ] && \
+             [ -n "$APP_STORE_CONNECT_PRIVATE_KEY" ] && [ -n "$CERTIFICATE_PRIVATE_KEY" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::TestFlight secrets not configured; skipping TestFlight upload."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Cloud-Sign, Verify Release Mach-O & Upload IPA to TestFlight
+        if: ${{ inputs.warm_caches_only != true && steps.tf-creds.outputs.ready == 'true' }}
+        working-directory: apps/ios
+        env:
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          APP_STORE_CONNECT_KEY_IDENTIFIER: ${{ secrets.APP_STORE_CONNECT_KEY_IDENTIFIER }}
+          APP_STORE_CONNECT_PRIVATE_KEY: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY }}
+          CERTIFICATE_PRIVATE_KEY: ${{ secrets.CERTIFICATE_PRIVATE_KEY }}
+          TARGET_BUNDLE_ID: ${{ vars.IOS_BUNDLE_ID || 'dev.orbit.app' }}
+        run: |
+          set -euo pipefail
+          sed -i '' "s/PRODUCT_BUNDLE_IDENTIFIER: dev\.orbit\.app\.live-activity$/PRODUCT_BUNDLE_IDENTIFIER: ${TARGET_BUNDLE_ID}.live-activity/g" project.yml
+          sed -i '' "s/PRODUCT_BUNDLE_IDENTIFIER: dev\.orbit\.app$/PRODUCT_BUNDLE_IDENTIFIER: ${TARGET_BUNDLE_ID}/g" project.yml
+          sed -i '' "s/CFBundleURLName: dev\.orbit\.app$/CFBundleURLName: ${TARGET_BUNDLE_ID}/g" project.yml
+          xcodegen generate
+
+          pip3 install codemagic-cli-tools
+          keychain initialize
+          app-store-connect fetch-signing-files "$TARGET_BUNDLE_ID" --type IOS_APP_STORE --create
+          app-store-connect fetch-signing-files "${TARGET_BUNDLE_ID}.live-activity" --type IOS_APP_STORE --create
+          keychain add-certificates
+          xcode-project use-profiles --project OrbitMobile.xcodeproj
+          xcode-project build-ipa --project OrbitMobile.xcodeproj --scheme OrbitMobile
+
+          IPA_PATH="$(ls build/ios/ipa/*.ipa | head -n 1)"
+          VERIFY_DIR="$RUNNER_TEMP/tf-ipa-verify"
+          rm -rf "$VERIFY_DIR"
+          unzip -q "$IPA_PATH" -d "$VERIFY_DIR"
+          python3 scripts/check-ios-release-binary.py "$VERIFY_DIR/Payload/OrbitMobile.app/OrbitMobile"
+          rm -rf "$VERIFY_DIR"
+
+          app-store-connect publish --path "$IPA_PATH"
+      - name: Cleanup iOS build artifacts
+        if: always()
+        run: rm -rf apps/ios/build/DerivedData apps/ios/Payload apps/ios/build/ios
 
   build-windows:
     name: Build, Bundle & Sign Windows CLI + Tauri Desktop (${{ matrix.arch }})
@@ -952,96 +1033,6 @@ jobs:
           name: Orbit-Android-apk
           path: apps/android/Orbit-Android-*.apk
 
-  build-ios-ipa:
-    name: Build Native iOS App (+ Optional TestFlight Upload)
-    if: ${{ inputs.warm_caches_only != true }}
-    runs-on: macos-latest
-    timeout-minutes: 35
-    env:
-      HOMEBREW_NO_AUTO_UPDATE: "1"
-      HOMEBREW_NO_INSTALL_CLEANUP: "1"
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-ios
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: "orbit-rust-ios"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Build OrbitCoreFFI.xcframework (skip bindgen) & Generate Xcode Project
-        run: |
-          brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
-          ./apps/ios/scripts/build-rust-xcframework.sh --device-only --skip-bindgen
-          cd apps/ios && xcodegen generate
-      - name: Build Unsigned Native iOS IPA
-        working-directory: apps/ios
-        run: |
-          xcodebuild \
-            -project OrbitMobile.xcodeproj \
-            -scheme OrbitMobile \
-            -configuration Release \
-            -destination 'generic/platform=iOS' \
-            -derivedDataPath build/DerivedData \
-            CODE_SIGNING_ALLOWED=NO \
-            build
-          python3 scripts/check-ios-release-binary.py \
-            build/DerivedData/Build/Products/Release-iphoneos/OrbitMobile.app/OrbitMobile
-          mkdir -p Payload
-          cp -R build/DerivedData/Build/Products/Release-iphoneos/OrbitMobile.app Payload/
-          zip -r -9 Orbit-iOS-sideload.ipa Payload
-      - uses: actions/upload-artifact@v4
-        with:
-          name: Orbit-iOS-sideload.ipa
-          path: apps/ios/Orbit-iOS-sideload.ipa
-      - name: Probe TestFlight credentials (reuse already-built XCFramework, zero extra Mac runner)
-        id: tf-creds
-        env:
-          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
-          APP_STORE_CONNECT_KEY_IDENTIFIER: ${{ secrets.APP_STORE_CONNECT_KEY_IDENTIFIER }}
-          APP_STORE_CONNECT_PRIVATE_KEY: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY }}
-          CERTIFICATE_PRIVATE_KEY: ${{ secrets.CERTIFICATE_PRIVATE_KEY }}
-        run: |
-          if [ -n "$APP_STORE_CONNECT_ISSUER_ID" ] && [ -n "$APP_STORE_CONNECT_KEY_IDENTIFIER" ] && \
-             [ -n "$APP_STORE_CONNECT_PRIVATE_KEY" ] && [ -n "$CERTIFICATE_PRIVATE_KEY" ]; then
-            echo "ready=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "::notice::TestFlight secrets not configured; skipping TestFlight upload."
-            echo "ready=false" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Cloud-Sign, Verify Release Mach-O & Upload IPA to TestFlight
-        if: ${{ steps.tf-creds.outputs.ready == 'true' }}
-        working-directory: apps/ios
-        env:
-          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
-          APP_STORE_CONNECT_KEY_IDENTIFIER: ${{ secrets.APP_STORE_CONNECT_KEY_IDENTIFIER }}
-          APP_STORE_CONNECT_PRIVATE_KEY: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY }}
-          CERTIFICATE_PRIVATE_KEY: ${{ secrets.CERTIFICATE_PRIVATE_KEY }}
-          TARGET_BUNDLE_ID: ${{ vars.IOS_BUNDLE_ID || 'dev.orbit.app' }}
-        run: |
-          set -euo pipefail
-          sed -i '' "s/PRODUCT_BUNDLE_IDENTIFIER: dev\.orbit\.app\.live-activity$/PRODUCT_BUNDLE_IDENTIFIER: ${TARGET_BUNDLE_ID}.live-activity/g" project.yml
-          sed -i '' "s/PRODUCT_BUNDLE_IDENTIFIER: dev\.orbit\.app$/PRODUCT_BUNDLE_IDENTIFIER: ${TARGET_BUNDLE_ID}/g" project.yml
-          sed -i '' "s/CFBundleURLName: dev\.orbit\.app$/CFBundleURLName: ${TARGET_BUNDLE_ID}/g" project.yml
-          xcodegen generate
-
-          pip3 install codemagic-cli-tools
-          keychain initialize
-          app-store-connect fetch-signing-files "$TARGET_BUNDLE_ID" --type IOS_APP_STORE --create
-          app-store-connect fetch-signing-files "${TARGET_BUNDLE_ID}.live-activity" --type IOS_APP_STORE --create
-          keychain add-certificates
-          xcode-project use-profiles --project OrbitMobile.xcodeproj
-          xcode-project build-ipa --project OrbitMobile.xcodeproj --scheme OrbitMobile
-
-          IPA_PATH="$(ls build/ios/ipa/*.ipa | head -n 1)"
-          VERIFY_DIR="$RUNNER_TEMP/tf-ipa-verify"
-          rm -rf "$VERIFY_DIR"
-          unzip -q "$IPA_PATH" -d "$VERIFY_DIR"
-          python3 scripts/check-ios-release-binary.py "$VERIFY_DIR/Payload/OrbitMobile.app/OrbitMobile"
-          rm -rf "$VERIFY_DIR"
-
-          app-store-connect publish --path "$IPA_PATH"
-
   build-harmony:
     name: Build Native HarmonyOS Dual-ABI .so & HAP (ArkUI V2 + N-API, API 26)
     if: ${{ inputs.warm_caches_only != true }}
@@ -1177,12 +1168,10 @@ jobs:
       - e2e-regression-matrix
       - desktop-frontend-quality
       - build-linux
-      - build-macos-native-desktop
-      - build-macos-desktop
+      - build-apple-release
       - build-windows
       - windows-release-smoke
       - build-android-apk
-      - build-ios-ipa
       - build-harmony
     if: >-
       always() &&
@@ -1192,12 +1181,10 @@ jobs:
       (needs.e2e-regression-matrix.result == 'success' || (needs.verify-release-gate.outputs.skip_full_tests == 'true' && needs.e2e-regression-matrix.result == 'skipped')) &&
       (needs.desktop-frontend-quality.result == 'success' || (needs.verify-release-gate.outputs.skip_full_tests == 'true' && needs.desktop-frontend-quality.result == 'skipped')) &&
       needs.build-linux.result == 'success' &&
-      needs.build-macos-native-desktop.result == 'success' &&
-      needs.build-macos-desktop.result == 'success' &&
+      needs.build-apple-release.result == 'success' &&
       needs.build-windows.result == 'success' &&
       needs.windows-release-smoke.result == 'success' &&
       needs.build-android-apk.result == 'success' &&
-      needs.build-ios-ipa.result == 'success' &&
       needs.build-harmony.result == 'success'
     timeout-minutes: 10
     runs-on: ubuntu-latest
@@ -1225,8 +1212,8 @@ jobs:
       - name: Prepare Release Notes
         id: release-notes
         env:
-          NOTARIZED: ${{ needs.build-macos-desktop.outputs.notarized }}
-          NATIVE_NOTARIZED: ${{ needs.build-macos-native-desktop.outputs.notarized }}
+          NOTARIZED: ${{ needs.build-apple-release.outputs.notarized }}
+          NATIVE_NOTARIZED: ${{ needs.build-apple-release.outputs.native_notarized }}
           WINDOWS_SIGNED: ${{ needs.build-windows.outputs.signed }}
           ANDROID_SIGNED: ${{ needs.build-android-apk.outputs.signed }}
           HARMONY_SIGNED: ${{ needs.build-harmony.outputs.signed }}

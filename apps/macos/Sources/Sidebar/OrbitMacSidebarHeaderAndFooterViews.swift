@@ -474,6 +474,9 @@ struct OrbitMacSidebarUpdatePill: View {
                 )
                 if !errors.isEmpty {
                     store.showToast(errors.joined(separator: " · "), style: .warning)
+                } else if !store.updater.isSparkleLinked,
+                          let releaseURL = store.updater.availableUpdateReleaseNotesURL {
+                    NSWorkspace.shared.open(releaseURL)
                 }
             }
         case .pausedWithFailures:

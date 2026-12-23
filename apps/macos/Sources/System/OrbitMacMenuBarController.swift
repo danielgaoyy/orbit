@@ -123,7 +123,7 @@ public final class OrbitMacMenuBarController: NSObject, NSPopoverDelegate {
             onOpenCommandPalette: onActivateMainWindow,
             onOpenSettings: onOpenSettings,
             onCheckForUpdates: {
-                store.updater.checkForUpdates()
+                store.checkForUpdatesWithFeedback()
             },
             onNewConversation: nil,
             onRestartLocalDaemon: nil,

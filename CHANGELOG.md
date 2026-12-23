@@ -10,6 +10,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.16.8] - 2026-12-23
+
+### Changed
+- **Release & CI Efficiency + `OrbitMac` Release Size Optimization (`scripts/`, `.github/workflows/`, `apps/macos`)**: streamlined GitHub-hosted release pipelines by reducing macOS runner fan-out (`5 -> 3`), tightening cache hygiene (`scripts/prune-gh-caches.py`), adding a pure version-bump CI fast-path (`scripts/ci-detect-changes.py`, `scripts/verify-release-gate.py`), and enabling `OrbitMac` Release optimization (`wholemodule`, `-Osize`, dead-code & non-global symbol stripping) ([#362](https://github.com/danielgaoyy/orbit/pull/362)).
+- **Native macOS UX & Tahoe Liquid Glass Polish (`apps/macos`)**: unified Markdown body line-height parity (`bodyLineSpacing(compact:)`) across prose, rows, caches, and prewarmers; swapped Composer bottom toolbar groups (model/effort/context on the left, permission selector on the right) across Main Stage and Subagent/Peer views; standardized Liquid Glass button hover feedback via `OrbitLiquidGlassSurfaceModifier` and `orbitLiquidGlassCircle` while switching multi-control containers to `interactive: false`; collapsed the right side panel automatically when its last tab closes (`keepOpenWhenEmpty: false`); and routed image hyperlinks (including HTTP(S)/localhost) directly to native in-app image preview ([#364](https://github.com/danielgaoyy/orbit/pull/364)).
+
+### Fixed
+- **Safe Mid-Turn Account Switching & Dual-Client UX (`orbit-protocol`, `orbit-providers`, `orbit-store`, `orbit-daemon`, `orbit-client-core`, `orbit-ffi-uniffi`, `apps/macos`, `apps/desktop`)**: added `AccountSwitchTiming` (`DeferIfBusy` default, `InterruptNow`, `CancelPending`) and persisted `pending_switch_slot_id` with synchronized UniFFI/HarmonyOS contracts; unified per-agent `account_switch_lock` across switch, queued drain, and prompt dispatch paths; added Codex `mid_tool_loop` Tier-2 handoff fallback, atomic `InterruptNow` turn settlement with queued-prompt auto-drain and `(interrupted partial output)` handoff labeling, honest `no_pending_switch` cancel results, post-login `deferred` toast handling, inline defer-vs-interrupt controls on both macOS and Desktop, and Desktop `composer-quota-pill` selector memoization ([#364](https://github.com/danielgaoyy/orbit/pull/364)).
+- **Mid-Turn Steer Delivery Ordering Race (`orbit-daemon`)**: promoted acknowledged mid-turn steers on `PromptDeliveryUpdated` regardless of `barrier_emitted` (which `acknowledge_without_activating` and `acknowledge_deferred_in_queue` also set) so `AgentMessageDeliveryUpdated` buffers strictly behind its unfinalized `UserPrompt` (`pitfall_23`) ([#364](https://github.com/danielgaoyy/orbit/pull/364)).
+
+---
+
 ## [0.16.7] - 2026-12-22
 
 ### Added

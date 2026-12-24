@@ -359,9 +359,15 @@ fn streaming_unclosed_code_block_uses_plain_lines_without_polluting_cache() {
             assert_eq!(language, "rust");
             assert!(raw_code.contains("unique_streaming_prefix_9911"));
             assert_eq!(lines.len(), 2);
-            assert_eq!(lines[0].tokens.len(), 1);
-            assert_eq!(lines[0].tokens[0].fg_hex, DARK_PLAIN_FG_HEX);
-            assert_eq!(lines[0].tokens[0].light_fg_hex, LIGHT_PLAIN_FG_HEX);
+            // Completed line 0 is incrementally syntax-highlighted via the dedicated streaming
+            // cache; only the actively typing partial trailing line 1 remains plain.
+            assert!(
+                lines[0].tokens.len() > 1,
+                "completed line 0 in streaming code block should be highlighted incrementally"
+            );
+            assert_eq!(lines[1].tokens.len(), 1);
+            assert_eq!(lines[1].tokens[0].fg_hex, DARK_PLAIN_FG_HEX);
+            assert_eq!(lines[1].tokens[0].light_fg_hex, LIGHT_PLAIN_FG_HEX);
             assert!(
                 !code_highlight_cache_contains("rust", raw_code),
                 "streaming unclosed code prefix must not pollute global highlight cache"
@@ -1183,4 +1189,417 @@ Check [Home Again](shots/home.png), [Hero Render](renders/hero.png), [Demo Clip]
             "file:///home/user/.cache/diffs/b.mp4",
         ]
     );
+}
+
+#[test]
+fn streaming_normalizer_heals_unclosed_links_without_raw_url_bloat_or_reflow() {
+    // 1. Unclosed file:// link URL -> emits `orbit-pending://link` with exact final display label!
+    let md = "已修复 [OrbitMacStageTurnView.swift](file:///Users/jess/Code/orbit/apps/macos/Sources/Stage/OrbitMacStageTurnView";
+    let blocks = parse_markdown_blocks(md, true);
+    assert_eq!(blocks.len(), 1);
+    match &blocks[0] {
+        RichBlockView::Paragraph { spans, .. } => {
+            let visible: String = spans.iter().map(|s| s.text.as_str()).collect();
+            assert_eq!(visible, "已修复 OrbitMacStageTurnView.swift");
+            let link_span = spans
+                .iter()
+                .find(|s| s.text == "OrbitMacStageTurnView.swift")
+                .expect("expected pending link span");
+            assert_eq!(
+                link_span.link_url.as_deref(),
+                Some(STREAMING_PENDING_LINK_URL)
+            );
+        }
+        other => panic!("expected Paragraph, got {other:?}"),
+    }
+
+    // 2. Unclosed link inside unclosed bold (`**See [Docs](https://very.long/url`) closes both!
+    let nested = "Check **See [Docs](https://example.com/very/long/path";
+    let nested_blocks = parse_markdown_blocks(nested, true);
+    match &nested_blocks[0] {
+        RichBlockView::Paragraph { spans, .. } => {
+            let visible: String = spans.iter().map(|s| s.text.as_str()).collect();
+            assert_eq!(visible, "Check See Docs");
+            let link = spans.iter().find(|s| s.text == "Docs").expect("Docs span");
+            assert!(link.bold);
+            assert_eq!(link.link_url.as_deref(), Some(STREAMING_PENDING_LINK_URL));
+        }
+        other => panic!("expected Paragraph, got {other:?}"),
+    }
+
+    // 3. Completed link with balanced parens (`https://en.wikipedia.org/wiki/Rust_(lang)`) stays real!
+    let complete = "Read [Rust](https://en.wikipedia.org/wiki/Rust_(lang)) now";
+    let complete_blocks = parse_markdown_blocks(complete, true);
+    match &complete_blocks[0] {
+        RichBlockView::Paragraph { spans, .. } => {
+            let link = spans.iter().find(|s| s.text == "Rust").expect("Rust span");
+            assert_eq!(
+                link.link_url.as_deref(),
+                Some("https://en.wikipedia.org/wiki/Rust_(lang)")
+            );
+        }
+        other => panic!("expected Paragraph, got {other:?}"),
+    }
+
+    // 4. Settled (`streaming = false`) NEVER emits `orbit-pending://link`.
+    let settled_blocks = parse_markdown_blocks(md, false);
+    for block in &settled_blocks {
+        if let RichBlockView::Paragraph { spans, .. } = block {
+            for span in spans {
+                assert_ne!(
+                    span.link_url.as_deref(),
+                    Some(STREAMING_PENDING_LINK_URL),
+                    "settled parse must never emit streaming pending link sentinel"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn streaming_normalizer_heals_inline_styles_directives_images_tables_and_setext_guards() {
+    // 1. Unclosed bold, partial `**bold*`, strikethrough, inline code, and bare trailing openers.
+    let bold_blocks = parse_markdown_blocks("Here is **important", true);
+    match &bold_blocks[0] {
+        RichBlockView::Paragraph { spans, .. } => {
+            assert_eq!(spans[1].text, "important");
+            assert!(spans[1].bold);
+        }
+        other => panic!("expected Paragraph, got {other:?}"),
+    }
+
+    let half_close = parse_markdown_blocks("Here is **important*", true);
+    match &half_close[0] {
+        RichBlockView::Paragraph { spans, .. } => {
+            let visible: String = spans.iter().map(|s| s.text.as_str()).collect();
+            assert_eq!(visible, "Here is important");
+            assert!(spans[1].bold);
+        }
+        other => panic!("expected Paragraph, got {other:?}"),
+    }
+
+    let bare_opener = parse_markdown_blocks("Hello **", true);
+    match &bare_opener[0] {
+        RichBlockView::Paragraph { spans, .. } => {
+            let visible: String = spans.iter().map(|s| s.text.as_str()).collect();
+            assert_eq!(visible.trim_end(), "Hello");
+        }
+        other => panic!("expected Paragraph, got {other:?}"),
+    }
+
+    let code_blocks = parse_markdown_blocks("Run `cargo test", true);
+    match &code_blocks[0] {
+        RichBlockView::Paragraph { spans, .. } => {
+            assert_eq!(spans[1].text, "cargo test");
+            assert!(spans[1].inline_code);
+        }
+        other => panic!("expected Paragraph, got {other:?}"),
+    }
+
+    // 2. Unclosed `<orbit-artifact ...` and `<agent-embed ...` held back; `a < b` & `Vec<String` preserved!
+    let directive_md = "Done. <orbit-artifact id=\"art_1\" title=\"Architecture";
+    let dir_blocks = parse_markdown_blocks(directive_md, true);
+    match &dir_blocks[0] {
+        RichBlockView::Paragraph { spans, .. } => {
+            let visible: String = spans.iter().map(|s| s.text.as_str()).collect();
+            assert_eq!(visible.trim(), "Done.");
+        }
+        other => panic!("expected Paragraph, got {other:?}"),
+    }
+
+    let math_cmp = parse_markdown_blocks("Compare a < b and Vec<String", true);
+    match &math_cmp[0] {
+        RichBlockView::Paragraph { spans, .. } => {
+            let visible: String = spans.iter().map(|s| s.text.as_str()).collect();
+            assert_eq!(visible, "Compare a < b and Vec<String");
+        }
+        other => panic!("expected Paragraph, got {other:?}"),
+    }
+
+    // 3. Unclosed image `![Chart](https://very-long...` held back (no raw URL leak).
+    let img_md = "Summary:\n\n![Architecture](https://cdn.example.com/huge/diagram";
+    let img_blocks = parse_markdown_blocks(img_md, true);
+    assert_eq!(img_blocks.len(), 1);
+    match &img_blocks[0] {
+        RichBlockView::Paragraph { spans, .. } => {
+            let visible: String = spans.iter().map(|s| s.text.as_str()).collect();
+            assert_eq!(visible, "Summary:");
+        }
+        other => panic!("expected Paragraph, got {other:?}"),
+    }
+
+    // 4. Setext heading false-trigger guard: paragraph + trailing `--` must NOT turn into H2!
+    let setext_md = "First paragraph line\n--";
+    let setext_blocks = parse_markdown_blocks(setext_md, true);
+    assert_eq!(setext_blocks.len(), 1);
+    assert!(
+        matches!(&setext_blocks[0], RichBlockView::Paragraph { .. }),
+        "trailing `--` under paragraph must stay Paragraph, not flash into Heading: {:?}",
+        setext_blocks[0]
+    );
+
+    // 5. Table header two-line confirmation + trailing incomplete row cell padding.
+    let table_header_only = "Intro\n\n| File | Status |";
+    let th_blocks = parse_markdown_blocks(table_header_only, true);
+    assert_eq!(
+        th_blocks.len(),
+        1,
+        "unconfirmed single table header line must be held back"
+    );
+
+    let table_partial_sep = "Intro\n\n| File | Status |\n| --- |";
+    let ts_blocks = parse_markdown_blocks(table_partial_sep, true);
+    assert_eq!(
+        ts_blocks.len(),
+        1,
+        "incomplete table separator row must hold back header"
+    );
+
+    let table_streaming_row = "| File | Status | Notes |\n| --- | --- | --- |\n| main.rs |";
+    let tr_blocks = parse_markdown_blocks(table_streaming_row, true);
+    match &tr_blocks[0] {
+        RichBlockView::Table { headers, rows, .. } => {
+            assert_eq!(headers.len(), 3);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                rows[0].cells.len(),
+                3,
+                "streaming table row must pad missing cells"
+            );
+        }
+        other => panic!("expected Table, got {other:?}"),
+    }
+
+    // 6. Currency `$50 USD` is preserved while unclosed LaTeX `$\frac{a}{b` is held back.
+    let currency = parse_markdown_blocks("Budget is $50 USD", true);
+    match &currency[0] {
+        RichBlockView::Paragraph { spans, .. } => {
+            let visible: String = spans.iter().map(|s| s.text.as_str()).collect();
+            assert_eq!(visible, "Budget is $50 USD");
+        }
+        other => panic!("expected Paragraph, got {other:?}"),
+    }
+
+    let unclosed_latex = parse_markdown_blocks("Formula $\\frac{a}{b", true);
+    match &unclosed_latex[0] {
+        RichBlockView::Paragraph { spans, .. } => {
+            let visible: String = spans.iter().map(|s| s.text.as_str()).collect();
+            assert_eq!(visible.trim(), "Formula");
+        }
+        other => panic!("expected Paragraph, got {other:?}"),
+    }
+}
+
+#[test]
+fn streaming_code_block_highlights_completed_lines_incrementally_without_polluting_settled_cache() {
+    let raw_snippet = "pub fn compute_streaming_9944(x: i32) -> i32 {\n    let y = x + 1;\n    y *";
+    let md = format!("```rust\n{raw_snippet}");
+    let blocks = parse_markdown_blocks(&md, true);
+    assert_eq!(blocks.len(), 1);
+    match &blocks[0] {
+        RichBlockView::CodeBlock {
+            language,
+            raw_code,
+            lines,
+            ..
+        } => {
+            assert_eq!(language, "rust");
+            assert_eq!(lines.len(), 3);
+            // Completed lines 1 & 2 are genuinely syntax-highlighted (multiple colored tokens),
+            // while active trailing line 3 stays plain single-token.
+            assert!(
+                lines[0].tokens.len() > 1,
+                "completed line 1 in streaming code block must be syntax highlighted: {:?}",
+                lines[0].tokens
+            );
+            assert!(
+                lines[1].tokens.len() > 1,
+                "completed line 2 in streaming code block must be syntax highlighted: {:?}",
+                lines[1].tokens
+            );
+            assert_eq!(lines[2].tokens.len(), 1);
+            assert_eq!(lines[2].tokens[0].text, "    y *");
+            // Streaming code highlighting uses its own dedicated cache and must NOT pollute settled LRU!
+            assert!(!code_highlight_cache_contains("rust", raw_code));
+            assert!(!code_highlight_cache_contains(
+                "rust",
+                "pub fn compute_streaming_9944(x: i32) -> i32 {\n    let y = x + 1;\n"
+            ));
+        }
+        other => panic!("expected CodeBlock, got {other:?}"),
+    }
+}
+
+#[test]
+fn memory_optimizations_hex_color_arc_sharing_byte_budget_and_evictable_syntax_set() {
+    use std::sync::Arc;
+
+    // 1. Compact inline HexColor keeps HighlightedTokenView <= 48 bytes with zero color heap allocs
+    //    and serializes identically to plain "#RRGGBB" strings.
+    assert!(
+        std::mem::size_of::<HexColor>() <= 8,
+        "HexColor must fit in 8 bytes, got {}",
+        std::mem::size_of::<HexColor>()
+    );
+    assert!(
+        std::mem::size_of::<HighlightedTokenView>() <= 48,
+        "HighlightedTokenView must fit in <= 48 bytes, got {}",
+        std::mem::size_of::<HighlightedTokenView>()
+    );
+    let hex = HexColor::from_rgb(0xC6, 0x78, 0xDD);
+    assert_eq!(hex.as_str(), "#C678DD");
+    let json = serde_json::to_string(&hex).expect("serialize HexColor");
+    assert_eq!(json, "\"#C678DD\"");
+    let decoded: HexColor = serde_json::from_str(&json).expect("deserialize HexColor");
+    assert_eq!(decoded, hex);
+
+    // 2. Settled CodeBlock.lines shares Arc directly with CODE_HIGHLIGHT_CACHE (zero deep clone)
+    //    and coalesced token vectors are shrunk to fit (no wasted Vec::with_capacity(8) slack).
+    let snippet = "pub fn mem_opt_arc_probe_771() -> usize {\n    42\n}";
+    let md = format!("```rust\n{snippet}\n```");
+    let blocks = parse_markdown_blocks(&md, false);
+    assert_eq!(blocks.len(), 1);
+    match &blocks[0] {
+        RichBlockView::CodeBlock { lines, .. } => {
+            let cached = highlight_code_lines_capped_arc("rust", snippet, usize::MAX);
+            assert!(
+                Arc::ptr_eq(lines, &cached),
+                "CodeBlock.lines must share Arc with highlight cache without deep cloning"
+            );
+            for line in lines.iter() {
+                assert_eq!(
+                    line.tokens.capacity(),
+                    line.tokens.len(),
+                    "highlighted token vec should shrink_to_fit without capacity slack"
+                );
+            }
+        }
+        other => panic!("expected CodeBlock, got {other:?}"),
+    }
+
+    // 3. Byte-budgeted CodeHighlightLruCache evicts older entries once total_bytes > max_bytes
+    //    even while entry count is far below capacity.
+    let mut lru = CodeHighlightLruCache::with_limits(64, 2_048);
+    for i in 0..8usize {
+        let code = format!("let buf_{i} = \"{}\";", "x".repeat(400));
+        let line = HighlightedLineView {
+            line_number: 1,
+            tokens: vec![HighlightedTokenView {
+                text: code.clone(),
+                fg_hex: HexColor::from_str_lossy("#E2E8F0"),
+                light_fg_hex: HexColor::from_str_lossy("#24292F"),
+                bold: false,
+                italic: false,
+            }],
+        };
+        let key = CodeHighlightCacheKey {
+            lang_hash: fnv1a_64(b"rust"),
+            content_hash: fnv1a_64(code.as_bytes()),
+            content_len: code.len(),
+            max_highlighted_lines: usize::MAX,
+        };
+        lru.insert(key, "rust", &code, Arc::new(vec![line]));
+    }
+    assert!(
+        lru.total_entries < 8,
+        "byte budget must evict older entries below count cap (entries={}, bytes={})",
+        lru.total_entries,
+        lru.total_bytes
+    );
+    assert!(
+        lru.total_bytes <= 2_048 || lru.total_entries == 1,
+        "byte budget must be respected (entries={}, bytes={})",
+        lru.total_entries,
+        lru.total_bytes
+    );
+
+    // 4. Evictable SyntaxSet releases cleanly and reloads transparently on the next highlight call.
+    let before = highlight_code_lines("rust", "fn reload_check_881() { let v = 1; }");
+    assert!(before[0].tokens.len() > 1);
+    let evicted = clear_syntax_set_cache();
+    assert!(
+        evicted,
+        "clear_syntax_set_cache should evict loaded SyntaxSet"
+    );
+    let after = highlight_code_lines("rust", "fn reload_check_882() { let v = 2; }");
+    assert!(
+        after[0].tokens.len() > 1,
+        "SyntaxSet must transparently reload after eviction"
+    );
+}
+
+#[test]
+fn streaming_multiline_directives_and_intraword_stars_never_leak_or_false_italicize() {
+    // 1. Multi-line <orbit-artifact> with blank lines, <style>, backticks, `$`, and `*` is held back cleanly.
+    let multiline_artifact = "Summary done.\n\n<orbit-artifact id=\"art_9\" title=\"Demo\">\n<style>\nbody { color: red; }\n</style>\n\nconst msg = `hello $x and *star";
+    let art_blocks = parse_markdown_blocks(multiline_artifact, true);
+    assert_eq!(art_blocks.len(), 1);
+    match &art_blocks[0] {
+        RichBlockView::Paragraph { spans, .. } => {
+            let visible: String = spans.iter().map(|s| s.text.as_str()).collect();
+            assert_eq!(visible.trim(), "Summary done.");
+        }
+        other => panic!("expected Paragraph, got {other:?}"),
+    }
+
+    // 2. Single-paragraph <orbit-artifact> containing unclosed backtick / link / `$` must hold back
+    //    back to `<orbit-artifact`, never leaking the opening tag.
+    let inline_artifact = "Done. <orbit-artifact id=\"a1\">const s = `unclosed";
+    let inline_blocks = parse_markdown_blocks(inline_artifact, true);
+    assert_eq!(inline_blocks.len(), 1);
+    match &inline_blocks[0] {
+        RichBlockView::Paragraph { spans, .. } => {
+            let visible: String = spans.iter().map(|s| s.text.as_str()).collect();
+            assert_eq!(visible.trim(), "Done.");
+        }
+        other => panic!("expected Paragraph, got {other:?}"),
+    }
+
+    // 3. Intraword / glob `*` like `src/*.rs` or `2*3` must NOT synthesize a trailing `*` italic close.
+    for sample in [
+        "Check src/*.rs plus remaining text",
+        "Compute 2*3 plus remaining text",
+        "Match foo*bar plus remaining text",
+    ] {
+        let glob_blocks = parse_markdown_blocks(sample, true);
+        assert_eq!(glob_blocks.len(), 1);
+        match &glob_blocks[0] {
+            RichBlockView::Paragraph { spans, .. } => {
+                assert!(
+                    spans.iter().all(|s| !s.italic),
+                    "single glob/multiplication `*` in `{sample}` must not trigger synthetic italics: {spans:?}"
+                );
+                let visible: String = spans.iter().map(|s| s.text.as_str()).collect();
+                assert_eq!(visible, sample);
+            }
+            other => panic!("expected Paragraph, got {other:?}"),
+        }
+    }
+
+    // 4. Streaming emphasis with trailing whitespace (`**important `) must close BEFORE the
+    //    trailing space so CommonMark §6.2 renders bold without flashing literal `**`.
+    for (sample, expected_bold) in [
+        ("Here is **important ", "important"),
+        ("Here is **important [", "important"),
+        ("Here is **bold *", "bold"),
+    ] {
+        let blocks = parse_markdown_blocks(sample, true);
+        assert_eq!(blocks.len(), 1);
+        match &blocks[0] {
+            RichBlockView::Paragraph { spans, .. } => {
+                assert!(
+                    spans
+                        .iter()
+                        .any(|s| s.bold && s.text.contains(expected_bold)),
+                    "trailing whitespace in `{sample}` must stay bold without literal **: {spans:?}"
+                );
+                let visible: String = spans.iter().map(|s| s.text.as_str()).collect();
+                assert!(
+                    !visible.contains("**"),
+                    "must not flash literal `**` in `{sample}` -> `{visible}`"
+                );
+            }
+            other => panic!("expected Paragraph, got {other:?}"),
+        }
+    }
 }

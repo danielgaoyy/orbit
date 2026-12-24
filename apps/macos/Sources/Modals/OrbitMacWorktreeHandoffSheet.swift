@@ -325,37 +325,50 @@ public struct OrbitMacWorktreeHandoffSheet: View {
                                     .background(palette.recessed, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                             } else {
                                 OrbitMacSurfaceCard(cornerRadius: 10, fill: palette.elevated) {
-                                    LazyVStack(spacing: 0) {
-                                        ForEach(Array(preview.files.enumerated()), id: \.offset) { idx, file in
-                                            if idx > 0 { OrbitMacHairline() }
-                                            HStack(spacing: 8) {
-                                                Text(file.status.isEmpty ? "M" : file.status)
-                                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                                    .foregroundStyle(fileStatusColor(file, palette: palette))
-                                                    .frame(width: 22, alignment: .center)
-                                                Text(file.path)
-                                                    .font(.system(size: 12, design: .monospaced))
-                                                    .foregroundStyle(palette.fgPrimary)
-                                                    .lineLimit(1)
-                                                    .truncationMode(.middle)
-                                                Spacer(minLength: 8)
-                                                if file.hasConflict {
-                                                    Text(OrbitL10n.tr("Conflict"))
-                                                        .font(.system(size: 10, weight: .semibold))
-                                                        .foregroundStyle(palette.warning)
-                                                        .padding(.horizontal, 6)
-                                                        .padding(.vertical, 1)
-                                                        .background(palette.warning.opacity(0.16), in: Capsule())
-                                                }
-                                                Text("+\(file.insertions)")
-                                                    .font(.system(size: 11, design: .monospaced))
-                                                    .foregroundStyle(palette.added)
-                                                Text("-\(file.deletions)")
-                                                    .font(.system(size: 11, design: .monospaced))
-                                                    .foregroundStyle(palette.removed)
+                                    let fileRows = ForEach(Array(preview.files.enumerated()), id: \.offset) { idx, file in
+                                        if idx > 0 { OrbitMacHairline() }
+                                        HStack(spacing: 8) {
+                                            Text(file.status.isEmpty ? "M" : file.status)
+                                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                                .foregroundStyle(fileStatusColor(file, palette: palette))
+                                                .frame(width: 22, alignment: .center)
+                                            Text(file.path)
+                                                .font(.system(size: 12, design: .monospaced))
+                                                .foregroundStyle(palette.fgPrimary)
+                                                .lineLimit(1)
+                                                .truncationMode(.middle)
+                                            Spacer(minLength: 8)
+                                            if file.hasConflict {
+                                                Text(OrbitL10n.tr("Conflict"))
+                                                    .font(.system(size: 10, weight: .semibold))
+                                                    .foregroundStyle(palette.warning)
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 1)
+                                                    .background(palette.warning.opacity(0.16), in: Capsule())
                                             }
-                                            .padding(.horizontal, 10)
-                                            .padding(.vertical, 7)
+                                            Text("+\(file.insertions)")
+                                                .font(.system(size: 11, design: .monospaced))
+                                                .foregroundStyle(palette.added)
+                                            Text("-\(file.deletions)")
+                                                .font(.system(size: 11, design: .monospaced))
+                                                .foregroundStyle(palette.removed)
+                                        }
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 7)
+                                    }
+
+                                    // Avoid nesting `LazyVStack` directly inside the outer `ScrollView -> VStack`:
+                                    // small diffs use an eager `VStack`; large diffs use a dedicated fixed-height `ScrollView`.
+                                    if preview.files.count > 12 {
+                                        ScrollView(.vertical) {
+                                            LazyVStack(spacing: 0) {
+                                                fileRows
+                                            }
+                                        }
+                                        .frame(height: 280)
+                                    } else {
+                                        VStack(spacing: 0) {
+                                            fileRows
                                         }
                                     }
                                 }

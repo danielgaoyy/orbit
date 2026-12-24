@@ -18,6 +18,20 @@ public struct OrbitAgentActivityWatermark: Equatable, Hashable, Sendable {
     }
 }
 
+/// Immutable O(1) cache token identifying a specific `OrbitFleetStore` instance and its current
+/// `hostDetailsById` + `hosts` versions for downstream memoized projections (e.g. subagent lineage).
+public struct OrbitFleetSnapshotToken: Equatable, Hashable, Sendable {
+    public let instanceId: UInt64
+    public let hostDetailsVersion: UInt64
+    public let hostsVersion: UInt64
+
+    public init(instanceId: UInt64, hostDetailsVersion: UInt64, hostsVersion: UInt64) {
+        self.instanceId = instanceId
+        self.hostDetailsVersion = hostDetailsVersion
+        self.hostsVersion = hostsVersion
+    }
+}
+
 /// `@MainActor @Observable` domain store owning the multi-host fleet overview, sidebar tree,
 /// per-host detail snapshots, and active session routing.
 ///
@@ -41,10 +55,11 @@ public final class OrbitFleetStore {
     public private(set) var isRefreshingFleet: Bool = false
     public private(set) var lastFleetRevision: UInt64 = 0
     public private(set) var lastSidebarRevision: UInt64 = 0
-    /// Monotonic snapshot counters bumped strictly when `sidebar` or `hosts` actually mutate
-    /// (including same-revision search/filter refreshes and quiet read updates).
+    /// Monotonic snapshot counters bumped strictly when `sidebar`, `hosts`, or `hostDetailsById`
+    /// actually mutate (including same-revision search/filter refreshes and quiet read updates).
     public private(set) var sidebarSnapshotVersion: UInt64 = 0
     public private(set) var hostsVersion: UInt64 = 0
+    public private(set) var hostDetailsVersion: UInt64 = 0
 
     public var selectedHostId: String?
     public var selectedAgentId: String?
@@ -83,8 +98,37 @@ public final class OrbitFleetStore {
     private var hostDetailEpoch: UInt64 = 0
     @ObservationIgnored
     private var latestActivityByScope: [OrbitSessionScopeKey: OrbitAgentActivityWatermark] = [:]
+    @ObservationIgnored
+    private static var nextCacheInstanceId: UInt64 = 1
+    @ObservationIgnored
+    public let cacheInstanceId: UInt64
+    @ObservationIgnored
+    private var cachedHostsByIdStorage: [String: FfiHostCard] = [:]
+    @ObservationIgnored
+    private var cachedHostsByIdVersion: UInt64 = .max
 
-    public init() {}
+    public init() {
+        self.cacheInstanceId = Self.nextCacheInstanceId
+        Self.nextCacheInstanceId &+= 1
+    }
+
+    /// Cached `[hostId: FfiHostCard]` lookup rebuilt strictly when `hostsVersion` changes.
+    public var hostsById: [String: FfiHostCard] {
+        let currentVersion = hostsVersion
+        if cachedHostsByIdVersion != currentVersion {
+            cachedHostsByIdStorage = Dictionary(uniqueKeysWithValues: hosts.map { ($0.hostId, $0) })
+            cachedHostsByIdVersion = currentVersion
+        }
+        return cachedHostsByIdStorage
+    }
+
+    public var snapshotToken: OrbitFleetSnapshotToken {
+        OrbitFleetSnapshotToken(
+            instanceId: cacheInstanceId,
+            hostDetailsVersion: hostDetailsVersion,
+            hostsVersion: hostsVersion
+        )
+    }
 
     /// Non-observing lookup of the latest `(latestSeq, updatedAtRfc3339)` seen for `(hostId, agentId)`.
     public func latestActivityWatermark(hostId: String, agentId: String) -> OrbitAgentActivityWatermark? {
@@ -334,6 +378,7 @@ public final class OrbitFleetStore {
         if !hostDetailsById.isEmpty {
             if hostDetailsById.keys.contains(where: { !liveIds.contains($0) }) {
                 hostDetailsById = hostDetailsById.filter { liveIds.contains($0.key) }
+                hostDetailsVersion &+= 1
             }
         }
         if !quotasByHostId.isEmpty,
@@ -394,6 +439,7 @@ public final class OrbitFleetStore {
         }
         if !Self.hostDetailEqualsIgnoringRevision(hostDetailsById[hostId], detail) {
             hostDetailsById[hostId] = detail
+            hostDetailsVersion &+= 1
         }
     }
 
@@ -605,6 +651,7 @@ public final class OrbitFleetStore {
                     case .loaded(.none):
                         if self.hostDetailsById[hostId] != nil {
                             self.hostDetailsById.removeValue(forKey: hostId)
+                            self.hostDetailsVersion &+= 1
                         }
                         if self.quotasByHostId[hostId] != nil {
                             self.quotasByHostId.removeValue(forKey: hostId)
@@ -765,6 +812,9 @@ public final class OrbitFleetStore {
         lastSidebarRevision = 0
         sidebarSnapshotVersion &+= 1
         hostsVersion &+= 1
+        hostDetailsVersion &+= 1
+        cachedHostsByIdStorage = [:]
+        cachedHostsByIdVersion = .max
         isRefreshingFleet = false
         selectedHostId = nil
         selectedAgentId = nil

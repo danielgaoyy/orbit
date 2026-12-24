@@ -54,14 +54,67 @@ enum OrbitTurnDiffCardLogic {
         let cleanParent: String? = (parent.isEmpty || parent == ".") ? nil : parent
         return (base.isEmpty ? cleanRel : base, cleanParent)
     }
+
+    /// Compact, language-neutral inline filename preview for the collapsed multi-file row:
+    /// - 1 file: `nil` (single-file mode displays the filename directly as the primary row title)
+    /// - 2 files: `"Foo.swift, Bar.swift"`
+    /// - 3+ files: `"Foo.swift, +2"`
+    static func collapsedFilesSummary(diffs: [FfiTurnFileDiffSummary], cwd: String) -> String? {
+        guard diffs.count >= 2 else { return nil }
+        let firstName = splitDisplayPath(diffs[0].path, cwd: cwd).basename
+        if diffs.count == 2 {
+            let secondName = splitDisplayPath(diffs[1].path, cwd: cwd).basename
+            return "\(firstName), \(secondName)"
+        }
+        return "\(firstName), +\(diffs.count - 1)"
+    }
+
+    /// Resolves a strictly local filesystem path for Finder operations, returning `nil` for remote
+    /// hosts or uninitialized working directories.
+    static func resolveLocalFilesystemPath(
+        rawPath: String,
+        cwd: String,
+        isLocalHost: Bool
+    ) -> String? {
+        guard isLocalHost else { return nil }
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.hasPrefix("/") {
+            return trimmed
+        }
+        let cleanCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanCwd.isEmpty, cleanCwd != "~" else { return nil }
+        let expandedBase = cleanCwd.hasPrefix("~")
+            ? (cleanCwd as NSString).expandingTildeInPath
+            : cleanCwd
+        guard expandedBase.hasPrefix("/") else { return nil }
+        return (expandedBase as NSString).appendingPathComponent(trimmed)
+    }
 }
 
-// MARK: - Native macOS Turn Deliverable Card (Codex / Cursor Clarity + *Orbital Quiet Precision*)
+// MARK: - Native macOS Turn Changes Strip (Single-Row Default + In-Place Disclosure, Zero Web Card Chrome)
 
 struct OrbitMacTurnChangesBar: View, Equatable {
+    static let compactRowHeight: CGFloat = 32
+    static let expandedFileRowHeight: CGFloat = 27
+    static let scrollableExpansionThreshold: Int = 10
+    static let maxExpandedListHeight: CGFloat = 276
+
     let diffs: [FfiTurnFileDiffSummary]
     let cwd: String
     let router: OrbitMacStageActionRouter
+
+    init(
+        diffs: [FfiTurnFileDiffSummary],
+        cwd: String,
+        router: OrbitMacStageActionRouter,
+        initialExpanded: Bool = false
+    ) {
+        self.diffs = diffs
+        self.cwd = cwd
+        self.router = router
+        _isExpanded = State(initialValue: initialExpanded)
+    }
 
     static func == (lhs: OrbitMacTurnChangesBar, rhs: OrbitMacTurnChangesBar) -> Bool {
         lhs.router === rhs.router
@@ -71,120 +124,166 @@ struct OrbitMacTurnChangesBar: View, Equatable {
 
     @Environment(\.orbitPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isExpanded: Bool = false
+    @State private var isExpanded: Bool
+    @State private var isPrimaryRowHovered: Bool = false
     @State private var isReviewHovered: Bool = false
-    @State private var isExpandRowHovered: Bool = false
+
+    private var isLocalHost: Bool {
+        guard let store = router.store else { return false }
+        let hostId = router.explicitScope?.hostId
+            ?? store.activeScope?.hostId
+            ?? store.fleet.selectedHostId
+            ?? ""
+        guard !hostId.isEmpty else { return false }
+        let host = store.fleet.hostsById[hostId]
+            ?? store.fleet.hosts.first(where: { $0.hostId == hostId })
+        return host?.isLocal == true
+    }
+
+    private func openFileOrDiff(_ path: String) {
+        if NSApp?.currentEvent?.modifierFlags.contains(.command) == true {
+            router.onOpenFile(path)
+        } else {
+            router.onOpenDiff(path)
+        }
+    }
+
+    private func copyRelativePath(_ path: String) {
+        let rel = OrbitMacStageLogic.stripWorkspacePrefix(path, cwd: cwd)
+        let value = rel.isEmpty ? path : rel
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(value, forType: .string)
+        router.store?.showToast(OrbitL10n.tr("Copied relative path"), style: .info)
+    }
+
+    @ViewBuilder
+    private func fileContextMenuItems(for diff: FfiTurnFileDiffSummary) -> some View {
+        Button {
+            router.onOpenDiff(diff.path)
+        } label: {
+            Label(OrbitL10n.tr("Open Diff"), systemImage: "arrow.left.arrow.right")
+        }
+        Button {
+            router.onOpenFile(diff.path)
+        } label: {
+            Label(OrbitL10n.tr("Open File"), systemImage: "doc.text")
+        }
+        Divider()
+        Button {
+            copyRelativePath(diff.path)
+        } label: {
+            Label(OrbitL10n.tr("Copy Relative Path"), systemImage: "doc.on.doc")
+        }
+        if let localPath = OrbitTurnDiffCardLogic.resolveLocalFilesystemPath(
+            rawPath: diff.path,
+            cwd: cwd,
+            isLocalHost: isLocalHost
+        ) {
+            Button {
+                _ = OrbitExternalEditorService.revealInFinder(localPath)
+            } label: {
+                Label(OrbitL10n.tr("Reveal in Finder"), systemImage: "folder")
+            }
+        }
+    }
 
     var body: some View {
         let _ = OrbitLocalizationState.shared.revision
-        let totalAdd = diffs.reduce(UInt32(0)) { $0 + $1.additions }
-        let totalDel = diffs.reduce(UInt32(0)) { $0 + $1.deletions }
-        let primaryPath = diffs.first?.path ?? ""
-        let blocks = OrbitTurnDiffCardLogic.diffStatBlocks(additions: totalAdd, deletions: totalDel)
-        let hasOverflow = diffs.count > OrbitTurnDiffCardLogic.collapsedPreviewCount
-        let visibleDiffs: [FfiTurnFileDiffSummary] = (hasOverflow && !isExpanded)
-            ? Array(diffs.prefix(OrbitTurnDiffCardLogic.collapsedPreviewCount))
-            : diffs
-        let hiddenCount = max(0, diffs.count - visibleDiffs.count)
+        if diffs.count == 1, let single = diffs.first {
+            singleFileRow(single)
+        } else if !diffs.isEmpty {
+            multiFileDisclosureRow
+        }
+    }
 
-        let headerTitle = diffs.count == 1
-            ? OrbitL10n.tr("1 file changed")
-            : OrbitL10n.fmt("%d files changed", diffs.count)
+    private func singleFileRow(_ diff: FfiTurnFileDiffSummary) -> some View {
+        let parts = OrbitTurnDiffCardLogic.splitDisplayPath(diff.path, cwd: cwd)
+        let symbolName = OrbitFileTreeModel.sfSymbolName(forFilename: parts.basename)
 
-        VStack(alignment: .leading, spacing: 0) {
-            // 1. Calm Grouped Header Band (Borderless Icon + Summary + DiffStat Blocks + Quiet Ghost Action)
+        return Button {
+            openFileOrDiff(diff.path)
+        } label: {
             HStack(spacing: 7) {
-                OrbitLucideIcon(.fileDiff, size: 13)
-                    .foregroundStyle(palette.fgMuted)
-                    .frame(width: 15, alignment: .center)
+                Image(systemName: symbolName)
+                    .font(.system(size: 12, weight: .regular))
+                    .foregroundStyle(isPrimaryRowHovered ? palette.fgSecondary : palette.fgMuted)
+                    .frame(width: 14, alignment: .center)
 
-                Text(headerTitle)
-                    .font(.system(size: 12.5, weight: .semibold))
+                Text(parts.basename)
+                    .font(.system(size: 12, weight: .medium, design: .monospaced))
                     .foregroundStyle(palette.fgPrimary)
                     .lineLimit(1)
+                    .truncationMode(.middle)
+                    .layoutPriority(1)
 
-                if totalAdd > 0 || totalDel > 0 {
-                    HStack(spacing: 4) {
-                        if totalAdd > 0 {
-                            Text("+\(totalAdd)")
-                                .foregroundStyle(palette.added)
-                        }
-                        if totalDel > 0 {
-                            Text("-\(totalDel)")
-                                .foregroundStyle(palette.removed)
-                        }
-                    }
-                    .font(.system(size: 11.5, weight: .medium, design: .monospaced).monospacedDigit())
-                    .fixedSize()
-
-                    OrbitTurnDiffStatBarView(blocks: blocks, palette: palette)
-                        .fixedSize()
+                if let parentDir = parts.parentDir {
+                    Text(parentDir)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(palette.fgFaint)
+                        .lineLimit(1)
+                        .truncationMode(.head)
                 }
 
                 Spacer(minLength: 8)
 
-                Button {
-                    router.onOpenDiff(primaryPath)
-                } label: {
-                    HStack(spacing: 3) {
-                        Text(OrbitL10n.tr("overview.review", defaultValue: "Review"))
-                            .font(.system(size: 11.5, weight: .medium))
-                            .lineLimit(1)
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 9.5, weight: .semibold))
-                    }
-                    .foregroundStyle(isReviewHovered ? palette.fgPrimary : palette.fgMuted)
-                    .padding(.horizontal, 6)
-                    .frame(height: 22)
-                    .background(
-                        isReviewHovered ? palette.subtleFill : Color.clear,
-                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    )
-                    .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                diffStatText(additions: diff.additions, deletions: diff.deletions)
+
+                Rectangle()
+                    .fill(palette.hairline.opacity(palette.isDark ? 0.9 : 0.85))
+                    .frame(width: 0.5, height: 14)
+
+                HStack(spacing: 3) {
+                    Text(OrbitL10n.tr("overview.review", defaultValue: "Review"))
+                        .font(.system(size: 11.5, weight: .medium))
+                        .lineLimit(1)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
                 }
-                .buttonStyle(OrbitMacTactilePlainButtonStyle())
+                .foregroundStyle(isPrimaryRowHovered ? palette.fgPrimary : palette.fgMuted)
+                .padding(.horizontal, 8)
+                .frame(height: 22)
                 .fixedSize()
-                .onHover { hovering in
-                    if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling { return }
-                    if isReviewHovered != hovering { isReviewHovered = hovering }
-                }
             }
-            .padding(.leading, 12)
-            .padding(.trailing, 8)
-            .frame(height: 34)
-            .background(palette.drawer.opacity(palette.isDark ? 0.72 : 0.78))
+            .padding(.leading, 10)
+            .padding(.trailing, 4)
+            .frame(maxWidth: .infinity, minHeight: Self.compactRowHeight, maxHeight: Self.compactRowHeight, alignment: .leading)
+            .background(
+                isPrimaryRowHovered
+                    ? palette.subtleFill.opacity(palette.isDark ? 0.92 : 1.0)
+                    : palette.subtleFill.opacity(palette.isDark ? 0.52 : 0.68),
+                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(
+                        isPrimaryRowHovered
+                            ? palette.borderDefault.opacity(palette.isDark ? 0.95 : 0.9)
+                            : palette.hairline.opacity(palette.isDark ? 0.9 : 0.85),
+                        lineWidth: 0.5
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+        }
+        .buttonStyle(OrbitMacTactilePlainButtonStyle())
+        .help(diff.path)
+        .contextMenu {
+            fileContextMenuItems(for: diff)
+        }
+        .onHover { hovering in
+            if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling { return }
+            if isPrimaryRowHovered != hovering { isPrimaryRowHovered = hovering }
+        }
+    }
 
-            // 2. Directly Clickable Per-File Rows (Up to 3 Visible Immediately, Rest Expandable)
-            if !visibleDiffs.isEmpty {
-                Rectangle()
-                    .fill(palette.hairline)
-                    .frame(height: 0.5)
+    private var multiFileDisclosureRow: some View {
+        let totalAdd = diffs.reduce(UInt32(0)) { $0 + $1.additions }
+        let totalDel = diffs.reduce(UInt32(0)) { $0 + $1.deletions }
+        let primaryPath = diffs.first?.path ?? ""
+        let headerTitle = OrbitL10n.fmt("%d files changed", diffs.count)
+        let previewHint = isExpanded ? nil : OrbitTurnDiffCardLogic.collapsedFilesSummary(diffs: diffs, cwd: cwd)
 
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(visibleDiffs.enumerated()), id: \.offset) { idx, diff in
-                        if idx > 0 {
-                            Rectangle()
-                                .fill(palette.hairline.opacity(0.55))
-                                .frame(height: 0.5)
-                                .padding(.leading, 34)
-                        }
-                        OrbitTurnChangesFileRow(
-                            diff: diff,
-                            cwd: cwd,
-                            palette: palette
-                        ) {
-                            router.onOpenDiff(diff.path)
-                        }
-                    }
-                }
-            }
-
-            // 3. Quiet Expand / Collapse Footer When `diffs.count > 3`
-            if hasOverflow {
-                Rectangle()
-                    .fill(palette.hairline.opacity(0.7))
-                    .frame(height: 0.5)
-
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 0) {
                 Button {
                     if reduceMotion {
                         isExpanded.toggle()
@@ -194,75 +293,151 @@ struct OrbitMacTurnChangesBar: View, Equatable {
                         }
                     }
                 } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                            .font(.system(size: 9.5, weight: .semibold))
-                        Text(
-                            isExpanded
-                                ? OrbitL10n.tr("Show fewer files")
-                                : (hiddenCount == 1
-                                    ? OrbitL10n.tr("Show 1 more file")
-                                    : OrbitL10n.fmt("Show %d more files", hiddenCount))
-                        )
-                        .font(.system(size: 11.5, weight: .medium))
-                        Spacer(minLength: 0)
+                    HStack(spacing: 7) {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(isPrimaryRowHovered || isExpanded ? palette.fgSecondary : palette.fgMuted)
+                            .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                            .frame(width: 12, alignment: .center)
+
+                        Text(headerTitle)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(palette.fgPrimary)
+                            .lineLimit(1)
+                            .fixedSize()
+
+                        if let previewHint {
+                            Text(previewHint)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundStyle(palette.fgMuted)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+
+                        Spacer(minLength: 8)
+
+                        diffStatText(additions: totalAdd, deletions: totalDel)
                     }
-                    .foregroundStyle(isExpandRowHovered ? palette.fgPrimary : palette.fgMuted)
-                    .padding(.horizontal, 12)
-                    .frame(height: 29)
-                    .background(isExpandRowHovered ? palette.subtleFill.opacity(0.65) : Color.clear)
+                    .padding(.leading, 10)
+                    .padding(.trailing, 8)
+                    .frame(maxWidth: .infinity, minHeight: Self.compactRowHeight, maxHeight: Self.compactRowHeight, alignment: .leading)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .onHover { hovering in
                     if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling { return }
-                    if isExpandRowHovered != hovering { isExpandRowHovered = hovering }
+                    if isPrimaryRowHovered != hovering { isPrimaryRowHovered = hovering }
+                }
+
+                Rectangle()
+                    .fill(palette.hairline.opacity(palette.isDark ? 0.9 : 0.85))
+                    .frame(width: 0.5, height: 14)
+
+                Button {
+                    router.onOpenDiff(primaryPath)
+                } label: {
+                    HStack(spacing: 3) {
+                        Text(OrbitL10n.tr("overview.review", defaultValue: "Review"))
+                            .font(.system(size: 11.5, weight: .medium))
+                            .lineLimit(1)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9, weight: .semibold))
+                    }
+                    .foregroundStyle(isReviewHovered ? palette.fgPrimary : palette.fgMuted)
+                    .padding(.horizontal, 8)
+                    .frame(height: 22)
+                    .background(
+                        isReviewHovered ? palette.subtleFill : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .buttonStyle(OrbitMacTactilePlainButtonStyle())
+                .fixedSize()
+                .padding(.horizontal, 4)
+                .onHover { hovering in
+                    if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling { return }
+                    if isReviewHovered != hovering { isReviewHovered = hovering }
+                }
+            }
+            .frame(height: Self.compactRowHeight)
+            .background(
+                isPrimaryRowHovered && !isExpanded
+                    ? palette.subtleFill.opacity(palette.isDark ? 0.38 : 0.48)
+                    : Color.clear
+            )
+            .contextMenu {
+                Button {
+                    router.onOpenDiff(primaryPath)
+                } label: {
+                    Label(OrbitL10n.tr("Open Diff Review"), systemImage: "arrow.left.arrow.right")
+                }
+            }
+
+            if isExpanded {
+                Rectangle()
+                    .fill(palette.hairline.opacity(palette.isDark ? 0.8 : 0.75))
+                    .frame(height: 0.5)
+
+                if diffs.count > Self.scrollableExpansionThreshold {
+                    ScrollView(.vertical) {
+                        expandedFileRowsStack
+                    }
+                    .frame(maxHeight: Self.maxExpandedListHeight)
+                } else {
+                    expandedFileRowsStack
                 }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
         .background(
-            // Analytical rect shadow ONLY on the rounded background shape (zero offscreen pass at 120Hz).
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .fill(palette.elevated)
-                .shadow(
-                    color: Color.black.opacity(palette.isDark ? 0.22 : 0.045),
-                    radius: 3,
-                    x: 0,
-                    y: 1
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(palette.subtleFill.opacity(palette.isDark ? 0.52 : 0.68))
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(
+                    (isExpanded || isPrimaryRowHovered || isReviewHovered)
+                        ? palette.borderDefault.opacity(palette.isDark ? 0.95 : 0.9)
+                        : palette.hairline.opacity(palette.isDark ? 0.9 : 0.85),
+                    lineWidth: 0.5
                 )
         )
-        .overlay(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .strokeBorder(palette.borderDefault.opacity(palette.isDark ? 0.9 : 0.85), lineWidth: 0.5)
-        )
     }
-}
 
-private struct OrbitTurnDiffStatBarView: View {
-    let blocks: OrbitTurnDiffStatBlocks
-    let palette: OrbitPalette
-
-    var body: some View {
-        HStack(spacing: 2) {
-            ForEach(0..<blocks.added, id: \.self) { _ in
-                RoundedRectangle(cornerRadius: 1.25, style: .continuous)
-                    .fill(palette.added)
-                    .frame(width: 4.5, height: 4.5)
-            }
-            ForEach(0..<blocks.removed, id: \.self) { _ in
-                RoundedRectangle(cornerRadius: 1.25, style: .continuous)
-                    .fill(palette.removed)
-                    .frame(width: 4.5, height: 4.5)
-            }
-            ForEach(0..<blocks.neutral, id: \.self) { _ in
-                RoundedRectangle(cornerRadius: 1.25, style: .continuous)
-                    .fill(palette.hairline)
-                    .frame(width: 4.5, height: 4.5)
+    private var expandedFileRowsStack: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            ForEach(Array(diffs.enumerated()), id: \.offset) { _, diff in
+                OrbitTurnChangesFileRow(
+                    diff: diff,
+                    cwd: cwd,
+                    palette: palette,
+                    onOpen: { openFileOrDiff(diff.path) },
+                    contextMenuContent: { AnyView(fileContextMenuItems(for: diff)) }
+                )
             }
         }
-        .accessibilityHidden(true)
+        .padding(.horizontal, 4)
+        .padding(.vertical, 4)
+    }
+
+    @ViewBuilder
+    private func diffStatText(additions: UInt32, deletions: UInt32) -> some View {
+        if additions > 0 || deletions > 0 {
+            HStack(spacing: 4) {
+                if additions > 0 {
+                    Text("+\(additions)")
+                        .foregroundStyle(palette.added)
+                }
+                if deletions > 0 {
+                    Text("-\(deletions)")
+                        .foregroundStyle(palette.removed)
+                }
+            }
+            .font(.system(size: 11.5, weight: .medium, design: .monospaced).monospacedDigit())
+            .fixedSize()
+        }
     }
 }
 
@@ -271,6 +446,7 @@ private struct OrbitTurnChangesFileRow: View {
     let cwd: String
     let palette: OrbitPalette
     let onOpen: () -> Void
+    let contextMenuContent: () -> AnyView
 
     @State private var isHovered: Bool = false
 
@@ -281,9 +457,9 @@ private struct OrbitTurnChangesFileRow: View {
         Button(action: onOpen) {
             HStack(spacing: 7) {
                 Image(systemName: symbolName)
-                    .font(.system(size: 11.5, weight: .medium))
+                    .font(.system(size: 11.5, weight: .regular))
                     .foregroundStyle(isHovered ? palette.fgSecondary : palette.fgMuted)
-                    .frame(width: 15, alignment: .center)
+                    .frame(width: 14, alignment: .center)
 
                 Text(parts.basename)
                     .font(.system(size: 12, weight: .medium, design: .monospaced))
@@ -318,16 +494,22 @@ private struct OrbitTurnChangesFileRow: View {
                 }
 
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(isHovered ? palette.fgSecondary : palette.fgFaint.opacity(0.65))
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(isHovered ? palette.fgSecondary : palette.fgFaint.opacity(0.6))
             }
-            .padding(.horizontal, 12)
-            .frame(height: 31)
-            .background(isHovered ? palette.subtleFill.opacity(palette.isDark ? 0.55 : 0.7) : Color.clear)
-            .contentShape(Rectangle())
+            .padding(.horizontal, 8)
+            .frame(height: OrbitMacTurnChangesBar.expandedFileRowHeight)
+            .background(
+                isHovered ? palette.subtleFill.opacity(palette.isDark ? 0.9 : 1.0) : Color.clear,
+                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
         .buttonStyle(.plain)
         .help(diff.path)
+        .contextMenu {
+            contextMenuContent()
+        }
         .onHover { hovering in
             if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling { return }
             if isHovered != hovering { isHovered = hovering }

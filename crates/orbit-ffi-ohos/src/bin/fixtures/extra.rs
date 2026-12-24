@@ -35,14 +35,14 @@ pub(super) fn extra_contracts(host: &str) -> Result<Vec<(String, Value)>, Box<dy
                 path: "README.md".into(),
                 additions: 1,
                 deletions: 1,
-                lines: vec![DiffLineView {
+                lines: std::sync::Arc::new(vec![DiffLineView {
                     kind: DiffLineKind::Added,
                     old_line: None,
                     new_line: Some(1),
                     content: "old".into(),
                     tokens: vec![],
                     inline_changes: vec![],
-                }],
+                }]),
             }),
         }],
         external_conflicts: vec!["README.md".into()],

@@ -261,7 +261,14 @@ struct OrbitMacStageConversationView: View {
         let resolvedCwd = effectiveCwd
         let widthBucket = OrbitStageTurnHeightCache.widthBucket(for: maxColumnWidth)
         let fontBucket = OrbitStageTurnHeightCache.fontBucket(for: density)
-        let shouldWindowLongTranscript = !compactMode && currentTurns.count > Self.longTranscriptWindowThreshold
+        let totalTopLevelSegments = compactMode ? 0 : Self.totalTopLevelSegmentCount(for: currentTurns)
+        let hasHeavyMultiSegmentTranscript = !compactMode
+            && currentTurns.count >= 4
+            && totalTopLevelSegments > Self.heavyTranscriptSegmentThreshold
+        let shouldWindowLongTranscript = !compactMode && (
+            currentTurns.count > Self.longTranscriptWindowThreshold
+                || hasHeavyMultiSegmentTranscript
+        )
         let needsProgressiveTailMount = !compactMode && currentTurns.count > Self.windowingTurnThreshold
         let activeProgressiveStart: Int? = {
             guard needsProgressiveTailMount, !shouldWindowLongTranscript else { return nil }
@@ -307,7 +314,12 @@ struct OrbitMacStageConversationView: View {
             return heights
         }()
         let initialTailStartIndex: Int = shouldComputePlaceholders
-            ? Self.resolveInitialTailStartIndex(turnHeights: placeholderHeights)
+            ? Self.resolveInitialTailStartIndex(
+                turnHeights: placeholderHeights,
+                minTurns: hasHeavyMultiSegmentTranscript
+                    ? Self.heavyTranscriptInitialTailMinTurns
+                    : Self.initialTailMinimumTurns
+            )
             : 0
         let effectiveTailStartIndex: Int = {
             if shouldWindowLongTranscript {
@@ -353,12 +365,17 @@ struct OrbitMacStageConversationView: View {
                 return nil
             }()
             // Keep steady overscan decoupled from `isNearBottom` so crossing 96pt (Jump-to-Bottom
-            // appearing) never bursts extra historical turns mid-flick.
+            // appearing) never bursts extra historical turns mid-flick. Heavy multi-segment threads
+            // use a tighter turn overscan (2/2) so upward scrolling trickles segments smoothly.
             return Self.resolveMountedWindowRange(
                 visibleTurnWindow: effectiveWindow,
                 turnCount: currentTurns.count,
-                overscanAbove: Self.restingBottomOverscanAbove,
-                overscanBelow: Self.restingBottomOverscanBelow,
+                overscanAbove: hasHeavyMultiSegmentTranscript
+                    ? Self.heavyTranscriptOverscanAbove
+                    : Self.restingBottomOverscanAbove,
+                overscanBelow: hasHeavyMultiSegmentTranscript
+                    ? Self.heavyTranscriptOverscanBelow
+                    : Self.restingBottomOverscanBelow,
                 indexOfKey: { key in
                     stageStore?.turnIndex(forKey: key)
                         ?? currentTurns.firstIndex(where: { $0.key == key })
@@ -401,15 +418,15 @@ struct OrbitMacStageConversationView: View {
                   let scope = effectiveScope else {
                 return []
             }
-            let hostsById = Dictionary(uniqueKeysWithValues: store.fleet.hosts.map { ($0.hostId, $0) })
             return OrbitMacStageOverviewLogic.collectSubagents(
                 hostId: scope.hostId,
                 parentAgentId: scope.agentId,
                 hostDetailsById: store.fleet.hostDetailsById,
-                hostsById: hostsById,
+                hostsById: store.fleet.hostsById,
                 insightsSubagents: stageSubagents,
                 archivedProviderSubagentKeys: store.ui.archivedProviderSubagentKeys,
-                backgroundTasks: stageInsights?.backgroundTasks ?? []
+                backgroundTasks: stageInsights?.backgroundTasks ?? [],
+                fleetSnapshotToken: store.fleet.snapshotToken
             )
         }()
 
@@ -472,6 +489,7 @@ struct OrbitMacStageConversationView: View {
                                 controller: controller,
                                 scopeKey: scopeKey,
                                 compactMode: compactMode,
+                                isTurnWindowingActive: shouldWindowTurns,
                                 anchorRegistry: turnAnchorRegistry,
                                 onFallbackScrollToTurn: { key in
                                     withAnimation(.easeOut(duration: 0.2)) {
@@ -913,6 +931,13 @@ struct OrbitMacStageConversationView: View {
     /// Liquid Glass user prompt bubbles stay bounded to the visible + overscan window instead of
     /// allocating dozens of simultaneous off-screen `CABackdropLayer`s.
     static let longTranscriptWindowThreshold: Int = 20
+    /// Segment-aware windowing threshold: multi-turn transcripts with interleaved agent work and
+    /// > 16 top-level segments (even when `turns.count <= 8`) activate viewport-driven windowing
+    /// so switching conversations mounts only the bottom ~1.5 viewports on Frame 0.
+    static let heavyTranscriptSegmentThreshold: Int = 16
+    static let heavyTranscriptInitialTailMinTurns: Int = 1
+    static let heavyTranscriptOverscanAbove: Int = 2
+    static let heavyTranscriptOverscanBelow: Int = 2
     static let initialTailMinimumTurns: Int = 4
     static let initialTailMaximumTurns: Int = 12
     static let initialTailTargetHeightPt: CGFloat = 1_600
@@ -923,6 +948,23 @@ struct OrbitMacStageConversationView: View {
     static let restingBottomOverscanBelow: Int = 6
     static let scrollingOverscanAbove: Int = 10
     static let scrollingOverscanBelow: Int = 10
+
+    /// Zero-allocation O(turns) sum of top-level renderable segments across a conversation.
+    static func totalTopLevelSegmentCount(for turns: [FfiStageTurn]) -> Int {
+        var total = 0
+        for turn in turns {
+            if let display = turn.displaySegments, !display.isEmpty {
+                total += display.count
+            } else if !turn.liveSegments.isEmpty {
+                total += turn.liveSegments.count
+            } else {
+                if !turn.foldedSteps.isEmpty { total += 1 }
+                total += turn.compactions.count + turn.notices.count
+                if turn.terminalReply != nil || turn.lastAssistantReply != nil { total += 1 }
+            }
+        }
+        return total
+    }
 
     /// Computes the earliest turn index to mount on Frame 0 of a conversation switch by accumulating
     /// cached/estimated heights from the bottom until covering at least `targetHeight` (~2 viewports),

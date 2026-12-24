@@ -253,15 +253,20 @@ extension OrbitMacReviewWorkbenchView {
             collapsedFilePaths.remove(match.filePath)
         }
         var didBuildRows = false
-        if preferences.diffLayoutMode == .split,
-           let targetFile = files.first(where: { $0.path == match.filePath })
-        {
+        if let targetFile = files.first(where: { $0.path == match.filePath }) {
             let key = fileCacheKey(for: targetFile, review: review)
-            if renderCache.cachedSideBySideRows(forKey: key) == nil {
+            if preferences.diffLayoutMode == .split,
+               renderCache.cachedSideBySideRows(forKey: key) == nil
+            {
                 _ = renderCache.ensureSideBySideRows(for: targetFile, key: key)
                 renderCacheRevision &+= 1
                 didBuildRows = true
             }
+            scheduleDiffArtifactsPrewarm(
+                for: targetFile.lines,
+                cacheKey: key,
+                includeSideBySide: preferences.diffLayoutMode == .split
+            )
         }
         let anchorId = match.rowAnchorId
         let scrollNow = {
@@ -323,15 +328,18 @@ extension OrbitMacReviewWorkbenchView {
             let target = targets[nextIdx]
             let wasCollapsed = collapsedFilePaths.remove(target.filePath) != nil
             var didBuildRows = false
-            if isSplit,
-               let targetFile = files.first(where: { $0.path == target.filePath })
-            {
+            if let targetFile = files.first(where: { $0.path == target.filePath }) {
                 let key = fileCacheKey(for: targetFile, review: review)
-                if renderCache.cachedSideBySideRows(forKey: key) == nil {
+                if isSplit, renderCache.cachedSideBySideRows(forKey: key) == nil {
                     _ = renderCache.ensureSideBySideRows(for: targetFile, key: key)
                     renderCacheRevision &+= 1
                     didBuildRows = true
                 }
+                scheduleDiffArtifactsPrewarm(
+                    for: targetFile.lines,
+                    cacheKey: key,
+                    includeSideBySide: isSplit
+                )
             }
             let scrollNow = {
                 if reduceMotion {
@@ -537,6 +545,7 @@ extension OrbitMacReviewWorkbenchView {
         ) { clampedOffset in
             LazyVStack(alignment: .leading, spacing: 0) {
                 ForEach(files, id: \.path) { file in
+                    let cacheKey = fileCacheKey(for: file, review: review)
                     let isCollapsed = collapsedFilePaths.contains(file.path)
                     stackedFileSectionHeader(
                         scope: scope,
@@ -548,14 +557,24 @@ extension OrbitMacReviewWorkbenchView {
                         palette: palette
                     )
                     .id(OrbitDiffFindLogic.fileHeaderAnchorId(filePath: file.path))
+                    .onAppear {
+                        if !isCollapsed && !file.lines.isEmpty {
+                            scheduleDiffArtifactsPrewarm(for: file.lines, cacheKey: cacheKey, includeSideBySide: isSplit)
+                        }
+                    }
+                    .onChange(of: "\(isCollapsed ? 1 : 0)|\(isSplit ? 1 : 0)|\(cacheKey)") { _, _ in
+                        if !isCollapsed && !file.lines.isEmpty {
+                            scheduleDiffArtifactsPrewarm(for: file.lines, cacheKey: cacheKey, includeSideBySide: isSplit)
+                        }
+                    }
 
                     OrbitMacHairline()
 
                     if !isCollapsed {
-                        let cacheKey = fileCacheKey(for: file, review: review)
                         if file.lines.isEmpty && Self.isUntrackedPath(file.path, in: review) {
                             untrackedPlaceholderRow(scope: scope, wsKey: wsKey, file: file, palette: palette)
                         } else if !isSplit {
+                            Color.clear.frame(height: 6)
                             unifiedDiffBody(
                                 scope: scope,
                                 file: file,
@@ -568,9 +587,12 @@ extension OrbitMacReviewWorkbenchView {
                                 patrolFindings: patrolFindings,
                                 findMatchesByFileLine: findMatchesByFileLine,
                                 activeFindMatchId: activeFindMatchId,
-                                palette: palette
+                                palette: palette,
+                                embedDirectlyInParentLazyStack: true
                             )
+                            Color.clear.frame(height: 6)
                         } else {
+                            Color.clear.frame(height: 6)
                             sideBySideDiffBody(
                                 scope: scope,
                                 file: file,
@@ -585,8 +607,10 @@ extension OrbitMacReviewWorkbenchView {
                                 activeFindMatchId: activeFindMatchId,
                                 columnWidth: columnWidth,
                                 horizontalOffset: clampedOffset,
-                                palette: palette
+                                palette: palette,
+                                embedDirectlyInParentLazyStack: true
                             )
+                            Color.clear.frame(height: 6)
                         }
                         OrbitMacHairline()
                     }

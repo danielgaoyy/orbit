@@ -425,13 +425,19 @@ struct OrbitInspectorOverviewPaneView: View {
                         }
                     }
 
-                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
-                        quickCard(title: "Review", icon: OrbitMacInspectorView.iconName(for: .review), kind: .review, scope: scope)
-                        quickCard(title: "Files", icon: OrbitMacInspectorView.iconName(for: .files), kind: .files, scope: scope)
-                        quickCard(title: "Terminal", icon: OrbitMacInspectorView.iconName(for: .terminal), kind: .terminal, scope: scope)
-                        quickCard(title: "Side Question", icon: OrbitMacInspectorView.iconName(for: .sideQuestion), kind: .sideQuestion, scope: scope)
-                        quickCard(title: "Board", icon: OrbitMacInspectorView.iconName(for: .board), kind: .board, scope: scope)
-                        quickCard(title: "Artifacts", icon: OrbitMacInspectorView.iconName(for: .artifacts), kind: .artifacts, scope: scope)
+                    Grid(horizontalSpacing: 6, verticalSpacing: 6) {
+                        GridRow {
+                            quickCard(title: "Review", icon: OrbitMacInspectorView.iconName(for: .review), kind: .review, scope: scope)
+                            quickCard(title: "Files", icon: OrbitMacInspectorView.iconName(for: .files), kind: .files, scope: scope)
+                        }
+                        GridRow {
+                            quickCard(title: "Terminal", icon: OrbitMacInspectorView.iconName(for: .terminal), kind: .terminal, scope: scope)
+                            quickCard(title: "Side Question", icon: OrbitMacInspectorView.iconName(for: .sideQuestion), kind: .sideQuestion, scope: scope)
+                        }
+                        GridRow {
+                            quickCard(title: "Board", icon: OrbitMacInspectorView.iconName(for: .board), kind: .board, scope: scope)
+                            quickCard(title: "Artifacts", icon: OrbitMacInspectorView.iconName(for: .artifacts), kind: .artifacts, scope: scope)
+                        }
                     }
 
                     if !subagents.isEmpty {
@@ -621,23 +627,9 @@ struct OrbitInspectorOverviewPaneView: View {
         var hasher = Hasher()
         hasher.combine(hostId)
         hasher.combine(agentId)
-        hasher.combine(store.fleet.hosts.count)
-        for host in store.fleet.hosts {
-            hasher.combine(host.hostId)
-            hasher.combine(host.displayName)
-        }
-        hasher.combine(store.fleet.hostDetailsById.count)
-        for (hid, detail) in store.fleet.hostDetailsById.sorted(by: { $0.key < $1.key }) {
-            hasher.combine(hid)
-            hasher.combine(detail.agents.count)
-            for agent in detail.agents where agent.parentAgentId == agentId || agent.agentId == agentId {
-                hasher.combine(agent.agentId)
-                hasher.combine(agent.statusLabel)
-                hasher.combine(agent.isRunning)
-                hasher.combine(agent.isAwaitingPermission)
-                hasher.combine(agent.archivedAtRfc3339)
-            }
-        }
+        // O(1) snapshot token covers `hosts`, `hostDetailsById`, managed agents, AND `providerSubagents`
+        // without sorting or iterating every host's agent roster inside SwiftUI `body`.
+        hasher.combine(store.fleet.snapshotToken)
         hasher.combine(insights?.subagents.count ?? 0)
         for sub in insights?.subagents ?? [] {
             hasher.combine(sub.id)
@@ -656,7 +648,7 @@ struct OrbitInspectorOverviewPaneView: View {
     ) {
         guard fingerprint != lastMemoFingerprint || cachedHostsById.isEmpty else { return }
         lastMemoFingerprint = fingerprint
-        let hostsMap = Dictionary(uniqueKeysWithValues: store.fleet.hosts.map { ($0.hostId, $0) })
+        let hostsMap = store.fleet.hostsById
         cachedHostsById = hostsMap
         cachedSubagents = OrbitMacStageOverviewLogic.collectSubagents(
             hostId: hostId,
@@ -665,7 +657,8 @@ struct OrbitInspectorOverviewPaneView: View {
             hostsById: hostsMap,
             insightsSubagents: insights?.subagents ?? [],
             archivedProviderSubagentKeys: store.ui.archivedProviderSubagentKeys,
-            backgroundTasks: insights?.backgroundTasks ?? []
+            backgroundTasks: insights?.backgroundTasks ?? [],
+            fleetSnapshotToken: store.fleet.snapshotToken
         )
     }
 

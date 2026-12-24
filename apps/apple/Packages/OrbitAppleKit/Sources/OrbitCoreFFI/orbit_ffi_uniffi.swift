@@ -3439,6 +3439,8 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     
     func onAppForeground() 
     
+    func onMemoryPressure(level: UInt8) 
+    
     func onNetworkChanged() 
     
     func openAgentTimeline(hostId: String, agentId: String) 
@@ -5115,6 +5117,15 @@ open func onAppForeground()  {try! rustCall() {
         uniffiCallStatus in
     uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_on_app_foreground(
             self.uniffiCloneHandle(),uniffiCallStatus
+    )
+}
+}
+    
+open func onMemoryPressure(level: UInt8)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_on_memory_pressure(
+            self.uniffiCloneHandle(),
+        FfiConverterUInt8.lower(level),uniffiCallStatus
     )
 }
 }
@@ -43259,6 +43270,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_on_app_foreground() != 34211) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_on_memory_pressure() != 7573) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_on_network_changed() != 31708) {

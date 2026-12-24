@@ -246,7 +246,7 @@ extension OrbitMacWorkspaceBoardWorkbenchView {
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(palette.fgPrimary)
 
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 120), spacing: 6)], alignment: .leading, spacing: 6) {
+                OrbitMacAdaptiveGridLayout(minItemWidth: 120, horizontalSpacing: 6, verticalSpacing: 6) {
                     ForEach(files, id: \.self) { path in
                         Button {
                             scopeContext.openInspectorTab(

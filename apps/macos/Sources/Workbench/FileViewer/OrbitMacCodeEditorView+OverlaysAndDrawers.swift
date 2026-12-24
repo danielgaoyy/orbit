@@ -26,7 +26,14 @@ private struct OrbitCodeEditorHoverRowButton<Content: View>: View {
         }
         .buttonStyle(.plain)
         .disabled(isDisabled)
-        .onHover { isHovered = $0 }
+        .onHover { hovering in
+            if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                return
+            }
+            if isHovered != hovering {
+                isHovered = hovering
+            }
+        }
     }
 }
 
@@ -148,10 +155,9 @@ extension OrbitMacCodeEditorView {
             }
 
             if let proposed = inlineAiProposedCode {
-                let diffRows = OrbitInlineEditDiffRow.compute(original: inlineAiOriginalCode, proposed: proposed)
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 1) {
-                        ForEach(diffRows) { row in
+                    LazyVStack(alignment: .leading, spacing: 1) {
+                        ForEach(inlineAiDiffRows) { row in
                             HStack(spacing: 6) {
                                 Text(row.kind == .removed ? "-" : (row.kind == .added ? "+" : " "))
                                     .font(.system(size: 11, weight: .bold, design: .monospaced))
@@ -185,6 +191,7 @@ extension OrbitMacCodeEditorView {
                     Spacer()
                     Button(OrbitL10n.tr("Reject")) {
                         inlineAiProposedCode = nil
+                        inlineAiDiffRows = []
                     }
                     .controlSize(.small)
 
@@ -358,7 +365,7 @@ extension OrbitMacCodeEditorView {
             }
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 3) {
+                LazyVStack(alignment: .leading, spacing: 3) {
                     ForEach(lspCodeActions) { action in
                         OrbitCodeEditorHoverRowButton(
                             palette: palette,
@@ -447,7 +454,7 @@ extension OrbitMacCodeEditorView {
                 }
             }
             ScrollView {
-                VStack(alignment: .leading, spacing: 3) {
+                LazyVStack(alignment: .leading, spacing: 3) {
                     ForEach(locations) { loc in
                         OrbitCodeEditorHoverRowButton(palette: palette, defaultFill: palette.subtleFill) {
                             lspDefinitions = []
@@ -495,7 +502,7 @@ extension OrbitMacCodeEditorView {
                 }
             }
             ScrollView {
-                VStack(alignment: .leading, spacing: 2) {
+                LazyVStack(alignment: .leading, spacing: 2) {
                     ForEach(items) { item in
                         OrbitCodeEditorHoverRowButton(palette: palette) {
                             applyLspCompletion(item)

@@ -114,6 +114,63 @@ public final class OrbitStageStore {
     @ObservationIgnored
     internal var scopeGeneration: UInt64 = 0
 
+    private final class InFlightFullHydration: @unchecked Sendable {
+        let turnLimit: UInt32?
+        let lane: OrbitCoreLane
+        let includesOpenTimeline: Bool
+        let task: Task<FfiAgentStageDelta?, Never>
+        private let lock = NSLock()
+        private var waiters: Int = 1
+        private var isCancelled: Bool = false
+
+        init(
+            turnLimit: UInt32?,
+            lane: OrbitCoreLane,
+            includesOpenTimeline: Bool,
+            task: Task<FfiAgentStageDelta?, Never>
+        ) {
+            self.turnLimit = turnLimit
+            self.lane = lane
+            self.includesOpenTimeline = includesOpenTimeline
+            self.task = task
+        }
+
+        func tryAddWaiter() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !isCancelled, waiters > 0 else { return false }
+            waiters += 1
+            return true
+        }
+
+        func releaseWaiter(cancelIfLast: Bool) {
+            lock.lock()
+            waiters = max(0, waiters - 1)
+            let shouldCancel = cancelIfLast && waiters == 0 && !isCancelled
+            if shouldCancel {
+                isCancelled = true
+            }
+            lock.unlock()
+            if shouldCancel {
+                task.cancel()
+            }
+        }
+
+        func cancelAll() {
+            lock.lock()
+            waiters = 0
+            let shouldCancel = !isCancelled
+            isCancelled = true
+            lock.unlock()
+            if shouldCancel {
+                task.cancel()
+            }
+        }
+    }
+
+    @ObservationIgnored
+    private var inFlightFullHydration: InFlightFullHydration?
+
     public var cachedOrderedTurnKeys: [String] { indexMaps.cachedOrderedTurnKeys }
     public var subagentBearingTurnKeys: Set<String> { indexMaps.subagentBearingTurnKeys }
     public var inlineAgentEmbedTurnKeys: Set<String> { indexMaps.inlineAgentEmbedTurnKeys }
@@ -192,6 +249,8 @@ public final class OrbitStageStore {
     public func invalidateScopeGeneration() {
         scopeGeneration &+= 1
         prependGeneration &+= 1
+        inFlightFullHydration?.cancelAll()
+        inFlightFullHydration = nil
         if isLoadingOlderTurns { isLoadingOlderTurns = false }
     }
 
@@ -242,6 +301,8 @@ public final class OrbitStageStore {
         deltaGeneration &+= 1
         prependGeneration &+= 1
         scopeGeneration &+= 1
+        inFlightFullHydration?.cancelAll()
+        inFlightFullHydration = nil
         needsRefresh = false
 
         let existingMeta = stageMetadataStage
@@ -616,6 +677,76 @@ public final class OrbitStageStore {
         lane: OrbitCoreLane,
         retryBudget: Int
     ) async {
+        let isFull = forceFull || stageMetadataStage == nil
+        let effectiveLimit = resolvedTurnLimit(explicit: turnLimit)
+        let hostId = scope.hostId
+        let agentId = scope.agentId
+
+        // Coalesce overlapping cold full hydrations (e.g. `mouseDown` `.userInitiated` prewarm
+        // followed ~40–90ms later by `mouseUp` `openAndRefreshDelta` `.userInteractive`) instead
+        // of bumping `deltaGeneration` to discard the already-running FFI build and issuing a
+        // duplicate request. Only adopt tasks running on fast lanes (`.userInteractive` /
+        // `.userInitiated`) or the same lane so interactive clicks never wait behind queued `.utility` work.
+        if isFull,
+           !forceFull,
+           let existing = inFlightFullHydration,
+           existing.turnLimit == effectiveLimit,
+           (existing.lane == .userInteractive || existing.lane == .userInitiated || existing.lane == lane),
+           existing.tryAddWaiter() {
+            deltaGeneration &+= 1
+            let gen = deltaGeneration
+            if stageMetadataStage == nil && !isHydrating {
+                isHydrating = true
+            }
+            defer {
+                if deltaGeneration == gen {
+                    if isHydrating { isHydrating = false }
+                    if isAwaitingStaleRefresh { isAwaitingStaleRefresh = false }
+                }
+            }
+            let openTimelineTask: Task<Void, Never>? = (openTimeline && !existing.includesOpenTimeline)
+                ? Task {
+                    _ = await executor.runCancellable(lane: lane) {
+                        if shouldConnectHost {
+                            core.connectHost(hostId: hostId)
+                        }
+                        core.openAgentTimeline(hostId: hostId, agentId: agentId)
+                    }
+                }
+                : nil
+            let adoptedDelta = await withTaskCancellationHandler {
+                await existing.task.value
+            } onCancel: {
+                openTimelineTask?.cancel()
+                existing.releaseWaiter(cancelIfLast: true)
+            }
+            if !Task.isCancelled {
+                existing.releaseWaiter(cancelIfLast: false)
+            }
+            if inFlightFullHydration === existing {
+                inFlightFullHydration = nil
+            }
+            guard !Task.isCancelled else {
+                openTimelineTask?.cancel()
+                // If an adopted result already arrived for an un-superseded scope, apply it so
+                // a cancelled adopter never strands the original caller's completed hydration.
+                if let adoptedDelta, !hasLoadedStage, deltaGeneration == gen {
+                    _ = applyDelta(adoptedDelta, isFullRead: true)
+                }
+                return
+            }
+            guard deltaGeneration == gen else {
+                openTimelineTask?.cancel()
+                return
+            }
+            if let adoptedDelta {
+                _ = applyDelta(adoptedDelta, isFullRead: true)
+                _ = await openTimelineTask?.value
+                return
+            }
+            _ = await openTimelineTask?.value
+        }
+
         deltaGeneration &+= 1
         let gen = deltaGeneration
         if stageMetadataStage == nil && !isHydrating {
@@ -630,14 +761,10 @@ public final class OrbitStageStore {
                 if isAwaitingStaleRefresh { isAwaitingStaleRefresh = false }
             }
         }
-        let isFull = forceFull || stageMetadataStage == nil
         let capturedRevision = revision
         let capturedWindowStart = windowStartTurnIndex
         let capturedAuxRevision = auxRevision
         let capturedPrependVersion = prependCommitVersion
-        let effectiveLimit = resolvedTurnLimit(explicit: turnLimit)
-        let hostId = scope.hostId
-        let agentId = scope.agentId
 
         let req = FfiAgentStageDeltaRequest(
             hostId: hostId,
@@ -647,15 +774,50 @@ public final class OrbitStageStore {
             turnLimit: effectiveLimit,
             sinceWindowStartTurnIndex: isFull ? nil : capturedWindowStart
         )
-        guard let delta = await executor.runCancellable(lane: lane, {
-            if openTimeline {
-                if shouldConnectHost {
-                    core.connectHost(hostId: hostId)
-                }
-                core.openAgentTimeline(hostId: hostId, agentId: agentId)
+        let fetchedDelta: FfiAgentStageDelta?
+        if isFull {
+            let hydrationTask = Task<FfiAgentStageDelta?, Never> {
+                await executor.runCancellable(lane: lane, {
+                    if openTimeline {
+                        if shouldConnectHost {
+                            core.connectHost(hostId: hostId)
+                        }
+                        core.openAgentTimeline(hostId: hostId, agentId: agentId)
+                    }
+                    return core.agentStageDeltaRequest(req: req)
+                })
             }
-            return core.agentStageDeltaRequest(req: req)
-        }) else {
+            inFlightFullHydration?.cancelAll()
+            let flight = InFlightFullHydration(
+                turnLimit: effectiveLimit,
+                lane: lane,
+                includesOpenTimeline: openTimeline,
+                task: hydrationTask
+            )
+            inFlightFullHydration = flight
+            fetchedDelta = await withTaskCancellationHandler {
+                await flight.task.value
+            } onCancel: {
+                flight.releaseWaiter(cancelIfLast: true)
+            }
+            if !Task.isCancelled {
+                flight.releaseWaiter(cancelIfLast: false)
+            }
+            if inFlightFullHydration === flight {
+                inFlightFullHydration = nil
+            }
+        } else {
+            fetchedDelta = await executor.runCancellable(lane: lane, {
+                if openTimeline {
+                    if shouldConnectHost {
+                        core.connectHost(hostId: hostId)
+                    }
+                    core.openAgentTimeline(hostId: hostId, agentId: agentId)
+                }
+                return core.agentStageDeltaRequest(req: req)
+            })
+        }
+        guard let delta = fetchedDelta else {
             return
         }
         guard !Task.isCancelled, deltaGeneration == gen else { return }

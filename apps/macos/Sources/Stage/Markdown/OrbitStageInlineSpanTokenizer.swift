@@ -8,6 +8,7 @@ enum OrbitInlineSpanTokenizer {
     enum Piece {
         case plain(text: String, span: FfiInlineSpan)
         case orbitLink(text: String, rawLink: String, span: FfiInlineSpan)
+        case pendingLink(text: String, span: FfiInlineSpan)
         case subagentLink(
             text: String,
             agentId: String,
@@ -62,7 +63,9 @@ enum OrbitInlineSpanTokenizer {
             guard !text.isEmpty else { continue }
 
             if let rawLink = span.linkUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !rawLink.isEmpty {
-                if let subagent = OrbitMacStageMarkdownView.parseAgentScheme(rawLink) {
+                if rawLink == OrbitMacStageMarkdownView.pendingStreamingLinkURL {
+                    pieces.append(.pendingLink(text: text, span: span))
+                } else if let subagent = OrbitMacStageMarkdownView.parseAgentScheme(rawLink) {
                     let resolvedTitle = text.isEmpty ? subagent.title : text
                     pieces.append(.subagentLink(
                         text: text,
@@ -183,7 +186,7 @@ enum OrbitInlineSpanTokenizer {
         let pieces = tokenize(spans: spans, subagentMatcher: subagentMatcher)
         for (idx, piece) in pieces.enumerated() {
             switch piece {
-            case .orbitLink:
+            case .orbitLink, .pendingLink:
                 return true
             case let .subagentLink(_, _, _, _, span, _):
                 if !isStreamingTail {
@@ -247,6 +250,21 @@ extension OrbitMacStageMarkdownView {
                         codeSize: codeSize,
                         isDark: isDark
                     ))
+
+                case let .pendingLink(text, span):
+                    var attrPiece = styledSpanPiece(
+                        text: text,
+                        span: span,
+                        baseSize: baseSize,
+                        baseWeight: baseWeight,
+                        codeSize: codeSize,
+                        isDark: isDark
+                    )
+                    attrPiece.foregroundColor = linkInk.opacity(0.84)
+                    if !span.inlineCode {
+                        attrPiece.underlineStyle = Text.LineStyle(pattern: .solid, color: linkLine.opacity(0.75))
+                    }
+                    result.append(attrPiece)
 
                 case let .orbitLink(text, rawLink, span):
                     var attrPiece = styledSpanPiece(
@@ -442,20 +460,15 @@ extension OrbitMacStageMarkdownView {
                     let inlineCodeSize = max(12, min(codeSize.rounded(), (baseSize * 0.87).rounded(.toNearestOrAwayFromZero)))
                     font = OrbitStageMarkdownCache.monospacedFont(size: inlineCodeSize, bold: span.bold, italic: false)
                 } else if span.mathMl?.isEmpty == false || span.mathUnicode?.isEmpty == false {
-                    let descriptor = NSFont.systemFont(ofSize: baseSize, weight: effectiveWeight)
-                        .fontDescriptor
-                        .withDesign(.serif)?
-                        .withSymbolicTraits(.italic)
-                    font = descriptor.flatMap { NSFont(descriptor: $0, size: baseSize) }
-                        ?? NSFont.systemFont(ofSize: baseSize, weight: effectiveWeight)
+                    font = OrbitPlatformDensity.resolveSerifItalicNSFont(size: baseSize, weight: effectiveWeight)
                 } else {
-                    let sys = NSFont.systemFont(ofSize: baseSize, weight: effectiveWeight)
-                    if span.italic {
-                        let desc = sys.fontDescriptor.withSymbolicTraits(.italic)
-                        font = NSFont(descriptor: desc, size: baseSize) ?? sys
-                    } else {
-                        font = sys
-                    }
+                    font = OrbitPlatformDensity.resolveNSFont(
+                        family: nil,
+                        size: baseSize,
+                        weight: effectiveWeight,
+                        italic: span.italic,
+                        monospaced: false
+                    )
                 }
                 var attrs: [NSAttributedString.Key: Any] = [
                     .font: font,
@@ -528,12 +541,10 @@ extension OrbitMacStageMarkdownView {
                     mutable.append(attached)
                     return
                 }
-                let descriptor = NSFont.systemFont(ofSize: baseSize, weight: span.bold ? .semibold : nsBaseWeight)
-                    .fontDescriptor
-                    .withDesign(.serif)?
-                    .withSymbolicTraits(.italic)
-                let fallbackFont = descriptor.flatMap { NSFont(descriptor: $0, size: baseSize) }
-                    ?? NSFont.systemFont(ofSize: baseSize, weight: nsBaseWeight)
+                let fallbackFont = OrbitPlatformDensity.resolveSerifItalicNSFont(
+                    size: baseSize,
+                    weight: span.bold ? .semibold : nsBaseWeight
+                )
                 var attrs: [NSAttributedString.Key: Any] = [
                     .font: fallbackFont,
                     .foregroundColor: mathInk,
@@ -578,6 +589,15 @@ extension OrbitMacStageMarkdownView {
                     } else {
                         mutable.append(NSAttributedString(string: text, attributes: makeAttributes(for: span)))
                     }
+
+                case let .pendingLink(text, span):
+                    var attrs = makeAttributes(for: span)
+                    attrs[.foregroundColor] = linkColor.withAlphaComponent(0.84)
+                    if !span.inlineCode {
+                        attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
+                        attrs[.underlineColor] = linkUnderlineColor.withAlphaComponent(isDark ? 0.26 : 0.22)
+                    }
+                    mutable.append(NSAttributedString(string: text, attributes: attrs))
 
                 case let .orbitLink(text, rawLink, span):
                     var attrs = makeAttributes(for: span)

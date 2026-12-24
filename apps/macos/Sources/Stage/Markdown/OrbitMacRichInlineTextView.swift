@@ -283,6 +283,10 @@ final class OrbitInlineLinkTextView: NSTextView {
     private var appliedContentSignature: Int = 0
     private var appliedContentLength: Int = -1
     private var measuredSizeCache: [MeasuredCacheSlot] = []
+    /// Tracks the container width and tight leading content width from the latest TextKit layout
+    /// so `setFrameSize` does not shrink `containerSize.width` and invalidate glyphs we just laid out.
+    private var lastLeadingLayoutRange: (signature: Int, containerWidth: CGFloat, tightWidth: CGFloat)? = nil
+    var preservesLeadingContainerWidth: Bool = false
     /// Cached single-line / unwrapped natural bounds for the active content signature.
     /// Any proposed `targetWidth >= naturalBounds.width` can return immediately in O(1)
     /// without invoking `NSLayoutManager.ensureLayout(for:)` during window resizes.
@@ -395,6 +399,112 @@ final class OrbitInlineLinkTextView: NSTextView {
         return found
     }
 
+    private static let incrementalPatchAttributeKeys: [NSAttributedString.Key] = [
+        .font,
+        .foregroundColor,
+        .backgroundColor,
+        .link,
+        .underlineStyle,
+        .underlineColor,
+        .strikethroughStyle,
+        .baselineOffset,
+        .attachment,
+        .paragraphStyle,
+        .kern,
+        .orbitInlineCodePill,
+        .orbitLinkKind,
+        .orbitLinkTooltip,
+        .orbitBlockQuoteAccent,
+        .orbitCopyText,
+    ]
+
+    private static func attributesEqualForIncrementalPatch(
+        _ lhs: [NSAttributedString.Key: Any],
+        _ rhs: [NSAttributedString.Key: Any]
+    ) -> Bool {
+        if lhs.count != rhs.count { return false }
+        var checkedKeys = Set<NSAttributedString.Key>(incrementalPatchAttributeKeys)
+        for key in lhs.keys { checkedKeys.insert(key) }
+        for key in rhs.keys { checkedKeys.insert(key) }
+        for key in checkedKeys {
+            let lv = lhs[key]
+            let rv = rhs[key]
+            switch (lv, rv) {
+            case (nil, nil):
+                continue
+            case let (lObj as NSObject, rObj as NSObject):
+                if !lObj.isEqual(rObj) { return false }
+            default:
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Snaps a UTF-16 diff offset backward to a composed-character boundary on both strings
+    /// so incremental patch replacements never slice through surrogate pairs (Emoji / non-BMP)
+    /// or combining grapheme clusters.
+    private static func alignToComposedCharacterBoundary(
+        _ offset: Int,
+        lhs: NSString,
+        rhs: NSString
+    ) -> Int {
+        var aligned = offset
+        while aligned > 0 {
+            var next = aligned
+            if next < lhs.length {
+                let lhsStart = lhs.rangeOfComposedCharacterSequence(at: next).location
+                if lhsStart < next { next = lhsStart }
+            }
+            if next < rhs.length {
+                let rhsStart = rhs.rangeOfComposedCharacterSequence(at: next).location
+                if rhsStart < next { next = rhsStart }
+            }
+            if next == aligned { break }
+            aligned = next
+        }
+        return aligned
+    }
+
+    /// Finds the first UTF-16 offset where either text or visual attributes differ between the
+    /// existing `NSTextStorage` and the incoming `NSAttributedString` so streaming appends only
+    /// replace the changed tail instead of nuking glyph layout and drag-selection from glyph 0.
+    static func firstDiffUTF16Offset(
+        between lhs: NSAttributedString,
+        and rhs: NSAttributedString
+    ) -> Int {
+        let minLen = min(lhs.length, rhs.length)
+        guard minLen > 0 else { return 0 }
+        let lhsStr = lhs.string as NSString
+        let rhsStr = rhs.string as NSString
+        var offset = 0
+        while offset < minLen {
+            var r1 = NSRange(location: 0, length: 0)
+            var r2 = NSRange(location: 0, length: 0)
+            let a1 = lhs.attributes(at: offset, effectiveRange: &r1)
+            let a2 = rhs.attributes(at: offset, effectiveRange: &r2)
+            if !attributesEqualForIncrementalPatch(a1, a2) {
+                return alignToComposedCharacterBoundary(offset, lhs: lhsStr, rhs: rhsStr)
+            }
+            let runEnd = min(minLen, min(NSMaxRange(r1), NSMaxRange(r2)))
+            let spanLen = runEnd - offset
+            if spanLen > 0 {
+                let sliceRange = NSRange(location: offset, length: spanLen)
+                if lhsStr.substring(with: sliceRange) != rhsStr.substring(with: sliceRange) {
+                    var idx = offset
+                    while idx < runEnd {
+                        if lhsStr.character(at: idx) != rhsStr.character(at: idx) {
+                            return alignToComposedCharacterBoundary(idx, lhs: lhsStr, rhs: rhsStr)
+                        }
+                        idx += 1
+                    }
+                }
+            }
+            offset = max(offset + 1, runEnd)
+        }
+        return alignToComposedCharacterBoundary(minLen, lhs: lhsStr, rhs: rhsStr)
+    }
+
     func applyAttributedContent(_ attributed: NSAttributedString, signature: Int, isDark: Bool) {
         isDarkAppearance = isDark
         let nextLength = attributed.length
@@ -404,12 +514,40 @@ final class OrbitInlineLinkTextView: NSTextView {
             return
         }
         clearHoverLinkState()
+        let hadPrevious = hasAppliedContent
         hasAppliedContent = true
         appliedContentSignature = signature
         appliedContentLength = nextLength
         measuredSizeCache.removeAll(keepingCapacity: true)
         cachedNaturalUnwrappedSize = nil
-        textStorage?.setAttributedString(attributed)
+        lastLeadingLayoutRange = nil
+        if let storage = textStorage {
+            if hadPrevious, storage.length > 0, nextLength > 0 {
+                let diffStart = Self.firstDiffUTF16Offset(between: storage, and: attributed)
+                if diffStart == storage.length && diffStart == nextLength {
+                    return
+                }
+                if diffStart > 0 {
+                    let prevSel = selectedRange()
+                    let preserveSelection = prevSel.length > 0 && NSMaxRange(prevSel) <= diffStart
+                    let replaceRange = NSRange(location: diffStart, length: storage.length - diffStart)
+                    let suffixRange = NSRange(location: diffStart, length: nextLength - diffStart)
+                    storage.beginEditing()
+                    storage.replaceCharacters(
+                        in: replaceRange,
+                        with: attributed.attributedSubstring(from: suffixRange)
+                    )
+                    storage.endEditing()
+                    if preserveSelection {
+                        setSelectedRange(prevSel)
+                    }
+                } else {
+                    storage.setAttributedString(attributed)
+                }
+            } else {
+                storage.setAttributedString(attributed)
+            }
+        }
         let nextHasLinks = Self.containsLinkAttribute(in: attributed)
         if hasInteractiveLinks != nextHasLinks {
             hasInteractiveLinks = nextHasLinks
@@ -503,6 +641,13 @@ final class OrbitInlineLinkTextView: NSTextView {
             width: max(1, min(bucketedWidth, rawWidth)),
             height: rawHeight
         )
+        if preservesLeadingContainerWidth {
+            lastLeadingLayoutRange = (
+                signature: appliedContentSignature,
+                containerWidth: targetContainerWidth,
+                tightWidth: measured.width
+            )
+        }
         // A single-line block with no hard newline and spare room on the right is guaranteed
         // to keep the exact same size for every wider width proposal.
         if lineCount == 1 && rawWidth + 2 < targetContainerWidth,
@@ -556,8 +701,18 @@ final class OrbitInlineLinkTextView: NSTextView {
         super.setFrameSize(newSize)
         guard !isMeasuringLayout, newSize.width > 1.0, let container = textContainer else { return }
         let targetWidth = allowsHorizontalUnboundedWidth ? max(newSize.width, 1_000_000) : newSize.width
+        if !allowsHorizontalUnboundedWidth,
+           preservesLeadingContainerWidth,
+           let range = lastLeadingLayoutRange,
+           range.signature == appliedContentSignature,
+           abs(container.containerSize.width - range.containerWidth) <= 0.5,
+           targetWidth >= range.tightWidth - 0.5,
+           targetWidth <= range.containerWidth + 0.5 {
+            return
+        }
         if abs(container.containerSize.width - targetWidth) > 0.5 {
             container.containerSize = NSSize(width: targetWidth, height: CGFloat.greatestFiniteMagnitude)
+            lastLeadingLayoutRange = nil
             needsDisplay = true
         }
     }
@@ -768,6 +923,7 @@ struct OrbitMacInteractiveInlineTextView: NSViewRepresentable {
     let minLineHeight: CGFloat
     var selectionRole: OrbitStageSelectableRole = .prose
     var allowsHorizontalUnboundedWidth: Bool = false
+    var fillsProposedWidth: Bool = false
     let onOpenURL: (URL) -> Void
 
     func makeNSView(context: Context) -> OrbitInlineLinkTextView {
@@ -803,6 +959,7 @@ struct OrbitMacInteractiveInlineTextView: NSViewRepresentable {
         tv.linkTextAttributes = [.cursor: NSCursor.pointingHand]
         tv.selectionRole = selectionRole
         tv.allowsHorizontalUnboundedWidth = allowsHorizontalUnboundedWidth
+        tv.preservesLeadingContainerWidth = (textAlignment == .leading)
         tv.onOpenURL = onOpenURL
         tv.applyAttributedContent(attributed, signature: signature, isDark: isDark)
         return tv
@@ -811,6 +968,7 @@ struct OrbitMacInteractiveInlineTextView: NSViewRepresentable {
     func updateNSView(_ nsView: OrbitInlineLinkTextView, context: Context) {
         nsView.selectionRole = selectionRole
         nsView.allowsHorizontalUnboundedWidth = allowsHorizontalUnboundedWidth
+        nsView.preservesLeadingContainerWidth = (textAlignment == .leading)
         nsView.onOpenURL = onOpenURL
         nsView.applyAttributedContent(attributed, signature: signature, isDark: isDark)
     }
@@ -829,7 +987,7 @@ struct OrbitMacInteractiveInlineTextView: NSViewRepresentable {
             }
             let tight = nsView.measureTightSize(forWidth: w, minHeight: minLineHeight)
             return CGSize(
-                width: textAlignment == .leading ? tight.width : w,
+                width: (fillsProposedWidth || textAlignment != .leading) ? w : tight.width,
                 height: tight.height
             )
         }
@@ -1009,7 +1167,6 @@ struct OrbitMacRichInlineTextView: View, Equatable {
                 Text(attr)
                     .lineSpacing(lineSpacing)
                     .foregroundStyle(foregroundColor)
-                    .tint(palette.link)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
             }

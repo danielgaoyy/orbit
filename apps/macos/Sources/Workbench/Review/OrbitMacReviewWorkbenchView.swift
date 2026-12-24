@@ -420,7 +420,7 @@ struct OrbitMacReviewWorkbenchView: View {
         .onChange(of: selectedFilePath) { _, _ in
             activeJumpTargetIndex = nil
         }
-        .task(id: "git-review::\(scope.hostId)::\(validCwd)::\(showStaged ? 1 : 0)") {
+        .task(id: "git-review::\(scope.hostId)::\(validCwd)::\(showStaged ? 1 : 0)::\(review == nil && reviewPhase == .idle ? 1 : 0)") {
             guard !scope.hostId.isEmpty, let cwd = scope.validCwd else { return }
             store.requestGitReview(hostId: scope.hostId, cwd: cwd, staged: showStaged)
             if !showStaged && store.gitReview(hostId: scope.hostId, cwd: cwd, staged: true) == nil {

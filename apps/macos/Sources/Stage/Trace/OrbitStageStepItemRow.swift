@@ -303,6 +303,15 @@ struct OrbitMacStepItemRow: View, Equatable {
             let singleLine = trimmed.replacingOccurrences(of: "\n", with: " ")
             let isShort = !trimmed.contains("\n") && singleLine.count <= 110
             let open = effectiveIsExpanded
+            let itemSeq = OrbitMacStageLogic.timelineItemSeq(item)
+            let contentVersion: UInt64? = blocks.isEmpty
+                ? nil
+                : OrbitMacStageMarkdownView.stableContentVersion(
+                    scopeKey: "step-interim::\(router.explicitScope?.storageKey ?? cwd)",
+                    seq: itemSeq,
+                    text: trimmed,
+                    blockCount: blocks.count
+                )
             VStack(alignment: .leading, spacing: 0) {
                 if isShort {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -317,6 +326,8 @@ struct OrbitMacStepItemRow: View, Equatable {
                             compact: true,
                             isMutedTrace: true,
                             highlightQuery: highlightQuery,
+                            preferLightweightTables: blocks.count > 8,
+                            contentVersion: contentVersion,
                             liveSubagents: liveSubagents,
                             subagentEntries: subagentEntries,
                             router: router
@@ -371,7 +382,7 @@ struct OrbitMacStepItemRow: View, Equatable {
 
                     OrbitMacCollapsibleRegion(
                         isExpanded: open,
-                        resetIdentity: OrbitMacStageLogic.timelineItemSeq(item)
+                        resetIdentity: itemSeq
                     ) {
                         OrbitMacStageMarkdownView(
                             blocks: blocks,
@@ -380,6 +391,8 @@ struct OrbitMacStepItemRow: View, Equatable {
                             compact: true,
                             isMutedTrace: true,
                             highlightQuery: highlightQuery,
+                            preferLightweightTables: blocks.count > 8,
+                            contentVersion: contentVersion,
                             liveSubagents: liveSubagents,
                             subagentEntries: subagentEntries,
                             router: router

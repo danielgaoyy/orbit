@@ -680,6 +680,8 @@ extension OrbitMacAppStore {
         appLifecycleSequence &+= 1
         let seq = appLifecycleSequence
         isAppCoreInBackground = false
+        backgroundSoftTrimTask?.cancel()
+        backgroundSoftTrimTask = nil
         guard let core = session?.core else { return }
         let previousTask = appLifecycleTask
         appLifecycleTask = Task { @MainActor [weak self] in
@@ -701,6 +703,24 @@ extension OrbitMacAppStore {
         appLifecycleSequence &+= 1
         let seq = appLifecycleSequence
         isAppCoreInBackground = true
+        backgroundSoftTrimTask?.cancel()
+        let capturedGen = sessionGeneration
+        backgroundSoftTrimTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: 90_000_000_000) // 90 seconds hidden/occluded
+            } catch {
+                return
+            }
+            guard let self,
+                  !Task.isCancelled,
+                  self.session != nil,
+                  self.sessionGeneration == capturedGen,
+                  self.isAppCoreInBackground else {
+                return
+            }
+            self.backgroundSoftTrimTask = nil
+            self.performSoftMemoryTrim(keepRecentUnpinned: 2)
+        }
         guard let core = session?.core else { return }
         let previousTask = appLifecycleTask
         appLifecycleTask = Task { @MainActor [weak self] in

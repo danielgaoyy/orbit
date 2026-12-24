@@ -352,15 +352,15 @@ struct OrbitMacStageActivityWaveContainer: View {
             if !hasCandidateActivity {
                 EmptyView()
             } else {
-                let hostsById = Dictionary(uniqueKeysWithValues: store.fleet.hosts.map { ($0.hostId, $0) })
                 let subagents = OrbitMacStageOverviewLogic.collectSubagents(
                     hostId: scope.hostId,
                     parentAgentId: scope.agentId,
                     hostDetailsById: store.fleet.hostDetailsById,
-                    hostsById: hostsById,
+                    hostsById: store.fleet.hostsById,
                     insightsSubagents: insightsSubagents,
                     archivedProviderSubagentKeys: store.ui.archivedProviderSubagentKeys,
-                    backgroundTasks: rawBackgroundTasks
+                    backgroundTasks: rawBackgroundTasks,
+                    fleetSnapshotToken: store.fleet.snapshotToken
                 )
 
                 if let wave = OrbitMacStageOverviewLogic.resolveActivityWave(

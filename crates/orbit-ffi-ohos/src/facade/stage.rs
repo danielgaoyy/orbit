@@ -48,11 +48,12 @@ fn slim_ohos_timeline_item(item: &mut TimelineItemView) {
         // diff syntax tokens; full diffs remain available on demand via `getToolCallDiffJson`.
         let mut remaining = 16usize;
         for df in diff_files.iter_mut() {
-            df.lines.truncate(remaining);
-            for ln in df.lines.iter_mut() {
+            let lines = std::sync::Arc::make_mut(&mut df.lines);
+            lines.truncate(remaining);
+            for ln in lines.iter_mut() {
                 ln.tokens.clear();
             }
-            remaining = remaining.saturating_sub(df.lines.len());
+            remaining = remaining.saturating_sub(lines.len());
         }
         if let ToolCallDetail::FileEdit { unified_diff, .. } = detail {
             *unified_diff = None;

@@ -665,7 +665,12 @@ private struct OrbitMacRemoteFolderEntryRow: View {
                 )
         )
         .onHover { hovering in
-            isHovered = hovering
+            if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                return
+            }
+            if isHovered != hovering {
+                isHovered = hovering
+            }
         }
         .onTapGesture {
             // Single-tap executes immediately (zero 300ms double-click disambiguation lag);

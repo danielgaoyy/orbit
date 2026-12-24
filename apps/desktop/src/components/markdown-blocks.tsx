@@ -648,6 +648,29 @@ const InlineSpans = memo(
 
           if (span.link_url) {
             const href = span.link_url;
+            if (href === "orbit-pending://link") {
+              return (
+                <span
+                  key={idx}
+                  className={cn(
+                    span.inline_code
+                      ? "cursor-default no-underline opacity-85"
+                      : "text-ink-link/80 decoration-ink-link/25 cursor-default underline underline-offset-[3px]",
+                    className,
+                  )}
+                >
+                  {span.math_ml ? (
+                    <InlineMathSpan tex={span.text} mathMl={span.math_ml} />
+                  ) : span.inline_code ? (
+                    <code className="text-ink-link/85 rounded-[5px] bg-black/[0.055] px-1.5 py-[0.5px] align-baseline font-mono text-[0.88em] leading-[1.35] [overflow-wrap:anywhere] dark:bg-white/[0.09]">
+                      {span.text}
+                    </code>
+                  ) : (
+                    span.text
+                  )}
+                </span>
+              );
+            }
             const parsed = parseOrbitLinkTarget(href);
             const linkTitle =
               parsed?.kind === "file"

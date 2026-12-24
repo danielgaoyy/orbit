@@ -11,6 +11,7 @@ struct OrbitMacStageScrollObserverBridge: View {
     @Bindable var controller: OrbitMacStageConversationController
     let scopeKey: String
     let compactMode: Bool
+    var isTurnWindowingActive: Bool = false
     let anchorRegistry: OrbitMacStageTurnAnchorRegistry
     let onFallbackScrollToTurn: (String) -> Void
 
@@ -37,6 +38,7 @@ struct OrbitMacStageScrollObserverBridge: View {
             prependCommitVersion: prependCommitVersion,
             canPaginateTop: canPaginateTop,
             isLoadingOlderTurns: isLoadingOlder,
+            isTurnWindowingActive: isTurnWindowingActive,
             scrollToBottomNonce: controller.scrollToBottomNonce,
             scrollToTurnKey: controller.scrollToTurnKey,
             scrollToTurnNonce: controller.scrollToTurnNonce,
@@ -155,6 +157,7 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
     let prependCommitVersion: UInt64
     let canPaginateTop: Bool
     let isLoadingOlderTurns: Bool
+    var isTurnWindowingActive: Bool = false
     let scrollToBottomNonce: Int
     let scrollToTurnKey: String?
     let scrollToTurnNonce: Int
@@ -234,6 +237,7 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
         private var initialScrollSettled: Bool = false
         private var canPaginateTop: Bool = false
         private var lastIsLoadingOlderTurns: Bool = false
+        private var isTurnWindowingActive: Bool = false
         private var topPaginationLatched: Bool = false
         private var initialScrollToken: UInt64 = 0
         private var explicitScrollBottomToken: UInt64 = 0
@@ -302,6 +306,7 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
             let loadingFinished = lastIsLoadingOlderTurns && !rep.isLoadingOlderTurns
             canPaginateTop = rep.canPaginateTop
             lastIsLoadingOlderTurns = rep.isLoadingOlderTurns
+            isTurnWindowingActive = rep.isTurnWindowingActive
 
             let turnsOrderChanged = !scopeChanged && rep.turnsOrderVersion != lastTurnsOrderVersion
             let keysChanged = scopeChanged
@@ -558,8 +563,15 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
                lastReportedVisibleTurnCount == orderedTurnKeys.count {
                 // Slide windowed turns in small 2-turn increments during live 120Hz scrolling so
                 // upward flicks trickle turns smoothly with >= 4 buffered turns always ahead.
+                // NEVER suppress transitions that reach the first or last turn boundary (otherwise
+                // smaller windowed conversations could get trapped away from the bottom turn).
+                let maxIdx = orderedTurnKeys.count - 1
+                let reachedTopBoundary = (next.lowerBound == 0 && prev.lowerBound > 0)
+                let reachedBottomBoundary = (next.upperBound == maxIdx && prev.upperBound < maxIdx)
                 let hysteresis = 2
-                if abs(prev.lowerBound - next.lowerBound) < hysteresis
+                if !reachedTopBoundary
+                    && !reachedBottomBoundary
+                    && abs(prev.lowerBound - next.lowerBound) < hysteresis
                     && abs(prev.upperBound - next.upperBound) < hysteresis {
                     return
                 }
@@ -607,7 +619,7 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
         private func armWindowMaterializeAnchorIfNeeded() {
             guard !isPinnedToBottom,
                   pendingPrepend == nil,
-                  orderedTurnKeys.count > OrbitMacStageConversationView.windowingTurnThreshold,
+                  (isTurnWindowingActive || orderedTurnKeys.count > OrbitMacStageConversationView.windowingTurnThreshold),
                   let scrollView = observedScrollView,
                   let docView = scrollView.documentView else {
                 return
@@ -703,8 +715,20 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
                     var settled = firstPassOk
                     if self.isPinnedToBottom && !self.isLiveScrolling {
                         let currentHeight = self.observedScrollView?.documentView?.frame.height ?? 0
-                        let needsRelayout = !firstPassOk || abs(currentHeight - heightAfterFirstPass) > 0.5
-                        if self.performScrollToBottom(animated: false, allowLayoutPass: needsRelayout) {
+                        let heightChanged = abs(currentHeight - heightAfterFirstPass) > 0.5
+                        let alreadyAtBottom: Bool = {
+                            guard firstPassOk,
+                                  !heightChanged,
+                                  let sv = self.observedScrollView,
+                                  let doc = sv.documentView else {
+                                return false
+                            }
+                            let geo = self.makeGeometry(scrollView: sv, docView: doc)
+                            return abs(geo.contentOriginY - geo.bottomOriginY) <= 0.5
+                        }()
+                        if alreadyAtBottom {
+                            settled = true
+                        } else if self.performScrollToBottom(animated: false, allowLayoutPass: !firstPassOk || heightChanged) {
                             settled = true
                         }
                     } else if (self.observedScrollView?.documentView?.frame.height ?? 0) > 0 {
@@ -712,7 +736,9 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
                     }
                     if settled {
                         self.initialScrollSettled = true
-                        self.updateActiveTurnFromCurrentBounds()
+                        if !firstPassOk {
+                            self.updateActiveTurnFromCurrentBounds()
+                        }
                     }
                 }
             }
@@ -867,7 +893,7 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
             isPinnedToBottom = false
             // Eagerly move the mounted turn window onto `key` so long windowed transcripts never
             // scroll into a blank viewport of `Color.clear` placeholders during the 0.2s jump.
-            if orderedTurnKeys.count > OrbitMacStageConversationView.longTranscriptWindowThreshold,
+            if (isTurnWindowingActive || orderedTurnKeys.count > OrbitMacStageConversationView.longTranscriptWindowThreshold),
                orderedTurnKeys.contains(key) {
                 let targetWindow = OrbitVisibleTurnWindow(firstKey: key, lastKey: key)
                 lastReportedVisibleWindow = targetWindow
@@ -1333,11 +1359,13 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
             )
             publishActiveTurn(resolved)
 
-            // Keep `visibleTurnWindow` populated whenever scrolled away from bottom or once past
-            // `windowingTurnThreshold` so crossing `longTranscriptWindowThreshold` (20) on an upward
-            // prepend NEVER falls back to `initialTailStartIndex` and unmounts visible top turns.
-            if orderedTurnKeys.count > OrbitMacStageConversationView.windowingTurnThreshold
-                && (!isPinnedToBottom || orderedTurnKeys.count > OrbitMacStageConversationView.longTranscriptWindowThreshold) {
+            // Keep `visibleTurnWindow` populated whenever windowing is active or scrolled away from
+            // bottom so crossing `longTranscriptWindowThreshold` or scrolling down in heavy 4–8 turn
+            // transcripts ALWAYS tracks visible turns and materializes the bottom turn reliably.
+            if (isTurnWindowingActive || orderedTurnKeys.count > OrbitMacStageConversationView.windowingTurnThreshold)
+                && (!isPinnedToBottom
+                    || isTurnWindowingActive
+                    || orderedTurnKeys.count > OrbitMacStageConversationView.longTranscriptWindowThreshold) {
                 let range = resolveVisibleTurnIndexRange(
                     framesByKey: anchorRegistry.framesByKey,
                     orderedTurnKeys: orderedTurnKeys,

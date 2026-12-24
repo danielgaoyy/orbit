@@ -1087,8 +1087,23 @@ final class OrbitStageContainerViewController: NSViewController {
 
     @discardableResult
     private func applyOverviewLayout(_ layout: OrbitOverviewDockLayout) -> Bool {
-        lastAppliedOverviewLayout = layout
         let shouldUpdateSharedCanDock = view.window?.isKeyWindow == true || NSApp.keyWindow == nil
+        let currentScopeKey = store.activeScope?.storageKey ?? "__none__"
+        let hasActiveConversation = store.workspacePanel == .conversation
+            && !store.isDraftNewSession
+            && store.activeScope != nil
+        // Short-circuit duplicate `observeStateChanges` ticks that arrive immediately after
+        // synchronous `stageContextDidChangeNotification` when layout + visibility already match.
+        if lastAppliedOverviewLayout == layout
+            && currentScopeKey == lastOverviewScopeKey
+            && hasActiveConversation == lastOverviewHasActiveConversation
+            && pendingOverviewLayout == nil
+            && (!shouldUpdateSharedCanDock || store.stageCanDockOverview == layout.canDock)
+            && overviewHostState.isDocked == layout.isDocked
+            && isOverviewTargetVisible == layout.isVisible {
+            return false
+        }
+        lastAppliedOverviewLayout = layout
         if shouldUpdateSharedCanDock && store.stageCanDockOverview != layout.canDock {
             store.stageCanDockOverview = layout.canDock
             if layout.canDock && store.isOverviewPopoverOpen {
@@ -1105,10 +1120,6 @@ final class OrbitStageContainerViewController: NSViewController {
         }
         syncOverviewPopoverDismissMonitor(layout: layout)
 
-        let currentScopeKey = store.activeScope?.storageKey ?? "__none__"
-        let hasActiveConversation = store.workspacePanel == .conversation
-            && !store.isDraftNewSession
-            && store.activeScope != nil
         let isSameConversationContext = (currentScopeKey == lastOverviewScopeKey)
             && (hasActiveConversation == lastOverviewHasActiveConversation)
         lastOverviewScopeKey = currentScopeKey

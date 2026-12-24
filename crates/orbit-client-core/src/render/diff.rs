@@ -1,5 +1,7 @@
 //! Structured Git unified diff & intra-line word diff projection.
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 use similar::{ChangeTag, TextDiff};
 
@@ -58,7 +60,7 @@ pub struct DiffFileView {
     pub path: String,
     pub additions: u32,
     pub deletions: u32,
-    pub lines: Vec<DiffLineView>,
+    pub lines: Arc<Vec<DiffLineView>>,
 }
 
 pub(super) const MAX_RENDERED_DIFF_LINES_PER_FILE: usize = 400;
@@ -94,7 +96,7 @@ fn flush_omitted_diff_notice(files: &mut [DiffFileView], omitted_lines: &mut usi
     if *omitted_lines > 0
         && let Some(last) = files.last_mut()
     {
-        last.lines.push(DiffLineView::plain(
+        Arc::make_mut(&mut last.lines).push(DiffLineView::plain(
             DiffLineKind::Meta,
             None,
             None,
@@ -111,7 +113,7 @@ fn push_capped_diff_line(
     max_lines: usize,
 ) {
     if file.lines.len() < max_lines {
-        file.lines.push(line);
+        Arc::make_mut(&mut file.lines).push(line);
     } else {
         *omitted_lines += 1;
     }
@@ -304,7 +306,7 @@ pub fn parse_unified_diff_capped(
                 path,
                 additions: 0,
                 deletions: 0,
-                lines: Vec::new(),
+                lines: Arc::new(Vec::new()),
             });
             old_ln = 0;
             new_ln = 0;
@@ -317,7 +319,7 @@ pub fn parse_unified_diff_capped(
                 path: "Working Tree".to_string(),
                 additions: 0,
                 deletions: 0,
-                lines: Vec::new(),
+                lines: Arc::new(Vec::new()),
             });
         }
 
@@ -480,7 +482,7 @@ pub fn diff_two_texts(path: &str, old_text: &str, new_text: &str) -> DiffFileVie
         path: path.to_string(),
         additions: 0,
         deletions: 0,
-        lines: Vec::new(),
+        lines: Arc::new(Vec::new()),
     };
     let mut omitted_lines = 0usize;
 
@@ -533,7 +535,7 @@ pub fn diff_two_texts(path: &str, old_text: &str, new_text: &str) -> DiffFileVie
     }
 
     if omitted_lines > 0 {
-        file.lines.push(DiffLineView::plain(
+        Arc::make_mut(&mut file.lines).push(DiffLineView::plain(
             DiffLineKind::Meta,
             None,
             None,
@@ -582,9 +584,10 @@ fn enrich_diff_file_highlights_and_intraline(
         if !code_indices.is_empty() {
             let cap = code_indices.len().min(MAX_RENDERED_DIFF_LINES_PER_FILE);
             let highlighted = highlight_code_lines_capped_arc(lang, &joined, cap);
+            let lines_mut = Arc::make_mut(&mut file.lines);
             for (line_pos, &line_idx) in code_indices.iter().enumerate() {
                 if let Some(hl) = highlighted.get(line_pos) {
-                    file.lines[line_idx].tokens = hl.tokens.clone();
+                    lines_mut[line_idx].tokens = hl.tokens.clone();
                 }
             }
             *remaining_highlight_budget =
@@ -593,34 +596,35 @@ fn enrich_diff_file_highlights_and_intraline(
     }
 
     // 2. Word-level intra-line diff for paired Removed/Added batches
+    let lines_mut = Arc::make_mut(&mut file.lines);
     let mut i = 0usize;
-    let total = file.lines.len();
+    let total = lines_mut.len();
     while i < total {
-        if file.lines[i].kind != DiffLineKind::Removed {
+        if lines_mut[i].kind != DiffLineKind::Removed {
             i += 1;
             continue;
         }
         let rem_start = i;
-        while i < total && file.lines[i].kind == DiffLineKind::Removed {
+        while i < total && lines_mut[i].kind == DiffLineKind::Removed {
             i += 1;
         }
         let rem_end = i;
         let add_start = i;
-        while i < total && file.lines[i].kind == DiffLineKind::Added {
+        while i < total && lines_mut[i].kind == DiffLineKind::Added {
             i += 1;
         }
         let add_end = i;
 
         let pair_count = (rem_end - rem_start).min(add_end - add_start).min(32);
         for k in 0..pair_count {
-            let old_s = file.lines[rem_start + k].content.as_str();
-            let new_s = file.lines[add_start + k].content.as_str();
+            let old_s = lines_mut[rem_start + k].content.as_str();
+            let new_s = lines_mut[add_start + k].content.as_str();
             if old_s.len() > 2048 || new_s.len() > 2048 || old_s == new_s {
                 continue;
             }
             let (old_spans, new_spans) = compute_intraline_word_spans(old_s, new_s);
-            file.lines[rem_start + k].inline_changes = old_spans;
-            file.lines[add_start + k].inline_changes = new_spans;
+            lines_mut[rem_start + k].inline_changes = old_spans;
+            lines_mut[add_start + k].inline_changes = new_spans;
         }
     }
 }

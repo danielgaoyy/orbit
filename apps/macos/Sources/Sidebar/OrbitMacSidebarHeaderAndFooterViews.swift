@@ -213,19 +213,28 @@ struct OrbitMacSidebarProjectsHeaderView: View {
 // MARK: - Raycast-Style Sidebar Bottom Upgrade Pill (Replaces Top-of-Stage Banner)
 
 enum OrbitMacSidebarUpdatePillModel: Equatable {
+    enum AppInstallPhase: Equatable {
+        case downloading
+        case verifying
+        case installing
+    }
+
     case upgradingFleet(completed: Int, total: Int, currentHost: String)
+    case installingAppUpdate(version: String?, progress: Double?, detail: String, phase: AppInstallPhase)
+    case pausedWithFailures(failedHostId: String?, summary: String)
     case appUpdate(version: String?, isReadyToRelaunch: Bool)
-    case pausedWithFailures(summary: String)
     case daemonBehind(host: FfiHostCard, daemonVersion: String, clientVersion: String, isUpgrading: Bool)
 
     var id: String {
         switch self {
         case let .upgradingFleet(completed, total, _):
             return "upgrading-fleet:\(completed)/\(total)"
+        case let .installingAppUpdate(version, _, _, phase):
+            return "installing-app:\(version ?? "latest"):\(phase)"
+        case let .pausedWithFailures(_, summary):
+            return "paused:\(summary)"
         case let .appUpdate(version, isReady):
             return "app-update:\(version ?? "ready"):\(isReady)"
-        case let .pausedWithFailures(summary):
-            return "paused:\(summary)"
         case let .daemonBehind(host, daemonVersion, _, isUpgrading):
             return "daemon:\(host.hostId):\(daemonVersion):\(isUpgrading)"
         }
@@ -242,26 +251,35 @@ enum OrbitMacSidebarUpdatePillModel: Equatable {
         clientVersion: String,
         dismissedVersionMismatchByHost: [String: String]
     ) -> OrbitMacSidebarUpdatePillModel? {
-        // 1. Active fleet upgrade progress.
-        if case let .upgradingRemoteFleet(currentHost, completed, total) = updaterStatus {
+        // 1. Active fleet or desktop self-update progress (highest priority, non-dismissible).
+        switch updaterStatus {
+        case let .upgradingRemoteFleet(currentHost, completed, total):
             return .upgradingFleet(completed: completed, total: total, currentHost: currentHost)
+        case let .downloadingAppUpdate(version, progress, detail):
+            return .installingAppUpdate(version: version, progress: progress, detail: detail, phase: .downloading)
+        case let .verifyingAppUpdate(version, detail):
+            return .installingAppUpdate(version: version, progress: nil, detail: detail, phase: .verifying)
+        case let .installingAppUpdate(version, detail):
+            return .installingAppUpdate(version: version, progress: nil, detail: detail, phase: .installing)
+        default:
+            break
         }
 
-        // 2. App update available or downloaded and ready to relaunch.
-        let cleanAvailable = availableUpdateVersion?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let hasAvailable = (cleanAvailable?.isEmpty == false)
-        let isReady = updaterStatus == .readyToRelaunch
-        if hasAvailable || isReady {
-            let dismissKey = cleanAvailable ?? "ready"
-            if dismissedAppUpdateVersion != dismissKey {
-                return .appUpdate(version: hasAvailable ? cleanAvailable : nil, isReadyToRelaunch: isReady)
-            }
-        }
-
-        // 3. Fleet upgrade paused with remote host failures.
-        if case let .pausedWithFailures(_, summary) = updaterStatus,
+        // 2. Fleet upgrade paused with remote host failures (must outrank `.appUpdate` so failures
+        //    always surface "Update paused / Review" instead of getting shadowed by the available version).
+        if case let .pausedWithFailures(failedHostIds, summary) = updaterStatus,
            dismissedPausedUpdateSummary != summary {
-            return .pausedWithFailures(summary: summary)
+            return .pausedWithFailures(failedHostId: failedHostIds.first, summary: summary)
+        }
+
+        // 3. App update strictly newer than this build (available or ready to relaunch).
+        let cleanAvailable = availableUpdateVersion?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if OrbitMacUpdaterController.isNewerAvailableVersion(cleanAvailable, than: clientVersion),
+           let version = cleanAvailable {
+            let isReady = updaterStatus == .readyToRelaunch
+            if dismissedAppUpdateVersion != version {
+                return .appUpdate(version: version, isReadyToRelaunch: isReady)
+            }
         }
 
         // 4. Active host (or first online host) daemon strictly behind protocol + semver.
@@ -306,7 +324,7 @@ struct OrbitMacSidebarUpdatePill: View {
 
     private var iconName: String {
         switch model {
-        case .upgradingFleet:
+        case .upgradingFleet, .installingAppUpdate:
             return "arrow.down.circle.fill"
         case let .appUpdate(_, isReady):
             return isReady ? "checkmark.circle.fill" : "arrow.down.circle.fill"
@@ -319,7 +337,7 @@ struct OrbitMacSidebarUpdatePill: View {
 
     private var iconTint: Color {
         switch model {
-        case .upgradingFleet, .appUpdate:
+        case .upgradingFleet, .installingAppUpdate, .appUpdate:
             return palette.direct
         case .pausedWithFailures, .daemonBehind:
             return palette.warning
@@ -328,7 +346,7 @@ struct OrbitMacSidebarUpdatePill: View {
 
     private var isBusy: Bool {
         switch model {
-        case .upgradingFleet:
+        case .upgradingFleet, .installingAppUpdate:
             return true
         case let .daemonBehind(_, _, _, isUpgrading):
             return isUpgrading
@@ -341,6 +359,19 @@ struct OrbitMacSidebarUpdatePill: View {
         switch model {
         case let .upgradingFleet(completed, total, _):
             return OrbitL10n.fmt("Updating %d/%d…", completed, total)
+        case let .installingAppUpdate(_, progress, _, phase):
+            switch phase {
+            case .downloading:
+                if let progress {
+                    let pct = min(max(Int((progress * 100.0).rounded()), 0), 100)
+                    return OrbitL10n.fmt("Downloading %d%%…", pct)
+                }
+                return OrbitL10n.tr("Downloading…")
+            case .verifying:
+                return OrbitL10n.tr("Verifying…")
+            case .installing:
+                return OrbitL10n.tr("Installing…")
+            }
         case let .appUpdate(version, isReady):
             if let version, !version.isEmpty {
                 return OrbitL10n.fmt("Update %@", version)
@@ -361,7 +392,7 @@ struct OrbitMacSidebarUpdatePill: View {
 
     private var actionTitle: String? {
         switch model {
-        case .upgradingFleet:
+        case .upgradingFleet, .installingAppUpdate:
             return nil
         case .appUpdate:
             return OrbitL10n.tr("Update")
@@ -376,12 +407,14 @@ struct OrbitMacSidebarUpdatePill: View {
         switch model {
         case let .upgradingFleet(completed, total, currentHost):
             return "\(OrbitL10n.fmt("Updating %d/%d…", completed, total)) \(currentHost)"
+        case let .installingAppUpdate(_, _, detail, _):
+            return detail.isEmpty ? OrbitL10n.tr("Installing…") : detail
         case let .appUpdate(version, _):
             if let version, !version.isEmpty {
                 return "\(OrbitL10n.fmt("Update %@", version)) · \(OrbitL10n.tr("Upgrade remote fleet hosts and install Orbit update"))"
             }
             return OrbitL10n.tr("Upgrade remote fleet hosts and install Orbit update")
-        case let .pausedWithFailures(summary):
+        case let .pausedWithFailures(_, summary):
             return summary
         case let .daemonBehind(host, daemonVersion, clientVersion, _):
             let header = OrbitL10n.fmt("%@ daemon is behind this Orbit build", host.displayName)
@@ -460,27 +493,14 @@ struct OrbitMacSidebarUpdatePill: View {
 
     private func performAction() {
         switch model {
-        case .upgradingFleet:
+        case .upgradingFleet, .installingAppUpdate:
             return
         case .appUpdate:
-            guard let core = store.session?.core else {
-                store.showToast(OrbitL10n.tr("Orbit Core is not ready yet"), style: .warning)
-                return
-            }
             Task { @MainActor in
-                let errors = await store.updater.installAvailableUpdateWithRemoteGate(
-                    core: core,
-                    hosts: store.fleet.hosts
-                )
-                if !errors.isEmpty {
-                    store.showToast(errors.joined(separator: " · "), style: .warning)
-                } else if !store.updater.isSparkleLinked,
-                          let releaseURL = store.updater.availableUpdateReleaseNotesURL {
-                    NSWorkspace.shared.open(releaseURL)
-                }
+                await store.runUnifiedFleetAndAppUpgrade()
             }
-        case .pausedWithFailures:
-            onOpenHostsSettings(nil)
+        case let .pausedWithFailures(failedHostId, _):
+            onOpenHostsSettings(failedHostId)
         case let .daemonBehind(host, _, clientVersion, isUpgrading):
             guard !isUpgrading else { return }
             let targetVer = clientVersion.isEmpty ? nil : clientVersion
@@ -513,11 +533,11 @@ struct OrbitMacSidebarUpdatePill: View {
 
     private func performDismiss() {
         switch model {
-        case .upgradingFleet:
+        case .upgradingFleet, .installingAppUpdate:
             return
         case let .appUpdate(version, _):
             store.ui.dismissedAppUpdateVersion = version?.isEmpty == false ? version : "ready"
-        case let .pausedWithFailures(summary):
+        case let .pausedWithFailures(_, summary):
             store.ui.dismissedPausedUpdateSummary = summary
         case let .daemonBehind(host, daemonVersion, _, _):
             let key = daemonVersion.isEmpty ? "proto-\(host.daemonProtocolVersion ?? 0)" : daemonVersion
@@ -542,11 +562,17 @@ struct OrbitMacSidebarFooterView: View {
     var body: some View {
         let isUpdaterBusy: Bool = {
             switch store.updater.status {
-            case .checking, .upgradingRemoteFleet: return true
-            default: return false
+            case .checking, .upgradingRemoteFleet, .downloadingAppUpdate, .verifyingAppUpdate, .installingAppUpdate:
+                return true
+            default:
+                return false
             }
         }()
         let hasUpdateReady = store.updater.status == .readyToRelaunch
+            && OrbitMacUpdaterController.isNewerAvailableVersion(
+                store.updater.availableUpdateVersion,
+                than: clientBundleVersion
+            )
         let pillHeight: CGFloat = max(32, sizing.rowHeight + 2)
         let updatePillModel = OrbitMacSidebarUpdatePillModel.resolve(
             updaterStatus: store.updater.status,

@@ -177,13 +177,22 @@ struct OrbitMacUserPromptBubble: View, Equatable {
     }
 
     private var bubbleBody: some View {
-        OrbitMacUserPromptPillView(
+        let promptIdentity: (scope: String, seq: UInt64) = {
+            if let id = Self.settledIdentity(item) {
+                return ("prompt-bubble::\(id.id)", id.seq)
+            }
+            let seq = OrbitMacStageLogic.timelineItemSeq(item)
+            return ("prompt-bubble::\(seq)", seq)
+        }()
+        return OrbitMacUserPromptPillView(
             presentation: presentation,
             precomputedBlocks: precomputedBlocks,
             rawPromptContainsWireScaffolding: rawPromptContainsWireScaffolding,
             density: density,
             highlightQuery: highlightQuery,
             router: router,
+            promptScopeKey: promptIdentity.scope,
+            promptSeq: promptIdentity.seq,
             badgeChip: { promptBadgeChip($0) }
         )
         .frame(maxWidth: density.stageMaxReadingWidth * 0.80, alignment: .trailing)
@@ -251,6 +260,8 @@ struct OrbitMacUserPromptPillView<BadgeView: View>: View {
     let density: OrbitPlatformDensity
     let highlightQuery: String
     let router: OrbitMacStageActionRouter
+    var promptScopeKey: String = "prompt-bubble"
+    var promptSeq: UInt64 = 0
     @ViewBuilder let badgeChip: (FfiPromptBadge) -> BadgeView
 
     @Environment(\.orbitPalette) private var palette
@@ -291,6 +302,12 @@ struct OrbitMacUserPromptPillView<BadgeView: View>: View {
                             density: density,
                             isBubble: true,
                             highlightQuery: highlightQuery,
+                            contentVersion: OrbitMacStageMarkdownView.stableContentVersion(
+                                scopeKey: promptScopeKey,
+                                seq: promptSeq,
+                                text: presentation.cleanText,
+                                blockCount: precomputedBlocks.count
+                            ),
                             router: router
                         )
                         .equatable()

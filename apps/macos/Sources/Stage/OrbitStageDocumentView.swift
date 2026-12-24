@@ -1,6 +1,7 @@
 import AppKit
 import CoreText
 import Foundation
+import OrbitAppleDesign
 
 // MARK: - 120Hz Virtualized AppKit Document View (`apple-native-client-rfc.md` §5.2)
 
@@ -77,7 +78,8 @@ public final class OrbitStageDocumentView: NSView, @preconcurrency NSTextFinderC
 
     private let measurementCache: NSCache<NSString, CachedMeasurement> = {
         let cache = NSCache<NSString, CachedMeasurement>()
-        cache.countLimit = 2_000
+        cache.countLimit = 256
+        cache.totalCostLimit = 4 * 1024 * 1024
         return cache
     }()
 
@@ -85,7 +87,8 @@ public final class OrbitStageDocumentView: NSView, @preconcurrency NSTextFinderC
     /// so 120Hz scrolling, drag selection, and `NSTextFinder` hit-testing never recreate `CTFrame`s per pass.
     private let frameCache: NSCache<NSString, CachedCTFrame> = {
         let cache = NSCache<NSString, CachedCTFrame>()
-        cache.countLimit = 2_000
+        cache.countLimit = 256
+        cache.totalCostLimit = 4 * 1024 * 1024
         return cache
     }()
 
@@ -108,6 +111,7 @@ public final class OrbitStageDocumentView: NSView, @preconcurrency NSTextFinderC
         autoresizingMask = [.width]
         textFinder.client = self
         textFinder.isIncrementalSearchingEnabled = true
+        Self.registerLiveInstanceForMemoryPurge(self)
     }
 
     required init?(coder: NSCoder) {
@@ -116,6 +120,23 @@ public final class OrbitStageDocumentView: NSView, @preconcurrency NSTextFinderC
         autoresizingMask = [.width]
         textFinder.client = self
         textFinder.isIncrementalSearchingEnabled = true
+        Self.registerLiveInstanceForMemoryPurge(self)
+    }
+
+    private static let liveInstances = NSHashTable<OrbitStageDocumentView>.weakObjects()
+    private static var didRegisterPurgeHook = false
+
+    private static func registerLiveInstanceForMemoryPurge(_ view: OrbitStageDocumentView) {
+        liveInstances.add(view)
+        guard !didRegisterPurgeHook else { return }
+        didRegisterPurgeHook = true
+        OrbitDesignCacheManager.registerPurgeHook("OrbitStageDocumentView") {
+            Task { @MainActor in
+                for view in OrbitStageDocumentView.liveInstances.allObjects {
+                    view.clearCaches()
+                }
+            }
+        }
     }
 
     // MARK: - Data Updates & Synchronous O(K) Prepend Anchor Preservation
@@ -230,7 +251,8 @@ public final class OrbitStageDocumentView: NSView, @preconcurrency NSTextFinderC
                         nil
                     )
                     let size = CGSize(width: ceil(suggested.width), height: ceil(suggested.height))
-                    measurementCache.setObject(CachedMeasurement(framesetter: fs, size: size), forKey: cacheKey)
+                    let estCost = max(256, entry.attributedText.length * 16)
+                    measurementCache.setObject(CachedMeasurement(framesetter: fs, size: size), forKey: cacheKey, cost: estCost)
                     framesetter = fs
                     measuredHeight = size.height
                 }
@@ -469,7 +491,8 @@ public final class OrbitStageDocumentView: NSView, @preconcurrency NSTextFinderC
         let localPath = CGPath(rect: CGRect(origin: .zero, size: slot.textRect.size), transform: nil)
         let frame = CTFramesetterCreateFrame(framesetter, CFRange(location: 0, length: 0), localPath, nil)
         if let key = slot.frameCacheKey {
-            frameCache.setObject(CachedCTFrame(frame: frame), forKey: key)
+            let textLen = slot.entryIndex < entries.count ? entries[slot.entryIndex].attributedText.length : 0
+            frameCache.setObject(CachedCTFrame(frame: frame), forKey: key, cost: max(256, textLen * 16))
         }
         return frame
     }
@@ -485,7 +508,7 @@ public final class OrbitStageDocumentView: NSView, @preconcurrency NSTextFinderC
         ctx.scaleBy(x: 1, y: -1)
 
         if let selectionRange, selectionRange.length > 0 {
-            ctx.setFillColor(NSColor.selectedTextBackgroundColor.withAlphaComponent(0.55).cgColor)
+            ctx.setFillColor(NSColor.selectedTextBackgroundColor.cgColor)
             for rect in localCoreTextRects(in: frame, for: selectionRange) {
                 ctx.fill(rect)
             }

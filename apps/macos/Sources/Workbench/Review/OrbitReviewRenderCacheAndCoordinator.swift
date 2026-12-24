@@ -35,6 +35,15 @@ final class OrbitReviewDiffRenderCache {
     private var attributedLineOrder: [String] = []
     private var nsAttributedLineByKey: [String: NSAttributedString] = [:]
     private var nsAttributedLineOrder: [String] = []
+    private var inFlightArtifactKeys: Set<String> = []
+
+    func beginArtifactBuild(forKey key: String) -> Bool {
+        inFlightArtifactKeys.insert(key).inserted
+    }
+
+    func endArtifactBuild(forKey key: String) {
+        inFlightArtifactKeys.remove(key)
+    }
 
     func cachedHunks(forKey key: String) -> [Int: OrbitDiffHunk]? {
         hunksByKey[key]
@@ -408,16 +417,10 @@ final class OrbitReviewDiffRenderCache {
         codeFontSize: CGFloat,
         palette: OrbitPalette
     ) -> NSAttributedString {
-        let regularFont = NSFont.monospacedSystemFont(ofSize: codeFontSize, weight: .regular)
-        let boldFont = NSFont.monospacedSystemFont(ofSize: codeFontSize, weight: .semibold)
-        let italicFont: NSFont = {
-            let desc = regularFont.fontDescriptor.withSymbolicTraits(.italic)
-            return NSFont(descriptor: desc, size: codeFontSize) ?? regularFont
-        }()
-        let boldItalicFont: NSFont = {
-            let desc = boldFont.fontDescriptor.withSymbolicTraits(.italic)
-            return NSFont(descriptor: desc, size: codeFontSize) ?? boldFont
-        }()
+        let regularFont = OrbitPlatformDensity.resolveNSFont(family: nil, size: codeFontSize, weight: .regular, italic: false, monospaced: true)
+        let boldFont = OrbitPlatformDensity.resolveNSFont(family: nil, size: codeFontSize, weight: .semibold, italic: false, monospaced: true)
+        let italicFont = OrbitPlatformDensity.resolveNSFont(family: nil, size: codeFontSize, weight: .regular, italic: true, monospaced: true)
+        let boldItalicFont = OrbitPlatformDensity.resolveNSFont(family: nil, size: codeFontSize, weight: .semibold, italic: true, monospaced: true)
         let tabStyle = NSMutableParagraphStyle()
         let spaceAdvance = (" " as NSString).size(withAttributes: [.font: regularFont]).width
         tabStyle.defaultTabInterval = max(16, spaceAdvance * 4)
@@ -906,7 +909,7 @@ enum OrbitScopedGitCoordinator {
         if let matched = review.diffFiles.first(where: { $0.path == trimmed }) ?? review.diffFiles.first,
            !matched.lines.isEmpty
         {
-            store.workbench.untrackedFileDiffsByKey[cacheKey] = matched
+            store.workbench.setUntrackedFileDiff(matched, forKey: cacheKey)
             return matched
         }
         return store.workbench.untrackedFileDiffsByKey[cacheKey]

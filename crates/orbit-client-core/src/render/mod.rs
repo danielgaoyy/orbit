@@ -6,7 +6,9 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::fmt;
+use std::ops::Deref;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use serde::{Deserialize, Serialize};
@@ -17,11 +19,13 @@ use syntect::parsing::{ParseState, ScopeStack, SyntaxSet};
 use syntect::util::LinesWithEndings;
 
 mod diff;
+mod streaming;
 mod terminal;
 #[cfg(test)]
 mod tests;
 
 pub use diff::*;
+pub use streaming::STREAMING_PENDING_LINK_URL;
 pub use terminal::*;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +66,170 @@ pub struct TableRowView {
 pub const DARK_PLAIN_FG_HEX: &str = "#E2E8F0";
 pub const LIGHT_PLAIN_FG_HEX: &str = "#24292F";
 
+/// Compact 8-byte inline `#RRGGBB` color string (`Copy`, zero heap allocation, `Deref<Target = str>`).
+/// Eliminates two heap `String` allocations per `HighlightedTokenView` while preserving exact
+/// `"#RRGGBB"` JSON wire serialization across Desktop, Apple, Android, and HarmonyOS clients.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HexColor {
+    bytes: [u8; 7],
+    len: u8,
+}
+
+impl HexColor {
+    pub const EMPTY: Self = Self {
+        bytes: [0; 7],
+        len: 0,
+    };
+
+    pub const DARK_PLAIN: Self = Self::from_static_hex(DARK_PLAIN_FG_HEX);
+    pub const LIGHT_PLAIN: Self = Self::from_static_hex(LIGHT_PLAIN_FG_HEX);
+
+    pub const fn from_static_hex(s: &'static str) -> Self {
+        let src = s.as_bytes();
+        let n = if src.len() <= 7 { src.len() } else { 7 };
+        let mut bytes = [0u8; 7];
+        let mut i = 0;
+        while i < n {
+            bytes[i] = src[i];
+            i += 1;
+        }
+        Self {
+            bytes,
+            len: n as u8,
+        }
+    }
+
+    #[inline]
+    pub const fn from_rgb(r: u8, g: u8, b: u8) -> Self {
+        Self {
+            bytes: [
+                b'#',
+                HEX_DIGITS[(r >> 4) as usize],
+                HEX_DIGITS[(r & 0x0F) as usize],
+                HEX_DIGITS[(g >> 4) as usize],
+                HEX_DIGITS[(g & 0x0F) as usize],
+                HEX_DIGITS[(b >> 4) as usize],
+                HEX_DIGITS[(b & 0x0F) as usize],
+            ],
+            len: 7,
+        }
+    }
+
+    #[inline]
+    pub fn from_str_lossy(s: &str) -> Self {
+        let raw = s.as_bytes();
+        if raw.is_empty() || raw.len() > 7 || !s.is_ascii() {
+            return Self::EMPTY;
+        }
+        let mut bytes = [0u8; 7];
+        bytes[..raw.len()].copy_from_slice(raw);
+        Self {
+            bytes,
+            len: raw.len() as u8,
+        }
+    }
+
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        let len = usize::from(self.len).min(7);
+        std::str::from_utf8(&self.bytes[..len]).unwrap_or("")
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl Default for HexColor {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+impl Deref for HexColor {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_str()
+    }
+}
+
+impl AsRef<str> for HexColor {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Debug for HexColor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl fmt::Display for HexColor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl From<&str> for HexColor {
+    #[inline]
+    fn from(s: &str) -> Self {
+        Self::from_str_lossy(s)
+    }
+}
+
+impl From<String> for HexColor {
+    #[inline]
+    fn from(s: String) -> Self {
+        Self::from_str_lossy(&s)
+    }
+}
+
+impl From<HexColor> for String {
+    #[inline]
+    fn from(c: HexColor) -> Self {
+        c.as_str().to_string()
+    }
+}
+
+impl PartialEq<&str> for HexColor {
+    #[inline]
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<str> for HexColor {
+    #[inline]
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<String> for HexColor {
+    #[inline]
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Serialize for HexColor {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for HexColor {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = Cow::<'de, str>::deserialize(deserializer)?;
+        Ok(Self::from_str_lossy(&s))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SyntaxThemeKind {
@@ -69,16 +237,16 @@ pub enum SyntaxThemeKind {
     Light,
 }
 
-fn default_light_fg_hex_string() -> String {
-    LIGHT_PLAIN_FG_HEX.to_string()
+fn default_light_fg_hex_color() -> HexColor {
+    HexColor::LIGHT_PLAIN
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HighlightedTokenView {
     pub text: String,
-    pub fg_hex: String,
-    #[serde(default = "default_light_fg_hex_string")]
-    pub light_fg_hex: String,
+    pub fg_hex: HexColor,
+    #[serde(default = "default_light_fg_hex_color")]
+    pub light_fg_hex: HexColor,
     pub bold: bool,
     pub italic: bool,
 }
@@ -106,7 +274,7 @@ pub enum RichBlockView {
     CodeBlock {
         language: String,
         raw_code: String,
-        lines: Vec<HighlightedLineView>,
+        lines: Arc<Vec<HighlightedLineView>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         diagram_kind: Option<String>,
         #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -155,9 +323,48 @@ pub enum RichBlockView {
     HorizontalRule,
 }
 
-fn syntax_set() -> &'static SyntaxSet {
-    static PS: OnceLock<SyntaxSet> = OnceLock::new();
-    PS.get_or_init(SyntaxSet::load_defaults_newlines)
+fn syntax_set_slot() -> &'static RwLock<Option<Arc<SyntaxSet>>> {
+    static PS: OnceLock<RwLock<Option<Arc<SyntaxSet>>>> = OnceLock::new();
+    PS.get_or_init(|| RwLock::new(None))
+}
+
+fn syntax_set_arc() -> Arc<SyntaxSet> {
+    if let Ok(guard) = syntax_set_slot().read()
+        && let Some(existing) = guard.as_ref()
+    {
+        return Arc::clone(existing);
+    }
+    if let Ok(mut guard) = syntax_set_slot().write() {
+        if let Some(existing) = guard.as_ref() {
+            return Arc::clone(existing);
+        }
+        let loaded = Arc::new(SyntaxSet::load_defaults_newlines());
+        *guard = Some(Arc::clone(&loaded));
+        return loaded;
+    }
+    Arc::new(SyntaxSet::load_defaults_newlines())
+}
+
+/// Releases the lazily-loaded `syntect` `SyntaxSet` and all compiled `fancy-regex` grammar
+/// engines so idle / memory-pressured clients can return 40–90 MiB to the OS and re-load on demand.
+/// Returns `true` if a loaded `SyntaxSet` was evicted.
+pub fn clear_syntax_set_cache() -> bool {
+    let evicted = if let Ok(mut guard) = syntax_set_slot().write() {
+        guard.take()
+    } else {
+        None
+    };
+    if let Some(ref old_ps) = evicted
+        && let Ok(mut streaming_guard) = streaming_code_highlight_cache().lock()
+    {
+        streaming_guard.entries.retain(|entry| {
+            entry
+                .engine
+                .as_ref()
+                .is_none_or(|eng| !Arc::ptr_eq(&eng.ps, old_ps))
+        });
+    }
+    evicted.is_some()
 }
 
 fn bundled_theme_set() -> &'static ThemeSet {
@@ -196,76 +403,8 @@ pub fn default_plain_fg_hex(kind: SyntaxThemeKind) -> &'static str {
     }
 }
 
-/// Heal an unclosed fenced code block or trailing unclosed display math block (`$$` / `\[`)
-/// while assistant tokens are still streaming so the UI never flickers.
-/// Returns `(healed_markdown, had_unclosed_code_fence)`.
-fn heal_streaming_fences(markdown: &str) -> (Cow<'_, str>, bool) {
-    let mut open_fence: Option<&str> = None;
-    let mut open_dollar_block = false;
-    let mut open_bracket_block = false;
-
-    for line in markdown.lines() {
-        let trimmed = line.trim_start();
-        let fence_marker = if trimmed.starts_with("````") {
-            Some("````")
-        } else if trimmed.starts_with("```") {
-            Some("```")
-        } else if trimmed.starts_with("~~~") {
-            Some("~~~")
-        } else {
-            None
-        };
-
-        if let Some(marker) = fence_marker {
-            match open_fence {
-                None => open_fence = Some(marker),
-                Some(active) if active == marker && trimmed.trim() == active => {
-                    open_fence = None;
-                }
-                _ => {}
-            }
-            continue;
-        }
-
-        if open_fence.is_some() {
-            continue;
-        }
-
-        let clean = trimmed.trim();
-        if open_dollar_block {
-            if clean == "$$" || clean.ends_with("$$") {
-                open_dollar_block = false;
-            }
-        } else if open_bracket_block {
-            if clean.contains("\\]") {
-                open_bracket_block = false;
-            }
-        } else if clean == "$$" {
-            open_dollar_block = true;
-        } else if let Some(rest) = clean.strip_prefix("$$") {
-            if !rest.contains("$$") {
-                open_dollar_block = true;
-            }
-        } else if let Some(rest) = clean.strip_prefix("\\[")
-            && !rest.contains("\\]")
-        {
-            open_bracket_block = true;
-        }
-    }
-
-    if let Some(unclosed) = open_fence {
-        (Cow::Owned(format!("{markdown}\n{unclosed}")), true)
-    } else if open_dollar_block {
-        (Cow::Owned(format!("{markdown}\n$$")), false)
-    } else if open_bracket_block {
-        (Cow::Owned(format!("{markdown}\n\\]")), false)
-    } else {
-        (Cow::Borrowed(markdown), false)
-    }
-}
-
-/// Fast plain-token code line builder used for actively streaming unclosed code blocks
-/// so incremental token chunks never invoke `syntect` or pollute the global LRU highlight cache.
+/// Fast plain-token code line builder used when syntax highlighting is disabled or for single
+/// actively typing partial lines.
 fn plain_code_lines(code: &str) -> Vec<HighlightedLineView> {
     let mut out: Vec<HighlightedLineView> = LinesWithEndings::from(code)
         .enumerate()
@@ -273,8 +412,8 @@ fn plain_code_lines(code: &str) -> Vec<HighlightedLineView> {
             line_number: (idx + 1) as u32,
             tokens: vec![HighlightedTokenView {
                 text: line.trim_end_matches(&['\r', '\n'][..]).to_string(),
-                fg_hex: DARK_PLAIN_FG_HEX.to_string(),
-                light_fg_hex: LIGHT_PLAIN_FG_HEX.to_string(),
+                fg_hex: HexColor::DARK_PLAIN,
+                light_fg_hex: HexColor::LIGHT_PLAIN,
                 bold: false,
                 italic: false,
             }],
@@ -285,8 +424,8 @@ fn plain_code_lines(code: &str) -> Vec<HighlightedLineView> {
             line_number: 1,
             tokens: vec![HighlightedTokenView {
                 text: code.to_string(),
-                fg_hex: DARK_PLAIN_FG_HEX.to_string(),
-                light_fg_hex: LIGHT_PLAIN_FG_HEX.to_string(),
+                fg_hex: HexColor::DARK_PLAIN,
+                light_fg_hex: HexColor::LIGHT_PLAIN,
                 bold: false,
                 italic: false,
             }],
@@ -370,8 +509,32 @@ pub fn highlight_code_lines(language: &str, code: &str) -> Vec<HighlightedLineVi
     highlight_code_lines_capped(language, code, usize::MAX)
 }
 
-const CODE_HIGHLIGHT_CACHE_CAP: usize = 512;
+const CODE_HIGHLIGHT_CACHE_CAP: usize = 256;
+const CODE_HIGHLIGHT_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 const CODE_HIGHLIGHT_MAX_CACHE_BYTES: usize = 128 * 1024;
+
+fn estimate_highlighted_entry_bytes(
+    lang_token: &str,
+    code: &str,
+    lines: &[HighlightedLineView],
+) -> usize {
+    let mut total = lang_token.len().saturating_add(code.len()).saturating_add(
+        lines
+            .len()
+            .saturating_mul(std::mem::size_of::<HighlightedLineView>()),
+    );
+    for line in lines {
+        total = total.saturating_add(
+            line.tokens
+                .capacity()
+                .saturating_mul(std::mem::size_of::<HighlightedTokenView>()),
+        );
+        for tok in &line.tokens {
+            total = total.saturating_add(tok.text.capacity());
+        }
+    }
+    total.max(64)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct CodeHighlightCacheKey {
@@ -387,9 +550,11 @@ struct CodeHighlightBucketEntry {
     lang_token: Box<str>,
     raw_code: Arc<str>,
     lines: Arc<Vec<HighlightedLineView>>,
+    estimated_bytes: usize,
 }
 
-/// True LRU cache for dual-theme syntax-highlighted code blocks.
+/// True LRU cache for dual-theme syntax-highlighted code blocks bounded by BOTH entry count
+/// and estimated heap bytes.
 ///
 /// Tracks recency via monotonic `gen` stamps in a `VecDeque` with lazy stale-skipping
 /// and bounded compaction so `get()` promotes hits to MRU in amortized O(1) time
@@ -398,24 +563,33 @@ struct CodeHighlightLruCache {
     order: VecDeque<(CodeHighlightCacheKey, u64, u64)>,
     entries: HashMap<CodeHighlightCacheKey, Vec<CodeHighlightBucketEntry>>,
     total_entries: usize,
+    total_bytes: usize,
     next_id: u64,
     gen_counter: u64,
     capacity: usize,
+    max_bytes: usize,
 }
 
 impl CodeHighlightLruCache {
     fn new() -> Self {
-        Self::with_capacity(CODE_HIGHLIGHT_CACHE_CAP)
+        Self::with_limits(CODE_HIGHLIGHT_CACHE_CAP, CODE_HIGHLIGHT_CACHE_MAX_BYTES)
     }
 
+    #[cfg(test)]
     fn with_capacity(capacity: usize) -> Self {
+        Self::with_limits(capacity, usize::MAX)
+    }
+
+    fn with_limits(capacity: usize, max_bytes: usize) -> Self {
         Self {
             order: VecDeque::new(),
             entries: HashMap::new(),
             total_entries: 0,
+            total_bytes: 0,
             next_id: 1,
             gen_counter: 0,
             capacity: capacity.max(1),
+            max_bytes: max_bytes.max(1),
         }
     }
 
@@ -466,15 +640,22 @@ impl CodeHighlightLruCache {
         lines: Arc<Vec<HighlightedLineView>>,
     ) {
         let new_gen = self.next_gen();
+        let estimated_bytes = estimate_highlighted_entry_bytes(lang_token, code, &lines);
         if let Some(bucket) = self.entries.get_mut(&key) {
             if let Some(existing) = bucket
                 .iter_mut()
                 .find(|e| e.lang_token.as_ref() == lang_token && e.raw_code.as_ref() == code)
             {
+                self.total_bytes = self
+                    .total_bytes
+                    .saturating_sub(existing.estimated_bytes)
+                    .saturating_add(estimated_bytes);
                 existing.lines = lines;
+                existing.estimated_bytes = estimated_bytes;
                 existing.last_used_gen = new_gen;
                 let entry_id = existing.id;
                 self.order.push_back((key, entry_id, new_gen));
+                self.evict_excess();
                 self.compact_order_if_needed();
                 return;
             }
@@ -486,9 +667,11 @@ impl CodeHighlightLruCache {
                 lang_token: Box::from(lang_token),
                 raw_code: Arc::from(code),
                 lines,
+                estimated_bytes,
             });
             self.order.push_back((key, entry_id, new_gen));
             self.total_entries += 1;
+            self.total_bytes = self.total_bytes.saturating_add(estimated_bytes);
         } else {
             let entry_id = self.next_id;
             self.next_id = self.next_id.wrapping_add(1);
@@ -500,13 +683,22 @@ impl CodeHighlightLruCache {
                     lang_token: Box::from(lang_token),
                     raw_code: Arc::from(code),
                     lines,
+                    estimated_bytes,
                 }],
             );
             self.order.push_back((key, entry_id, new_gen));
             self.total_entries += 1;
+            self.total_bytes = self.total_bytes.saturating_add(estimated_bytes);
         }
 
-        while self.total_entries > self.capacity {
+        self.evict_excess();
+        self.compact_order_if_needed();
+    }
+
+    fn evict_excess(&mut self) {
+        while self.total_entries > self.capacity
+            || (self.total_bytes > self.max_bytes && self.total_entries > 1)
+        {
             let Some((old_key, old_id, old_gen)) = self.order.pop_front() else {
                 break;
             };
@@ -516,15 +708,15 @@ impl CodeHighlightLruCache {
                     .iter()
                     .position(|e| e.id == old_id && e.last_used_gen == old_gen)
             {
-                bucket.swap_remove(pos);
+                let removed = bucket.swap_remove(pos);
                 self.total_entries = self.total_entries.saturating_sub(1);
+                self.total_bytes = self.total_bytes.saturating_sub(removed.estimated_bytes);
                 remove_bucket = bucket.is_empty();
             }
             if remove_bucket {
                 self.entries.remove(&old_key);
             }
         }
-        self.compact_order_if_needed();
     }
 }
 
@@ -634,7 +826,7 @@ pub fn compute_rich_block_content_hash(block: &RichBlockView) -> String {
                 h.sep();
             }
             h.write_u64(lines.len() as u64);
-            for line in lines {
+            for line in lines.iter() {
                 h.write_u64(u64::from(line.line_number));
                 h.write_u64(line.tokens.len() as u64);
                 for tok in &line.tokens {
@@ -761,12 +953,168 @@ fn code_highlight_cache() -> &'static Mutex<CodeHighlightLruCache> {
     CACHE.get_or_init(|| Mutex::new(CodeHighlightLruCache::new()))
 }
 
-/// Clear the global `syntect` highlight LRU cache (invoked on mobile memory pressure).
+const STREAMING_CODE_HIGHLIGHT_CACHE_CAP: usize = 8;
+
+struct StreamingCodeHighlightEntry {
+    lang_token: String,
+    max_lines: usize,
+    highlighted_prefix_len: usize,
+    highlighted_prefix_hash: u64,
+    highlighted_bytes_used: usize,
+    lines: Vec<HighlightedLineView>,
+    engine: Option<DualThemeLineHighlighter<'static>>,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct StreamingCodeHighlightCache {
+    entries: Vec<StreamingCodeHighlightEntry>,
+    tick: u64,
+}
+
+impl StreamingCodeHighlightCache {
+    fn highlight_completed_prefix(
+        &mut self,
+        lang_token: &str,
+        completed_with_nl: &str,
+        max_lines: usize,
+    ) -> Vec<HighlightedLineView> {
+        self.tick = self.tick.wrapping_add(1);
+        let now = self.tick;
+        let prefix_bytes = completed_with_nl.as_bytes();
+
+        // Check existing entries for exact hit or strict prefix append hit (O(new lines)).
+        if let Some(entry) = self.entries.iter_mut().find(|e| {
+            e.lang_token == lang_token
+                && e.max_lines == max_lines
+                && completed_with_nl.len() >= e.highlighted_prefix_len
+                && completed_with_nl.is_char_boundary(e.highlighted_prefix_len)
+                && fnv1a_64(&prefix_bytes[..e.highlighted_prefix_len]) == e.highlighted_prefix_hash
+        }) {
+            entry.last_used = now;
+            if completed_with_nl.len() > entry.highlighted_prefix_len {
+                let delta = &completed_with_nl[entry.highlighted_prefix_len..];
+                Self::append_lines_to_entry(entry, delta);
+                entry.highlighted_prefix_hash =
+                    fnv1a_64_continue(entry.highlighted_prefix_hash, delta.as_bytes());
+                entry.highlighted_prefix_len = completed_with_nl.len();
+            }
+            return entry.lines.clone();
+        }
+
+        let mut entry = StreamingCodeHighlightEntry {
+            lang_token: lang_token.to_string(),
+            max_lines,
+            highlighted_prefix_len: 0,
+            highlighted_prefix_hash: 0xcbf29ce484222325,
+            highlighted_bytes_used: 0,
+            lines: Vec::with_capacity(32),
+            engine: DualThemeLineHighlighter::new(lang_token),
+            last_used: now,
+        };
+        Self::append_lines_to_entry(&mut entry, completed_with_nl);
+        entry.highlighted_prefix_len = completed_with_nl.len();
+        entry.highlighted_prefix_hash = fnv1a_64(prefix_bytes);
+        let result = entry.lines.clone();
+
+        if self.entries.len() >= STREAMING_CODE_HIGHLIGHT_CACHE_CAP
+            && let Some((oldest_idx, _)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_used)
+        {
+            self.entries.swap_remove(oldest_idx);
+        }
+        self.entries.push(entry);
+        result
+    }
+
+    fn append_lines_to_entry(entry: &mut StreamingCodeHighlightEntry, delta: &str) {
+        for raw_line in LinesWithEndings::from(delta) {
+            let line_num = u32::try_from(entry.lines.len().saturating_add(1)).unwrap_or(u32::MAX);
+            let trimmed = raw_line.trim_end_matches(&['\r', '\n'][..]);
+            let can_highlight = entry.lines.len() < entry.max_lines
+                && raw_line.len() <= MAX_HIGHLIGHT_LINE_BYTES
+                && entry.highlighted_bytes_used.saturating_add(raw_line.len())
+                    <= MAX_HIGHLIGHT_TOTAL_BYTES;
+            let tokens = if can_highlight {
+                entry.highlighted_bytes_used =
+                    entry.highlighted_bytes_used.saturating_add(raw_line.len());
+                if let Some(engine) = entry.engine.as_mut() {
+                    let hl = engine.highlight_line(raw_line, trimmed);
+                    if hl.is_empty() {
+                        plain_line_tokens(trimmed)
+                    } else {
+                        hl
+                    }
+                } else {
+                    plain_line_tokens(trimmed)
+                }
+            } else {
+                plain_line_tokens(trimmed)
+            };
+            entry.lines.push(HighlightedLineView {
+                line_number: line_num,
+                tokens,
+            });
+        }
+    }
+}
+
+fn streaming_code_highlight_cache() -> &'static Mutex<StreamingCodeHighlightCache> {
+    static CACHE: OnceLock<Mutex<StreamingCodeHighlightCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(StreamingCodeHighlightCache::default()))
+}
+
+/// Incrementally highlights completed (newline-terminated) lines of an actively streaming code
+/// block using a dedicated 8-slot stateful `syntect` cache (O(1) on same-line tokens, O(1 line)
+/// on newline, zero pollution of settled `CODE_HIGHLIGHT_CACHE`), while rendering only the
+/// currently typing trailing line in plain color.
+fn highlight_streaming_code_lines(
+    language: &str,
+    raw_code: &str,
+    max_lines: usize,
+) -> Vec<HighlightedLineView> {
+    if max_lines == 0 || raw_code.is_empty() {
+        return plain_code_lines(raw_code);
+    }
+    let Some(last_nl) = raw_code.rfind('\n') else {
+        return plain_code_lines(raw_code);
+    };
+    let completed_with_nl = &raw_code[..=last_nl];
+    let trailing_line = &raw_code[last_nl + 1..];
+    let lang_token = language.trim();
+
+    let mut lines = match streaming_code_highlight_cache().lock() {
+        Ok(mut guard) => guard.highlight_completed_prefix(lang_token, completed_with_nl, max_lines),
+        Err(poisoned) => poisoned.into_inner().highlight_completed_prefix(
+            lang_token,
+            completed_with_nl,
+            max_lines,
+        ),
+    };
+
+    if !trailing_line.is_empty() {
+        let next_num = u32::try_from(lines.len().saturating_add(1)).unwrap_or(u32::MAX);
+        lines.push(HighlightedLineView {
+            line_number: next_num,
+            tokens: plain_line_tokens(trailing_line.trim_end_matches('\r')),
+        });
+    }
+    lines
+}
+
+/// Clear the global `syntect` highlight LRU cache (invoked on memory pressure / idle trim).
 pub fn clear_code_highlight_cache() {
     if let Ok(mut guard) = code_highlight_cache().lock() {
         guard.entries.clear();
         guard.order.clear();
         guard.total_entries = 0;
+        guard.total_bytes = 0;
+    }
+    if let Ok(mut guard) = streaming_code_highlight_cache().lock() {
+        guard.entries.clear();
     }
 }
 
@@ -927,8 +1275,8 @@ pub(super) fn rgb_to_hex(r: u8, g: u8, b: u8, fallback: &str) -> String {
 fn plain_line_tokens(trimmed_line: &str) -> Vec<HighlightedTokenView> {
     vec![HighlightedTokenView {
         text: trimmed_line.to_string(),
-        fg_hex: DARK_PLAIN_FG_HEX.to_string(),
-        light_fg_hex: LIGHT_PLAIN_FG_HEX.to_string(),
+        fg_hex: HexColor::DARK_PLAIN,
+        light_fg_hex: HexColor::LIGHT_PLAIN,
         bold: false,
         italic: false,
     }]
@@ -960,7 +1308,7 @@ fn merge_dual_theme_iters<'a>(
     mut dark_iter: impl Iterator<Item = (Style, &'a str)>,
     mut light_iter: impl Iterator<Item = (Style, &'a str)>,
 ) -> Vec<HighlightedTokenView> {
-    let mut coalesced: Vec<HighlightedTokenView> = Vec::with_capacity(8);
+    let mut coalesced: Vec<HighlightedTokenView> = Vec::new();
     let mut prev_style: Option<DualThemeStyleKey> = None;
     let mut cur_dark = dark_iter.next();
     let mut doff = 0usize;
@@ -1008,8 +1356,8 @@ fn merge_dual_theme_iters<'a>(
                     prev_style = Some(style_key);
                     coalesced.push(HighlightedTokenView {
                         text: clean.to_string(),
-                        fg_hex: rgb_to_hex(d_rgb.0, d_rgb.1, d_rgb.2, DARK_PLAIN_FG_HEX),
-                        light_fg_hex: rgb_to_hex(l_rgb.0, l_rgb.1, l_rgb.2, LIGHT_PLAIN_FG_HEX),
+                        fg_hex: HexColor::from_rgb(d_rgb.0, d_rgb.1, d_rgb.2),
+                        light_fg_hex: HexColor::from_rgb(l_rgb.0, l_rgb.1, l_rgb.2),
                         bold,
                         italic,
                     });
@@ -1028,12 +1376,13 @@ fn merge_dual_theme_iters<'a>(
             loff = 0;
         }
     }
+    coalesced.shrink_to_fit();
     coalesced
 }
 
 /// Shared single-grammar, dual-theme (`base16-ocean.dark` + `InspiredGitHub`) `syntect` line highlighter.
 struct DualThemeLineHighlighter<'a> {
-    ps: &'a SyntaxSet,
+    ps: Arc<SyntaxSet>,
     parse_state: ParseState,
     dark_hl: Highlighter<'a>,
     light_hl: Highlighter<'a>,
@@ -1044,15 +1393,15 @@ struct DualThemeLineHighlighter<'a> {
 impl<'a> DualThemeLineHighlighter<'a> {
     fn new(lang_token: &str) -> Option<Self> {
         let (dark_theme, light_theme) = default_dark_theme().zip(default_light_theme())?;
-        let ps = syntax_set();
-        let syntax = resolve_syntax_for_lang(ps, lang_token);
+        let ps = syntax_set_arc();
+        let parse_state = ParseState::new(resolve_syntax_for_lang(&ps, lang_token));
         let dark_hl = Highlighter::new(dark_theme);
         let light_hl = Highlighter::new(light_theme);
         let dark_state = HighlightState::new(&dark_hl, ScopeStack::new());
         let light_state = HighlightState::new(&light_hl, ScopeStack::new());
         Some(Self {
             ps,
-            parse_state: ParseState::new(syntax),
+            parse_state,
             dark_hl,
             light_hl,
             dark_state,
@@ -1061,7 +1410,7 @@ impl<'a> DualThemeLineHighlighter<'a> {
     }
 
     fn highlight_line(&mut self, raw_line: &str, trimmed_line: &str) -> Vec<HighlightedTokenView> {
-        match self.parse_state.parse_line(raw_line, self.ps) {
+        match self.parse_state.parse_line(raw_line, &self.ps) {
             Ok(ops) => {
                 let dark_iter =
                     HighlightIterator::new(&mut self.dark_state, &ops, raw_line, &self.dark_hl);
@@ -1625,7 +1974,8 @@ pub fn parse_markdown_blocks_with_options(
     max_code_highlight_lines: usize,
 ) -> Vec<RichBlockView> {
     let (normalized, had_unclosed_fence) = if streaming {
-        heal_streaming_fences(markdown)
+        let res = streaming::normalize_streaming_markdown(markdown);
+        (res.text, res.had_unclosed_code_fence)
     } else {
         (Cow::Borrowed(markdown), false)
     };
@@ -1814,10 +2164,16 @@ pub fn parse_markdown_blocks_with_options(
                             content_hash: String::new(),
                         });
                     } else {
-                        let lines = if is_streaming_tail || max_code_highlight_lines == 0 {
-                            plain_code_lines(&raw_code)
+                        let lines = if max_code_highlight_lines == 0 {
+                            Arc::new(plain_code_lines(&raw_code))
+                        } else if is_streaming_tail {
+                            Arc::new(highlight_streaming_code_lines(
+                                &language,
+                                &raw_code,
+                                max_code_highlight_lines,
+                            ))
                         } else {
-                            highlight_code_lines_capped(
+                            highlight_code_lines_capped_arc(
                                 &language,
                                 &raw_code,
                                 max_code_highlight_lines,
@@ -1899,9 +2255,13 @@ pub fn parse_markdown_blocks_with_options(
                     table_headers = std::mem::take(&mut cur_table_row);
                 }
                 TagEnd::TableRow => {
-                    table_rows.push(TableRowView {
-                        cells: std::mem::take(&mut cur_table_row),
-                    });
+                    let mut cells = std::mem::take(&mut cur_table_row);
+                    if streaming && cells.len() < table_headers.len() {
+                        cells.resize_with(table_headers.len(), || TableCellView {
+                            spans: Vec::new(),
+                        });
+                    }
+                    table_rows.push(TableRowView { cells });
                 }
                 TagEnd::Table => {
                     in_table = false;

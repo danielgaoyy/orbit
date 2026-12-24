@@ -716,7 +716,14 @@ struct OrbitMacPaletteRowView: View, Equatable {
             .contentShape(Rectangle())
         }
         .buttonStyle(OrbitMacTactilePlainButtonStyle())
-        .onHover { isHovered = $0 }
+        .onHover { hovering in
+            if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                return
+            }
+            if isHovered != hovering {
+                isHovered = hovering
+            }
+        }
     }
 
     @ViewBuilder

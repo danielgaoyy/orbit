@@ -216,23 +216,18 @@ impl OrbitAppCore {
         let delivery_updates = collect_delivery_updates(&timeline_events);
         let cache_scope_id = format!("subagent:{parent_agent_id}:{subagent_id}");
         let mut items: Vec<TimelineItemView> = Vec::with_capacity(timeline_events.len());
-        {
-            let mut caches = markdown_caches.lock().unwrap_or_else(|p| p.into_inner());
-            let StageMarkdownCaches { settled, streaming } = &mut *caches;
-            for ev in &timeline_events {
-                if let Some(item) = render_timeline_event_view(
-                    &cache_scope_id,
-                    cwd.as_deref(),
-                    ev,
-                    &all_resolved_perms,
-                    &all_resolved_questions,
-                    &delivery_updates,
-                    false,
-                    settled,
-                    streaming,
-                ) {
-                    items.push(item);
-                }
+        for ev in &timeline_events {
+            if let Some(item) = render_timeline_event_view_with_shared_caches(
+                &cache_scope_id,
+                cwd.as_deref(),
+                ev,
+                &all_resolved_perms,
+                &all_resolved_questions,
+                &delivery_updates,
+                false,
+                &markdown_caches,
+            ) {
+                items.push(item);
             }
         }
 

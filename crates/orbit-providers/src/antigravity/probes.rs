@@ -1219,7 +1219,7 @@ pub(super) fn truncate_preview(s: &str, max_chars: usize) -> String {
 
 // --- Antigravity ACP Model & Thinking Catalog Probing (`agy acp --stdio` `session/new`) ---
 
-pub(super) fn parse_agy_config_option_value(val: &Value, config_id: &str) -> Option<String> {
+pub(crate) fn parse_agy_config_option_value(val: &Value, config_id: &str) -> Option<String> {
     val.get("configOptions")
         .and_then(|v| v.as_array())?
         .iter()
@@ -1318,7 +1318,7 @@ pub(super) fn sync_agy_config_options(
     }
 }
 
-pub(super) fn strip_trailing_effort_suffix(model_id: &str) -> (&str, Option<ReasoningEffort>) {
+pub(crate) fn strip_trailing_effort_suffix(model_id: &str) -> (&str, Option<ReasoningEffort>) {
     if model_id.trim().eq_ignore_ascii_case("gpt-oss-120b-medium") {
         return (model_id, None);
     }
@@ -1337,7 +1337,7 @@ pub(super) fn strip_trailing_effort_suffix(model_id: &str) -> (&str, Option<Reas
     (model_id, None)
 }
 
-pub(super) fn normalize_agy_base_model_id(
+pub(crate) fn normalize_agy_base_model_id(
     raw_id: &str,
     canonical_bases: &HashSet<String>,
 ) -> String {
@@ -1351,7 +1351,7 @@ pub(super) fn normalize_agy_base_model_id(
     raw_id.to_string()
 }
 
-pub(super) fn resolve_agy_wire_model_id_with_default(
+pub(crate) fn resolve_agy_wire_model_id_with_default(
     wanted_model: &str,
     effort: Option<ReasoningEffort>,
     session_default_effort: Option<ReasoningEffort>,
@@ -1411,7 +1411,7 @@ pub(super) fn resolve_agy_wire_model_id(
     )
 }
 
-pub(super) fn build_agy_model_config_requests(
+pub(crate) fn build_agy_model_config_requests(
     session_id: &str,
     base_m: &str,
     active_effort: Option<ReasoningEffort>,

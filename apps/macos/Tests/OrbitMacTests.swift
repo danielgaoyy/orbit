@@ -357,6 +357,463 @@ final class OrbitMacTests: XCTestCase {
         XCTAssertEqual(failingUpdater.lastCheckError, "offline")
     }
 
+    @MainActor
+    func testRemoteFleetPreflightDoesNotEnterReadyToRelaunchWithoutNewerAppUpdate() async throws {
+        let core = try OrbitMobileCore.openInMemory()
+        let remoteHost = FfiHostCard(
+            hostId: "h-devbox",
+            displayName: "devbox",
+            hostname: "devbox.local",
+            customName: nil,
+            sshAlias: nil,
+            routeMode: .auto,
+            remoteDaemonPort: 6868,
+            customDirectEndpoint: nil,
+            viaSshTunnel: false,
+            lastPingMs: 10,
+            daemonVersion: "0.16.9",
+            daemonProtocolVersion: 4,
+            clientProtocolVersion: 4,
+            osArch: "linux-x86_64",
+            daemonPubkeyB64: "",
+            directEndpoints: [],
+            relayUrl: nil,
+            connectionState: .onlineDirect,
+            lastError: nil,
+            availableProviders: [.codex],
+            workspaceCount: 1,
+            agentCount: 1,
+            pendingApprovalCount: 0,
+            supportsServerQueue: true,
+            isLocal: false,
+            meshParticipate: false,
+            composerDraftSyncSupported: true
+        )
+
+        // 1. Already up-to-date app: upgrading remote daemons (or empty remote fleet) must settle back to `.upToDate`, never `.readyToRelaunch`.
+        let upToDateUpdater = OrbitMacUpdaterController(
+            currentVersionOverride: "0.16.9",
+            latestTagResolver: { _, _ in "v0.16.9" }
+        )
+        upToDateUpdater.remoteHostUpgradeHandlerForTesting = { _, _, _, _ in nil }
+        let checkedStatus = await upToDateUpdater.checkForUpdatesAsync(userInitiated: false)
+        XCTAssertEqual(checkedStatus, .upToDate)
+
+        let remoteErrors = await upToDateUpdater.runRemoteFirstFleetUpgradePreflight(
+            core: core,
+            hosts: [remoteHost]
+        )
+        XCTAssertTrue(remoteErrors.isEmpty)
+        XCTAssertEqual(upToDateUpdater.status, .upToDate)
+        XCTAssertFalse(upToDateUpdater.hasAvailableAppUpdate)
+        XCTAssertNil(
+            OrbitMacSidebarUpdatePillModel.resolve(
+                updaterStatus: upToDateUpdater.status,
+                availableUpdateVersion: upToDateUpdater.availableUpdateVersion,
+                dismissedAppUpdateVersion: nil,
+                dismissedPausedUpdateSummary: nil,
+                upgradingHostIds: upToDateUpdater.upgradingHostIds,
+                activeHost: remoteHost,
+                allHosts: [remoteHost],
+                clientVersion: "0.16.9",
+                dismissedVersionMismatchByHost: [:]
+            )
+        )
+
+        let emptyTargetsErrors = await upToDateUpdater.runRemoteFirstFleetUpgradePreflight(
+            core: core,
+            hosts: []
+        )
+        XCTAssertTrue(emptyTargetsErrors.isEmpty)
+        XCTAssertEqual(upToDateUpdater.status, .upToDate)
+
+        // 2. Failed remote preflight followed by successful retry still returns to `.upToDate` when no app update exists.
+        upToDateUpdater.remoteHostUpgradeHandlerForTesting = { _, _, _, _ in "transient wire error" }
+        let failedRemoteErrors = await upToDateUpdater.runRemoteFirstFleetUpgradePreflight(
+            core: core,
+            hosts: [remoteHost]
+        )
+        XCTAssertEqual(failedRemoteErrors.count, 1)
+        if case .pausedWithFailures = upToDateUpdater.status {
+            // expected
+        } else {
+            XCTFail("Expected pausedWithFailures, got \(upToDateUpdater.status)")
+        }
+
+        upToDateUpdater.remoteHostUpgradeHandlerForTesting = { _, _, _, _ in nil }
+        let retriedErrors = await upToDateUpdater.runRemoteFirstFleetUpgradePreflight(
+            core: core,
+            hosts: [remoteHost]
+        )
+        XCTAssertTrue(retriedErrors.isEmpty)
+        XCTAssertEqual(upToDateUpdater.status, .upToDate)
+        XCTAssertNil(upToDateUpdater.lastCheckError)
+
+        // 3. Unchecked `.idle` updater or failed release check settles to `.idle` (neither `.readyToRelaunch` nor falsely `.upToDate`).
+        let idleUpdater = OrbitMacUpdaterController(
+            currentVersionOverride: "0.16.9",
+            latestTagResolver: { _, _ in
+                throw NSError(domain: "OrbitTest", code: -1, userInfo: [NSLocalizedDescriptionKey: "offline"])
+            }
+        )
+        idleUpdater.remoteHostUpgradeHandlerForTesting = { _, _, _, _ in nil }
+        let idlePreflightErrors = await idleUpdater.runRemoteFirstFleetUpgradePreflight(
+            core: core,
+            hosts: [remoteHost]
+        )
+        XCTAssertTrue(idlePreflightErrors.isEmpty)
+        XCTAssertEqual(idleUpdater.status, .idle)
+
+        _ = await idleUpdater.checkForUpdatesAsync(userInitiated: false)
+        XCTAssertEqual(idleUpdater.status, .failed("offline"))
+        let afterOfflineCheckErrors = await idleUpdater.runRemoteFirstFleetUpgradePreflight(
+            core: core,
+            hosts: [remoteHost]
+        )
+        XCTAssertTrue(afterOfflineCheckErrors.isEmpty)
+        XCTAssertEqual(idleUpdater.status, .idle)
+        XCTAssertNil(idleUpdater.lastCheckError)
+
+        // 4. When a strictly newer desktop update IS available:
+        //    - Standalone remote preflight (non-Sparkle) settles to `.updateAvailable` — NEVER fake `.readyToRelaunch`.
+        //    - `installAvailableUpdateWithRemoteGate` runs remote preflight -> downloads/verifies/stages DMG -> requests app termination.
+        let newerUpdater = OrbitMacUpdaterController(
+            currentVersionOverride: "0.16.9",
+            latestTagResolver: { _, _ in "v0.16.10" }
+        )
+        newerUpdater.remoteHostUpgradeHandlerForTesting = { _, _, _, _ in nil }
+        let newerStatus = await newerUpdater.checkForUpdatesAsync(userInitiated: false)
+        XCTAssertEqual(newerStatus, .updateAvailable("0.16.10"))
+        XCTAssertTrue(newerUpdater.hasAvailableAppUpdate)
+
+        let preflightOnlyErrors = await newerUpdater.runRemoteFirstFleetUpgradePreflight(
+            core: core,
+            hosts: [remoteHost]
+        )
+        XCTAssertTrue(preflightOnlyErrors.isEmpty)
+        XCTAssertEqual(newerUpdater.status, .updateAvailable("0.16.10"))
+        XCTAssertEqual(
+            OrbitMacSidebarUpdatePillModel.resolve(
+                updaterStatus: newerUpdater.status,
+                availableUpdateVersion: newerUpdater.availableUpdateVersion,
+                dismissedAppUpdateVersion: nil,
+                dismissedPausedUpdateSummary: nil,
+                upgradingHostIds: newerUpdater.upgradingHostIds,
+                activeHost: remoteHost,
+                allHosts: [remoteHost],
+                clientVersion: "0.16.9",
+                dismissedVersionMismatchByHost: [:]
+            ),
+            .appUpdate(version: "0.16.10", isReadyToRelaunch: false)
+        )
+
+        // Failed DMG download/verify must surface `.failed`, never `.readyToRelaunch`, and must NOT terminate.
+        var terminateCount = 0
+        newerUpdater.terminateForUpdateHandler = { terminateCount += 1 }
+        newerUpdater.appUpdateInstallerForTesting = { _, _, _, onStage in
+            onStage(.downloading(progress: 0.4, detail: "Downloading v0.16.10…"))
+            throw NSError(
+                domain: "OrbitTest",
+                code: 2,
+                userInfo: [NSLocalizedDescriptionKey: "SHA-256 mismatch"]
+            )
+        }
+        let failedInstallErrors = await newerUpdater.installAvailableUpdateWithRemoteGate(
+            core: core,
+            hosts: [remoteHost]
+        )
+        XCTAssertEqual(failedInstallErrors, ["SHA-256 mismatch"])
+        XCTAssertEqual(newerUpdater.status, .failed("SHA-256 mismatch"))
+        XCTAssertFalse(newerUpdater.isInstallingUpdate)
+        XCTAssertEqual(terminateCount, 0)
+        XCTAssertEqual(newerUpdater.availableUpdateVersion, "0.16.10")
+
+        // Successful DMG stage transitions to `.installingAppUpdate` and invokes termination handler.
+        newerUpdater.appUpdateInstallerForTesting = { _, targetVer, _, onStage in
+            onStage(.downloading(progress: 0.5, detail: "Downloading v\(targetVer)…"))
+            onStage(.verifying(detail: "Verifying v\(targetVer)…"))
+            onStage(.installing(detail: "Installing v\(targetVer)…"))
+        }
+        let gatedErrors = await newerUpdater.installAvailableUpdateWithRemoteGate(
+            core: core,
+            hosts: [remoteHost]
+        )
+        XCTAssertTrue(gatedErrors.isEmpty)
+        if case let .installingAppUpdate(version, _) = newerUpdater.status {
+            XCTAssertEqual(version, "0.16.10")
+        } else {
+            XCTFail("Expected installingAppUpdate, got \(newerUpdater.status)")
+        }
+        XCTAssertEqual(terminateCount, 1)
+    }
+
+    @MainActor
+    func testRemoteFleetUpgradeSkipsHostsAlreadyAtTargetVersionAndRetriesOnlyFailedHosts() async throws {
+        let targets = OrbitMacFleetUpgradePlanner.orderedRemoteFirstTargets(
+            from: [
+                OrbitMacFleetUpgradeTarget(hostId: "local", displayName: "Local Mac", isLocal: true, isOnline: true, daemonVersion: "0.16.8"),
+                OrbitMacFleetUpgradeTarget(hostId: "h-equal", displayName: "Alpha AlreadyNew", isLocal: false, isOnline: true, daemonVersion: "0.16.10"),
+                OrbitMacFleetUpgradeTarget(hostId: "h-ahead", displayName: "Beta Ahead", isLocal: false, isOnline: true, daemonVersion: "0.16.11"),
+                OrbitMacFleetUpgradeTarget(hostId: "h-old", displayName: "Gamma Behind", isLocal: false, isOnline: true, daemonVersion: "0.16.9"),
+                OrbitMacFleetUpgradeTarget(hostId: "h-unknown", displayName: "Delta Unknown", isLocal: false, isOnline: true, daemonVersion: nil),
+                OrbitMacFleetUpgradeTarget(hostId: "h-offline", displayName: "Epsilon Offline", isLocal: false, isOnline: false, daemonVersion: "0.16.8"),
+            ],
+            targetVersion: "0.16.10"
+        )
+        XCTAssertEqual(targets.map(\.hostId), ["h-unknown", "h-old"])
+
+        func makeHost(id: String, name: String, version: String?) -> FfiHostCard {
+            FfiHostCard(
+                hostId: id,
+                displayName: name,
+                hostname: "\(id).local",
+                customName: nil,
+                sshAlias: nil,
+                routeMode: .auto,
+                remoteDaemonPort: 6868,
+                customDirectEndpoint: nil,
+                viaSshTunnel: false,
+                lastPingMs: 10,
+                daemonVersion: version,
+                daemonProtocolVersion: 4,
+                clientProtocolVersion: 4,
+                osArch: "linux-x86_64",
+                daemonPubkeyB64: "",
+                directEndpoints: [],
+                relayUrl: nil,
+                connectionState: .onlineDirect,
+                lastError: nil,
+                availableProviders: [.codex],
+                workspaceCount: 1,
+                agentCount: 1,
+                pendingApprovalCount: 0,
+                supportsServerQueue: true,
+                isLocal: false,
+                meshParticipate: false,
+                composerDraftSyncSupported: true
+            )
+        }
+
+        let core = try OrbitMobileCore.openInMemory()
+        let hostAlreadyNew = makeHost(id: "h-new", name: "Alpha New", version: "0.16.10")
+        let hostOldOk = makeHost(id: "h-ok", name: "Beta OK", version: "0.16.9")
+        let hostOldFlaky = makeHost(id: "h-flaky", name: "Gamma Flaky", version: "0.16.9")
+        let allHosts = [hostAlreadyNew, hostOldOk, hostOldFlaky]
+
+        let updater = OrbitMacUpdaterController(
+            currentVersionOverride: "0.16.9",
+            latestTagResolver: { _, _ in "v0.16.10" }
+        )
+        _ = await updater.checkForUpdatesAsync(userInitiated: false)
+
+        var firstPassIds: [String] = []
+        var failFlaky = true
+        var appInstallCalls = 0
+        var terminateCalls = 0
+        updater.remoteHostUpgradeHandlerForTesting = { target, _, _, _ in
+            firstPassIds.append(target.hostId)
+            if target.hostId == "h-flaky" && failFlaky {
+                return "connection reset"
+            }
+            return nil
+        }
+        updater.appUpdateInstallerForTesting = { _, _, _, _ in
+            appInstallCalls += 1
+        }
+        updater.terminateForUpdateHandler = { terminateCalls += 1 }
+
+        // Pass 1: h-new skipped, h-ok succeeds, h-flaky fails -> pauses and blocks local DMG install.
+        let pass1Errors = await updater.installAvailableUpdateWithRemoteGate(
+            core: core,
+            hosts: allHosts
+        )
+        XCTAssertEqual(firstPassIds, ["h-ok", "h-flaky"])
+        XCTAssertEqual(pass1Errors.count, 1)
+        XCTAssertEqual(appInstallCalls, 0)
+        XCTAssertEqual(terminateCalls, 0)
+        if case let .pausedWithFailures(failedIds, summary) = updater.status {
+            XCTAssertEqual(failedIds, ["h-flaky"])
+            XCTAssertTrue(summary.contains("Gamma Flaky"))
+        } else {
+            XCTFail("Expected pausedWithFailures, got \(updater.status)")
+        }
+
+        // Pass 2 (retry): h-new AND already-succeeded h-ok are BOTH skipped; only h-flaky runs, then local app installs!
+        firstPassIds.removeAll()
+        failFlaky = false
+        let pass2Errors = await updater.installAvailableUpdateWithRemoteGate(
+            core: core,
+            hosts: allHosts
+        )
+        XCTAssertEqual(firstPassIds, ["h-flaky"])
+        XCTAssertTrue(pass2Errors.isEmpty)
+        XCTAssertEqual(appInstallCalls, 1)
+        XCTAssertEqual(terminateCalls, 1)
+    }
+
+    func testMacOSSelfUpdateInstallerValidationChecksumAndScriptSyntax() throws {
+        // 1. Channel/asset/bundle ID resolution.
+        let beta = OrbitMacSelfUpdateInstaller.resolveAssetAndExpectedBundleId(bundleIdentifier: "dev.orbit.desktop.beta")
+        XCTAssertEqual(beta.assetName, "Orbit-macOS-Native-AppleSilicon.dmg")
+        XCTAssertEqual(beta.expectedBundleId, "dev.orbit.desktop.beta")
+        let ga = OrbitMacSelfUpdateInstaller.resolveAssetAndExpectedBundleId(bundleIdentifier: "dev.orbit.desktop")
+        XCTAssertEqual(ga.assetName, "Orbit-macOS-AppleSilicon.dmg")
+        XCTAssertEqual(ga.expectedBundleId, "dev.orbit.desktop")
+
+        // 2. Release tag validation & downgrade protection.
+        XCTAssertEqual(
+            try OrbitMacSelfUpdateInstaller.validateUpgradeTargetTag("0.16.10", currentVersion: "0.16.9"),
+            "v0.16.10"
+        )
+        XCTAssertEqual(
+            try OrbitMacSelfUpdateInstaller.validateUpgradeTargetTag("V0.17.0-beta.1", currentVersion: "0.16.10"),
+            "v0.17.0-beta.1"
+        )
+        XCTAssertThrowsError(
+            try OrbitMacSelfUpdateInstaller.validateUpgradeTargetTag("0.16.9", currentVersion: "0.16.9")
+        )
+        XCTAssertThrowsError(
+            try OrbitMacSelfUpdateInstaller.validateUpgradeTargetTag("0.16.8", currentVersion: "0.16.9")
+        )
+        XCTAssertThrowsError(
+            try OrbitMacSelfUpdateInstaller.validateUpgradeTargetTag("../v0.16.10", currentVersion: "0.16.9")
+        )
+
+        // 3. HTTPS allowlist & fixed download URLs.
+        XCTAssertTrue(OrbitMacSelfUpdateInstaller.isAllowedGitHubReleaseDownloadURL(URL(string: "https://github.com/danielgaoyy/orbit/releases/download/v0.16.10/SHA256SUMS.txt")))
+        XCTAssertTrue(OrbitMacSelfUpdateInstaller.isAllowedGitHubReleaseDownloadURL(URL(string: "https://objects.githubusercontent.com/some/path")))
+        XCTAssertTrue(OrbitMacSelfUpdateInstaller.isAllowedGitHubReleaseDownloadURL(URL(string: "https://release-assets.githubusercontent.com/some/path")))
+        XCTAssertFalse(OrbitMacSelfUpdateInstaller.isAllowedGitHubReleaseDownloadURL(URL(string: "http://github.com/danielgaoyy/orbit")))
+        XCTAssertFalse(OrbitMacSelfUpdateInstaller.isAllowedGitHubReleaseDownloadURL(URL(string: "https://evil.example/Orbit.dmg")))
+
+        // 4. SHA256SUMS parsing & real file hashing.
+        let sampleManifest = """
+        # release sums
+        aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  Orbit-macOS-AppleSilicon.dmg
+        b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9  *Orbit-macOS-Native-AppleSilicon.dmg
+        """
+        XCTAssertEqual(
+            OrbitMacSelfUpdateInstaller.parseExpectedSha256(from: sampleManifest, assetName: "Orbit-macOS-Native-AppleSilicon.dmg"),
+            "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"
+        )
+        XCTAssertNil(
+            OrbitMacSelfUpdateInstaller.parseExpectedSha256(from: sampleManifest, assetName: "Orbit-Missing.dmg")
+        )
+
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("orbit-updater-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        let helloFile = tmpRoot.appendingPathComponent("hello.bin")
+        try Data("hello world".utf8).write(to: helloFile)
+        XCTAssertEqual(
+            try OrbitMacSelfUpdateInstaller.computeFileSha256Hex(at: helloFile),
+            "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"
+        )
+
+        // 5. OS compatibility & Team ID extraction/pinning.
+        XCTAssertNoThrow(
+            try OrbitMacSelfUpdateInstaller.checkMacOSBundleOSCompatibility(hostOSVersion: "15.2", bundleMinOSVersion: "14.0")
+        )
+        XCTAssertThrowsError(
+            try OrbitMacSelfUpdateInstaller.checkMacOSBundleOSCompatibility(hostOSVersion: "13.6.1", bundleMinOSVersion: "14.0")
+        )
+        XCTAssertEqual(
+            OrbitMacSelfUpdateInstaller.extractTeamIdentifier(fromCodesignOutput: "Executable=/Applications/Orbit.app\nTeamIdentifier=AB12CD34EF\n"),
+            "AB12CD34EF"
+        )
+        XCTAssertNil(
+            OrbitMacSelfUpdateInstaller.extractTeamIdentifier(fromCodesignOutput: "TeamIdentifier=not set\n")
+        )
+        XCTAssertNoThrow(try OrbitMacSelfUpdateInstaller.verifyTeamIdentifier(expectedTeamId: "AB12CD34EF", candidateTeamId: "AB12CD34EF"))
+        XCTAssertThrowsError(try OrbitMacSelfUpdateInstaller.verifyTeamIdentifier(expectedTeamId: "AB12CD34EF", candidateTeamId: "ZZZZZ99999"))
+        XCTAssertThrowsError(try OrbitMacSelfUpdateInstaller.verifyTeamIdentifier(expectedTeamId: "AB12CD34EF", candidateTeamId: nil))
+
+        // 6. Private staging dir creation, stale sweep & startup reconciliation.
+        let staleDir = try OrbitMacSelfUpdateInstaller.createPrivateStagingDirectory(in: tmpRoot)
+        let activeDir = try OrbitMacSelfUpdateInstaller.createPrivateStagingDirectory(in: tmpRoot)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: staleDir.appendingPathComponent(OrbitMacSelfUpdateInstaller.stagingMarkerFilename).path))
+        let removed = OrbitMacSelfUpdateInstaller.sweepStaleStagingDirectories(
+            in: tmpRoot,
+            maxAgeSeconds: 0,
+            activeStagingDir: activeDir
+        )
+        XCTAssertEqual(removed, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staleDir.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: activeDir.path))
+
+        let stateFile = tmpRoot.appendingPathComponent("macos-update-state.json")
+        try OrbitMacSelfUpdateInstaller.saveTransactionState(
+            OrbitMacUpdateTransactionState(
+                state: "installing",
+                fromVersion: "0.16.9",
+                targetVersion: "0.16.10",
+                updatedAtMs: 1_700_000_000_000
+            ),
+            to: stateFile
+        )
+        XCTAssertEqual(
+            OrbitMacSelfUpdateInstaller.reconcileStartupUpdateState(
+                currentVersion: "0.16.10",
+                stateFileURL: stateFile,
+                stagingBaseDir: tmpRoot
+            ),
+            .completed(version: "0.16.10")
+        )
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stateFile.path))
+
+        try OrbitMacSelfUpdateInstaller.saveTransactionState(
+            OrbitMacUpdateTransactionState(
+                state: "failed",
+                fromVersion: "0.16.9",
+                targetVersion: "0.16.10",
+                message: "Code signature verification failed",
+                updatedAtMs: 1_700_000_000_000
+            ),
+            to: stateFile
+        )
+        XCTAssertEqual(
+            OrbitMacSelfUpdateInstaller.reconcileStartupUpdateState(
+                currentVersion: "0.16.9",
+                stateFileURL: stateFile,
+                stagingBaseDir: tmpRoot
+            ),
+            .failed(message: "Code signature verification failed")
+        )
+
+        // 7. Detached atomic-swap updater script contains all invariants and passes `/bin/sh -n`.
+        let script = OrbitMacSelfUpdateInstaller.buildMacOSDmgUpdaterScript(
+            parentPid: 99999,
+            targetApp: URL(fileURLWithPath: "/Applications/Orbit.app"),
+            sourceApp: activeDir.appendingPathComponent("mount/Orbit.app"),
+            mountDir: activeDir.appendingPathComponent("mount"),
+            stagingDir: activeDir,
+            fromVersion: "0.16.9",
+            targetVersion: "0.16.10",
+            expectedBundleIdentifier: "dev.orbit.desktop.beta",
+            stateFile: stateFile,
+            requireCodesign: true,
+            expectedTeamId: "AB12CD34EF"
+        )
+        XCTAssertTrue(script.contains("EXPECTED_BUNDLE_ID='dev.orbit.desktop.beta'"))
+        XCTAssertTrue(script.contains("Print :LSMinimumSystemVersion"))
+        XCTAssertTrue(script.contains("codesign --verify --deep --strict"))
+        XCTAssertTrue(script.contains("xattr -dr com.apple.quarantine"))
+        XCTAssertTrue(script.contains("ACTIVE_PREV"))
+        XCTAssertTrue(script.contains("EXISTING_CLI_VER"))
+
+        let shProc = Process()
+        shProc.executableURL = URL(fileURLWithPath: "/bin/sh")
+        shProc.arguments = ["-n", "-c", script]
+        let errPipe = Pipe()
+        shProc.standardError = errPipe
+        try shProc.run()
+        shProc.waitUntilExit()
+        let errOut = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        XCTAssertEqual(shProc.terminationStatus, 0, "Updater shell script failed /bin/sh -n syntax check: \(errOut)")
+    }
+
     func testSideBySideDiffBuilderPairsRemovedAndAddedBlocksCleanly() {
         let lines: [FfiDiffLine] = [
             FfiDiffLine(kind: .hunkHeader, oldLine: nil, newLine: nil, content: "@@ -1,3 +1,4 @@"),
@@ -10669,7 +11126,7 @@ final class OrbitMacTests: XCTestCase {
     func testSidebarClickRevealPolicyStagePoolDefaultsAndSingleHopOpenAndRefreshDelta() async throws {
         let store = OrbitMacAppStore()
         XCTAssertEqual(store.stagePool.defaultTurnLimit, 24, "macOS stagePool must align with Tauri INITIAL_STAGE_TURN_WINDOW (24)")
-        XCTAssertEqual(store.stagePool.maxActiveStores, 24)
+        XCTAssertEqual(store.stagePool.maxActiveStores, 8)
 
         // 1. Clicking a sidebar row (`revealInSidebar: false`) switches selection WITHOUT bumping `sidebarScrollToSelectedNonce`.
         let initialNonce = store.sidebarScrollToSelectedNonce
@@ -12282,6 +12739,360 @@ final class OrbitMacTests: XCTestCase {
     }
 
     @MainActor
+    func testMarkdownFilePreviewVirtualizationChunkingLightweightTablesAndScrollPhysics() async throws {
+        func span(_ text: String, link: String? = nil, code: Bool = false) -> FfiInlineSpan {
+            FfiInlineSpan(
+                text: text,
+                bold: false,
+                italic: false,
+                strikethrough: false,
+                inlineCode: code,
+                linkUrl: link,
+                mathMl: nil,
+                mathUnicode: nil
+            )
+        }
+
+        // 1. Bounded prose-run chunking splits long documents into small virtualizable chunks and
+        //    prefers breaking cleanly before headings once past half capacity.
+        var longProseBlocks: [FfiRichBlock] = []
+        for section in 0..<6 {
+            longProseBlocks.append(.heading(level: 2, spans: [span("Section \(section)")]))
+            for para in 0..<7 {
+                longProseBlocks.append(.paragraph(spans: [
+                    span("Paragraph \(section).\(para) covering architecture notes with "),
+                    span("inline_symbol_\(section)_\(para)", code: true),
+                    span(" and additional prose context."),
+                ]))
+            }
+        }
+        let chunkedSegments = OrbitStageMarkdownSegmenter.segmentBlocks(
+            longProseBlocks,
+            compact: false,
+            isBubble: false,
+            isStreaming: false,
+            maxBlocksPerProseRun: OrbitMacStageMarkdownView.virtualizedMaxBlocksPerProseRun,
+            maxCharsPerProseRun: OrbitMacStageMarkdownView.virtualizedMaxCharsPerProseRun
+        )
+        XCTAssertGreaterThanOrEqual(chunkedSegments.count, 5, "48 prose blocks must split into multiple bounded chunks")
+        for seg in chunkedSegments {
+            if case let .proseRun(runBlocks, _, _) = seg {
+                XCTAssertLessThanOrEqual(
+                    runBlocks.count,
+                    OrbitMacStageMarkdownView.virtualizedMaxBlocksPerProseRun,
+                    "Every virtualized prose chunk must obey maxBlocksPerProseRun"
+                )
+            }
+        }
+
+        // 2. Large Markdown tables (>24 cells) AND virtualized document tables mount 0 NSTextViews
+        //    (lightweight cached SwiftUI Text cells), while compact Stage tables (<=24 cells) preserve
+        //    interactive AppKit cells for cross-block drag selection.
+        func collectInlineLinkTextViews(in root: NSView) -> [OrbitInlineLinkTextView] {
+            var out: [OrbitInlineLinkTextView] = []
+            if let v = root as? OrbitInlineLinkTextView { out.append(v) }
+            for sub in root.subviews { out.append(contentsOf: collectInlineLinkTextViews(in: sub)) }
+            return out
+        }
+
+        let headers = (0..<5).map { col in FfiTableCell(spans: [span("Col \(col)")]) }
+        let largeRows = (0..<25).map { row in
+            FfiTableRow(cells: (0..<5).map { col in
+                FfiTableCell(spans: [
+                    span("R\(row)C\(col) "),
+                    span("sym_\(row)_\(col)", link: "https://example.com/\(row)/\(col)", code: true),
+                ])
+            })
+        }
+        let largeTableView = OrbitMacStageTableView(
+            alignments: Array(repeating: .left, count: 5),
+            headers: headers,
+            rows: largeRows,
+            fontSize: 13,
+            codeSize: 12,
+            palette: .light,
+            highlightQuery: "",
+            subagentMatcher: nil,
+            subagentKeyTag: 0,
+            preferLightweightCells: false
+        )
+        .frame(width: 620)
+        let largeTableHost = NSHostingView(rootView: largeTableView)
+        let tableWin = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 600),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        tableWin.isReleasedWhenClosed = false
+        tableWin.contentView = largeTableHost
+        largeTableHost.layoutSubtreeIfNeeded()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(
+            collectInlineLinkTextViews(in: largeTableHost).count,
+            0,
+            "Large 25x5 table (130 cells) must use lightweight Text cells (0 NSTextView allocations)"
+        )
+
+        let smallRows = Array(largeRows.prefix(2))
+        let smallTableView = OrbitMacStageTableView(
+            alignments: Array(repeating: .left, count: 5),
+            headers: headers,
+            rows: smallRows,
+            fontSize: 13,
+            codeSize: 12,
+            palette: .light,
+            highlightQuery: "",
+            subagentMatcher: nil,
+            subagentKeyTag: 0,
+            preferLightweightCells: false
+        )
+        .frame(width: 620)
+        let smallTableHost = NSHostingView(rootView: smallTableView)
+        tableWin.contentView = smallTableHost
+        smallTableHost.layoutSubtreeIfNeeded()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(
+            collectInlineLinkTextViews(in: smallTableHost).count,
+            15,
+            "Compact 3x5 Stage table (15 cells <= 24) keeps AppKit cross-block selectable cells"
+        )
+        tableWin.close()
+
+        // 3. Real LazyVStack virtualization + scroll physics calibration + coordinator attach on a
+        //    large 280+ block Markdown document mounted inside OrbitMacMarkdownFilePreviewPane.
+        var docBlocks: [FfiRichBlock] = []
+        for idx in 0..<24 {
+            docBlocks.append(.heading(level: 2, spans: [span("Chapter \(idx)")]))
+            for p in 0..<9 {
+                docBlocks.append(.paragraph(spans: [
+                    span("Chapter \(idx) paragraph \(p): long technical prose detailing multi-host daemon sync, zero-copy framing, and native AppKit text layout."),
+                ]))
+            }
+            if idx % 4 == 0 {
+                docBlocks.append(.table(
+                    alignments: Array(repeating: .left, count: 5),
+                    headers: headers,
+                    rows: Array(largeRows.prefix(10))
+                ))
+            }
+            if idx % 3 == 0 {
+                docBlocks.append(.codeBlock(
+                    language: "swift",
+                    rawCode: "struct Sample\(idx) {\n    let value = \(idx)\n}\n",
+                    lines: [],
+                    diagramKind: nil,
+                    contentHash: "hash-\(idx)"
+                ))
+            }
+        }
+        let router = OrbitMacStageActionRouter()
+        let previewPane = OrbitMacMarkdownFilePreviewPane(
+            blocks: docBlocks,
+            blocksRevision: 1,
+            fallbackDirectivesText: "",
+            isLoading: false,
+            fileName: "SPEC.md",
+            density: .macOSPointerDefault,
+            compact: false,
+            highlightQuery: "",
+            palette: .light,
+            router: router
+        )
+        let previewHost = NSHostingView(rootView: previewPane.frame(width: 640, height: 480))
+        let previewWin = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 480),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        previewWin.isReleasedWhenClosed = false
+        previewWin.contentView = previewHost
+        previewHost.layoutSubtreeIfNeeded()
+        try await Task.sleep(nanoseconds: 120_000_000)
+        defer { previewWin.close() }
+
+        let mountedPreviewTVs = collectInlineLinkTextViews(in: previewHost)
+        XCTAssertGreaterThan(mountedPreviewTVs.count, 0, "Visible markdown content must be mounted")
+        XCTAssertLessThan(
+            mountedPreviewTVs.count,
+            16,
+            "LazyVStack must virtualize offscreen chapters instead of eagerly mounting all 24 chapters + 300 table cells (mounted \(mountedPreviewTVs.count))"
+        )
+
+        func findVerticalScrollView(in root: NSView) -> NSScrollView? {
+            if let sv = root as? NSScrollView, sv.hasVerticalScroller { return sv }
+            for sub in root.subviews {
+                if let found = findVerticalScrollView(in: sub) { return found }
+            }
+            return nil
+        }
+        if let previewScroll = findVerticalScrollView(in: previewHost) {
+            XCTAssertGreaterThanOrEqual(
+                previewScroll.verticalLineScroll,
+                OrbitMacScrollPhysicsDecision.targetLineScroll,
+                "OrbitMacMarkdownScrollViewBridge must calibrate verticalLineScroll to 40pt on mount"
+            )
+            if let firstTV = mountedPreviewTVs.first {
+                XCTAssertNotNil(
+                    OrbitStageCrossBlockSelectionCoordinator.coordinator(for: firstTV),
+                    "Markdown file preview ScrollView must attach OrbitStageCrossBlockSelectionCoordinator"
+                )
+            }
+        } else {
+            XCTFail("Expected enclosing vertical NSScrollView in OrbitMacMarkdownFilePreviewPane")
+        }
+
+        // 4. O(1) Equatable short-circuit via blocksRevision & contentVersion.
+        let samePane = OrbitMacMarkdownFilePreviewPane(
+            blocks: docBlocks,
+            blocksRevision: 1,
+            fallbackDirectivesText: "",
+            isLoading: false,
+            fileName: "SPEC.md",
+            density: .macOSPointerDefault,
+            compact: false,
+            highlightQuery: "",
+            palette: .light,
+            router: router
+        )
+        let queryChangedPane = OrbitMacMarkdownFilePreviewPane(
+            blocks: docBlocks,
+            blocksRevision: 1,
+            fallbackDirectivesText: "",
+            isLoading: false,
+            fileName: "SPEC.md",
+            density: .macOSPointerDefault,
+            compact: false,
+            highlightQuery: "daemon",
+            palette: .light,
+            router: router
+        )
+        XCTAssertEqual(previewPane, samePane)
+        XCTAssertNotEqual(previewPane, queryChangedPane)
+
+        // 5. OrbitInlineLinkTextView preserves leading containerWidth across tight-width setFrameSize
+        //    so TextKit does not invalidate & re-layout glyphs twice per mounted block.
+        let measureStorage = NSTextStorage()
+        let measureLM = NSLayoutManager()
+        measureStorage.addLayoutManager(measureLM)
+        let measureTC = NSTextContainer(containerSize: NSSize(width: 10_000, height: CGFloat.greatestFiniteMagnitude))
+        measureTC.lineFragmentPadding = 0
+        measureTC.widthTracksTextView = false
+        measureLM.addTextContainer(measureTC)
+        let measureTV = OrbitInlineLinkTextView(frame: .zero, textContainer: measureTC)
+        measureTV.preservesLeadingContainerWidth = true
+        let sampleAttr = NSAttributedString(
+            string: "A moderately long line that wraps cleanly inside a 560pt column with a small trailing margin.",
+            attributes: [.font: NSFont.systemFont(ofSize: 15)]
+        )
+        measureTV.applyAttributedContent(sampleAttr, signature: 12345, isDark: false)
+        let tight = measureTV.measureTightSize(forWidth: 560, minHeight: 20)
+        XCTAssertEqual(measureTC.containerSize.width, 560, accuracy: 0.5)
+        measureTV.setFrameSize(NSSize(width: tight.width, height: tight.height))
+        XCTAssertEqual(
+            measureTC.containerSize.width,
+            560,
+            accuracy: 0.5,
+            "Tight leading setFrameSize must preserve TextKit containerSize.width without invalidating glyphs"
+        )
+        measureTV.setFrameSize(NSSize(width: 200, height: tight.height))
+        XCTAssertEqual(
+            measureTC.containerSize.width,
+            200,
+            accuracy: 0.5,
+            "Shrinking narrower than tightWidth must still update containerSize.width to re-wrap"
+        )
+    }
+
+    @MainActor
+    func testArtifactsJsonFlattenerCsvColumnWidthsAndStandardProseRunCap() {
+        // 1. Small JSON auto-expands cleanly into flat LazyVStack rows.
+        let smallJson = #"{"name":"Orbit","items":[1,2,3],"meta":{"ok":true}}"#
+        guard let smallRoot = OrbitJsonTreeValue.parse(smallJson) else {
+            XCTFail("Expected valid small JSON parse")
+            return
+        }
+        let smallExpanded = OrbitJsonTreeFlattener.defaultExpandedPaths(for: smallRoot)
+        let smallRows = OrbitJsonTreeFlattener.flatten(root: smallRoot, expandedPaths: smallExpanded)
+        XCTAssertTrue(smallRows.contains(where: { $0.key == "name" }))
+        XCTAssertTrue(smallRows.contains(where: { $0.key == "ok" }))
+        XCTAssertEqual(Set(smallRows.map(\.id)).count, smallRows.count, "All flat JSON row IDs must be unique")
+
+        // 2. Large nested JSON bounds initial expansion instead of eagerly expanding thousands of nodes.
+        var nestedEntries: [String] = []
+        for i in 0..<60 {
+            let fields = (0..<20).map { j in "\"k\(j)\":\"val_\(i)_\(j)\"" }.joined(separator: ",")
+            nestedEntries.append("{\(fields)}")
+        }
+        let hugeJson = "{\"records\":[\(nestedEntries.joined(separator: ","))]}"
+        guard let hugeRoot = OrbitJsonTreeValue.parse(hugeJson) else {
+            XCTFail("Expected valid huge JSON parse")
+            return
+        }
+        let hugeExpanded = OrbitJsonTreeFlattener.defaultExpandedPaths(for: hugeRoot, maxInitialNodes: 80)
+        let hugeRows = OrbitJsonTreeFlattener.flatten(root: hugeRoot, expandedPaths: hugeExpanded)
+        XCTAssertLessThan(
+            hugeRows.count,
+            200,
+            "Huge nested JSON (1200+ leaf nodes) must bound initial expanded flat rows instead of mounting all 1200+ nodes"
+        )
+
+        // Toggling a collapsed child object expands its 20 keys cleanly.
+        if let collapsedHeader = hugeRows.first(where: {
+            if case let .objectHeader(count, isExpanded) = $0.kind {
+                return count == 20 && !isExpanded
+            }
+            return false
+        }) {
+            var toggled = hugeExpanded
+            toggled.insert(collapsedHeader.id)
+            let expandedRows = OrbitJsonTreeFlattener.flatten(root: hugeRoot, expandedPaths: toggled)
+            XCTAssertEqual(expandedRows.count, hugeRows.count + 20)
+        } else {
+            XCTFail("Expected deep record objects to start collapsed past budget")
+        }
+
+        // 3. CSV column width precomputation clamps between 110pt and 280pt for stable LazyVStack alignment.
+        let csvWidths = OrbitArtifactCsvTableView.computeColumnWidths(rows: [
+            ["id", "short", String(repeating: "x", count: 120)],
+            ["1", "medium_column_value", "y"],
+        ])
+        XCTAssertEqual(csvWidths.count, 3)
+        XCTAssertEqual(csvWidths[0], 110, accuracy: 0.1)
+        XCTAssertGreaterThan(csvWidths[1], 110)
+        XCTAssertLessThanOrEqual(csvWidths[1], 280)
+        XCTAssertEqual(csvWidths[2], 280, accuracy: 0.1)
+
+        // 4. Standard (non-virtualized Stage) Markdown prose cap splits ultra-long 60-block single replies
+        //    so no monolithic 15,000pt NSTextView is ever allocated, while <=24 blocks remain 1 unified run.
+        let limits = OrbitMacStageMarkdownView.proseRunLimits(virtualized: false)
+        let sampleBlocks: [FfiRichBlock] = (0..<60).map { idx in
+            .paragraph(spans: [
+                FfiInlineSpan(
+                    text: "Stage reply paragraph \(idx) with concise text.",
+                    bold: false, italic: false, strikethrough: false, inlineCode: false,
+                    linkUrl: nil, mathMl: nil, mathUnicode: nil
+                )
+            ])
+        }
+        let stageSegments = OrbitStageMarkdownSegmenter.segmentBlocks(
+            sampleBlocks,
+            compact: false,
+            isBubble: false,
+            isStreaming: false,
+            maxBlocksPerProseRun: limits.maxBlocks,
+            maxCharsPerProseRun: limits.maxChars
+        )
+        XCTAssertGreaterThanOrEqual(stageSegments.count, 3)
+        for seg in stageSegments {
+            if case let .proseRun(runBlocks, _, _) = seg {
+                XCTAssertLessThanOrEqual(runBlocks.count, limits.maxBlocks)
+            }
+        }
+    }
+
+    @MainActor
     func testComposerOptimisticImmediateClearAndLosslessRollbackWithMergeAndScopeIsolation() async throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("orbit-mac-composer-submit-test-\(UUID().uuidString)", isDirectory: true)
@@ -13404,6 +14215,33 @@ final class OrbitMacTests: XCTestCase {
         )
 
         // 3. App update outranks daemon mismatch; fleet progress outranks everything.
+        // Guard: `.readyToRelaunch` without a strictly newer available version must NEVER show a stale "Update Ready" pill.
+        XCTAssertNil(
+            OrbitMacSidebarUpdatePillModel.resolve(
+                updaterStatus: .readyToRelaunch,
+                availableUpdateVersion: nil,
+                dismissedAppUpdateVersion: nil,
+                dismissedPausedUpdateSummary: nil,
+                upgradingHostIds: [],
+                activeHost: nil,
+                allHosts: [],
+                clientVersion: "0.16.5",
+                dismissedVersionMismatchByHost: [:]
+            )
+        )
+        XCTAssertNil(
+            OrbitMacSidebarUpdatePillModel.resolve(
+                updaterStatus: .readyToRelaunch,
+                availableUpdateVersion: "0.16.5",
+                dismissedAppUpdateVersion: nil,
+                dismissedPausedUpdateSummary: nil,
+                upgradingHostIds: [],
+                activeHost: nil,
+                allHosts: [],
+                clientVersion: "0.16.5",
+                dismissedVersionMismatchByHost: [:]
+            )
+        )
         XCTAssertEqual(
             OrbitMacSidebarUpdatePillModel.resolve(
                 updaterStatus: .readyToRelaunch,
@@ -13431,6 +14269,80 @@ final class OrbitMacTests: XCTestCase {
                 dismissedVersionMismatchByHost: [:]
             ),
             .upgradingFleet(completed: 1, total: 2, currentHost: "Devbox")
+        )
+        // Guard: `.pausedWithFailures` MUST outrank `.appUpdate` so remote failures surface "Update paused / Review"
+        // immediately instead of being shadowed by the available app version.
+        XCTAssertEqual(
+            OrbitMacSidebarUpdatePillModel.resolve(
+                updaterStatus: .pausedWithFailures(failedHostIds: ["h-old"], summary: "Old Box: timeout"),
+                availableUpdateVersion: "0.17.0",
+                dismissedAppUpdateVersion: nil,
+                dismissedPausedUpdateSummary: nil,
+                upgradingHostIds: [],
+                activeHost: olderHost,
+                allHosts: [olderHost],
+                clientVersion: "0.16.5",
+                dismissedVersionMismatchByHost: [:]
+            ),
+            .pausedWithFailures(failedHostId: "h-old", summary: "Old Box: timeout")
+        )
+        // Dismissing the paused banner falls back to `.appUpdate` so the user can retry.
+        XCTAssertEqual(
+            OrbitMacSidebarUpdatePillModel.resolve(
+                updaterStatus: .pausedWithFailures(failedHostIds: ["h-old"], summary: "Old Box: timeout"),
+                availableUpdateVersion: "0.17.0",
+                dismissedAppUpdateVersion: nil,
+                dismissedPausedUpdateSummary: "Old Box: timeout",
+                upgradingHostIds: [],
+                activeHost: olderHost,
+                allHosts: [olderHost],
+                clientVersion: "0.16.5",
+                dismissedVersionMismatchByHost: [:]
+            ),
+            .appUpdate(version: "0.17.0", isReadyToRelaunch: false)
+        )
+        // Active DMG download/verify/install states outrank everything and map to `.installingAppUpdate`.
+        XCTAssertEqual(
+            OrbitMacSidebarUpdatePillModel.resolve(
+                updaterStatus: .downloadingAppUpdate(version: "0.17.0", progress: 0.42, detail: "Downloading v0.17.0…"),
+                availableUpdateVersion: "0.17.0",
+                dismissedAppUpdateVersion: "0.17.0",
+                dismissedPausedUpdateSummary: nil,
+                upgradingHostIds: [],
+                activeHost: olderHost,
+                allHosts: [olderHost],
+                clientVersion: "0.16.5",
+                dismissedVersionMismatchByHost: [:]
+            ),
+            .installingAppUpdate(version: "0.17.0", progress: 0.42, detail: "Downloading v0.17.0…", phase: .downloading)
+        )
+        XCTAssertEqual(
+            OrbitMacSidebarUpdatePillModel.resolve(
+                updaterStatus: .verifyingAppUpdate(version: "0.17.0", detail: "Verifying SHA-256…"),
+                availableUpdateVersion: "0.17.0",
+                dismissedAppUpdateVersion: nil,
+                dismissedPausedUpdateSummary: nil,
+                upgradingHostIds: [],
+                activeHost: olderHost,
+                allHosts: [olderHost],
+                clientVersion: "0.16.5",
+                dismissedVersionMismatchByHost: [:]
+            ),
+            .installingAppUpdate(version: "0.17.0", progress: nil, detail: "Verifying SHA-256…", phase: .verifying)
+        )
+        XCTAssertEqual(
+            OrbitMacSidebarUpdatePillModel.resolve(
+                updaterStatus: .installingAppUpdate(version: "0.17.0", detail: "Installing…"),
+                availableUpdateVersion: "0.17.0",
+                dismissedAppUpdateVersion: nil,
+                dismissedPausedUpdateSummary: nil,
+                upgradingHostIds: [],
+                activeHost: olderHost,
+                allHosts: [olderHost],
+                clientVersion: "0.16.5",
+                dismissedVersionMismatchByHost: [:]
+            ),
+            .installingAppUpdate(version: "0.17.0", progress: nil, detail: "Installing…", phase: .installing)
         )
 
         // 4. Main workspace window must NEVER mount the top-of-stage connection/update banner, even offline.
@@ -17058,33 +17970,86 @@ final class OrbitMacTests: XCTestCase {
         XCTAssertEqual(rootFile.basename, "README.md")
         XCTAssertNil(rootFile.parentDir)
 
-        // 3. Real NSHostingView card sizing across 2 files (expanded) and 5 files (collapsed to 3 + footer).
-        let router = OrbitMacStageActionRouter()
+        // 3. Collapsed inline file summary helper & strictly local-host Finder path resolution.
+        let singleDiff = [
+            FfiTurnFileDiffSummary(path: "apps/macos/Sources/Stage/OrbitMacStageTurnView.swift", additions: 12, deletions: 3),
+        ]
         let twoDiffs = [
             FfiTurnFileDiffSummary(path: "apps/macos/Sources/Composer/OrbitMacUnifiedComposerShell.swift", additions: 10, deletions: 22),
             FfiTurnFileDiffSummary(path: "apps/macos/Tests/OrbitMacTests.swift", additions: 25, deletions: 2),
         ]
-        let twoHost = NSHostingView(
+        let fiveDiffs = (0..<5).map { idx in
+            FfiTurnFileDiffSummary(path: "apps/macos/Sources/File\(idx).swift", additions: UInt32(idx + 3), deletions: 1)
+        }
+        XCTAssertNil(OrbitTurnDiffCardLogic.collapsedFilesSummary(diffs: singleDiff, cwd: "/Users/jess/Code/orbit"))
+        XCTAssertEqual(
+            OrbitTurnDiffCardLogic.collapsedFilesSummary(diffs: twoDiffs, cwd: "/Users/jess/Code/orbit"),
+            "OrbitMacUnifiedComposerShell.swift, OrbitMacTests.swift"
+        )
+        XCTAssertEqual(
+            OrbitTurnDiffCardLogic.collapsedFilesSummary(diffs: fiveDiffs, cwd: "/Users/jess/Code/orbit"),
+            "File0.swift, +4"
+        )
+        XCTAssertEqual(
+            OrbitTurnDiffCardLogic.resolveLocalFilesystemPath(
+                rawPath: "apps/macos/Sources/File0.swift",
+                cwd: "/Users/jess/Code/orbit",
+                isLocalHost: true
+            ),
+            "/Users/jess/Code/orbit/apps/macos/Sources/File0.swift"
+        )
+        XCTAssertNil(
+            OrbitTurnDiffCardLogic.resolveLocalFilesystemPath(
+                rawPath: "apps/macos/Sources/File0.swift",
+                cwd: "/Users/jess/Code/orbit",
+                isLocalHost: false
+            ),
+            "Remote host paths must never resolve as local Finder targets"
+        )
+
+        // 4. Real NSHostingView native macOS Plan A sizing:
+        //    - Single-file row collapses header + file into ONE 32pt native strip (zero duplication).
+        //    - Multi-file rows default to ONE 32pt native disclosure strip (never ~160pt web cards).
+        //    - Expanding reveals compact 27pt inset file rows with bounded scroll cap for large turns.
+        let router = OrbitMacStageActionRouter()
+        let singleHost = NSHostingView(
+            rootView: OrbitMacTurnChangesBar(diffs: singleDiff, cwd: "/Users/jess/Code/orbit", router: router)
+                .frame(width: 640)
+                .environment(\.orbitPalette, .light)
+        )
+        singleHost.layoutSubtreeIfNeeded()
+        XCTAssertEqual(singleHost.fittingSize.height, OrbitMacTurnChangesBar.compactRowHeight, accuracy: 2.0)
+
+        let twoCollapsedHost = NSHostingView(
             rootView: OrbitMacTurnChangesBar(diffs: twoDiffs, cwd: "/Users/jess/Code/orbit", router: router)
                 .frame(width: 640)
                 .environment(\.orbitPalette, .light)
         )
-        twoHost.layoutSubtreeIfNeeded()
-        XCTAssertGreaterThanOrEqual(twoHost.fittingSize.height, 94)
-        XCTAssertLessThanOrEqual(twoHost.fittingSize.height, 108)
+        twoCollapsedHost.layoutSubtreeIfNeeded()
+        XCTAssertEqual(twoCollapsedHost.fittingSize.height, OrbitMacTurnChangesBar.compactRowHeight, accuracy: 2.0)
 
-        let fiveDiffs = (0..<5).map { idx in
-            FfiTurnFileDiffSummary(path: "apps/macos/Sources/File\(idx).swift", additions: UInt32(idx + 3), deletions: 1)
-        }
-        let fiveHost = NSHostingView(
+        let fiveCollapsedHost = NSHostingView(
             rootView: OrbitMacTurnChangesBar(diffs: fiveDiffs, cwd: "/Users/jess/Code/orbit", router: router)
                 .frame(width: 640)
                 .environment(\.orbitPalette, .light)
         )
-        fiveHost.layoutSubtreeIfNeeded()
-        // 36pt header + 3 * 31pt visible rows + 29pt expand footer (~160pt), never rendering all 5 rows collapsed.
-        XCTAssertGreaterThanOrEqual(fiveHost.fittingSize.height, 150)
-        XCTAssertLessThanOrEqual(fiveHost.fittingSize.height, 175)
+        fiveCollapsedHost.layoutSubtreeIfNeeded()
+        XCTAssertEqual(fiveCollapsedHost.fittingSize.height, OrbitMacTurnChangesBar.compactRowHeight, accuracy: 2.0)
+
+        let fiveExpandedHost = NSHostingView(
+            rootView: OrbitMacTurnChangesBar(
+                diffs: fiveDiffs,
+                cwd: "/Users/jess/Code/orbit",
+                router: router,
+                initialExpanded: true
+            )
+            .frame(width: 640)
+            .environment(\.orbitPalette, .light)
+        )
+        fiveExpandedHost.layoutSubtreeIfNeeded()
+        // 32pt header + 0.5pt hairline + 8pt vertical inset + 5 * 27pt rows + 4pt spacing (~180pt).
+        XCTAssertGreaterThanOrEqual(fiveExpandedHost.fittingSize.height, 170)
+        XCTAssertLessThanOrEqual(fiveExpandedHost.fittingSize.height, 190)
     }
 
     @MainActor
@@ -17432,6 +18397,1296 @@ final class OrbitMacTests: XCTestCase {
         bridgeView.cancelActiveInlineDragFromExternal()
         bridgeView.mouseUp(with: up)
         XCTAssertEqual(endedDeltas.count, 1)
+    }
+
+    @MainActor
+    func testConversationSwitchPerfHeavySegmentWindowingMarkdownVersionAndSubagentMemoization() async throws {
+        // 1. Segment-aware windowing catches multi-segment conversations with `<= 8` turns.
+        let emptyWorkCounts = FfiTurnWorkCounts(
+            editedFileCount: 0,
+            createdFileCount: 0,
+            commandCount: 0,
+            readFileCount: 0,
+            searchCount: 0,
+            subagentCount: 0,
+            mcpServerCount: 0,
+            otherToolCount: 0,
+            thoughtCount: 0,
+            narrationCount: 0,
+            actionSteps: 0,
+            totalSteps: 0,
+            failedCount: 0,
+            deniedCount: 0,
+            unrecoveredFailureCount: 0,
+            additions: 0,
+            deletions: 0
+        )
+        let heavyTurns: [FfiStageTurn] = (0..<7).map { turnIdx in
+            let segs: [FfiTurnLiveSegment] = (0..<12).map { segIdx in
+                let seq = UInt64(turnIdx * 20 + segIdx + 1)
+                let msg = FfiTimelineItem.assistantMessage(
+                    seq: seq,
+                    itemId: "m_\(seq)",
+                    text: "Segment \(segIdx) of turn \(turnIdx)",
+                    streaming: false,
+                    blocks: [],
+                    timestampMs: 1_700_000_000 + Int64(seq)
+                )
+                return .assistantMessage(key: "seg_\(seq)", item: msg)
+            }
+            return FfiStageTurn(
+                key: "heavy_turn_\(turnIdx)",
+                turnIndex: UInt32(turnIdx),
+                anchorSeq: UInt64(turnIdx * 20 + 1),
+                userPrompt: nil,
+                agentMessage: nil,
+                isCompactionCommand: false,
+                foldedSteps: [],
+                workCounts: emptyWorkCounts,
+                workSummaryLabel: "",
+                workSummaryLiveLabel: "",
+                workSummaryLiveDetail: nil,
+                workSummaryIncludesFailure: false,
+                thoughtDurationMs: nil,
+                workDurationMs: nil,
+                turnDurationMs: nil,
+                terminalReply: nil,
+                lastAssistantReply: nil,
+                notices: [],
+                compactions: [],
+                liveSegments: segs,
+                turnDiffs: [],
+                hasError: false,
+                hasUnrecoveredError: false,
+                hasActiveItem: false,
+                startedAtMs: 1_700_000_000,
+                completedAtMs: 1_700_000_010,
+                latestActivityMs: 1_700_000_010,
+                latestVisibleProgressMs: 1_700_000_010
+            )
+        }
+        let totalSegments = OrbitMacStageConversationView.totalTopLevelSegmentCount(for: heavyTurns)
+        XCTAssertEqual(totalSegments, 84)
+        XCTAssertGreaterThan(totalSegments, OrbitMacStageConversationView.heavyTranscriptSegmentThreshold)
+
+        // Heavy turns (each ~2200pt) with `heavyTranscriptInitialTailMinTurns == 1` mount ONLY the bottom turn on Frame 0.
+        let tailStart = OrbitMacStageConversationView.resolveInitialTailStartIndex(
+            turnHeights: Array(repeating: 2_200, count: 7),
+            minTurns: OrbitMacStageConversationView.heavyTranscriptInitialTailMinTurns
+        )
+        XCTAssertEqual(tailStart, 6, "Heavy multi-segment conversation must mount only the bottom turn covering ~1600pt on Frame 0")
+
+        // Real AppKit NSScrollView bottom-reachability check for a heavy multi-segment turn (> 6 segments)
+        // inside OrbitMacStageConversationView (prevents nested-LazyVStack height truncation bugs).
+        do {
+            let scrollStore = OrbitMacAppStore()
+            let scrollPrefs = OrbitMacWindowPreferences()
+            let scrollController = OrbitMacStageConversationController()
+            let heavyScope = OrbitSessionScopeKey(hostId: "h_scroll", agentId: "ag_scroll")
+            let scrollStage = scrollStore.stagePool.store(for: heavyScope)
+            scrollStage.applyFullStage(
+                FfiAgentStage(
+                    revision: 1,
+                    hostId: "h_scroll",
+                    agent: nil,
+                    turns: heavyTurns,
+                    pendingPermissions: [],
+                    pendingQuestions: [],
+                    sessionTurnDiffs: [],
+                    insights: FfiSessionInsights(
+                        touchedFiles: [],
+                        backgroundTasks: [],
+                        subagents: [],
+                        detectedLocalUrls: []
+                    ),
+                    latestSeq: 200
+                )
+            )
+            let scrollHost = NSHostingView(
+                rootView: OrbitMacStageConversationView(
+                    store: scrollStore,
+                    preferences: scrollPrefs,
+                    controller: scrollController,
+                    explicitScope: heavyScope
+                )
+            )
+            let win = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 820, height: 640),
+                styleMask: [.titled, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+            win.contentView = scrollHost
+            scrollHost.frame = NSRect(x: 0, y: 0, width: 820, height: 640)
+            scrollHost.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.12))
+            scrollHost.layoutSubtreeIfNeeded()
+
+            func findScrollView(in view: NSView) -> NSScrollView? {
+                if let sv = view as? NSScrollView { return sv }
+                for sub in view.subviews {
+                    if let found = findScrollView(in: sub) { return found }
+                }
+                return nil
+            }
+            let sv = try XCTUnwrap(findScrollView(in: scrollHost))
+            let docView = try XCTUnwrap(sv.documentView)
+            let clipView = sv.contentView
+            let insets = clipView.contentInsets
+            let geoBefore = OrbitMacStageScrollGeometry(
+                documentHeight: docView.frame.height,
+                visibleHeight: clipView.bounds.height,
+                contentOriginY: clipView.bounds.origin.y,
+                topInset: insets.top,
+                bottomInset: insets.bottom,
+                isFlipped: docView.isFlipped
+            )
+            XCTAssertGreaterThan(docView.frame.height, 1_000, "Heavy multi-segment transcript must compute full non-truncated document height")
+            clipView.setBoundsOrigin(NSPoint(x: 0, y: geoBefore.bottomOriginY))
+            sv.reflectScrolledClipView(clipView)
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            let geoAfter = OrbitMacStageScrollGeometry(
+                documentHeight: docView.frame.height,
+                visibleHeight: clipView.bounds.height,
+                contentOriginY: clipView.bounds.origin.y,
+                topInset: insets.top,
+                bottomInset: insets.bottom,
+                isFlipped: docView.isFlipped
+            )
+            XCTAssertLessThanOrEqual(
+                geoAfter.distanceFromBottom,
+                2.0,
+                "Stage scroll view must cleanly reach true bottom (distanceFromBottom=\(geoAfter.distanceFromBottom))"
+            )
+        }
+
+        // 2. Settled Markdown contentVersion is deterministic and collision-resistant across turns/seqs/texts.
+        let v1 = OrbitMacStageTurnCardView.settledMarkdownContentVersion(
+            turnKey: "turn_a",
+            seq: 10,
+            text: "Hello world",
+            blockCount: 2
+        )
+        let v1Repeat = OrbitMacStageTurnCardView.settledMarkdownContentVersion(
+            turnKey: "turn_a",
+            seq: 10,
+            text: "Hello world",
+            blockCount: 2
+        )
+        let vDifferentTurn = OrbitMacStageTurnCardView.settledMarkdownContentVersion(
+            turnKey: "turn_b",
+            seq: 10,
+            text: "Hello world",
+            blockCount: 2
+        )
+        let vDifferentText = OrbitMacStageTurnCardView.settledMarkdownContentVersion(
+            turnKey: "turn_a",
+            seq: 10,
+            text: "Hello orbit",
+            blockCount: 2
+        )
+        XCTAssertEqual(v1, v1Repeat)
+        XCTAssertNotEqual(v1, vDifferentTurn)
+        XCTAssertNotEqual(v1, vDifferentText)
+        XCTAssertNotEqual(v1, 0)
+
+        // 3. Memoized `collectSubagents` caches per `OrbitFleetSnapshotToken` and invalidates on `hostDetailsVersion` bump.
+        OrbitMacStageOverviewLogic.clearSubagentCollectCache()
+        let fleet = OrbitFleetStore()
+        let hostCard = FfiHostCard(
+            hostId: "h_memo",
+            displayName: "Local",
+            hostname: "local",
+            customName: nil,
+            sshAlias: nil,
+            routeMode: .auto,
+            remoteDaemonPort: 6868,
+            customDirectEndpoint: nil,
+            viaSshTunnel: false,
+            lastPingMs: 1,
+            daemonVersion: "0.16.10",
+            daemonProtocolVersion: 2,
+            clientProtocolVersion: 2,
+            osArch: "macos-arm64",
+            daemonPubkeyB64: "",
+            directEndpoints: [],
+            relayUrl: nil,
+            connectionState: .onlineDirect,
+            lastError: nil,
+            availableProviders: [.antigravity],
+            workspaceCount: 1,
+            agentCount: 2,
+            pendingApprovalCount: 0,
+            supportsServerQueue: true,
+            isLocal: true,
+            meshParticipate: false
+        )
+        func makeCard(id: String, parent: String?) -> FfiAgentCard {
+            FfiAgentCard(
+                agentId: id,
+                workspaceId: "",
+                cwd: "/tmp/proj",
+                title: id,
+                provider: .antigravity,
+                providerLabel: "Antigravity",
+                model: nil,
+                effort: nil,
+                fastMode: false,
+                mode: .default,
+                statusLabel: "Idle",
+                isRunning: false,
+                hasBackgroundTasks: false,
+                hasArmedTimers: false,
+                hasRunningSubagents: false,
+                hasPendingAsyncWork: false,
+                isAwaitingPermission: false,
+                parentAgentId: parent,
+                parentHostId: parent != nil ? "h_memo" : nil,
+                archivedAtRfc3339: nil,
+                handle: nil,
+                clusterSuggestion: nil,
+                worktreeBranch: nil,
+                taskSummary: nil,
+                forkedFromAgentId: nil,
+                forkedAtSeq: nil,
+                acpAgentId: nil,
+                attentionLabel: nil,
+                latestSeq: 5,
+                createdAtRfc3339: "2026-12-24T00:00:00Z",
+                lastHumanPromptAtRfc3339: "2026-12-24T00:00:00Z",
+                updatedAtRfc3339: "2026-12-24T00:01:00Z",
+                isPinned: false,
+                seenSeq: 5,
+                isUnread: false,
+                queuedPrompts: [],
+                labels: [:],
+                isPersonalRouter: false,
+                isForegroundRunning: false
+            )
+        }
+        func makeDetail(revision: UInt64, agents: [FfiAgentCard]) -> FfiHostDetail {
+            FfiHostDetail(
+                revision: revision,
+                host: hostCard,
+                discoveredProjects: [],
+                directoryListing: nil,
+                providerCatalogs: [],
+                workspaces: [],
+                agents: agents,
+                archivedAgents: [],
+                lastCreatedAgentId: nil,
+                replacedOptimisticAgents: [:],
+                quotas: [],
+                terminals: [],
+                activeTerminalId: nil,
+                activeTerminalSlot: 0,
+                schedules: [],
+                providerSubagents: [:],
+                gitReposByCwd: [:],
+                workspaceBoards: [:],
+                workspaceEvents: [:],
+                workspaceOrganizeStatus: [:],
+                acpAgents: [],
+                artifacts: [],
+                conditionalTimers: [],
+                goalRuns: [],
+                monitorWatches: [],
+                workflowRuns: [],
+                archivedWorkspaces: [],
+                workspaceScripts: nil,
+                accountSlotsSnapshotJson: nil,
+                accountSlotsSnapshot: nil
+            )
+        }
+        let parent = makeCard(id: "ag_root", parent: nil)
+        let child1 = makeCard(id: "ag_child_1", parent: "ag_root")
+        let child2 = makeCard(id: "ag_child_2", parent: "ag_root")
+        let initialVersion = fleet.hostDetailsVersion
+        fleet.applyHostDetail(makeDetail(revision: 1, agents: [parent, child1]), forHostId: "h_memo")
+        XCTAssertEqual(fleet.hostDetailsVersion, initialVersion + 1)
+
+        let firstCollect = OrbitMacStageOverviewLogic.collectSubagents(
+            hostId: "h_memo",
+            parentAgentId: "ag_root",
+            hostDetailsById: fleet.hostDetailsById,
+            hostsById: fleet.hostsById,
+            insightsSubagents: [],
+            fleetSnapshotToken: fleet.snapshotToken
+        )
+        let cachedCollect = OrbitMacStageOverviewLogic.collectSubagents(
+            hostId: "h_memo",
+            parentAgentId: "ag_root",
+            hostDetailsById: fleet.hostDetailsById,
+            hostsById: fleet.hostsById,
+            insightsSubagents: [],
+            fleetSnapshotToken: fleet.snapshotToken
+        )
+        XCTAssertEqual(firstCollect.map(\.childAgentId), ["ag_child_1"])
+        XCTAssertEqual(cachedCollect, firstCollect)
+
+        // Adding a second child bumps `hostDetailsVersion` and immediately invalidates the memo cache.
+        fleet.applyHostDetail(makeDetail(revision: 2, agents: [parent, child1, child2]), forHostId: "h_memo")
+        XCTAssertEqual(fleet.hostDetailsVersion, initialVersion + 2)
+        let updatedCollect = OrbitMacStageOverviewLogic.collectSubagents(
+            hostId: "h_memo",
+            parentAgentId: "ag_root",
+            hostDetailsById: fleet.hostDetailsById,
+            hostsById: fleet.hostsById,
+            insightsSubagents: [],
+            fleetSnapshotToken: fleet.snapshotToken
+        )
+        XCTAssertEqual(Set(updatedCollect.compactMap(\.childAgentId)), Set(["ag_child_1", "ag_child_2"]))
+
+        // 4. Overlapping `.userInitiated` prewarm + `.userInteractive` openAndRefreshDelta coalesces cleanly.
+        let core = try OrbitMobileCore.openInMemory()
+        let stageStore = OrbitStageStore(
+            scope: OrbitSessionScopeKey(hostId: "h_coal", agentId: "ag_coal"),
+            defaultTurnLimit: 24
+        )
+        async let prewarm: Void = stageStore.refreshDelta(core: core, lane: .userInitiated)
+        async let openSwitch: Void = stageStore.openAndRefreshDelta(core: core, shouldConnectHost: false, lane: .userInteractive)
+        _ = await (prewarm, openSwitch)
+        XCTAssertTrue(stageStore.hasLoadedStage, "Coalesced prewarm + openAndRefreshDelta must hydrate cleanly")
+        XCTAssertFalse(stageStore.isHydrating)
+    }
+
+    @MainActor
+    func testComposerLiveWorkBarLogicAnsiOutputExtractionAndNativeSizing() throws {
+        // 1. ANSI stripping and trailing blank-line skipping for background task live output preview.
+        let rawOutput = "\u{1B}[32mCompiling\u{1B}[0m orbit-store v0.16.10\n\u{1B}[1;34m   Running\u{1B}[0m unittests src/lib.rs\n   \n"
+        XCTAssertEqual(
+            OrbitComposerLiveWorkLogic.latestOutputPreviewLine(rawOutput),
+            "Running unittests src/lib.rs"
+        )
+        XCTAssertNil(OrbitComposerLiveWorkLogic.latestOutputPreviewLine("   \n\t\n"))
+
+        // 2. Quiet armed timer tasks and completed subagents collapse to nil (0pt above Composer).
+        let quietTimerTask = FfiSessionBackgroundTask(
+            id: "timer_1",
+            kind: .wakeup,
+            title: "Check CI",
+            subtitle: "Every 5m",
+            status: .running,
+            startedAtMs: 1_770_000_000_000,
+            command: nil,
+            outputPreview: nil,
+            logPath: nil
+        )
+        let settledSubagent = OrbitOverviewSubagentItem(
+            id: "h1::ag_done",
+            hostId: "h1",
+            hostName: nil,
+            childAgentId: "ag_done",
+            title: "Done Worker",
+            role: "Finished",
+            provider: .antigravity,
+            model: "gemini-4-neon",
+            status: .completed,
+            isManaged: true,
+            updatedAtMs: 1_770_000_000_000,
+            parentAgentId: "ag_root",
+            parentHostId: "h1",
+            depth: 1,
+            lineage: [],
+            avatarSlug: nil,
+            providerSubagentId: nil,
+            rawEntryId: "ag_done",
+            logPath: nil
+        )
+        XCTAssertNil(
+            OrbitComposerLiveWorkLogic.resolve(
+                hostId: "h1",
+                allSubagents: [settledSubagent],
+                hostDetailsById: [:],
+                backgroundTasks: [quietTimerTask]
+            )
+        )
+
+        // 3. Single running subagent resolves live taskSummary / role and direct `.openSubagent` action.
+        let runningSub = OrbitOverviewSubagentItem(
+            id: "h1::ag_worker_1",
+            hostId: "h1",
+            hostName: nil,
+            childAgentId: "ag_worker_1",
+            title: "Codebase Researcher",
+            role: "Inspecting auth middleware",
+            provider: .antigravity,
+            model: "gemini-4-neon",
+            status: .running,
+            isManaged: true,
+            updatedAtMs: 1_770_000_010_000,
+            parentAgentId: "ag_root",
+            parentHostId: "h1",
+            depth: 1,
+            lineage: [],
+            avatarSlug: "fox",
+            providerSubagentId: nil,
+            rawEntryId: "ag_worker_1",
+            logPath: "/tmp/worker.log"
+        )
+        let singleSubModel = try XCTUnwrap(
+            OrbitComposerLiveWorkLogic.resolve(
+                hostId: "h1",
+                allSubagents: [settledSubagent, runningSub],
+                hostDetailsById: [:],
+                backgroundTasks: []
+            )
+        )
+        XCTAssertTrue(singleSubModel.isSingleSubagent)
+        XCTAssertFalse(singleSubModel.hasApprovalAlert)
+        XCTAssertEqual(singleSubModel.headline, "Codebase Researcher")
+        XCTAssertEqual(singleSubModel.detailHint, "Inspecting auth middleware")
+        XCTAssertEqual(singleSubModel.primaryAction, .openSubagent(runningSub))
+
+        // 4. Single running background task surfaces latest output line & routes right pill to `.openTaskLog`.
+        let runningTask = FfiSessionBackgroundTask(
+            id: "bg_cargo",
+            kind: .shell,
+            title: "cargo test --workspace",
+            subtitle: "Running test suite",
+            status: .running,
+            startedAtMs: 1_770_000_005_000,
+            command: "cargo test --workspace",
+            outputPreview: rawOutput,
+            logPath: "/tmp/cargo.log"
+        )
+        let singleTaskModel = try XCTUnwrap(
+            OrbitComposerLiveWorkLogic.resolve(
+                hostId: "h1",
+                allSubagents: [],
+                hostDetailsById: [:],
+                backgroundTasks: [runningTask]
+            )
+        )
+        XCTAssertTrue(singleTaskModel.isSingleTask)
+        XCTAssertTrue(singleTaskModel.detailIsMonospaced)
+        XCTAssertEqual(singleTaskModel.detailHint, "Running unittests src/lib.rs")
+        XCTAssertEqual(singleTaskModel.primaryAction, .openTaskLog(path: "/tmp/cargo.log", hostId: "h1"))
+
+        // 5. Awaiting approval subagent always takes priority over running subagents & background tasks.
+        let awaitingSub = OrbitOverviewSubagentItem(
+            id: "h1::ag_wait",
+            hostId: "h1",
+            hostName: nil,
+            childAgentId: "ag_wait",
+            title: "Database Debugger",
+            role: "Needs migration approval",
+            provider: .codex,
+            model: "gpt-6.3-astra",
+            status: .awaitingPermission,
+            isManaged: true,
+            updatedAtMs: 1_770_000_020_000,
+            parentAgentId: "ag_root",
+            parentHostId: "h1",
+            depth: 1,
+            lineage: [],
+            avatarSlug: "koala",
+            providerSubagentId: nil,
+            rawEntryId: "ag_wait",
+            logPath: nil
+        )
+        let alertModel = try XCTUnwrap(
+            OrbitComposerLiveWorkLogic.resolve(
+                hostId: "h1",
+                allSubagents: [runningSub, awaitingSub],
+                hostDetailsById: [:],
+                backgroundTasks: [runningTask]
+            )
+        )
+        XCTAssertTrue(alertModel.hasApprovalAlert)
+        XCTAssertEqual(alertModel.subagents.first?.item.id, awaitingSub.id)
+        XCTAssertEqual(alertModel.primaryAction, .openSubagent(awaitingSub))
+
+        // 6. Real NSHostingView sizing: collapsed bar stays compact (32pt) and expanded grows cleanly.
+        let store = OrbitMacAppStore()
+        let prefs = OrbitMacWindowPreferences()
+        let stage = OrbitStageStore(scope: OrbitSessionScopeKey(hostId: "h1", agentId: "ag_root"))
+        stage.applyFullStage(
+            FfiAgentStage(
+                revision: 1,
+                hostId: "h1",
+                agent: nil,
+                turns: [],
+                pendingPermissions: [],
+                pendingQuestions: [],
+                sessionTurnDiffs: [],
+                insights: FfiSessionInsights(
+                    touchedFiles: [],
+                    backgroundTasks: [runningTask],
+                    subagents: [
+                        FfiSessionSubagentEntry(
+                            id: "sa_1",
+                            role: "Codebase Researcher",
+                            promptPreview: "Auditing switch latency",
+                            status: .running,
+                            childAgentId: nil,
+                            providerSubagentId: "ps_1",
+                            lastSeq: 12,
+                            hostId: "h1",
+                            hostName: nil,
+                            parentAgentId: "ag_root",
+                            parentHostId: "h1",
+                            depth: 1,
+                            lineage: [],
+                            avatarSlug: "fox",
+                            provider: .antigravity,
+                            model: "gemini-4-neon",
+                            updatedAtMs: 1_770_000_010_000
+                        ),
+                    ],
+                    detectedLocalUrls: []
+                ),
+                latestSeq: 12
+            )
+        )
+
+        let collapsedHost = NSHostingView(
+            rootView: OrbitMacComposerLiveWorkBarView(
+                store: store,
+                preferences: prefs,
+                stageStore: stage,
+                hostId: "h1",
+                agentId: "ag_root",
+                bottomSpacing: 0,
+                initialExpanded: false
+            )
+            .frame(width: 640)
+            .environment(\.orbitPalette, .light)
+        )
+        collapsedHost.layoutSubtreeIfNeeded()
+        XCTAssertEqual(collapsedHost.fittingSize.height, OrbitMacComposerLiveWorkBarView.compactHeaderHeight, accuracy: 2.0)
+
+        let expandedHost = NSHostingView(
+            rootView: OrbitMacComposerLiveWorkBarView(
+                store: store,
+                preferences: prefs,
+                stageStore: stage,
+                hostId: "h1",
+                agentId: "ag_root",
+                bottomSpacing: 0,
+                initialExpanded: true
+            )
+            .frame(width: 640)
+            .environment(\.orbitPalette, .light)
+        )
+        expandedHost.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(expandedHost.fittingSize.height, 90)
+        XCTAssertLessThan(expandedHost.fittingSize.height, 160)
+    }
+
+    @MainActor
+    func testSystemicAuditFixesAdaptiveGridScopedLiveWorkProviderHostScopeAndMarkdownVersion() async throws {
+        // 1. `OrbitMacAdaptiveGridLayout` computes deterministic column counts and reaches the
+        //    exact bottom inside `ScrollView -> LazyVStack -> VStack` (Board / Briefing / Settings).
+        XCTAssertEqual(
+            OrbitMacAdaptiveGridLayout.columnCount(
+                availableWidth: 400,
+                minItemWidth: 120,
+                horizontalSpacing: 6,
+                maxColumns: nil
+            ),
+            3
+        )
+        XCTAssertEqual(
+            OrbitMacAdaptiveGridLayout.columnCount(
+                availableWidth: 600,
+                minItemWidth: 110,
+                horizontalSpacing: 10,
+                maxColumns: 4
+            ),
+            4
+        )
+        XCTAssertEqual(
+            OrbitMacAdaptiveGridLayout.columnCount(
+                availableWidth: 90,
+                minItemWidth: 120,
+                horizontalSpacing: 6,
+                maxColumns: nil
+            ),
+            1
+        )
+
+        let gridWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 420, height: 320),
+            styleMask: [.titled, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        let gridHost = NSHostingView(
+            rootView: ScrollView(.vertical) {
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        OrbitMacAdaptiveGridLayout(minItemWidth: 120, horizontalSpacing: 6, verticalSpacing: 6) {
+                            ForEach(0..<36, id: \.self) { idx in
+                                Text("File-\(idx).swift")
+                                    .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
+                            }
+                        }
+                    }
+                    .padding(12)
+                }
+            }
+            .frame(width: 420, height: 320)
+        )
+        gridWindow.contentView = gridHost
+        gridWindow.layoutIfNeeded()
+        gridHost.layoutSubtreeIfNeeded()
+
+        func findFirstScrollView(in view: NSView) -> NSScrollView? {
+            if let sv = view as? NSScrollView { return sv }
+            for sub in view.subviews {
+                if let found = findFirstScrollView(in: sub) { return found }
+            }
+            return nil
+        }
+
+        let gridScrollView = try XCTUnwrap(findFirstScrollView(in: gridHost))
+        let gridDoc = try XCTUnwrap(gridScrollView.documentView)
+        // 36 items across 3 columns = 12 rows * 28pt + 11 * 6pt spacing + 24pt padding = 426pt > 320pt
+        XCTAssertGreaterThanOrEqual(gridDoc.frame.height, 410)
+        let gridClip = gridScrollView.contentView
+        let targetBottomY = gridDoc.isFlipped
+            ? max(-gridClip.contentInsets.top, gridDoc.frame.height + gridClip.contentInsets.bottom - gridClip.bounds.height)
+            : max(-gridClip.contentInsets.bottom, gridDoc.frame.height + gridClip.contentInsets.top - gridClip.bounds.height)
+        gridClip.setBoundsOrigin(NSPoint(x: 0, y: targetBottomY))
+        gridScrollView.reflectScrolledClipView(gridClip)
+        gridHost.layoutSubtreeIfNeeded()
+        XCTAssertEqual(gridClip.bounds.origin.y, targetBottomY, accuracy: 2.0)
+
+        // 2. Scoped Live Work Bar (`supportsStageOverview: false`, used in Subagent/Peer docks)
+        //    must expand in-place (`.toggleExpand`) instead of jumping to Main Stage's Overview,
+        //    while keeping direct `.openSubagent` and `.openTaskLog` actions intact.
+        let subA = OrbitOverviewSubagentItem(
+            id: "sub_a",
+            hostId: "h1",
+            hostName: nil,
+            childAgentId: "ag_a",
+            title: "Worker A",
+            role: "worker",
+            provider: .antigravity,
+            model: nil,
+            status: .running,
+            isManaged: true,
+            updatedAtMs: 1_000,
+            parentAgentId: "ag_peer",
+            parentHostId: "h1",
+            depth: 1,
+            lineage: [],
+            avatarSlug: nil,
+            providerSubagentId: nil,
+            rawEntryId: "ag_a",
+            logPath: nil
+        )
+        let subB = OrbitOverviewSubagentItem(
+            id: "sub_b",
+            hostId: "h1",
+            hostName: nil,
+            childAgentId: "ag_b",
+            title: "Worker B",
+            role: "worker",
+            provider: .antigravity,
+            model: nil,
+            status: .running,
+            isManaged: true,
+            updatedAtMs: 2_000,
+            parentAgentId: "ag_peer",
+            parentHostId: "h1",
+            depth: 1,
+            lineage: [],
+            avatarSlug: nil,
+            providerSubagentId: nil,
+            rawEntryId: "ag_b",
+            logPath: nil
+        )
+        let loglessTask = FfiSessionBackgroundTask(
+            id: "bg_no_log",
+            kind: .shell,
+            title: "cargo check",
+            subtitle: "",
+            status: .running,
+            startedAtMs: 3_000,
+            command: "cargo check",
+            outputPreview: nil,
+            logPath: nil
+        )
+        let mainMulti = try XCTUnwrap(
+            OrbitComposerLiveWorkLogic.resolve(
+                hostId: "h1",
+                allSubagents: [subA, subB],
+                hostDetailsById: [:],
+                backgroundTasks: [],
+                supportsStageOverview: true
+            )
+        )
+        XCTAssertEqual(mainMulti.primaryAction, .openOverview(.subagents))
+
+        let scopedMulti = try XCTUnwrap(
+            OrbitComposerLiveWorkLogic.resolve(
+                hostId: "h1",
+                allSubagents: [subA, subB],
+                hostDetailsById: [:],
+                backgroundTasks: [],
+                supportsStageOverview: false
+            )
+        )
+        XCTAssertEqual(scopedMulti.primaryAction, .toggleExpand)
+
+        let scopedSingleSub = try XCTUnwrap(
+            OrbitComposerLiveWorkLogic.resolve(
+                hostId: "h1",
+                allSubagents: [subA],
+                hostDetailsById: [:],
+                backgroundTasks: [],
+                supportsStageOverview: false
+            )
+        )
+        XCTAssertEqual(scopedSingleSub.primaryAction, .openSubagent(subA))
+
+        let scopedLoglessTask = try XCTUnwrap(
+            OrbitComposerLiveWorkLogic.resolve(
+                hostId: "h1",
+                allSubagents: [],
+                hostDetailsById: [:],
+                backgroundTasks: [loglessTask],
+                supportsStageOverview: false
+            )
+        )
+        XCTAssertEqual(scopedLoglessTask.primaryAction, .toggleExpand)
+
+        // 3. Provider subagent router pins `explicitScope` to its remote host so `OrbitMacTurnChangesBar`
+        //    never misclassifies remote paths as local when Main Stage is on a local host.
+        let store = OrbitMacAppStore()
+        let localHost = FfiHostCard(
+            hostId: "h_local",
+            displayName: "My Mac",
+            hostname: "localhost",
+            customName: nil,
+            sshAlias: nil,
+            routeMode: .auto,
+            remoteDaemonPort: 6868,
+            customDirectEndpoint: nil,
+            viaSshTunnel: false,
+            lastPingMs: 1,
+            daemonVersion: "0.16.10",
+            daemonProtocolVersion: 4,
+            clientProtocolVersion: 4,
+            osArch: "macos-arm64",
+            daemonPubkeyB64: "",
+            directEndpoints: [],
+            relayUrl: nil,
+            connectionState: .onlineDirect,
+            lastError: nil,
+            availableProviders: [.claudeCode],
+            workspaceCount: 1,
+            agentCount: 1,
+            pendingApprovalCount: 0,
+            supportsServerQueue: true,
+            isLocal: true,
+            meshParticipate: false,
+            composerDraftSyncSupported: true
+        )
+        let remoteHost = FfiHostCard(
+            hostId: "h_remote",
+            displayName: "Linux Box",
+            hostname: "linux.internal",
+            customName: nil,
+            sshAlias: "linux",
+            routeMode: .auto,
+            remoteDaemonPort: 6868,
+            customDirectEndpoint: nil,
+            viaSshTunnel: false,
+            lastPingMs: 12,
+            daemonVersion: "0.16.10",
+            daemonProtocolVersion: 4,
+            clientProtocolVersion: 4,
+            osArch: "linux-x86_64",
+            daemonPubkeyB64: "",
+            directEndpoints: [],
+            relayUrl: nil,
+            connectionState: .onlineDirect,
+            lastError: nil,
+            availableProviders: [.claudeCode],
+            workspaceCount: 1,
+            agentCount: 1,
+            pendingApprovalCount: 0,
+            supportsServerQueue: true,
+            isLocal: false,
+            meshParticipate: false,
+            composerDraftSyncSupported: true
+        )
+        store.fleet.applyOverview(
+            FfiFleetOverview(
+                revision: 1,
+                totalPendingApprovals: 0,
+                hosts: [localHost, remoteHost],
+                projects: [],
+                projectOrder: []
+            )
+        )
+        store.fleet.selectSession(hostId: "h_local", agentId: "ag_local", cwd: "/Users/dev/project")
+
+        let providerRouter = OrbitMacSubagentWorkbenchView.makeProviderRouter(
+            store: store,
+            hostId: "h_remote",
+            parentAgentId: "ag_remote_parent",
+            cwd: "/home/dev/repo"
+        )
+        XCTAssertEqual(providerRouter.explicitScope?.hostId, "h_remote")
+        XCTAssertEqual(providerRouter.explicitScope?.agentId, "ag_remote_parent")
+        XCTAssertFalse(store.isHostLocal(providerRouter.explicitScope?.hostId ?? ""))
+        XCTAssertNil(
+            OrbitTurnDiffCardLogic.resolveLocalFilesystemPath(
+                rawPath: "src/app.rs",
+                cwd: "/home/dev/repo",
+                isLocalHost: store.isHostLocal(providerRouter.explicitScope?.hostId ?? "")
+            )
+        )
+
+        // 4. Shared `OrbitMacStageMarkdownView.stableContentVersion` is deterministic and distinguishes
+        //    scopes, sequences, block counts, and text edits.
+        let v1 = OrbitMacStageMarkdownView.stableContentVersion(
+            scopeKey: "agent-msg::h1::ag1",
+            seq: 1,
+            text: "Hello world",
+            blockCount: 2
+        )
+        let v1Again = OrbitMacStageMarkdownView.stableContentVersion(
+            scopeKey: "agent-msg::h1::ag1",
+            seq: 1,
+            text: "Hello world",
+            blockCount: 2
+        )
+        let v2 = OrbitMacStageMarkdownView.stableContentVersion(
+            scopeKey: "agent-msg::h1::ag2",
+            seq: 1,
+            text: "Hello world",
+            blockCount: 2
+        )
+        let v3 = OrbitMacStageMarkdownView.stableContentVersion(
+            scopeKey: "agent-msg::h1::ag1",
+            seq: 2,
+            text: "Hello world",
+            blockCount: 2
+        )
+        XCTAssertEqual(v1, v1Again)
+        XCTAssertNotEqual(v1, v2)
+        XCTAssertNotEqual(v1, v3)
+    }
+
+    @MainActor
+    func testStreamingRenderingPendingLinksIncrementalTextKitPatchAnd120HzPacer() throws {
+        // 1. Pending streaming link (`orbit-pending://link`) tokenizes as `.pendingLink`, mounts
+        //    AppKit text eagerly (zero SwiftUI->AppKit swap), renders non-clickable styled text
+        //    with identical length/font, and activates cleanly in-place when the real URL arrives.
+        let pendingSpans = [
+            FfiInlineSpan(
+                text: "See ",
+                bold: false,
+                italic: false,
+                strikethrough: false,
+                inlineCode: false,
+                linkUrl: nil,
+                mathMl: nil
+            ),
+            FfiInlineSpan(
+                text: "OrbitMacStageTurnView.swift",
+                bold: false,
+                italic: false,
+                strikethrough: false,
+                inlineCode: false,
+                linkUrl: OrbitMacStageMarkdownView.pendingStreamingLinkURL,
+                mathMl: nil
+            ),
+        ]
+        let settledSpans = [
+            pendingSpans[0],
+            FfiInlineSpan(
+                text: "OrbitMacStageTurnView.swift",
+                bold: false,
+                italic: false,
+                strikethrough: false,
+                inlineCode: false,
+                linkUrl: "file:///Users/jess/Code/orbit/apps/macos/Sources/Stage/OrbitMacStageTurnView.swift",
+                mathMl: nil
+            ),
+        ]
+        XCTAssertTrue(
+            OrbitInlineSpanTokenizer.shouldUseInteractiveAppKitText(
+                spans: pendingSpans,
+                isStreamingTail: true,
+                subagentMatcher: nil
+            )
+        )
+        let pendingAttr = OrbitMacStageMarkdownView.buildInteractiveNSAttributedString(
+            from: pendingSpans,
+            baseSize: 14,
+            baseWeight: .regular,
+            codeSize: 12.5,
+            lineSpacing: 5,
+            textAlignment: .leading,
+            baseInkNSColor: .labelColor,
+            inkTag: 1,
+            isDark: false,
+            highlightQuery: "",
+            skipCacheWrite: true
+        )
+        let settledAttr = OrbitMacStageMarkdownView.buildInteractiveNSAttributedString(
+            from: settledSpans,
+            baseSize: 14,
+            baseWeight: .regular,
+            codeSize: 12.5,
+            lineSpacing: 5,
+            textAlignment: .leading,
+            baseInkNSColor: .labelColor,
+            inkTag: 1,
+            isDark: false,
+            highlightQuery: "",
+            skipCacheWrite: true
+        )
+        XCTAssertEqual(pendingAttr.string, settledAttr.string)
+        XCTAssertNil(pendingAttr.attribute(.link, at: 6, effectiveRange: nil))
+        XCTAssertNotNil(settledAttr.attribute(.link, at: 6, effectiveRange: nil))
+        // Diff offset starts cleanly at index 4 (`"See ".utf16.count`) when pending -> settled link activates.
+        XCTAssertEqual(
+            OrbitInlineLinkTextView.firstDiffUTF16Offset(between: pendingAttr, and: settledAttr),
+            4
+        )
+
+        // 2. TextKit incremental prefix patching preserves active drag-selection in unchanged prefix!
+        let textView = OrbitInlineLinkTextView(frame: NSRect(x: 0, y: 0, width: 420, height: 120))
+        let baseFont = NSFont.systemFont(ofSize: 14)
+        let initialAttr = NSAttributedString(
+            string: "Streaming paragraph prefix ",
+            attributes: [.font: baseFont, .foregroundColor: NSColor.labelColor]
+        )
+        let extendedAttr = NSAttributedString(
+            string: "Streaming paragraph prefix plus newly arrived tokens.",
+            attributes: [.font: baseFont, .foregroundColor: NSColor.labelColor]
+        )
+        textView.applyAttributedContent(initialAttr, signature: 101, isDark: false)
+        textView.setSelectedRange(NSRange(location: 0, length: 9)) // "Streaming"
+        textView.applyAttributedContent(extendedAttr, signature: 102, isDark: false)
+        XCTAssertEqual(textView.string, extendedAttr.string)
+        XCTAssertEqual(textView.selectedRange(), NSRange(location: 0, length: 9))
+
+        // 3. Phase 3 120Hz Token Pacer: grapheme-safe CJK/emoji slicing, highlighted code slicing,
+        //    table column-stable slicing, and smooth 120Hz monotonic catch-up.
+        let cjkBlock = FfiRichBlock.paragraph(spans: [
+            FfiInlineSpan(
+                text: "你好🚀世界",
+                bold: true,
+                italic: false,
+                strikethrough: false,
+                inlineCode: false,
+                linkUrl: nil,
+                mathMl: nil
+            ),
+        ])
+        XCTAssertEqual(OrbitStreamingPacerLogic.countChars(in: cjkBlock), 5)
+        if case let .paragraph(sliced) = OrbitStreamingPacerLogic.sliceBlock(cjkBlock, charBudget: 3) {
+            XCTAssertEqual(sliced.first?.text, "你好🚀")
+            XCTAssertEqual(sliced.first?.bold, true)
+        } else {
+            XCTFail("expected sliced paragraph")
+        }
+
+        let codeBlock = FfiRichBlock.codeBlock(
+            language: "rust",
+            rawCode: "fn main() {\n    let x = 1;\n}",
+            lines: [
+                FfiHighlightedLine(
+                    lineNumber: 1,
+                    tokens: [
+                        FfiHighlightedToken(text: "fn", fgHex: "#C678DD", bold: true, italic: false, lightFgHex: "#A626A4"),
+                        FfiHighlightedToken(text: " main() {", fgHex: "#E2E8F0", bold: false, italic: false, lightFgHex: "#24292F"),
+                    ]
+                ),
+                FfiHighlightedLine(
+                    lineNumber: 2,
+                    tokens: [
+                        FfiHighlightedToken(text: "    let x = 1;", fgHex: "#E2E8F0", bold: false, italic: false, lightFgHex: "#24292F"),
+                    ]
+                ),
+            ],
+            diagramKind: nil,
+            contentHash: "abc"
+        )
+        if case let .codeBlock(_, raw, lines, _, _) = OrbitStreamingPacerLogic.sliceBlock(codeBlock, charBudget: 16) {
+            XCTAssertEqual(raw, "fn main() {\n    ")
+            XCTAssertEqual(lines.count, 2)
+            XCTAssertEqual(lines[0].tokens[0].fgHex, "#C678DD")
+        } else {
+            XCTFail("expected sliced codeBlock")
+        }
+
+        var revealed: Double = 0
+        for _ in 0..<24 {
+            revealed = OrbitStreamingPacerLogic.advanceRevealedChars(
+                current: revealed,
+                target: 60,
+                dtSeconds: 1.0 / 120.0
+            )
+        }
+        XCTAssertGreaterThan(revealed, 45)
+        XCTAssertLessThanOrEqual(revealed, 60)
+        // Shrink (e.g. holdback) snaps immediately instead of lagging above target.
+        XCTAssertEqual(
+            OrbitStreamingPacerLogic.advanceRevealedChars(current: 50, target: 30, dtSeconds: 1.0 / 120.0),
+            30
+        )
+    }
+
+    @MainActor
+    func testMemoryOptimizationPoolsFontQuantizationCacheFingerprintsAndTrimming() async throws {
+        // 1. OrbitStageStorePool.trimToRecent preserves active + pinned + N most recent unpinned.
+        var clock: Int64 = 1_000
+        let pool = OrbitStageStorePool(maxActiveStores: 8, defaultTurnLimit: 24, clockMs: {
+            clock += 100
+            return clock
+        })
+        let activeScope = OrbitSessionScopeKey(hostId: "h1", agentId: "ag_active")
+        let pinnedScope = OrbitSessionScopeKey(hostId: "h1", agentId: "ag_pinned")
+        let oldScope1 = OrbitSessionScopeKey(hostId: "h1", agentId: "ag_old_1")
+        let oldScope2 = OrbitSessionScopeKey(hostId: "h1", agentId: "ag_old_2")
+        let recentScope = OrbitSessionScopeKey(hostId: "h1", agentId: "ag_recent")
+        _ = pool.store(for: oldScope1)
+        _ = pool.store(for: oldScope2)
+        _ = pool.store(for: pinnedScope)
+        _ = pool.store(for: recentScope)
+        _ = pool.store(for: activeScope)
+        pool.pin(pinnedScope, owner: "subagent")
+        XCTAssertEqual(pool.storesByScope.count, 5)
+
+        pool.trimToRecent(maxUnpinned: 1, keeping: [activeScope])
+        XCTAssertEqual(pool.storesByScope.count, 3, "trimToRecent(1) keeps active + pinned + 1 MRU unpinned")
+        XCTAssertNotNil(pool.existingStore(for: activeScope))
+        XCTAssertNotNil(pool.existingStore(for: pinnedScope))
+        XCTAssertNotNil(pool.existingStore(for: recentScope))
+        XCTAssertNil(pool.existingStore(for: oldScope1))
+        XCTAssertNil(pool.existingStore(for: oldScope2))
+
+        // 2. OrbitPlatformDensity.resolveNSFont quantizes sizes to 0.5pt and buckets weights into
+        //    canonical shared NSFont instances (preventing CoreText font-descriptor proliferation).
+        let fontA = OrbitPlatformDensity.resolveNSFont(family: nil, size: 13.1, weight: .ultraLight, italic: false, monospaced: false)
+        let fontB = OrbitPlatformDensity.resolveNSFont(family: nil, size: 13.2, weight: .light, italic: false, monospaced: false)
+        XCTAssertTrue(fontA === fontB, "Quantized 13.1/13.2pt light weights must share identical cached NSFont instance")
+        XCTAssertEqual(fontA.pointSize, 13.0, accuracy: 0.01)
+
+        let monoA = OrbitPlatformDensity.resolveNSFont(family: nil, size: 12.1, weight: .regular, italic: false, monospaced: true)
+        let monoB = OrbitPlatformDensity.resolveNSFont(family: nil, size: 12.2, weight: .regular, italic: false, monospaced: true)
+        XCTAssertTrue(monoA === monoB, "Quantized monospaced fonts must share identical cached NSFont instance")
+
+        // 3. OrbitStageMarkdownCache uses Fingerprint128 (zero raw AST retention) with accurate hit/miss & purge.
+        OrbitStageMarkdownCache.purgeMemoryPressure()
+        var buildCount = 0
+        let firstBuild = OrbitStageMarkdownCache.plainProseNSAttributedString(
+            text: "Hello memory optimization",
+            fontSize: 13,
+            lineSpacing: 4,
+            inkColor: .labelColor,
+            highlightQuery: ""
+        ) {
+            buildCount += 1
+            return NSAttributedString(string: "Hello memory optimization")
+        }
+        let secondBuild = OrbitStageMarkdownCache.plainProseNSAttributedString(
+            text: "Hello memory optimization",
+            fontSize: 13,
+            lineSpacing: 4,
+            inkColor: .labelColor,
+            highlightQuery: ""
+        ) {
+            buildCount += 1
+            return NSAttributedString(string: "Hello memory optimization")
+        }
+        XCTAssertEqual(buildCount, 1, "Identical fingerprint must hit cache without rebuilding")
+        XCTAssertEqual(firstBuild.string, secondBuild.string)
+
+        OrbitStageMarkdownCache.purgeMemoryPressure()
+        _ = OrbitStageMarkdownCache.plainProseNSAttributedString(
+            text: "Hello memory optimization",
+            fontSize: 13,
+            lineSpacing: 4,
+            inkColor: .labelColor,
+            highlightQuery: ""
+        ) {
+            buildCount += 1
+            return NSAttributedString(string: "Hello memory optimization")
+        }
+        XCTAssertEqual(buildCount, 2, "purgeMemoryPressure must evict cached NSAttributedString")
+
+        // 4. OrbitMacWorkbenchDomainStore enforces LRU bounds on multi-workspace dicts & trims cleanly.
+        let wb = OrbitMacWorkbenchDomainStore()
+        for i in 0..<10 {
+            wb.setWorkspaceFiles(["file_\(i).swift"], forKey: "h1::/repo_\(i)")
+            wb.setGitReview(
+                FfiGitReview(
+                    revision: UInt64(i + 1),
+                    hostId: "h1",
+                    cwd: "/repo_\(i)",
+                    isGitRepo: true,
+                    branch: "main",
+                    upstream: nil,
+                    ahead: 0,
+                    behind: 0,
+                    selectedPath: nil,
+                    statusReverifyPending: false,
+                    rawDiff: "",
+                    changedFiles: [],
+                    diffFiles: []
+                ),
+                forModeKey: "h1::/repo_\(i)::unstaged"
+            )
+            wb.setWorkspaceBoard(
+                FfiWorkspaceBoardSnapshot(
+                    workspaceId: "ws_\(i)",
+                    content: "# Board \(i)",
+                    revision: UInt64(i + 1),
+                    updatedBy: "test",
+                    updatedAtRfc3339: "2026-12-24T00:00:00Z",
+                    boardPath: nil
+                ),
+                forKey: "h1::ws_\(i)"
+            )
+        }
+        for i in 0..<24 {
+            wb.setUntrackedFileDiff(
+                FfiDiffFile(
+                    path: "u_\(i).swift",
+                    additions: 1,
+                    deletions: 0,
+                    lines: []
+                ),
+                forKey: "h1::/repo_0::u_\(i).swift"
+            )
+        }
+        XCTAssertLessThanOrEqual(wb.workspaceFilesByKey.count, OrbitMacWorkbenchDomainStore.maxCachedWorkspaceFilesEntries)
+        XCTAssertLessThanOrEqual(wb.gitReviewByModeKey.count, OrbitMacWorkbenchDomainStore.maxCachedGitReviewEntries)
+        XCTAssertLessThanOrEqual(wb.workspaceBoardByKey.count, OrbitMacWorkbenchDomainStore.maxCachedWorkspaceBoardEntries)
+        XCTAssertLessThanOrEqual(wb.untrackedFileDiffsByKey.count, OrbitMacWorkbenchDomainStore.maxCachedUntrackedDiffEntries)
+
+        wb.trimToBudget(keepingHostId: "h1", keepingCwd: "/repo_9", keepingWorkspaceId: "ws_9")
+        XCTAssertEqual(Array(wb.workspaceFilesByKey.keys), ["h1::/repo_9"])
+        XCTAssertEqual(Array(wb.gitReviewByModeKey.keys), ["h1::/repo_9::unstaged"])
+        XCTAssertEqual(Array(wb.workspaceBoardByKey.keys), ["h1::ws_9"])
+        XCTAssertTrue(wb.untrackedFileDiffsByKey.isEmpty)
+
+        // Critical memory pressure (`trimForMemoryPressure`) must also reclaim non-active entries even
+        // when dict counts sit below the M-09 LRU caps (6/6/6/16), and clear untracked diffs.
+        wb.setWorkspaceFiles(["other.swift"], forKey: "h1::/repo_other")
+        wb.setWorkspaceBoard(
+            FfiWorkspaceBoardSnapshot(
+                workspaceId: "ws_other",
+                content: "# Other",
+                revision: 1,
+                updatedBy: "test",
+                updatedAtRfc3339: "2026-12-24T00:00:00Z",
+                boardPath: nil
+            ),
+            forKey: "h1::ws_other"
+        )
+        wb.setUntrackedFileDiff(
+            FfiDiffFile(path: "u_extra.swift", additions: 1, deletions: 0, lines: []),
+            forKey: "h1::/repo_9::u_extra.swift"
+        )
+        wb.trimForMemoryPressure(keepingHostId: "h1", keepingCwd: "/repo_9", keepingWorkspaceId: "ws_9")
+        XCTAssertEqual(Array(wb.workspaceFilesByKey.keys), ["h1::/repo_9"])
+        XCTAssertEqual(Array(wb.workspaceBoardByKey.keys), ["h1::ws_9"])
+        XCTAssertTrue(wb.untrackedFileDiffsByKey.isEmpty)
+
+        // 5. OrbitMacUIState caps file previews at 8 and trimFilePreviews enforces tighter soft budget.
+        let uiState = OrbitMacUIState()
+        XCTAssertEqual(OrbitMacUIState.maxCachedFilePreviews, 8)
+        for i in 0..<12 {
+            uiState.cacheFilePreview(
+                FfiWorkspaceFile(
+                    hostId: "h1",
+                    cwd: "/repo",
+                    path: "f\(i).swift",
+                    resolvedPath: "/repo/f\(i).swift",
+                    language: "swift",
+                    contentKind: "text",
+                    mimeType: "text/plain",
+                    content: "let x = \(i)",
+                    sizeBytes: 12,
+                    truncated: false,
+                    etag: "e\(i)",
+                    mtimeUnixMs: 1_000,
+                    writable: true,
+                    lineEnding: "\n",
+                    highlightedLines: [],
+                    markdownBlocks: []
+                ),
+                forKey: "h1::/repo::f\(i).swift"
+            )
+        }
+        XCTAssertEqual(uiState.filePreviewsByKey.count, 8)
+        uiState.trimFilePreviews(maxKeep: 3)
+        XCTAssertEqual(uiState.filePreviewsByKey.count, 3)
+
+        // 6. OrbitMacAppStore soft & hard memory trims run cleanly against live Rust core.
+        let store = OrbitMacAppStore()
+        store.selectSession(hostId: "h1", agentId: "ag_keep", revealInSidebar: false)
+        _ = store.stagePool.store(for: OrbitSessionScopeKey(hostId: "h1", agentId: "ag_drop_1"))
+        _ = store.stagePool.store(for: OrbitSessionScopeKey(hostId: "h1", agentId: "ag_drop_2"))
+        store.performSoftMemoryTrim(keepRecentUnpinned: 1)
+        XCTAssertEqual(store.activeScope, OrbitSessionScopeKey(hostId: "h1", agentId: "ag_keep"))
+        XCTAssertLessThanOrEqual(store.stagePool.storesByScope.count, 2)
+        store.handleMemoryPressure()
+        XCTAssertEqual(store.stagePool.storesByScope.count, 1)
+    }
+
+    @MainActor
+    func testSelfReviewRegressionsContentVersionFullHashEmojiBoundaryAndAdaptiveGridClamping() {
+        // 1. Full UTF-8 hashing in stableContentVersion distinguishes edits in the middle of >512B text.
+        let prefix = String(repeating: "a", count: 200)
+        let suffix = String(repeating: "z", count: 400)
+        let textA = prefix + "ITEM_001" + suffix
+        let textB = prefix + "ITEM_002" + suffix
+        XCTAssertEqual(textA.utf8.count, textB.utf8.count)
+        let vA = OrbitMacStageMarkdownView.stableContentVersion(scopeKey: "btw::turn1", seq: 1, text: textA, blockCount: 1)
+        let vB = OrbitMacStageMarkdownView.stableContentVersion(scopeKey: "btw::turn1", seq: 1, text: textB, blockCount: 1)
+        XCTAssertNotEqual(vA, vB, "Full-body FNV-1a must detect mid-buffer edits in >512B text")
+
+        // 2. OrbitInlineLinkTextView.firstDiffUTF16Offset snaps to composed character boundary on shared high-surrogate Emoji.
+        let lhsEmoji = NSAttributedString(string: "A😀B", attributes: [.font: NSFont.systemFont(ofSize: 13)])
+        let rhsEmoji = NSAttributedString(string: "A🚀B", attributes: [.font: NSFont.systemFont(ofSize: 13)])
+        let diffOffset = OrbitInlineLinkTextView.firstDiffUTF16Offset(between: lhsEmoji, and: rhsEmoji)
+        XCTAssertEqual(diffOffset, 1, "Diff between 😀 (0xD83D 0xDE00) and 🚀 (0xD83D 0xDE80) must snap to offset 1, not 2 inside surrogate pair")
+
+        // 3. Attribute comparison detects `.kern` / `.orbitCopyText` / `.orbitBlockQuoteAccent` changes.
+        let lhsKern = NSAttributedString(string: "Title", attributes: [.font: NSFont.systemFont(ofSize: 13), .kern: -0.2])
+        let rhsKern = NSAttributedString(string: "Title", attributes: [.font: NSFont.systemFont(ofSize: 13), .kern: 0.4])
+        XCTAssertEqual(OrbitInlineLinkTextView.firstDiffUTF16Offset(between: lhsKern, and: rhsKern), 0)
+
+        // 4. OrbitMacAdaptiveGridLayout.columnCount safely clamps extreme/infinite/negative inputs.
+        XCTAssertEqual(
+            OrbitMacAdaptiveGridLayout.columnCount(
+                availableWidth: .greatestFiniteMagnitude,
+                minItemWidth: 100,
+                horizontalSpacing: 8,
+                maxColumns: 6
+            ),
+            6
+        )
+        XCTAssertEqual(
+            OrbitMacAdaptiveGridLayout.columnCount(
+                availableWidth: .greatestFiniteMagnitude,
+                minItemWidth: 100,
+                horizontalSpacing: -200,
+                maxColumns: nil
+            ),
+            64
+        )
+        XCTAssertEqual(
+            OrbitMacAdaptiveGridLayout.columnCount(
+                availableWidth: .infinity,
+                minItemWidth: 100,
+                horizontalSpacing: 8,
+                maxColumns: 4
+            ),
+            1
+        )
     }
 }
 

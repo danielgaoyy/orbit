@@ -425,7 +425,9 @@ extension OrbitMacCodeEditorView {
             loadedFile = reloaded
         }
         hydrateFromLoadedFile(force: true)
-        refreshDiagnostics()
+        if modality == .code || isCodeCanvasVisible {
+            refreshDiagnostics()
+        }
     }
 
     func cancelAllTasks() {
@@ -442,6 +444,7 @@ extension OrbitMacCodeEditorView {
         symbolOutlineTask?.cancel()
         lspServersTask?.cancel()
         markdownPreviewRefreshTask?.cancel()
+        markdownPreviewParseTask?.cancel()
         markdownFindTask?.cancel()
     }
 }

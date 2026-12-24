@@ -85,6 +85,11 @@ final class OrbitStageRelativeClock {
 // MARK: - Complete Native macOS Conversation Turn Card
 
 struct OrbitMacStageTurnCardView: View, Equatable {
+    /// Unfolded turns with more than 6 top-level segments switch Markdown tables to lightweight
+    /// SwiftUI text cells (while keeping eager `VStack` layout so `OrbitStageLaneReserveLayout`
+    /// and `NSScrollView` always compute exact document height and reach the true bottom).
+    static let lightweightTableSegmentThreshold: Int = 6
+
     let turn: FfiStageTurn
     var turnVersion: UInt64 = 0
     let cwd: String
@@ -111,6 +116,10 @@ struct OrbitMacStageTurnCardView: View, Equatable {
 
     @Environment(\.orbitPalette) private var palette
     @State private var hoverState = OrbitTurnHoverState()
+    /// Remembers stable assistant message segment keys (`"msg-<item_id>"`) that streamed live
+    /// in this mounted turn card so `isStreaming: true -> false` preserves the exact standalone
+    /// tail block even when `orbit-store` allocates a new coalesced `seq` upon settlement.
+    @State private var liveStreamedMessageKeys: Set<String> = []
 
     static func subagentEntriesEqual(
         _ lhs: [FfiSessionSubagentEntry],
@@ -432,9 +441,20 @@ struct OrbitMacStageTurnCardView: View, Equatable {
         needsTrailingActivity: Bool
     ) -> some View {
         switch segment {
-        case let .assistantMessage(_, item):
-            if case let .assistantMessage(_, _, text, streaming, blocks, _) = item {
+        case let .assistantMessage(segKey, item):
+            if case let .assistantMessage(seq, _, text, streaming, blocks, _) = item {
                 let isActivelyStreamingTail = streaming && isTurnActive && isLastSegment
+                let keepTrailingStandalone = isActivelyStreamingTail || liveStreamedMessageKeys.contains(segKey)
+                let markdownContentVersion: UInt64? = isActivelyStreamingTail
+                    ? nil
+                    : Self.settledMarkdownContentVersion(
+                        turnKey: turn.key,
+                        seq: seq,
+                        text: text,
+                        blockCount: blocks.count
+                    )
+                let preferLightweightTables = !isActivelyStreamingTail
+                    && allSegments.count > Self.lightweightTableSegmentThreshold
                 VStack(alignment: .leading, spacing: 8) {
                     OrbitMacStageMarkdownView(
                         blocks: blocks,
@@ -442,11 +462,20 @@ struct OrbitMacStageTurnCardView: View, Equatable {
                         density: density,
                         highlightQuery: highlightQuery,
                         isStreaming: isActivelyStreamingTail,
+                        keepTrailingBlockStandalone: keepTrailingStandalone,
+                        virtualized: false,
+                        preferLightweightTables: preferLightweightTables,
+                        contentVersion: markdownContentVersion,
                         liveSubagents: liveSubagents,
                         subagentEntries: subagentEntries,
                         router: router
                     )
                     .equatable()
+                    .onChange(of: isActivelyStreamingTail, initial: true) { _, active in
+                        if active && !liveStreamedMessageKeys.contains(segKey) {
+                            liveStreamedMessageKeys.insert(segKey)
+                        }
+                    }
 
                     if isActivelyStreamingTail {
                         OrbitMacStreamingSilenceRow(textLength: text.utf16.count)
@@ -530,6 +559,23 @@ struct OrbitMacStageTurnCardView: View, Equatable {
             }
         }
         .padding(.vertical, 3)
+    }
+
+    /// Deterministic, collision-resistant content version for settled Stage Markdown messages so
+    /// `OrbitStageMarkdownCache.cachedSegments` and `OrbitMacStageMarkdownView.==` hit in O(1)
+    /// across re-renders and conversation switches without colliding across turns sharing a router.
+    static func settledMarkdownContentVersion(
+        turnKey: String,
+        seq: UInt64,
+        text: String,
+        blockCount: Int
+    ) -> UInt64 {
+        OrbitMacStageMarkdownView.stableContentVersion(
+            scopeKey: turnKey,
+            seq: seq,
+            text: text,
+            blockCount: blockCount
+        )
     }
 
     private func segmentKey(_ seg: FfiTurnLiveSegment, fallbackIndex: Int) -> String {

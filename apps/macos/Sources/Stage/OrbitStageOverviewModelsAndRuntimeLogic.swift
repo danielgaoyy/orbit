@@ -1,5 +1,6 @@
 import Foundation
 import os
+import OrbitAppleCore
 import OrbitAppleLogic
 import OrbitCoreFFI
 
@@ -737,43 +738,74 @@ public enum OrbitMacStageOverviewLogic {
         return !running.isEmpty && running.allSatisfy(isTimerBackgroundTask)
     }
 
-    public static func collectSubagents(
-        hostId: String,
-        parentAgentId: String,
+    private struct FleetSubagentIndex {
+        let token: OrbitFleetSnapshotToken
+        let hostNamesById: [String: String]
+        let childrenByParent: [String: [(hostId: String, agent: FfiAgentCard)]]
+        var allLinks: [OrbitSubagentAgentLink]?
+    }
+
+    private struct SubagentCollectResultCacheKey: Equatable, Hashable {
+        let token: OrbitFleetSnapshotToken
+        let hostId: String
+        let parentAgentId: String
+        let insightsSubagents: [FfiSessionSubagentEntry]
+        let archivedProviderSubagentKeys: Set<String>
+        let backgroundTasks: [FfiSessionBackgroundTask]
+    }
+
+    private struct SubagentCollectCacheState {
+        var fleetIndex: FleetSubagentIndex?
+        var results: [SubagentCollectResultCacheKey: [OrbitOverviewSubagentItem]] = [:]
+        var resultOrder: [SubagentCollectResultCacheKey] = []
+    }
+
+    private static let subagentCollectCache = OSAllocatedUnfairLock(
+        initialState: SubagentCollectCacheState()
+    )
+    private static let maxSubagentResultCacheEntries = 24
+
+    public static func clearSubagentCollectCache() {
+        subagentCollectCache.withLock { state in
+            state.fleetIndex = nil
+            state.results.removeAll()
+            state.resultOrder.removeAll()
+        }
+    }
+
+    private static func buildHostNamesById(
         hostDetailsById: [String: FfiHostDetail],
-        hostsById: [String: FfiHostCard],
-        insightsSubagents: [FfiSessionSubagentEntry],
-        archivedProviderSubagentKeys: Set<String> = [],
-        backgroundTasks: [FfiSessionBackgroundTask] = []
-    ) -> [OrbitOverviewSubagentItem] {
-        var itemsByKey: [String: OrbitOverviewSubagentItem] = [:]
-        var seenAgentIds: Set<String> = []
-        let maxDepth = OrbitSubagentTreeLogic.maxLineageDepth
+        hostsById: [String: FfiHostCard]
+    ) -> [String: String] {
+        var map: [String: String] = [:]
+        map.reserveCapacity(max(hostDetailsById.count, hostsById.count))
+        for (hid, detail) in hostDetailsById {
+            map[hid] = hostsById[hid]?.displayName ?? detail.host.displayName
+        }
+        for (hid, card) in hostsById where map[hid] == nil {
+            map[hid] = card.displayName
+        }
+        return map
+    }
 
-        let hostNamesById: [String: String] = {
-            var map: [String: String] = [:]
-            for (hid, detail) in hostDetailsById {
-                map[hid] = hostsById[hid]?.displayName ?? detail.host.displayName
-            }
-            for (hid, card) in hostsById where map[hid] == nil {
-                map[hid] = card.displayName
-            }
-            return map
-        }()
-
-        let logPathByTaskId: [String: String] = {
-            var map: [String: String] = [:]
-            for task in backgroundTasks {
-                if let log = task.logPath?.trimmingCharacters(in: .whitespacesAndNewlines), !log.isEmpty {
-                    map[task.id] = log
+    private static func buildChildrenByParent(
+        hostDetailsById: [String: FfiHostDetail]
+    ) -> [String: [(hostId: String, agent: FfiAgentCard)]] {
+        var childrenByParent: [String: [(hostId: String, agent: FfiAgentCard)]] = [:]
+        for (hid, detail) in hostDetailsById {
+            for agent in detail.agents where agent.archivedAtRfc3339 == nil {
+                if let pId = agent.parentAgentId, !pId.isEmpty {
+                    childrenByParent[pId, default: []].append((hid, agent))
                 }
             }
-            return map
-        }()
+        }
+        return childrenByParent
+    }
 
-        // Build full non-archived agent link table for recursive depth-8 lineage resolution.
+    private static func buildAllLinks(
+        hostDetailsById: [String: FfiHostDetail]
+    ) -> [OrbitSubagentAgentLink] {
         var allLinks: [OrbitSubagentAgentLink] = []
-        var childrenByParent: [String: [(hostId: String, agent: FfiAgentCard)]] = [:]
         for (hid, detail) in hostDetailsById {
             for agent in detail.agents where agent.archivedAtRfc3339 == nil {
                 allLinks.append(
@@ -785,74 +817,188 @@ public enum OrbitMacStageOverviewLogic {
                         parentAgentId: agent.parentAgentId
                     )
                 )
-                if let pId = agent.parentAgentId, !pId.isEmpty {
-                    childrenByParent[pId, default: []].append((hid, agent))
-                }
             }
         }
+        return allLinks
+    }
+
+    public static func collectSubagents(
+        hostId: String,
+        parentAgentId: String,
+        hostDetailsById: [String: FfiHostDetail],
+        hostsById: [String: FfiHostCard],
+        insightsSubagents: [FfiSessionSubagentEntry],
+        archivedProviderSubagentKeys: Set<String> = [],
+        backgroundTasks: [FfiSessionBackgroundTask] = [],
+        fleetSnapshotToken: OrbitFleetSnapshotToken? = nil
+    ) -> [OrbitOverviewSubagentItem] {
+        let resultCacheKey: SubagentCollectResultCacheKey? = fleetSnapshotToken.map {
+            SubagentCollectResultCacheKey(
+                token: $0,
+                hostId: hostId,
+                parentAgentId: parentAgentId,
+                insightsSubagents: insightsSubagents,
+                archivedProviderSubagentKeys: archivedProviderSubagentKeys,
+                backgroundTasks: backgroundTasks
+            )
+        }
+        if let resultCacheKey,
+           let cached = subagentCollectCache.withLock({ $0.results[resultCacheKey] }) {
+            return cached
+        }
+
+        let hostNamesById: [String: String]
+        let childrenByParent: [String: [(hostId: String, agent: FfiAgentCard)]]
+        var cachedAllLinks: [OrbitSubagentAgentLink]? = nil
+
+        if let token = fleetSnapshotToken {
+            let existingIndex = subagentCollectCache.withLock { state -> FleetSubagentIndex? in
+                guard let idx = state.fleetIndex, idx.token == token else { return nil }
+                return idx
+            }
+            if let existingIndex {
+                hostNamesById = existingIndex.hostNamesById
+                childrenByParent = existingIndex.childrenByParent
+                cachedAllLinks = existingIndex.allLinks
+            } else {
+                let builtHostNames = buildHostNamesById(hostDetailsById: hostDetailsById, hostsById: hostsById)
+                let builtChildren = buildChildrenByParent(hostDetailsById: hostDetailsById)
+                let nextIndex = FleetSubagentIndex(
+                    token: token,
+                    hostNamesById: builtHostNames,
+                    childrenByParent: builtChildren,
+                    allLinks: nil
+                )
+                subagentCollectCache.withLock { state in
+                    if state.fleetIndex?.token != token {
+                        state.fleetIndex = nextIndex
+                        state.results.removeAll(keepingCapacity: true)
+                        state.resultOrder.removeAll(keepingCapacity: true)
+                    }
+                }
+                hostNamesById = builtHostNames
+                childrenByParent = builtChildren
+            }
+        } else {
+            hostNamesById = buildHostNamesById(hostDetailsById: hostDetailsById, hostsById: hostsById)
+            childrenByParent = buildChildrenByParent(hostDetailsById: hostDetailsById)
+        }
+
+        let liveProviderDescriptors = hostDetailsById[hostId]?.providerSubagents[parentAgentId]
+        let hasDirectManagedChildren = childrenByParent[parentAgentId]?.isEmpty == false
+        let hasLiveProviderDescriptors = liveProviderDescriptors?.isEmpty == false
+        if !hasDirectManagedChildren && insightsSubagents.isEmpty && !hasLiveProviderDescriptors {
+            if let resultCacheKey {
+                subagentCollectCache.withLock { state in
+                    if state.results[resultCacheKey] == nil {
+                        state.resultOrder.append(resultCacheKey)
+                        if state.resultOrder.count > maxSubagentResultCacheEntries {
+                            let oldest = state.resultOrder.removeFirst()
+                            state.results.removeValue(forKey: oldest)
+                        }
+                    }
+                    state.results[resultCacheKey] = []
+                }
+            }
+            return []
+        }
+
+        var itemsByKey: [String: OrbitOverviewSubagentItem] = [:]
+        var seenAgentIds: Set<String> = []
+        let maxDepth = OrbitSubagentTreeLogic.maxLineageDepth
+
+        let logPathByTaskId: [String: String] = {
+            guard !backgroundTasks.isEmpty else { return [:] }
+            var map: [String: String] = [:]
+            for task in backgroundTasks {
+                if let log = task.logPath?.trimmingCharacters(in: .whitespacesAndNewlines), !log.isEmpty {
+                    map[task.id] = log
+                }
+            }
+            return map
+        }()
 
         // 1. Recursively walk live managed child subagents across all connected hosts up to depth 8.
-        var visitedManaged: Set<String> = ["\(hostId)::\(parentAgentId)"]
-        var queue: [(hostId: String, agentId: String, depth: Int)] = [(hostId, parentAgentId, 0)]
-        var cursor = 0
-        while cursor < queue.count {
-            let current = queue[cursor]
-            cursor += 1
-            guard current.depth < maxDepth else { continue }
-            let directChildren = childrenByParent[current.agentId] ?? []
-            for (childHostId, agent) in directChildren {
-                let resolvedParentHost = (agent.parentHostId?.isEmpty == false ? agent.parentHostId! : childHostId)
-                guard resolvedParentHost == current.hostId else {
-                    continue
+        // Build `allLinks` lazily ONLY when at least one managed child actually exists.
+        if hasDirectManagedChildren {
+            var visitedManaged: Set<String> = ["\(hostId)::\(parentAgentId)"]
+            var queue: [(hostId: String, agentId: String, depth: Int)] = [(hostId, parentAgentId, 0)]
+            var cursor = 0
+            while cursor < queue.count {
+                let current = queue[cursor]
+                cursor += 1
+                guard current.depth < maxDepth else { continue }
+                let directChildren = childrenByParent[current.agentId] ?? []
+                for (childHostId, agent) in directChildren {
+                    let resolvedParentHost = (agent.parentHostId?.isEmpty == false ? agent.parentHostId! : childHostId)
+                    guard resolvedParentHost == current.hostId else {
+                        continue
+                    }
+                    let compositeKey = "\(childHostId)::\(agent.agentId)"
+                    guard visitedManaged.insert(compositeKey).inserted else { continue }
+                    seenAgentIds.insert(agent.agentId)
+                    let childDepth = current.depth + 1
+                    let status: OrbitOverviewSubagentItem.Status = {
+                        if agent.isAwaitingPermission { return .awaitingPermission }
+                        if agent.isForegroundRunning || agent.isRunning { return .running }
+                        if agent.statusLabel.localizedCaseInsensitiveContains("error")
+                            || agent.statusLabel.localizedCaseInsensitiveContains("fail") {
+                            return .failed
+                        }
+                        if agent.statusLabel.localizedCaseInsensitiveContains("cancel")
+                            || agent.statusLabel.localizedCaseInsensitiveContains("stop") {
+                            return .denied
+                        }
+                        return .completed
+                    }()
+                    let updatedMs = parseRfc3339Ms(agent.updatedAtRfc3339)
+                    let links: [OrbitSubagentAgentLink] = {
+                        if let existing = cachedAllLinks {
+                            return existing
+                        }
+                        let built = buildAllLinks(hostDetailsById: hostDetailsById)
+                        cachedAllLinks = built
+                        if let token = fleetSnapshotToken {
+                            subagentCollectCache.withLock { state in
+                                if var idx = state.fleetIndex, idx.token == token, idx.allLinks == nil {
+                                    idx.allLinks = built
+                                    state.fleetIndex = idx
+                                }
+                            }
+                        }
+                        return built
+                    }()
+                    let lineage = OrbitSubagentTreeLogic.resolveAncestorLineage(
+                        hostId: childHostId,
+                        agentId: agent.agentId,
+                        agents: links,
+                        hostNames: hostNamesById
+                    )
+                    let resolvedHostName = childHostId == hostId ? nil : hostNamesById[childHostId]
+                    itemsByKey[compositeKey] = OrbitOverviewSubagentItem(
+                        id: compositeKey,
+                        hostId: childHostId,
+                        hostName: resolvedHostName,
+                        childAgentId: agent.agentId,
+                        title: agent.title.isEmpty ? (agent.handle ?? agent.agentId) : agent.title,
+                        role: agent.taskSummary ?? agent.handle ?? "",
+                        provider: agent.provider,
+                        model: agent.model,
+                        status: status,
+                        isManaged: true,
+                        updatedAtMs: updatedMs,
+                        parentAgentId: agent.parentAgentId,
+                        parentHostId: agent.parentHostId ?? current.hostId,
+                        depth: childDepth,
+                        lineage: lineage,
+                        avatarSlug: nil,
+                        providerSubagentId: nil,
+                        rawEntryId: agent.agentId,
+                        logPath: logPathByTaskId[agent.agentId],
+                        accountSlotId: agent.labels["orbit.account_slot_id"]
+                    )
+                    queue.append((childHostId, agent.agentId, childDepth))
                 }
-                let compositeKey = "\(childHostId)::\(agent.agentId)"
-                guard visitedManaged.insert(compositeKey).inserted else { continue }
-                seenAgentIds.insert(agent.agentId)
-                let childDepth = current.depth + 1
-                let status: OrbitOverviewSubagentItem.Status = {
-                    if agent.isAwaitingPermission { return .awaitingPermission }
-                    if agent.isForegroundRunning || agent.isRunning { return .running }
-                    if agent.statusLabel.localizedCaseInsensitiveContains("error")
-                        || agent.statusLabel.localizedCaseInsensitiveContains("fail") {
-                        return .failed
-                    }
-                    if agent.statusLabel.localizedCaseInsensitiveContains("cancel")
-                        || agent.statusLabel.localizedCaseInsensitiveContains("stop") {
-                        return .denied
-                    }
-                    return .completed
-                }()
-                let updatedMs = parseRfc3339Ms(agent.updatedAtRfc3339)
-                let lineage = OrbitSubagentTreeLogic.resolveAncestorLineage(
-                    hostId: childHostId,
-                    agentId: agent.agentId,
-                    agents: allLinks,
-                    hostNames: hostNamesById
-                )
-                let resolvedHostName = childHostId == hostId ? nil : hostNamesById[childHostId]
-                itemsByKey[compositeKey] = OrbitOverviewSubagentItem(
-                    id: compositeKey,
-                    hostId: childHostId,
-                    hostName: resolvedHostName,
-                    childAgentId: agent.agentId,
-                    title: agent.title.isEmpty ? (agent.handle ?? agent.agentId) : agent.title,
-                    role: agent.taskSummary ?? agent.handle ?? "",
-                    provider: agent.provider,
-                    model: agent.model,
-                    status: status,
-                    isManaged: true,
-                    updatedAtMs: updatedMs,
-                    parentAgentId: agent.parentAgentId,
-                    parentHostId: agent.parentHostId ?? current.hostId,
-                    depth: childDepth,
-                    lineage: lineage,
-                    avatarSlug: nil,
-                    providerSubagentId: nil,
-                    rawEntryId: agent.agentId,
-                    logPath: logPathByTaskId[agent.agentId],
-                    accountSlotId: agent.labels["orbit.account_slot_id"]
-                )
-                queue.append((childHostId, agent.agentId, childDepth))
             }
         }
 
@@ -1099,7 +1245,20 @@ public enum OrbitMacStageOverviewLogic {
             )
         }
         let orderedKeys = OrbitSubagentTreeLogic.orderSubagentTree(treeNodes).map(\.key)
-        return orderedKeys.compactMap { itemsByKey[$0] }
+        let result = orderedKeys.compactMap { itemsByKey[$0] }
+        if let resultCacheKey {
+            subagentCollectCache.withLock { state in
+                if state.results[resultCacheKey] == nil {
+                    state.resultOrder.append(resultCacheKey)
+                    if state.resultOrder.count > maxSubagentResultCacheEntries {
+                        let oldest = state.resultOrder.removeFirst()
+                        state.results.removeValue(forKey: oldest)
+                    }
+                }
+                state.results[resultCacheKey] = result
+            }
+        }
+        return result
     }
 
     public static func resolveIndicatorTone(

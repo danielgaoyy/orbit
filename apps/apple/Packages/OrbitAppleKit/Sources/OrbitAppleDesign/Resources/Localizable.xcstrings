@@ -34653,6 +34653,28 @@
         }
       }
     },
+    "Downloading %d%%…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Downloading %d%%…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ダウンロード中 %d%%…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在下载 %d%%…"
+          }
+        }
+      }
+    },
     "Downloading and restarting daemon…": {
       "localizations": {
         "en": {
@@ -34671,6 +34693,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "正在下载并重启守护进程…"
+          }
+        }
+      }
+    },
+    "Downloading…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Downloading…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ダウンロード中…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在下载…"
           }
         }
       }
@@ -105143,6 +105187,28 @@
         }
       }
     },
+    "Update failed: %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Update failed: %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アップデートに失敗しました: %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更新失败：%@"
+          }
+        }
+      }
+    },
     "Update paused": {
       "localizations": {
         "en": {
@@ -105317,6 +105383,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "已更新守护策略"
+          }
+        }
+      }
+    },
+    "Updated Orbit to v%@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Updated Orbit to v%@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Orbit を v%@ にアップデートしました"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Orbit 已更新至 v%@"
           }
         }
       }

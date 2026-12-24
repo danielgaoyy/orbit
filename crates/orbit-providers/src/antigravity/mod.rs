@@ -55,10 +55,12 @@ use probes::{
 #[cfg(test)]
 use probes::{acquire_agy_probe_file_lock, resolve_agy_wire_model_id};
 use probes::{
-    agy_model_lacks_effort, build_agy_model_config_requests, normalize_agy_base_model_id,
-    parse_agy_config_option_value, resolve_agy_data_dir_with_extra_env,
-    resolve_agy_wire_model_id_with_default, strip_trailing_effort_suffix, sync_agy_config_options,
+    agy_model_lacks_effort, resolve_agy_data_dir_with_extra_env, sync_agy_config_options,
     truncate_preview,
+};
+pub(crate) use probes::{
+    build_agy_model_config_requests, normalize_agy_base_model_id, parse_agy_config_option_value,
+    resolve_agy_wire_model_id_with_default, strip_trailing_effort_suffix,
 };
 use subagents::*;
 use transcript::*;
@@ -416,7 +418,7 @@ fn build_agy_set_fast_mode_request(rpc_id: i64, session_id: &str, enabled: bool)
     })
 }
 
-fn parse_agy_fast_mode_config_value(sess_val: &Value) -> Option<bool> {
+pub(crate) fn parse_agy_fast_mode_config_value(sess_val: &Value) -> Option<bool> {
     let opt = sess_val
         .get("configOptions")
         .and_then(|v| v.as_array())?

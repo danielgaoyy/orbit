@@ -480,9 +480,13 @@ struct OrbitInspectorAsyncMarkdownView: View {
     var cacheKey: String = ""
     var scope: OrbitInspectorTabScopeContext? = nil
     var streaming: Bool = false
+    var virtualized: Bool = false
+    var preferLightweightTables: Bool? = nil
     var externalRouter: OrbitMacStageActionRouter? = nil
 
     @State private var parsedBlocks: [FfiRichBlock] = []
+    @State private var parsedRevision: UInt64 = 0
+    @State private var fallbackDirectivesText: String = ""
     @State private var lastParsedKey: String = ""
     @State private var router: OrbitMacStageActionRouter
 
@@ -494,6 +498,8 @@ struct OrbitInspectorAsyncMarkdownView: View {
         cacheKey: String = "",
         scope: OrbitInspectorTabScopeContext? = nil,
         streaming: Bool = false,
+        virtualized: Bool = false,
+        preferLightweightTables: Bool? = nil,
         externalRouter: OrbitMacStageActionRouter? = nil
     ) {
         self.markdown = markdown
@@ -503,6 +509,8 @@ struct OrbitInspectorAsyncMarkdownView: View {
         self.cacheKey = cacheKey
         self.scope = scope
         self.streaming = streaming
+        self.virtualized = virtualized
+        self.preferLightweightTables = preferLightweightTables
         self.externalRouter = externalRouter
         self._router = State(initialValue: externalRouter ?? Self.makeRouter(store: store, scope: scope))
     }
@@ -510,14 +518,33 @@ struct OrbitInspectorAsyncMarkdownView: View {
     var body: some View {
         let baseKey = cacheKey.isEmpty ? "\(markdown.utf8.count)::\(markdown.hashValue)" : cacheKey
         let taskKey = "\(baseKey)::\(streaming ? 1 : 0)"
+        let resolvedFallback: String = {
+            if !parsedBlocks.isEmpty || !fallbackDirectivesText.isEmpty {
+                return fallbackDirectivesText
+            }
+            return (streaming || lastParsedKey == taskKey) ? markdown : ""
+        }()
+        let resolvedContentVersion: UInt64? = (!streaming && lastParsedKey == taskKey && !parsedBlocks.isEmpty)
+            ? OrbitMacStageMarkdownView.stableContentVersion(
+                scopeKey: "inspector-md::\(taskKey)",
+                seq: 0,
+                text: markdown,
+                blockCount: parsedBlocks.count
+            )
+            : nil
         OrbitMacStageMarkdownView(
             blocks: parsedBlocks,
-            fallbackText: markdown,
+            fallbackText: resolvedFallback,
             density: density,
             compact: compact,
             highlightQuery: "",
+            isStreaming: streaming,
+            virtualized: virtualized,
+            preferLightweightTables: preferLightweightTables,
+            contentVersion: resolvedContentVersion,
             router: externalRouter ?? router
         )
+        .equatable()
         .onChange(of: scope) { _, nextScope in
             if externalRouter == nil {
                 router = Self.makeRouter(store: store, scope: nextScope)
@@ -529,6 +556,8 @@ struct OrbitInspectorAsyncMarkdownView: View {
             let isStreaming = streaming
             guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 parsedBlocks = []
+                fallbackDirectivesText = ""
+                parsedRevision &+= 1
                 lastParsedKey = taskKey
                 return
             }
@@ -544,7 +573,9 @@ struct OrbitInspectorAsyncMarkdownView: View {
                 parseMarkdownPreview(markdown: raw, streaming: isStreaming)
             }
             guard !Task.isCancelled else { return }
+            fallbackDirectivesText = OrbitMacStageMarkdownView.containsInlineDirectiveOpenTag(raw) ? raw : ""
             parsedBlocks = blocks
+            parsedRevision &+= 1
             lastParsedKey = taskKey
         }
     }

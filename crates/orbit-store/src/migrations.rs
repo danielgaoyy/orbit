@@ -253,12 +253,12 @@ impl OrbitStore {
         key: Option<[u8; 32]>,
         db_path: Option<std::path::PathBuf>,
         exclusive_lock: Option<crate::OrbitDbLock>,
+        read_pool_size: usize,
+        cache_size_kib: i64,
     ) -> Result<Self, StoreError> {
+        let cache_size_kib = cache_size_kib.clamp(512, 64_000);
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
-        conn.execute_batch(&format!(
-            "PRAGMA cache_size = -{};",
-            crate::SQLITE_CACHE_SIZE_KIB
-        ))?;
+        conn.execute_batch(&format!("PRAGMA cache_size = -{cache_size_kib};"))?;
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
@@ -1201,8 +1201,13 @@ impl OrbitStore {
         let secrets = secrets::SecretEnvelope(key.map(zeroize::Zeroizing::new));
         secrets.initialize(&mut conn)?;
         install_cloud_dirty_triggers(&conn)?;
+        let _ = conn.execute_batch("PRAGMA shrink_memory;");
         let read_pool = match db_path.as_deref() {
-            Some(p) if p != Path::new(":memory:") => Some(ReadPool::open(p)?),
+            Some(p) if p != Path::new(":memory:") => Some(ReadPool::open_with_config(
+                p,
+                read_pool_size,
+                cache_size_kib,
+            )?),
             _ => None,
         };
         let control_handoff_io_lock = crate::shared_control_handoff_io_lock(db_path.as_deref());

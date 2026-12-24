@@ -411,6 +411,7 @@ extension OrbitMacCodeEditorView {
         let range = OrbitCodeEditorLogic.utf16LineRange(in: ns, startLine: inlineAiStartLine, endLine: inlineAiEndLine)
         inlineAiOriginalCode = ns.substring(with: range)
         inlineAiProposedCode = nil
+        inlineAiDiffRows = []
         inlineAiInstruction = ""
         isInlineAiEditOpen = true
         inlineAiInputFocused = true
@@ -421,6 +422,7 @@ extension OrbitMacCodeEditorView {
         isInlineAiRunning = false
         isInlineAiEditOpen = false
         inlineAiProposedCode = nil
+        inlineAiDiffRows = []
     }
 
     func executeInlineAiEdit() {
@@ -449,7 +451,13 @@ extension OrbitMacCodeEditorView {
             )
             guard !Task.isCancelled, documentBox.activePath == activeDocPath else { return }
             if let response, !response.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                inlineAiProposedCode = OrbitCodeEditorLogic.unwrapInlineAiCodeResponse(response)
+                let unwrapped = OrbitCodeEditorLogic.unwrapInlineAiCodeResponse(response)
+                let diffRows = await Task.detached(priority: .userInitiated) {
+                    OrbitInlineEditDiffRow.compute(original: code, proposed: unwrapped)
+                }.value
+                guard !Task.isCancelled, documentBox.activePath == activeDocPath else { return }
+                inlineAiProposedCode = unwrapped
+                inlineAiDiffRows = diffRows
             } else {
                 store.showToast(OrbitL10n.tr("Inline AI edit returned no changes"), style: .warning)
             }

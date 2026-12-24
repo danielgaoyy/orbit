@@ -187,7 +187,7 @@ extension OrbitMacArtifactsWorkbenchView {
         let resolvedLatest = latestVersion ?? sorted.first?.version ?? detail.summary.version
 
         ScrollView {
-            VStack(alignment: .leading, spacing: 10) {
+            LazyVStack(alignment: .leading, spacing: 10) {
                 if isLoadingRevisionDiff {
                     HStack(spacing: 8) {
                         OrbitMacActivitySpinner(.compact)

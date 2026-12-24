@@ -1,3 +1,4 @@
+import os
 import SwiftUI
 #if canImport(UIKit)
 import UIKit
@@ -286,6 +287,71 @@ public struct OrbitPlatformDensity: Equatable, Hashable, Sendable {
         return Self.resolveNSFont(family: family, size: resolvedSize, weight: weight, italic: italic, monospaced: true)
     }
 
+    private struct NSFontCacheKey: Hashable, Sendable {
+        let family: String
+        let halfPoints: Int
+        let weightBucket: Int
+        let italic: Bool
+        let monospaced: Bool
+        let serif: Bool
+    }
+
+    private struct SendableNSFontBox: @unchecked Sendable {
+        let font: NSFont
+    }
+
+    private static let nsFontCache = OSAllocatedUnfairLock<[NSFontCacheKey: SendableNSFontBox]>(initialState: [:])
+
+    /// Quantizes arbitrary floating-point font sizes to 0.5pt steps and weights to 4 canonical
+    /// buckets so UIFoundation shares `_glyphAdvancementCache` (~240 KB per CJK-backed `NSFont`)
+    /// across Stage, Review, Composer, and Editor instead of minting 70+ near-duplicate fonts.
+    private static func canonicalWeightBucket(for weight: NSFont.Weight) -> (bucket: Int, resolved: NSFont.Weight) {
+        let raw = weight.rawValue
+        if raw >= NSFont.Weight.bold.rawValue - 0.05 {
+            return (3, .bold)
+        }
+        if raw >= NSFont.Weight.semibold.rawValue - 0.05 {
+            return (2, .semibold)
+        }
+        if raw >= NSFont.Weight.medium.rawValue - 0.05 {
+            return (1, .medium)
+        }
+        return (0, .regular)
+    }
+
+    public static func resolveSerifItalicNSFont(
+        size: CGFloat,
+        weight: NSFont.Weight = .regular
+    ) -> NSFont {
+        let halfPoints = max(12, Int((size * 2.0).rounded()))
+        let quantizedSize = CGFloat(halfPoints) / 2.0
+        let (weightBucket, canonicalWeight) = canonicalWeightBucket(for: weight)
+        let key = NSFontCacheKey(
+            family: "",
+            halfPoints: halfPoints,
+            weightBucket: weightBucket,
+            italic: true,
+            monospaced: false,
+            serif: true
+        )
+        if let hit = nsFontCache.withLock({ $0[key] })?.font {
+            return hit
+        }
+        let base = NSFont.systemFont(ofSize: quantizedSize, weight: canonicalWeight)
+        let descriptor = base.fontDescriptor
+            .withDesign(.serif)?
+            .withSymbolicTraits(.italic)
+        let resolved = descriptor.flatMap { NSFont(descriptor: $0, size: quantizedSize) } ?? base
+        let box = SendableNSFontBox(font: resolved)
+        nsFontCache.withLock { cache in
+            if cache.count >= 64 {
+                cache.removeAll(keepingCapacity: true)
+            }
+            cache[key] = box
+        }
+        return resolved
+    }
+
     public static func resolveNSFont(
         family: String?,
         size: CGFloat,
@@ -293,13 +359,29 @@ public struct OrbitPlatformDensity: Equatable, Hashable, Sendable {
         italic: Bool = false,
         monospaced: Bool = false
     ) -> NSFont {
+        let cleanFamily = OrbitFontFamilySettings.normalizeFamilyName(family)
+        let halfPoints = max(12, Int((size * 2.0).rounded()))
+        let quantizedSize = CGFloat(halfPoints) / 2.0
+        let (weightBucket, canonicalWeight) = canonicalWeightBucket(for: weight)
+        let key = NSFontCacheKey(
+            family: cleanFamily ?? "",
+            halfPoints: halfPoints,
+            weightBucket: weightBucket,
+            italic: italic,
+            monospaced: monospaced,
+            serif: false
+        )
+        if let hit = nsFontCache.withLock({ $0[key] })?.font {
+            return hit
+        }
+
         let fallback: NSFont = monospaced
-            ? .monospacedSystemFont(ofSize: size, weight: weight)
-            : .systemFont(ofSize: size, weight: weight)
+            ? .monospacedSystemFont(ofSize: quantizedSize, weight: canonicalWeight)
+            : .systemFont(ofSize: quantizedSize, weight: canonicalWeight)
 
         func applySymbolicTraits(_ traits: NSFontDescriptor.SymbolicTraits, to base: NSFont) -> NSFont {
             let merged = base.fontDescriptor.symbolicTraits.union(traits)
-            guard let styled = NSFont(descriptor: base.fontDescriptor.withSymbolicTraits(merged), size: size) else {
+            guard let styled = NSFont(descriptor: base.fontDescriptor.withSymbolicTraits(merged), size: quantizedSize) else {
                 return base
             }
             if let baseFamily = base.familyName,
@@ -310,48 +392,59 @@ public struct OrbitPlatformDensity: Equatable, Hashable, Sendable {
             return styled
         }
 
-        if let cleanFamily = OrbitFontFamilySettings.normalizeFamilyName(family) {
-            let familyDescriptor = NSFontDescriptor(fontAttributes: [.family: cleanFamily])
-            if italic {
-                let italicDesc = familyDescriptor.addingAttributes([
-                    .traits: [
-                        NSFontDescriptor.TraitKey.weight: weight,
-                        NSFontDescriptor.TraitKey.symbolic: NSFontDescriptor.SymbolicTraits.italic.rawValue,
-                    ]
-                ])
-                if let matched = NSFont(descriptor: italicDesc, size: size),
-                   matched.familyName?.caseInsensitiveCompare(cleanFamily) == .orderedSame {
-                    return matched
-                }
-            }
-
-            let weightedDesc = familyDescriptor.addingAttributes([
-                .traits: [NSFontDescriptor.TraitKey.weight: weight]
-            ])
-            if let weighted = NSFont(descriptor: weightedDesc, size: size),
-               weighted.familyName?.caseInsensitiveCompare(cleanFamily) == .orderedSame {
+        let resolved: NSFont = {
+            if let cleanFamily {
+                let familyDescriptor = NSFontDescriptor(fontAttributes: [.family: cleanFamily])
                 if italic {
-                    return applySymbolicTraits(.italic, to: weighted)
+                    let italicDesc = familyDescriptor.addingAttributes([
+                        .traits: [
+                            NSFontDescriptor.TraitKey.weight: canonicalWeight,
+                            NSFontDescriptor.TraitKey.symbolic: NSFontDescriptor.SymbolicTraits.italic.rawValue,
+                        ]
+                    ])
+                    if let matched = NSFont(descriptor: italicDesc, size: quantizedSize),
+                       matched.familyName?.caseInsensitiveCompare(cleanFamily) == .orderedSame {
+                        return matched
+                    }
                 }
-                return weighted
+
+                let weightedDesc = familyDescriptor.addingAttributes([
+                    .traits: [NSFontDescriptor.TraitKey.weight: canonicalWeight]
+                ])
+                if let weighted = NSFont(descriptor: weightedDesc, size: quantizedSize),
+                   weighted.familyName?.caseInsensitiveCompare(cleanFamily) == .orderedSame {
+                    if italic {
+                        return applySymbolicTraits(.italic, to: weighted)
+                    }
+                    return weighted
+                }
+
+                if let postScriptNamed = NSFont(name: cleanFamily, size: quantizedSize) {
+                    let wantsBold = canonicalWeight.rawValue >= NSFont.Weight.semibold.rawValue
+                    guard italic || wantsBold else {
+                        return postScriptNamed
+                    }
+                    var traits: NSFontDescriptor.SymbolicTraits = []
+                    if italic { traits.insert(.italic) }
+                    if wantsBold { traits.insert(.bold) }
+                    return applySymbolicTraits(traits, to: postScriptNamed)
+                }
             }
 
-            if let postScriptNamed = NSFont(name: cleanFamily, size: size) {
-                let wantsBold = weight.rawValue >= NSFont.Weight.semibold.rawValue
-                guard italic || wantsBold else {
-                    return postScriptNamed
-                }
-                var traits: NSFontDescriptor.SymbolicTraits = []
-                if italic { traits.insert(.italic) }
-                if wantsBold { traits.insert(.bold) }
-                return applySymbolicTraits(traits, to: postScriptNamed)
+            if italic {
+                return applySymbolicTraits(.italic, to: fallback)
             }
-        }
+            return fallback
+        }()
 
-        if italic {
-            return applySymbolicTraits(.italic, to: fallback)
+        let box = SendableNSFontBox(font: resolved)
+        nsFontCache.withLock { cache in
+            if cache.count >= 64 {
+                cache.removeAll(keepingCapacity: true)
+            }
+            cache[key] = box
         }
-        return fallback
+        return resolved
     }
     #endif
 

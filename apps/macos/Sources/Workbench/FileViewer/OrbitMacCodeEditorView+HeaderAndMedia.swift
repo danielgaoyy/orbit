@@ -529,20 +529,19 @@ extension OrbitMacCodeEditorView {
                 markdownFindBar(palette: palette)
                 OrbitMacHairline()
             }
-            ScrollView {
-                OrbitMacStageMarkdownView(
-                    blocks: markdownBlocks,
-                    fallbackText: documentBox.text,
-                    density: preferences.density,
-                    compact: markdownViewMode == .split,
-                    highlightQuery: isMarkdownFindBarOpen ? debouncedMarkdownFindQuery : "",
-                    router: markdownRouter
-                )
-                .equatable()
-                .padding(markdownViewMode == .split ? 16 : 20)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .background(palette.canvas)
+            OrbitMacMarkdownFilePreviewPane(
+                blocks: markdownBlocks,
+                blocksRevision: markdownBlocksRevision,
+                fallbackDirectivesText: markdownFallbackDirectivesText,
+                isLoading: isParsingMarkdownPreview && markdownBlocks.isEmpty,
+                fileName: OrbitPathLogic.basename(normalizedRelPath),
+                density: preferences.density,
+                compact: markdownViewMode == .split,
+                highlightQuery: isMarkdownFindBarOpen ? debouncedMarkdownFindQuery : "",
+                palette: palette,
+                router: markdownRouter
+            )
+            .equatable()
         }
     }
 
@@ -875,5 +874,61 @@ extension OrbitMacCodeEditorView {
                 openCurrentFileExternally(scope: sc)
             }
         )
+    }
+}
+
+/// Strictly O(1)-`Equatable` isolated container for Markdown file previews so background store,
+/// git, cursor, or Main Stage streaming ticks never re-diff or stall the preview `ScrollView`.
+struct OrbitMacMarkdownFilePreviewPane: View, Equatable {
+    let blocks: [FfiRichBlock]
+    let blocksRevision: UInt64
+    let fallbackDirectivesText: String
+    let isLoading: Bool
+    let fileName: String
+    let density: OrbitPlatformDensity
+    let compact: Bool
+    let highlightQuery: String
+    let palette: OrbitPalette
+    let router: OrbitMacStageActionRouter
+
+    static func == (lhs: OrbitMacMarkdownFilePreviewPane, rhs: OrbitMacMarkdownFilePreviewPane) -> Bool {
+        lhs.blocksRevision == rhs.blocksRevision
+            && lhs.isLoading == rhs.isLoading
+            && lhs.compact == rhs.compact
+            && lhs.highlightQuery == rhs.highlightQuery
+            && lhs.density == rhs.density
+            && lhs.palette.isDark == rhs.palette.isDark
+            && lhs.router === rhs.router
+            && lhs.blocks.count == rhs.blocks.count
+            && lhs.fallbackDirectivesText.isEmpty == rhs.fallbackDirectivesText.isEmpty
+    }
+
+    var body: some View {
+        if isLoading && blocks.isEmpty {
+            OrbitInspectorStateView(
+                kind: .loading,
+                title: OrbitL10n.tr("Loading file…"),
+                detail: fileName,
+                palette: palette
+            )
+        } else {
+            ScrollView {
+                OrbitMacStageMarkdownView(
+                    blocks: blocks,
+                    fallbackText: fallbackDirectivesText,
+                    density: density,
+                    compact: compact,
+                    highlightQuery: highlightQuery,
+                    virtualized: true,
+                    contentVersion: blocksRevision,
+                    router: router
+                )
+                .equatable()
+                .padding(compact ? 16 : 20)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(OrbitMacMarkdownScrollViewBridge().allowsHitTesting(false))
+            }
+            .background(palette.canvas)
+        }
     }
 }

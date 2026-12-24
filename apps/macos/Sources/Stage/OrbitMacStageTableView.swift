@@ -134,6 +134,11 @@ struct OrbitMacTableGridLayout: Layout {
 }
 
 struct OrbitMacStageTableView: View, Equatable {
+    /// Above this cell count (or when `preferLightweightCells` is enabled for virtualized document
+    /// previews), table cells render with pure cached SwiftUI `Text(AttributedString)` instead of
+    /// spawning `rows * cols` AppKit `NSTextView` + `NSLayoutManager` + `CALayer` instances.
+    static let maxInteractiveAppKitCells: Int = 24
+
     let alignments: [FfiTableAlignment]
     let headers: [FfiTableCell]
     let rows: [FfiTableRow]
@@ -143,6 +148,7 @@ struct OrbitMacStageTableView: View, Equatable {
     let highlightQuery: String
     let subagentMatcher: OrbitSubagentNameMatcher?
     let subagentKeyTag: Int
+    var preferLightweightCells: Bool = false
 
     @State private var viewportWidthBox = OrbitTableViewportWidthBox()
 
@@ -152,6 +158,7 @@ struct OrbitMacStageTableView: View, Equatable {
             && lhs.palette.isDark == rhs.palette.isDark
             && lhs.highlightQuery == rhs.highlightQuery
             && lhs.subagentKeyTag == rhs.subagentKeyTag
+            && lhs.preferLightweightCells == rhs.preferLightweightCells
             && lhs.alignments == rhs.alignments
             && lhs.headers == rhs.headers
             && lhs.rows == rhs.rows
@@ -164,9 +171,15 @@ struct OrbitMacStageTableView: View, Equatable {
     private var hasHeader: Bool { !headers.isEmpty }
     private var totalRowCount: Int { (hasHeader ? 1 : 0) + rows.count }
 
+    private var shouldUseLightweightCells: Bool {
+        preferLightweightCells || (totalRowCount * columnCount > Self.maxInteractiveAppKitCells)
+    }
+
     var body: some View {
         let cols = columnCount
         let totalRows = totalRowCount
+        let useLightweight = shouldUseLightweightCells
+        let selectionKey = useLightweight ? "" : tableSelectionKey
         if cols > 0 && totalRows > 0 {
             let dividerCount = max(0, totalRows - 1)
             OrbitTableViewportWidthCaptureLayout(box: viewportWidthBox) {
@@ -192,7 +205,14 @@ struct OrbitMacStageTableView: View, Equatable {
                         if hasHeader {
                             ForEach(0..<cols, id: \.self) { col in
                                 let cell = col < headers.count ? headers[col] : FfiTableCell(spans: [])
-                                cellView(cell: cell, rowIndex: 0, column: col, isHeader: true)
+                                cellView(
+                                    cell: cell,
+                                    rowIndex: 0,
+                                    column: col,
+                                    isHeader: true,
+                                    useLightweight: useLightweight,
+                                    selectionKey: selectionKey
+                                )
                             }
                         }
 
@@ -201,7 +221,14 @@ struct OrbitMacStageTableView: View, Equatable {
                             let col = flatIdx % cols
                             let row = rows[rowIdx]
                             let cell = col < row.cells.count ? row.cells[col] : FfiTableCell(spans: [])
-                            cellView(cell: cell, rowIndex: (hasHeader ? 1 : 0) + rowIdx, column: col, isHeader: false)
+                            cellView(
+                                cell: cell,
+                                rowIndex: (hasHeader ? 1 : 0) + rowIdx,
+                                column: col,
+                                isHeader: false,
+                                useLightweight: useLightweight,
+                                selectionKey: selectionKey
+                            )
                         }
                     }
                 }
@@ -228,7 +255,24 @@ struct OrbitMacStageTableView: View, Equatable {
         return "tbl:\(h.finalize())"
     }
 
-    private func cellView(cell: FfiTableCell, rowIndex: Int, column: Int, isHeader: Bool) -> some View {
+    private static func cellRequiresAsyncWebKitMath(_ spans: [FfiInlineSpan]) -> Bool {
+        for span in spans {
+            if let mml = span.mathMl, !mml.isEmpty,
+               !OrbitMathLatexRenderer.canRenderNativelyAsAttributedString(span.text) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func cellView(
+        cell: FfiTableCell,
+        rowIndex: Int,
+        column: Int,
+        isHeader: Bool,
+        useLightweight: Bool,
+        selectionKey: String
+    ) -> some View {
         let alignment = column < alignments.count ? alignments[column] : .none
         let textAlignment: TextAlignment = switch alignment {
         case .center: .center
@@ -241,6 +285,7 @@ struct OrbitMacStageTableView: View, Equatable {
         case .left, .none: .topLeading
         }
         let cellSize: CGFloat = isHeader ? max(12, fontSize - 1) : fontSize
+        let weight: Font.Weight = isHeader ? .medium : .regular
         let ink = isHeader
             ? palette.fgSecondary
             : palette.fgPrimary.opacity(palette.isDark ? 0.90 : 0.92)
@@ -249,27 +294,46 @@ struct OrbitMacStageTableView: View, Equatable {
         // preserving row-major index alignment in `OrbitMacTableGridLayout`.
         return ZStack(alignment: topAlignment) {
             if hasVisibleText {
-                OrbitMacRichInlineTextView(
-                    spans: cell.spans,
-                    baseSize: cellSize,
-                    baseWeight: isHeader ? .medium : .regular,
-                    codeSize: codeSize,
-                    lineSpacing: 4.0,
-                    foregroundColor: ink,
-                    palette: palette,
-                    highlightQuery: highlightQuery,
-                    subagentMatcher: subagentMatcher,
-                    subagentKeyTag: subagentKeyTag,
-                    prefersAppKitInlineCodePills: true,
-                    participatesInCrossBlockSelection: true,
-                    selectionRole: .tableCell(tableKey: tableSelectionKey, row: rowIndex, col: column),
-                    textAlignment: textAlignment
-                )
-                .equatable()
-                .multilineTextAlignment(textAlignment)
+                if useLightweight && !Self.cellRequiresAsyncWebKitMath(cell.spans) {
+                    let attr = OrbitMacStageMarkdownView.buildAttributedString(
+                        from: cell.spans,
+                        baseSize: cellSize,
+                        baseWeight: weight,
+                        codeSize: codeSize,
+                        isDark: palette.isDark,
+                        highlightQuery: highlightQuery,
+                        subagentMatcher: subagentMatcher,
+                        subagentKeyTag: subagentKeyTag
+                    )
+                    Text(attr)
+                        .lineSpacing(4.0)
+                        .foregroundStyle(ink)
+                        .multilineTextAlignment(textAlignment)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                } else {
+                    OrbitMacRichInlineTextView(
+                        spans: cell.spans,
+                        baseSize: cellSize,
+                        baseWeight: weight,
+                        codeSize: codeSize,
+                        lineSpacing: 4.0,
+                        foregroundColor: ink,
+                        palette: palette,
+                        highlightQuery: highlightQuery,
+                        subagentMatcher: subagentMatcher,
+                        subagentKeyTag: subagentKeyTag,
+                        prefersAppKitInlineCodePills: true,
+                        participatesInCrossBlockSelection: true,
+                        selectionRole: .tableCell(tableKey: selectionKey, row: rowIndex, col: column),
+                        textAlignment: textAlignment
+                    )
+                    .equatable()
+                    .multilineTextAlignment(textAlignment)
+                }
             } else {
                 Text(" ")
-                    .font(.system(size: cellSize, weight: isHeader ? .medium : .regular))
+                    .font(.system(size: cellSize, weight: weight))
                     .hidden()
             }
         }

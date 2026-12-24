@@ -602,6 +602,118 @@ enum OrbitMacDisclosureMotion {
 }
 
 /// Animatable, layout-participating vertical reveal (`progress` 0 <-> 1) for macOS disclosures.
+/// Deterministic eager adaptive multi-column grid `Layout` for use inside `ScrollView -> VStack`
+/// or `LazyVStack` containers where SwiftUI's `LazyVGrid` can miscalculate content heights or
+/// degrade scrolling stability. Computes exact column count and uniform row heights eagerly.
+struct OrbitMacAdaptiveGridLayout: Layout {
+    var minItemWidth: CGFloat
+    var maxColumns: Int? = nil
+    var horizontalSpacing: CGFloat = 8
+    var verticalSpacing: CGFloat = 8
+
+    static func columnCount(
+        availableWidth: CGFloat,
+        minItemWidth: CGFloat,
+        horizontalSpacing: CGFloat,
+        maxColumns: Int?
+    ) -> Int {
+        guard availableWidth.isFinite, availableWidth > 0, minItemWidth.isFinite, minItemWidth > 0 else { return 1 }
+        let safeSpacing = horizontalSpacing.isFinite ? max(0, horizontalSpacing) : 0
+        let upperCap = max(1, maxColumns ?? 64)
+        let denominator = minItemWidth + safeSpacing
+        guard denominator.isFinite, denominator > 0 else { return 1 }
+        let quotient = floor((availableWidth + safeSpacing) / denominator)
+        guard quotient.isFinite, quotient >= 1 else { return 1 }
+        let capped = min(CGFloat(upperCap), quotient)
+        return max(1, Int(capped))
+    }
+
+    func sizeThatFits(
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) -> CGSize {
+        guard !subviews.isEmpty else { return .zero }
+        let availableWidth = proposal.width ?? minItemWidth
+        let cols = Self.columnCount(
+            availableWidth: availableWidth,
+            minItemWidth: minItemWidth,
+            horizontalSpacing: horizontalSpacing,
+            maxColumns: maxColumns
+        )
+        let totalSpacingX = horizontalSpacing * CGFloat(max(0, cols - 1))
+        let colWidth = availableWidth.isFinite && availableWidth > 0
+            ? max(1, (availableWidth - totalSpacingX) / CGFloat(cols))
+            : minItemWidth
+        let cellProposal = ProposedViewSize(width: colWidth, height: nil)
+
+        var totalHeight: CGFloat = 0
+        var rowIndex = 0
+        var idx = 0
+        while idx < subviews.count {
+            let rowEnd = min(idx + cols, subviews.count)
+            var rowHeight: CGFloat = 0
+            for j in idx..<rowEnd {
+                let sz = subviews[j].sizeThatFits(cellProposal)
+                if sz.height > rowHeight { rowHeight = sz.height }
+            }
+            if rowIndex > 0 { totalHeight += verticalSpacing }
+            totalHeight += rowHeight
+            rowIndex += 1
+            idx = rowEnd
+        }
+        let resolvedWidth = availableWidth.isFinite && availableWidth > 0
+            ? availableWidth
+            : (colWidth * CGFloat(cols) + totalSpacingX)
+        return CGSize(width: resolvedWidth, height: totalHeight)
+    }
+
+    func placeSubviews(
+        in bounds: CGRect,
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) {
+        guard !subviews.isEmpty else { return }
+        let safeSpacingX = horizontalSpacing.isFinite ? max(0, horizontalSpacing) : 0
+        let safeSpacingY = verticalSpacing.isFinite ? max(0, verticalSpacing) : 0
+        let rawAvailable: CGFloat = (bounds.width.isFinite && bounds.width > 0)
+            ? bounds.width
+            : ((proposal.width?.isFinite == true && (proposal.width ?? 0) > 0) ? (proposal.width ?? minItemWidth) : minItemWidth)
+        let cols = Self.columnCount(
+            availableWidth: rawAvailable,
+            minItemWidth: minItemWidth,
+            horizontalSpacing: safeSpacingX,
+            maxColumns: maxColumns
+        )
+        let totalSpacingX = safeSpacingX * CGFloat(max(0, cols - 1))
+        let colWidth = max(1, (rawAvailable - totalSpacingX) / CGFloat(cols))
+        let cellProposal = ProposedViewSize(width: colWidth, height: nil)
+
+        var y = bounds.minY
+        var idx = 0
+        while idx < subviews.count {
+            let rowEnd = min(idx + cols, subviews.count)
+            var rowHeight: CGFloat = 0
+            for j in idx..<rowEnd {
+                let sz = subviews[j].sizeThatFits(cellProposal)
+                if sz.height > rowHeight { rowHeight = sz.height }
+            }
+            let uniformProposal = ProposedViewSize(width: colWidth, height: rowHeight)
+            for col in 0..<(rowEnd - idx) {
+                let x = bounds.minX + CGFloat(col) * (colWidth + safeSpacingX)
+                subviews[idx + col].place(
+                    at: CGPoint(x: x, y: y),
+                    anchor: .topLeading,
+                    proposal: uniformProposal
+                )
+            }
+            y += rowHeight + safeSpacingY
+            idx = rowEnd
+        }
+    }
+}
+
 /// Mirrors Tauri `CollapsibleContent` (`overflow-hidden transition-[height,opacity] 180ms --ease-panel`)
 /// by interpolating live `sizeThatFits` height every frame so sibling content moves in lockstep
 /// without Frame-0 layout snaps, detached transition ghosts, or downward content drift.

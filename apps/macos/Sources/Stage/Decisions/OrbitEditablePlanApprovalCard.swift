@@ -100,6 +100,8 @@ public struct OrbitMacEditablePlanApprovalCard: View {
 
     @State private var draft: OrbitPlanDraftCache.Entry
     @State private var parsedPreviewBlocks: [FfiRichBlock]?
+    @State private var parsedPreviewMarkdown: String?
+    @State private var parsedPreviewRevision: UInt64 = 1
     @State private var submittingAction: String?
     @State private var markdownRouter: OrbitMacStageActionRouter
     @State private var standaloneShortcutState = OrbitDecisionShortcutState()
@@ -373,11 +375,26 @@ public struct OrbitMacEditablePlanApprovalCard: View {
                                 .foregroundStyle(palette.fgMuted)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         } else {
+                            let resolvedFallback = activeBlocks.isEmpty
+                                ? draft.markdown
+                                : (OrbitMacStageMarkdownView.containsInlineDirectiveOpenTag(draft.markdown) ? draft.markdown : "")
+                            let blocksMatchCurrentMarkdown = (!modified && !preParsedUnmodifiedBlocks.isEmpty)
+                                || parsedPreviewMarkdown == draft.markdown
+                            let resolvedContentVersion: UInt64? = (!activeBlocks.isEmpty && blocksMatchCurrentMarkdown)
+                                ? OrbitMacStageMarkdownView.stableContentVersion(
+                                    scopeKey: "plan-approval::\(hostId)::\(agentId)::\(requestId)",
+                                    seq: 0,
+                                    text: draft.markdown,
+                                    blockCount: activeBlocks.count
+                                )
+                                : nil
                             OrbitMacStageMarkdownView(
                                 blocks: activeBlocks,
-                                fallbackText: draft.markdown,
+                                fallbackText: resolvedFallback,
                                 density: preferences.density,
                                 compact: true,
+                                preferLightweightTables: activeBlocks.count > 8,
+                                contentVersion: resolvedContentVersion,
                                 router: markdownRouter
                             )
                             .equatable()
@@ -559,6 +576,8 @@ public struct OrbitMacEditablePlanApprovalCard: View {
                 ?? OrbitPlanDraftCache.Entry(markdown: planPayload.planMarkdown)
             draft = restored
             parsedPreviewBlocks = nil
+            parsedPreviewMarkdown = nil
+            parsedPreviewRevision &+= 1
             submittingAction = nil
         }
         .onChange(of: draft) { _, nextDraft in
@@ -573,11 +592,15 @@ public struct OrbitMacEditablePlanApprovalCard: View {
             guard draft.tabMode == .preview else { return }
             if !modified && !preParsedUnmodifiedBlocks.isEmpty {
                 parsedPreviewBlocks = nil
+                parsedPreviewMarkdown = nil
+                parsedPreviewRevision &+= 1
                 return
             }
             let markdownToParse = draft.markdown
             guard !markdownToParse.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 parsedPreviewBlocks = []
+                parsedPreviewMarkdown = markdownToParse
+                parsedPreviewRevision &+= 1
                 return
             }
             let blocks = await OrbitCoreExecutor.shared.runCancellable(lane: .userInitiated) {
@@ -585,6 +608,8 @@ public struct OrbitMacEditablePlanApprovalCard: View {
             }
             guard !Task.isCancelled, let blocks else { return }
             parsedPreviewBlocks = blocks
+            parsedPreviewMarkdown = markdownToParse
+            parsedPreviewRevision &+= 1
         }
     }
 

@@ -165,6 +165,7 @@ pub use notifications::{
     CoreEventSubscriber, CoreNotification, SubscribeOptions, TerminalBinaryChunk,
     TerminalBinaryReceiver,
 };
+pub(crate) use state::StageMarkdownCaches;
 #[cfg(test)]
 pub(crate) use transcript_export::merge_persisted_and_memory_timeline;
 
@@ -592,6 +593,8 @@ impl Drop for OwnedRuntime {
 type UsageInsightsCache =
     Arc<Mutex<HashMap<(String, u32), (std::time::Instant, UsageInsightsSnapshot)>>>;
 
+type StageBuildLockMap = Mutex<HashMap<(String, String), std::sync::Weak<Mutex<()>>>>;
+
 /// Thread-safe, self-contained Rust Application Core with its own background Tokio runtime.
 pub struct OrbitAppCore {
     store: Arc<OrbitStore>,
@@ -613,6 +616,10 @@ pub struct OrbitAppCore {
     sidebar_mutation_epoch: Arc<AtomicU64>,
     sidebar_cache: Mutex<SidebarViewCache>,
     git_review_cache: Mutex<GitReviewViewCache>,
+    /// Per-`(host_id, agent_id)` single-flight locks serializing cold stage rebuilds for the
+    /// same conversation (e.g. overlapping hover/mouseDown prewarm and click open) while keeping
+    /// distinct conversations 100% parallel.
+    stage_build_locks: StageBuildLockMap,
     cloud_sync_client: Arc<RwLock<OrbitCloudClient>>,
     cloud_sync_in_flight: Arc<AtomicBool>,
     cloud_sync_auto_scheduled: Arc<AtomicBool>,
@@ -870,6 +877,11 @@ impl OrbitAppCore {
             require_exclusive_lock: opts.require_exclusive_lock,
             lock_retry_timeout: opts.lock_retry_timeout,
             backup_seed_from: opts.backup_seed_from,
+            // Client replica DBs sit on top of OS page cache; 2 read-pool connections × 4 MiB
+            // (+ 1 write connection × 4 MiB = 12 MiB ceiling vs 80 MiB) keeps concurrent WAL
+            // reads fast while reclaiming up to ~68 MiB of redundant user-space SQLite cache.
+            read_pool_size: Some(2),
+            cache_size_kib: Some(4_000),
         };
         let auto_discover_local_daemon = opts.auto_discover_local_daemon;
         let worker_threads = opts.worker_threads.unwrap_or(2).clamp(1, 8);
@@ -1226,6 +1238,7 @@ impl OrbitAppCore {
             sidebar_mutation_epoch: Arc::new(AtomicU64::new(0)),
             sidebar_cache: Mutex::new(SidebarViewCache::default()),
             git_review_cache: Mutex::new(GitReviewViewCache::default()),
+            stage_build_locks: Mutex::new(HashMap::new()),
             cloud_sync_client: Arc::new(RwLock::new(OrbitCloudClient::new())),
             cloud_sync_in_flight: Arc::new(AtomicBool::new(false)),
             cloud_sync_auto_scheduled: Arc::new(AtomicBool::new(false)),
@@ -1479,10 +1492,10 @@ impl OrbitAppCore {
         }
     }
 
-    /// Reclaim Rust-side in-memory caches in response to OS memory pressure (`0` = moderate,
-    /// `1` = low, `2+` = critical). Preserves active sessions and persisted SQLite state.
+    /// Reclaim Rust-side in-memory caches in response to OS memory pressure or idle/background
+    /// maintenance (`0` = soft idle/background trim keeping up to 3 warm sessions, `1` = moderate,
+    /// `2+` = critical). Preserves active sessions and persisted SQLite state.
     pub fn on_memory_pressure(&self, level: u8) {
-        let critical = level >= 2;
         if let Ok(mut cache) = self.usage_insights_cache.lock() {
             cache.clear();
         }
@@ -1494,11 +1507,13 @@ impl OrbitAppCore {
         }
         crate::diagram::clear_diagram_render_cache();
         crate::render::clear_code_highlight_cache();
+        crate::render::clear_syntax_set_cache();
         if let Ok(mut guard) = self.hosts.write() {
             for h in guard.values_mut() {
-                h.trim_for_memory_pressure(critical);
+                h.trim_for_memory_pressure_level(level);
             }
         }
+        self.store.shrink_memory();
     }
 
     pub(super) fn refresh_cloud_sync_poll_eligible(

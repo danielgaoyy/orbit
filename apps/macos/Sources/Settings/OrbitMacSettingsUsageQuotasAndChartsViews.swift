@@ -305,9 +305,11 @@ struct OrbitSettingsSpendAnalyticsSectionContent: View {
                 + insights.totalOutputTokens
                 + insights.totalCacheReadTokens
                 + insights.totalCacheWriteTokens
-            LazyVGrid(
-                columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 4),
-                spacing: 10
+            OrbitMacAdaptiveGridLayout(
+                minItemWidth: 110,
+                maxColumns: 4,
+                horizontalSpacing: 10,
+                verticalSpacing: 10
             ) {
                 OrbitSettingsUsageKpiTile(
                     title: OrbitL10n.tr("Total Spend"),

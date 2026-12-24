@@ -147,12 +147,22 @@ struct OrbitMacInlineAgentMessageCard: View {
                 .zIndex(1)
 
                 OrbitMacCollapsibleRegion(isExpanded: effectiveExpanded) {
+                    let effectiveBlocks = cleaned.strippedEnvelope ? [] : blocks
                     OrbitMacStageMarkdownView(
-                        blocks: cleaned.strippedEnvelope ? [] : blocks,
+                        blocks: effectiveBlocks,
                         fallbackText: resolvedBody,
                         density: density,
                         compact: true,
                         highlightQuery: highlightQuery,
+                        preferLightweightTables: effectiveBlocks.count > 8,
+                        contentVersion: effectiveBlocks.isEmpty
+                            ? nil
+                            : OrbitMacStageMarkdownView.stableContentVersion(
+                                scopeKey: "agent-msg::\(resolvedHostId ?? "")::\(resolvedAgentId ?? "")",
+                                seq: 0,
+                                text: resolvedBody,
+                                blockCount: effectiveBlocks.count
+                            ),
                         subagentEntries: subagentEntries,
                         router: router
                     )
@@ -356,6 +366,15 @@ struct OrbitMacPersonalAgentFinishReportCard: View {
                         density: density,
                         compact: true,
                         highlightQuery: highlightQuery,
+                        preferLightweightTables: blocks.count > 8,
+                        contentVersion: blocks.isEmpty
+                            ? nil
+                            : OrbitMacStageMarkdownView.stableContentVersion(
+                                scopeKey: "finish-report::\(sourceHostId ?? "")::\(sourceAgentId ?? "")",
+                                seq: UInt64(max(0, timestampMs ?? 0)),
+                                text: cleanBody,
+                                blockCount: blocks.count
+                            ),
                         subagentEntries: subagentEntries,
                         router: router
                     )

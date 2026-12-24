@@ -1901,6 +1901,8 @@ fn side_sbpl(spec: &SideSandboxSpec, port: Option<u16>) -> io::Result<String> {
            (global-name \"com.apple.SystemConfiguration.DNSConfiguration\")\n\
            (global-name \"com.apple.dnssd.service\")\n\
            (global-name \"com.apple.TrustEvaluationAgent\")\n\
+           (global-name \"com.apple.trustd.agent\")\n\
+           (global-name \"com.apple.trustd\")\n\
            (global-name \"com.apple.ocspd\")\n\
            (global-name \"com.apple.CoreServices.coreservicesd\")\n\
            (global-name \"com.apple.system.opendirectoryd.libinfo\")\n\
@@ -2010,10 +2012,32 @@ fn side_sbpl(spec: &SideSandboxSpec, port: Option<u16>) -> io::Result<String> {
 
     // 5. Safe re-exposures AFTER `$ORBIT_HOME` deny (last-match-wins; worktrees/extras stay RO,
     //    and at most the single validated active account-slot directory gets scoped access).
+    //    Collect exact intermediate ancestor directories under `$ORBIT_HOME` so `lstat`/`realpath`
+    //    traversal succeeds with `file-read-metadata` while `readdir` and sibling files stay denied.
+    let mut orbit_ancestor_meta: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut record_orbit_ancestors = |target: &Path| {
+        for root in [&spec.orbit_home, &orbit_home_canon] {
+            if target.starts_with(root) && target != root {
+                let mut cur = target.parent();
+                while let Some(dir) = cur {
+                    if !dir.starts_with(root) {
+                        break;
+                    }
+                    orbit_ancestor_meta.insert(dir.to_path_buf());
+                    if dir == root {
+                        break;
+                    }
+                    cur = dir.parent();
+                }
+            }
+        }
+    };
+
     if cwd_canon.starts_with(&orbit_home_canon)
         && is_safe_orbit_home_subpath(&cwd_canon, &orbit_home_canon)
     {
         for w in [&spec.cwd, &cwd_canon] {
+            record_orbit_ancestors(w);
             let _ = writeln!(
                 p,
                 "(allow file-read* (subpath {}))",
@@ -2027,6 +2051,7 @@ fn side_sbpl(spec: &SideSandboxSpec, port: Option<u16>) -> io::Result<String> {
             && is_safe_orbit_home_subpath(&extra_canon, &orbit_home_canon)
         {
             for e in [extra, &extra_canon] {
+                record_orbit_ancestors(e);
                 let _ = writeln!(
                     p,
                     "(allow file-read* (subpath {}))",
@@ -2039,6 +2064,7 @@ fn side_sbpl(spec: &SideSandboxSpec, port: Option<u16>) -> io::Result<String> {
     if managed_tools_dir.is_dir() {
         let raw_tools = spec.orbit_home.join("tools");
         for t in [&raw_tools, &managed_tools_dir] {
+            record_orbit_ancestors(t);
             let _ = writeln!(
                 p,
                 "(allow file-read* (subpath {}))",
@@ -2053,6 +2079,7 @@ fn side_sbpl(spec: &SideSandboxSpec, port: Option<u16>) -> io::Result<String> {
         }
         slot_paths.insert(slot_canon.clone());
         for s in &slot_paths {
+            record_orbit_ancestors(s);
             let _ = writeln!(
                 p,
                 "(allow file-read* (subpath {}))",
@@ -2089,6 +2116,7 @@ fn side_sbpl(spec: &SideSandboxSpec, port: Option<u16>) -> io::Result<String> {
         }
     }
     for (host_file, _) in &spec.ro_expose_files {
+        record_orbit_ancestors(host_file);
         let _ = writeln!(
             p,
             "(allow file-read* (literal {}))",
@@ -2097,12 +2125,20 @@ fn side_sbpl(spec: &SideSandboxSpec, port: Option<u16>) -> io::Result<String> {
         if let Some(c) = canonicalize_with_ancestor(host_file)
             && c != *host_file
         {
+            record_orbit_ancestors(&c);
             let _ = writeln!(
                 p,
                 "(allow file-read* (literal {}))",
                 sbpl_escape_literal(&c)?
             );
         }
+    }
+    for ancestor in orbit_ancestor_meta {
+        let _ = writeln!(
+            p,
+            "(allow file-read-metadata (literal {}))",
+            sbpl_escape_literal(&ancestor)?
+        );
     }
 
     // 6. Network policy (denied by `(deny default)` unless explicitly allowed or egress-proxied).
@@ -2258,6 +2294,8 @@ mod tests {
         assert!(!mac_home.contains("launchservicesd"));
         assert!(!mac_home.contains("appleevents"));
         assert!(!mac_home.contains("launchd.user"));
+        assert!(mac_home.contains("(global-name \"com.apple.trustd.agent\")"));
+        assert!(mac_home.contains("(global-name \"com.apple.trustd\")"));
         assert!(mac_home.contains("(allow network*)"));
         // Workspace deny must appear BEFORE provider runtime allow, which must appear BEFORE
         // config-poisoning denies (`settings.json`, `hooks`, `CLAUDE.md`)!
@@ -2617,6 +2655,13 @@ mod tests {
         assert!(orbit_deny_idx < slot_read_idx);
         assert!(slot_read_idx < slot_write_idx);
         assert!(slot_write_idx < slot_settings_deny_idx);
+        assert!(
+            sbpl_text.contains(&format!(
+                "(allow file-read-metadata (literal \"{}\"))",
+                orbit_canon.display()
+            )),
+            "ancestor directory literal must allow file-read-metadata for realpath/EvalSymlinks traversal"
+        );
         assert!(!sbpl_text.contains(&slot_3_canon.display().to_string()));
         Ok(())
     }
@@ -2676,6 +2721,8 @@ mod tests {
                 format!(
                     "set -e; \
                      test \"$(cat '{slot2}/.gemini/antigravity-cli/antigravity-oauth-token-unified')\" = 'slot2-token'; \
+                     test -d '{orbit}'; \
+                     ! ls '{orbit}' >/dev/null 2>&1; \
                      test ! -e '{slot3}/.gemini/antigravity-cli/antigravity-oauth-token-unified'; \
                      test ! -e '{claude}/.credentials.json'; \
                      test ! -e '{orbit}/mcp-token'; \

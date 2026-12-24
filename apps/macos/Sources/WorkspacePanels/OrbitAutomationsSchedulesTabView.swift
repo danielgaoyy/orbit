@@ -64,9 +64,10 @@ extension OrbitMacAutomationsView {
         let templates = OrbitAutomationsProviderCatalog.scheduleTemplates
         if showTemplates || allSchedules.isEmpty {
             sectionBlock(title: OrbitL10n.tr("Starter Templates"), count: templates.count, palette: palette) {
-                LazyVGrid(
-                    columns: [GridItem(.adaptive(minimum: 260), spacing: 10)],
-                    spacing: 10
+                OrbitMacAdaptiveGridLayout(
+                    minItemWidth: 260,
+                    horizontalSpacing: 10,
+                    verticalSpacing: 10
                 ) {
                     ForEach(templates) { template in
                         OrbitMacSurfaceCard(cornerRadius: 11) {

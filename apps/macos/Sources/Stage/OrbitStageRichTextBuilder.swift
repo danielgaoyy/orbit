@@ -1,6 +1,5 @@
 import AppKit
 import Foundation
-import os
 
 // MARK: - Rich AppKit Attributed-Text Builder & Raycast-Grade Stream Block Entries
 
@@ -71,43 +70,19 @@ public struct OrbitStageRenderEntry: Equatable {
 /// Builds high-craft CoreText / AppKit `NSAttributedString` blocks from Rust `FfiStageTurn`s
 /// using `OrbitPlatformDensity` and Raycast-inspired typography & syntax highlighting.
 public enum OrbitStageRichTextBuilder {
-    private struct FontVariantKey: Hashable {
-        let fontName: String
-        let pointSizeTenths: Int
-        let bold: Bool
-        let italic: Bool
-    }
-
-    private struct SendableFontBox: @unchecked Sendable {
-        let font: NSFont
-    }
-
-    private static let fontVariantCache = OSAllocatedUnfairLock<[FontVariantKey: SendableFontBox]>(initialState: [:])
-
-    private static func cachedFontVariant(base: NSFont, bold: Bool, italic: Bool) -> NSFont {
+    private static func resolvedInlineFont(base: NSFont, bold: Bool, italic: Bool, monospaced: Bool) -> NSFont {
         guard bold || italic else { return base }
-        let key = FontVariantKey(
-            fontName: base.fontName,
-            pointSizeTenths: Int((base.pointSize * 10).rounded()),
-            bold: bold,
-            italic: italic
+        let traits = base.fontDescriptor.symbolicTraits
+        let effectiveBold = bold || traits.contains(.bold)
+        let effectiveItalic = italic || traits.contains(.italic)
+        let weight: NSFont.Weight = effectiveBold ? (monospaced ? .semibold : .bold) : .regular
+        return OrbitPlatformDensity.resolveNSFont(
+            family: nil,
+            size: base.pointSize,
+            weight: weight,
+            italic: effectiveItalic,
+            monospaced: monospaced
         )
-        if let hit = fontVariantCache.withLock({ $0[key] })?.font {
-            return hit
-        }
-        var traits: NSFontDescriptor.SymbolicTraits = base.fontDescriptor.symbolicTraits
-        if bold { traits.insert(.bold) }
-        if italic { traits.insert(.italic) }
-        let descriptor = base.fontDescriptor.withSymbolicTraits(traits)
-        let converted = NSFont(descriptor: descriptor, size: base.pointSize) ?? base
-        let boxed = SendableFontBox(font: converted)
-        fontVariantCache.withLock { cache in
-            if cache.count >= 256 {
-                cache.removeAll(keepingCapacity: true)
-            }
-            cache[key] = boxed
-        }
-        return converted
     }
 
     public struct StyleContext {
@@ -140,12 +115,11 @@ public enum OrbitStageRichTextBuilder {
             self.linkColor = isDark
                 ? .orbitHex(OrbitPalette.darkLinkHex)
                 : .orbitHex(OrbitPalette.lightLinkHex)
-            self.readingFont = .systemFont(ofSize: readingSize, weight: .regular)
-            let mono = NSFont.monospacedSystemFont(ofSize: codeSize, weight: .regular)
-            self.codeFont = mono
-            self.codeBoldFont = OrbitStageRichTextBuilder.cachedFontVariant(base: mono, bold: true, italic: false)
-            self.codeItalicFont = OrbitStageRichTextBuilder.cachedFontVariant(base: mono, bold: false, italic: true)
-            self.codeBoldItalicFont = OrbitStageRichTextBuilder.cachedFontVariant(base: mono, bold: true, italic: true)
+            self.readingFont = OrbitPlatformDensity.resolveNSFont(family: nil, size: readingSize, weight: .regular, italic: false, monospaced: false)
+            self.codeFont = OrbitPlatformDensity.resolveNSFont(family: nil, size: codeSize, weight: .regular, italic: false, monospaced: true)
+            self.codeBoldFont = OrbitPlatformDensity.resolveNSFont(family: nil, size: codeSize, weight: .semibold, italic: false, monospaced: true)
+            self.codeItalicFont = OrbitPlatformDensity.resolveNSFont(family: nil, size: codeSize, weight: .regular, italic: true, monospaced: true)
+            self.codeBoldItalicFont = OrbitPlatformDensity.resolveNSFont(family: nil, size: codeSize, weight: .semibold, italic: true, monospaced: true)
         }
     }
 
@@ -252,18 +226,23 @@ public enum OrbitStageRichTextBuilder {
             }
 
             // 4. Assistant Reply (Rust-parsed FfiRichBlock AST with syntect highlighting;
-            //    falls back to displaySegments / liveSegments so live streaming & segmented turns always paint)
+            //    prefer block-rich displaySegments/liveSegments when present so compacted turns
+            //    never downgrade to block-less `lastAssistantReply`).
             let replyItems: [FfiTimelineItem] = {
-                if let primary = turn.terminalReply ?? turn.lastAssistantReply {
-                    return [primary]
-                }
                 let segments = turn.displaySegments ?? turn.liveSegments
-                return segments.compactMap { seg in
+                let segReplies = segments.compactMap { seg -> FfiTimelineItem? in
                     if case let .assistantMessage(_, item) = seg {
                         return item
                     }
                     return nil
                 }
+                if !segReplies.isEmpty {
+                    return segReplies
+                }
+                if let primary = turn.terminalReply ?? turn.lastAssistantReply {
+                    return [primary]
+                }
+                return []
             }()
             for (rIdx, replyItem) in replyItems.enumerated() {
                 let replyPrefix = replyItems.count == 1 ? "\(turn.key)::reply" : "\(turn.key)::reply\(rIdx)"
@@ -535,7 +514,12 @@ public enum OrbitStageRichTextBuilder {
             md.append(mdToken)
 
             let fontBase = span.inlineCode ? style.codeFont : baseFont
-            let font = cachedFontVariant(base: fontBase, bold: span.bold, italic: span.italic)
+            let font = resolvedInlineFont(
+                base: fontBase,
+                bold: span.bold,
+                italic: span.italic,
+                monospaced: span.inlineCode
+            )
 
             var attrs: [NSAttributedString.Key: Any] = [
                 .font: font,

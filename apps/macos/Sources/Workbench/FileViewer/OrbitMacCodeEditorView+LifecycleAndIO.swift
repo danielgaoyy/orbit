@@ -65,6 +65,10 @@ extension OrbitMacCodeEditorView {
         highlightRevision &+= 1
         lastVisibleLineRange = 1...120
         markdownBlocks = []
+        markdownBlocksRevision &+= 1
+        markdownFallbackDirectivesText = ""
+        isParsingMarkdownPreview = false
+        hasStartedMarkdownCodeHighlighting = false
         markdownViewMode = .preview
         isMarkdownFindBarOpen = false
         markdownFindQuery = ""
@@ -87,6 +91,7 @@ extension OrbitMacCodeEditorView {
         gutterDiagnosticPopover = nil
         isInlineAiEditOpen = false
         inlineAiProposedCode = nil
+        inlineAiDiffRows = []
         activeFocusRange = nil
         lastHandledFocusSignature = ""
         isAnsiTailFollow = false
@@ -104,7 +109,7 @@ extension OrbitMacCodeEditorView {
         configureMarkdownRouter()
 
         let initialModality = OrbitCodeEditorLogic.classifyModality(path: normalizedRelPath, file: nil)
-        if initialModality != .ansiLog {
+        if initialModality == .code {
             loadFimSettingsFromHost()
         }
         if initialModality == .image || initialModality == .pdf || initialModality == .video || initialModality == .audio {
@@ -139,7 +144,10 @@ extension OrbitMacCodeEditorView {
         if resolvedModality == .image || resolvedModality == .pdf || resolvedModality == .video || resolvedModality == .audio {
             isEditingMode = false
             await loadRichMediaAsset(for: resolvedModality)
-        } else if activeFile != nil && (resolvedModality == .code || resolvedModality == .markdown) {
+        } else if activeFile != nil && (resolvedModality == .code || (resolvedModality == .markdown && isCodeCanvasVisible)) {
+            if resolvedModality == .markdown {
+                loadFimSettingsFromHost()
+            }
             refreshDiagnostics()
         }
     }
@@ -251,6 +259,10 @@ extension OrbitMacCodeEditorView {
         documentBox.inFlightHighlightChunks.removeAll()
         progressiveChunksTask?.cancel()
 
+        let shouldHighlightCodeNow = resolvedModality == .code
+            || (resolvedModality == .markdown && markdownViewMode != .preview)
+        hasStartedMarkdownCodeHighlighting = shouldHighlightCodeNow
+
         if !hasUnsavedDraft && !file.highlightedLines.isEmpty {
             var maxPreHighlightedLine = 0
             for line in file.highlightedLines {
@@ -266,14 +278,15 @@ extension OrbitMacCodeEditorView {
                 }
             }
             documentBox.highlightedLines = file.highlightedLines
-            highlightRevision &+= 1
-
-            let totalLines = starts.count
-            if totalLines > maxPreHighlightedLine && (resolvedModality == .code || resolvedModality == .markdown) {
-                let priorityLine = effectiveFocusTarget?.line ?? 1
-                startProgressiveChunkHighlighting(priorityLine: priorityLine)
+            if shouldHighlightCodeNow {
+                highlightRevision &+= 1
+                let totalLines = starts.count
+                if totalLines > maxPreHighlightedLine {
+                    let priorityLine = effectiveFocusTarget?.line ?? 1
+                    startProgressiveChunkHighlighting(priorityLine: priorityLine)
+                }
             }
-        } else if resolvedModality == .code || resolvedModality == .markdown {
+        } else if shouldHighlightCodeNow {
             if hasUnsavedDraft {
                 scheduleSyntaxHighlight(immediate: true)
             } else {
@@ -282,8 +295,19 @@ extension OrbitMacCodeEditorView {
         }
 
         if resolvedModality == .markdown {
+            markdownFallbackDirectivesText = (file.markdownBlocks.isEmpty || OrbitMacStageMarkdownView.containsInlineDirectiveOpenTag(effectiveText))
+                ? effectiveText
+                : ""
             if !hasUnsavedDraft && !file.markdownBlocks.isEmpty {
+                markdownPreviewParseTask?.cancel()
                 markdownBlocks = file.markdownBlocks
+                markdownBlocksRevision = OrbitMacStageMarkdownView.stableContentVersion(
+                    scopeKey: "file-preview::\(documentBox.activePath)",
+                    seq: markdownBlocksRevision &+ 1,
+                    text: effectiveText,
+                    blockCount: file.markdownBlocks.count
+                )
+                isParsingMarkdownPreview = false
             } else {
                 refreshMarkdownPreviewBlocks(from: effectiveText)
             }
@@ -487,7 +511,18 @@ extension OrbitMacCodeEditorView {
             markdownViewMode = resolvedMode
             isEditingMode = isCurrentFileWritableAndComplete && (resolvedMode == .edit || resolvedMode == .split)
         }
-        if resolvedMode == .preview || resolvedMode == .split {
+        if resolvedMode != .preview && !hasStartedMarkdownCodeHighlighting {
+            hasStartedMarkdownCodeHighlighting = true
+            highlightRevision &+= 1
+            if isDirty {
+                scheduleSyntaxHighlight(immediate: true)
+            } else {
+                startProgressiveChunkHighlighting(priorityLine: effectiveFocusTarget?.line ?? 1)
+            }
+            refreshDiagnostics()
+            loadFimSettingsFromHost()
+        }
+        if (resolvedMode == .preview || resolvedMode == .split) && (isDirty || markdownBlocks.isEmpty) {
             refreshMarkdownPreviewBlocks(from: documentBox.text)
         }
         if isEditingMode {
@@ -806,12 +841,34 @@ extension OrbitMacCodeEditorView {
 
     func refreshMarkdownPreviewBlocks(from markdown: String) {
         let targetPath = path
-        Task { @MainActor in
+        markdownPreviewParseTask?.cancel()
+        let trimmedIsEmpty = markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if trimmedIsEmpty {
+            markdownBlocks = []
+            markdownFallbackDirectivesText = ""
+            markdownBlocksRevision &+= 1
+            isParsingMarkdownPreview = false
+            return
+        }
+        if markdownBlocks.isEmpty {
+            isParsingMarkdownPreview = true
+        }
+        markdownPreviewParseTask = Task { @MainActor in
             let blocks: [FfiRichBlock] = await OrbitCoreExecutor.shared.run(lane: .utility) {
                 parseMarkdownPreview(markdown: markdown, streaming: false)
             }
             guard !Task.isCancelled, documentBox.activePath == targetPath else { return }
+            markdownFallbackDirectivesText = (blocks.isEmpty || OrbitMacStageMarkdownView.containsInlineDirectiveOpenTag(markdown))
+                ? markdown
+                : ""
             markdownBlocks = blocks
+            markdownBlocksRevision = OrbitMacStageMarkdownView.stableContentVersion(
+                scopeKey: "file-preview::\(targetPath)",
+                seq: markdownBlocksRevision &+ 1,
+                text: markdown,
+                blockCount: blocks.count
+            )
+            isParsingMarkdownPreview = false
         }
     }
 

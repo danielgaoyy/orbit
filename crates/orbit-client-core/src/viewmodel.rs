@@ -1672,8 +1672,8 @@ pub(crate) fn collect_resolved_gates<E: std::borrow::Borrow<TimelineEvent>>(
 
 pub(crate) type SettledMarkdownKey = (String, u64, usize, u64);
 
-const SETTLED_MARKDOWN_CACHE_CAP: usize = 2048;
-const STREAMING_MARKDOWN_CACHE_CAP: usize = 64;
+const SETTLED_MARKDOWN_CACHE_CAP: usize = 512;
+const STREAMING_MARKDOWN_CACHE_CAP: usize = 32;
 
 /// Bounded LRU-evicting cache for settled (non-streaming) Markdown blocks.
 /// Keys include `(agent_id, seq, byte_len, fnv1a_64_content_hash)` so same-length in-place
@@ -1690,9 +1690,46 @@ impl SettledMarkdownCache {
         Self::default()
     }
 
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    pub(crate) fn make_key(agent_id: &str, seq: u64, text: &str) -> SettledMarkdownKey {
+        (
+            agent_id.to_string(),
+            seq,
+            text.len(),
+            crate::render::fnv1a_64(text.as_bytes()),
+        )
+    }
+
+    pub(crate) fn get_by_key(&mut self, key: &SettledMarkdownKey) -> Option<Vec<RichBlockView>> {
+        self.tick = self.tick.wrapping_add(1);
+        let now_tick = self.tick;
+        if let Some((last_used, blocks)) = self.entries.get_mut(key) {
+            *last_used = now_tick;
+            return Some(blocks.clone());
+        }
+        None
+    }
+
+    pub(crate) fn insert_by_key(&mut self, key: SettledMarkdownKey, blocks: Vec<RichBlockView>) {
+        self.tick = self.tick.wrapping_add(1);
+        let now_tick = self.tick;
+        if self.entries.len() >= SETTLED_MARKDOWN_CACHE_CAP {
+            self.evict_oldest_half();
+        }
+        self.entries.insert(key, (now_tick, blocks));
     }
 
     pub(crate) fn get_or_insert_with(
@@ -1702,23 +1739,12 @@ impl SettledMarkdownCache {
         text: &str,
         build: impl FnOnce() -> Vec<RichBlockView>,
     ) -> Vec<RichBlockView> {
-        self.tick = self.tick.wrapping_add(1);
-        let now_tick = self.tick;
-        let key = (
-            agent_id.to_string(),
-            seq,
-            text.len(),
-            crate::render::fnv1a_64(text.as_bytes()),
-        );
-        if let Some((last_used, blocks)) = self.entries.get_mut(&key) {
-            *last_used = now_tick;
-            return blocks.clone();
-        }
-        if self.entries.len() >= SETTLED_MARKDOWN_CACHE_CAP {
-            self.evict_oldest_half();
+        let key = Self::make_key(agent_id, seq, text);
+        if let Some(blocks) = self.get_by_key(&key) {
+            return blocks;
         }
         let blocks = build();
-        self.entries.insert(key, (now_tick, blocks.clone()));
+        self.insert_by_key(key, blocks.clone());
         blocks
     }
 
@@ -1777,8 +1803,16 @@ impl StreamingMarkdownCache {
         self.entries.len()
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     pub(crate) fn remove(&mut self, key: &(String, String)) {
         self.entries.remove(key);
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
     }
 
     pub(crate) fn parse_or_update(
@@ -1912,14 +1946,16 @@ impl StreamingMarkdownCache {
     }
 }
 
-fn starts_with_markdown_list_marker(line: &str) -> bool {
+fn starts_with_unordered_markdown_list_marker(line: &str) -> bool {
     let bytes = line.as_bytes();
-    if bytes.len() >= 2
-        && matches!(bytes[0], b'-' | b'*' | b'+')
-        && matches!(bytes[1], b' ' | b'\t')
-    {
+    bytes.len() >= 2 && matches!(bytes[0], b'-' | b'*' | b'+') && matches!(bytes[1], b' ' | b'\t')
+}
+
+fn starts_with_markdown_list_marker(line: &str) -> bool {
+    if starts_with_unordered_markdown_list_marker(line) {
         return true;
     }
+    let bytes = line.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() && i < 9 && bytes[i].is_ascii_digit() {
         i += 1;
@@ -1943,15 +1979,24 @@ fn line_has_link_ref_definition(line: &str) -> bool {
 }
 
 /// Find the furthest byte offset in `markdown` where all preceding Markdown blocks are strictly
-/// settled (closed code fences, closed math blocks, closed raw HTML blocks, separated by a blank
-/// line from a new top-level non-continuation block). Returns `0` when no safe settled prefix exists.
+/// settled:
+/// 1. Blank-line boundaries outside open code fences, display math, and multi-line HTML blocks.
+/// 2. Immediately after a closed top-level (col-0) code fence or display math block once a new
+///    non-indented block begins.
+/// 3. Between adjacent top-level (col-0) unordered bullet list items (`- ` / `* ` / `+ `), keeping
+///    long bulleted lists O(tail) instead of re-parsing 30+ items per 32ms delta.
+///
+/// Returns `0` when no safe settled prefix exists.
 pub(crate) fn find_settled_streaming_split(markdown: &str) -> usize {
-    let mut open_fence: Option<(u8, usize)> = None;
-    let mut open_dollar_block = false;
-    let mut open_bracket_block = false;
+    let mut open_fence: Option<(u8, usize, bool)> = None;
+    let mut open_dollar_block: Option<bool> = None;
+    let mut open_bracket_block: Option<bool> = None;
     let mut open_html_end: Option<&'static str> = None;
 
     let mut prev_blank = false;
+    let mut just_closed_top_level_block_at: Option<usize> = None;
+    let mut in_col0_unordered_list = false;
+    let mut in_ordered_list = false;
     let mut candidate_split: usize = 0;
     let mut last_safe_split: usize = 0;
 
@@ -1974,21 +2019,52 @@ pub(crate) fn find_settled_streaming_split(markdown: &str) -> usize {
         }
 
         if open_fence.is_none()
-            && !open_dollar_block
-            && !open_bracket_block
+            && open_dollar_block.is_none()
+            && open_bracket_block.is_none()
             && open_html_end.is_none()
-            && prev_blank
             && !trimmed.is_empty()
         {
             let starts_indented = line.starts_with(' ') || line.starts_with('\t');
-            let starts_continuation = starts_indented
-                || line.starts_with('>')
-                || line.starts_with('|')
-                || line.starts_with('[')
-                || starts_with_markdown_list_marker(line);
-            if !starts_continuation && candidate_split > 0 {
-                last_safe_split = candidate_split;
+            let starts_col0_unordered =
+                !starts_indented && starts_with_unordered_markdown_list_marker(line);
+            let starts_col0_ordered = !starts_indented
+                && !starts_col0_unordered
+                && starts_with_markdown_list_marker(line);
+
+            if prev_blank {
+                let starts_continuation = starts_indented
+                    || line.starts_with('>')
+                    || line.starts_with('|')
+                    || line.starts_with('[')
+                    || starts_with_markdown_list_marker(line);
+                if !starts_continuation && candidate_split > 0 {
+                    last_safe_split = candidate_split;
+                }
+                in_col0_unordered_list = starts_col0_unordered;
+                in_ordered_list = starts_col0_ordered;
+            } else {
+                if let Some(closed_at) = just_closed_top_level_block_at
+                    && !starts_indented
+                    && !starts_with_markdown_list_marker(line)
+                    && !line.starts_with('>')
+                {
+                    last_safe_split = closed_at;
+                }
+                if starts_col0_unordered {
+                    if in_col0_unordered_list && line_start > 0 {
+                        last_safe_split = line_start;
+                    }
+                    in_col0_unordered_list = true;
+                    in_ordered_list = false;
+                } else if starts_col0_ordered {
+                    in_col0_unordered_list = false;
+                    in_ordered_list = true;
+                } else if !starts_indented {
+                    in_col0_unordered_list = false;
+                    in_ordered_list = false;
+                }
             }
+            just_closed_top_level_block_at = None;
         }
 
         if let Some(end_tag) = open_html_end {
@@ -2013,16 +2089,21 @@ pub(crate) fn find_settled_streaming_split(markdown: &str) -> usize {
                     None => {
                         // CommonMark: backtick fence info string cannot contain backticks
                         if first_b == b'~' || !rest.contains('`') {
-                            open_fence = Some((first_b, run_len));
+                            let is_top_level =
+                                indent == 0 && !in_col0_unordered_list && !in_ordered_list;
+                            open_fence = Some((first_b, run_len, is_top_level));
                             prev_blank = false;
                             pos = line_end;
                             continue;
                         }
                     }
-                    Some((ch, open_len))
+                    Some((ch, open_len, is_top_level))
                         if ch == first_b && run_len >= open_len && rest.trim().is_empty() =>
                     {
                         open_fence = None;
+                        if is_top_level {
+                            just_closed_top_level_block_at = Some(line_end);
+                        }
                         prev_blank = false;
                         pos = line_end;
                         continue;
@@ -2038,49 +2119,61 @@ pub(crate) fn find_settled_streaming_split(markdown: &str) -> usize {
             continue;
         }
 
-        // Display math tracking (`$$` / `\[...\]`) matching `render::heal_streaming_fences`
-        if open_dollar_block {
+        // Display math tracking (`$$` / `\[...\]`) matching `render::streaming`
+        if let Some(is_top_level) = open_dollar_block {
             if trimmed == "$$" || trimmed.ends_with("$$") {
-                open_dollar_block = false;
+                open_dollar_block = None;
+                if is_top_level {
+                    just_closed_top_level_block_at = Some(line_end);
+                }
             }
             prev_blank = false;
             pos = line_end;
             continue;
         }
-        if open_bracket_block {
+        if let Some(is_top_level) = open_bracket_block {
             if trimmed.contains("\\]") {
-                open_bracket_block = false;
+                open_bracket_block = None;
+                if is_top_level {
+                    just_closed_top_level_block_at = Some(line_end);
+                }
             }
             prev_blank = false;
             pos = line_end;
             continue;
         }
 
+        let math_top_level = indent == 0 && !in_col0_unordered_list && !in_ordered_list;
         if trimmed == "$$" {
-            open_dollar_block = true;
+            open_dollar_block = Some(math_top_level);
             prev_blank = false;
             pos = line_end;
             continue;
         } else if let Some(rest) = trimmed.strip_prefix("$$")
             && !rest.contains("$$")
         {
-            open_dollar_block = true;
+            open_dollar_block = Some(math_top_level);
             prev_blank = false;
             pos = line_end;
             continue;
         } else if let Some(rest) = trimmed.strip_prefix("\\[")
             && !rest.contains("\\]")
         {
-            open_bracket_block = true;
+            open_bracket_block = Some(math_top_level);
             prev_blank = false;
             pos = line_end;
             continue;
         }
 
-        // Multi-line HTML block types 1 & 2 that can span blank lines
+        // Multi-line HTML block types 1 & 2 and Orbit inline directives that can span blank lines
         if trimmed.starts_with('<') {
             let lower = trimmed.to_ascii_lowercase();
-            let end_marker = if lower.starts_with("<!--") {
+            let is_self_closing_directive = (lower.starts_with("<orbit-artifact")
+                || lower.starts_with("<agent-embed"))
+                && trimmed.ends_with("/>");
+            let end_marker = if is_self_closing_directive {
+                None
+            } else if lower.starts_with("<!--") {
                 Some("-->")
             } else if lower.starts_with("<pre") {
                 Some("</pre>")
@@ -2090,6 +2183,10 @@ pub(crate) fn find_settled_streaming_split(markdown: &str) -> usize {
                 Some("</style>")
             } else if lower.starts_with("<textarea") {
                 Some("</textarea>")
+            } else if lower.starts_with("<orbit-artifact") {
+                Some("</orbit-artifact>")
+            } else if lower.starts_with("<agent-embed") {
+                Some("</agent-embed>")
             } else {
                 None
             };
@@ -2106,6 +2203,9 @@ pub(crate) fn find_settled_streaming_split(markdown: &str) -> usize {
         if trimmed.is_empty() {
             prev_blank = true;
             candidate_split = line_end;
+            just_closed_top_level_block_at = None;
+            in_col0_unordered_list = false;
+            in_ordered_list = false;
         } else {
             prev_blank = false;
         }
@@ -2116,6 +2216,78 @@ pub(crate) fn find_settled_streaming_split(markdown: &str) -> usize {
     last_safe_split
 }
 
+enum MarkdownCacheAccess<'a> {
+    Exclusive {
+        settled: &'a mut SettledMarkdownCache,
+        streaming: &'a mut StreamingMarkdownCache,
+    },
+    Shared(&'a std::sync::Mutex<crate::app_core::StageMarkdownCaches>),
+}
+
+impl MarkdownCacheAccess<'_> {
+    fn get_or_insert_settled(
+        &mut self,
+        agent_id: &str,
+        seq: u64,
+        text: &str,
+        clear_streaming_item_id: Option<&str>,
+        build: impl FnOnce() -> Vec<RichBlockView>,
+    ) -> Vec<RichBlockView> {
+        match self {
+            Self::Exclusive { settled, streaming } => {
+                if let Some(item_id) = clear_streaming_item_id
+                    && !item_id.is_empty()
+                    && !streaming.is_empty()
+                {
+                    streaming.remove(&(agent_id.to_string(), item_id.to_string()));
+                }
+                settled.get_or_insert_with(agent_id, seq, text, build)
+            }
+            Self::Shared(mutex) => {
+                // Compute content hash completely outside the mutex.
+                let key = SettledMarkdownCache::make_key(agent_id, seq, text);
+                {
+                    let mut caches = mutex.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(item_id) = clear_streaming_item_id
+                        && !item_id.is_empty()
+                        && !caches.streaming.is_empty()
+                    {
+                        caches
+                            .streaming
+                            .remove(&(agent_id.to_string(), item_id.to_string()));
+                    }
+                    if let Some(blocks) = caches.settled.get_by_key(&key) {
+                        return blocks;
+                    }
+                }
+                // Parse Markdown and run syntect highlighting completely unlocked so concurrent
+                // conversations on the same host never serialize behind one another.
+                let blocks = build();
+                {
+                    let mut caches = mutex.lock().unwrap_or_else(|p| p.into_inner());
+                    caches.settled.insert_by_key(key, blocks.clone());
+                }
+                blocks
+            }
+        }
+    }
+
+    fn parse_or_update_streaming(
+        &mut self,
+        slot_key: (String, String),
+        text: &str,
+    ) -> Vec<RichBlockView> {
+        match self {
+            Self::Exclusive { streaming, .. } => streaming.parse_or_update(slot_key, text),
+            Self::Shared(mutex) => {
+                let mut caches = mutex.lock().unwrap_or_else(|p| p.into_inner());
+                caches.streaming.parse_or_update(slot_key, text)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_timeline_event_view(
     agent_id: &str,
@@ -2143,6 +2315,30 @@ pub(crate) fn render_timeline_event_view(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn render_timeline_event_view_with_shared_caches(
+    agent_id: &str,
+    agent_cwd: Option<&str>,
+    ev: &TimelineEvent,
+    all_resolved_perms: &HashMap<String, String>,
+    all_resolved_questions: &HashMap<String, Vec<Vec<String>>>,
+    delivery_updates: &HashMap<String, AgentMessageDeliveryFold>,
+    highlight_diff: bool,
+    markdown_caches: &std::sync::Mutex<crate::app_core::StageMarkdownCaches>,
+) -> Option<TimelineItemView> {
+    render_timeline_event_view_in_session_core(
+        agent_id,
+        agent_cwd,
+        ev,
+        all_resolved_perms,
+        all_resolved_questions,
+        delivery_updates,
+        highlight_diff,
+        MarkdownCacheAccess::Shared(markdown_caches),
+        &crate::stage::AgentMessageRenderContext::delegated(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_timeline_event_view_in_session(
     agent_id: &str,
     agent_cwd: Option<&str>,
@@ -2153,6 +2349,59 @@ pub(crate) fn render_timeline_event_view_in_session(
     highlight_diff: bool,
     markdown_cache: &mut SettledMarkdownCache,
     streaming_markdown_cache: &mut StreamingMarkdownCache,
+    agent_message_ctx: &crate::stage::AgentMessageRenderContext,
+) -> Option<TimelineItemView> {
+    render_timeline_event_view_in_session_core(
+        agent_id,
+        agent_cwd,
+        ev,
+        all_resolved_perms,
+        all_resolved_questions,
+        delivery_updates,
+        highlight_diff,
+        MarkdownCacheAccess::Exclusive {
+            settled: markdown_cache,
+            streaming: streaming_markdown_cache,
+        },
+        agent_message_ctx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_timeline_event_view_in_session_with_shared_caches(
+    agent_id: &str,
+    agent_cwd: Option<&str>,
+    ev: &TimelineEvent,
+    all_resolved_perms: &HashMap<String, String>,
+    all_resolved_questions: &HashMap<String, Vec<Vec<String>>>,
+    delivery_updates: &HashMap<String, AgentMessageDeliveryFold>,
+    highlight_diff: bool,
+    markdown_caches: &std::sync::Mutex<crate::app_core::StageMarkdownCaches>,
+    agent_message_ctx: &crate::stage::AgentMessageRenderContext,
+) -> Option<TimelineItemView> {
+    render_timeline_event_view_in_session_core(
+        agent_id,
+        agent_cwd,
+        ev,
+        all_resolved_perms,
+        all_resolved_questions,
+        delivery_updates,
+        highlight_diff,
+        MarkdownCacheAccess::Shared(markdown_caches),
+        agent_message_ctx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_timeline_event_view_in_session_core(
+    agent_id: &str,
+    agent_cwd: Option<&str>,
+    ev: &TimelineEvent,
+    all_resolved_perms: &HashMap<String, String>,
+    all_resolved_questions: &HashMap<String, Vec<Vec<String>>>,
+    delivery_updates: &HashMap<String, AgentMessageDeliveryFold>,
+    highlight_diff: bool,
+    mut markdown_caches: MarkdownCacheAccess<'_>,
     agent_message_ctx: &crate::stage::AgentMessageRenderContext,
 ) -> Option<TimelineItemView> {
     let ts_ms = Some(ev.timestamp.timestamp_millis());
@@ -2185,14 +2434,15 @@ pub(crate) fn render_timeline_event_view_in_session(
             } else {
                 crate::render::HISTORICAL_MARKDOWN_CODE_HIGHLIGHT_LINES
             };
-            let blocks = markdown_cache.get_or_insert_with(agent_id, ev.seq, parse_src, || {
-                crate::render::parse_markdown_blocks_with_options(
-                    parse_src,
-                    false,
-                    false,
-                    code_highlight_cap,
-                )
-            });
+            let blocks =
+                markdown_caches.get_or_insert_settled(agent_id, ev.seq, parse_src, None, || {
+                    crate::render::parse_markdown_blocks_with_options(
+                        parse_src,
+                        false,
+                        false,
+                        code_highlight_cap,
+                    )
+                });
             // A native steer opens a new visible segment, but subsequent items still
             // carry the running turn's ID. Only redirect on confirmed delivery, never
             // just because the user submitted a prompt while the agent was busy.
@@ -2256,7 +2506,7 @@ pub(crate) fn render_timeline_event_view_in_session(
                         item_id.clone()
                     },
                 );
-                let blocks = streaming_markdown_cache.parse_or_update(slot_key, text);
+                let blocks = markdown_caches.parse_or_update_streaming(slot_key, text);
                 Some(TimelineItemView::AssistantMessage {
                     seq: ev.seq,
                     turn_id,
@@ -2267,22 +2517,25 @@ pub(crate) fn render_timeline_event_view_in_session(
                     timestamp_ms: ts_ms,
                 })
             } else {
-                if !item_id.is_empty() {
-                    streaming_markdown_cache.remove(&(agent_id.to_string(), item_id.clone()));
-                }
                 let code_highlight_cap = if highlight_diff {
                     crate::render::DEFAULT_MARKDOWN_CODE_HIGHLIGHT_LINES
                 } else {
                     crate::render::HISTORICAL_MARKDOWN_CODE_HIGHLIGHT_LINES
                 };
-                let blocks = markdown_cache.get_or_insert_with(agent_id, ev.seq, text, || {
-                    crate::render::parse_markdown_blocks_with_options(
-                        text,
-                        false,
-                        true,
-                        code_highlight_cap,
-                    )
-                });
+                let blocks = markdown_caches.get_or_insert_settled(
+                    agent_id,
+                    ev.seq,
+                    text,
+                    Some(item_id.as_str()),
+                    || {
+                        crate::render::parse_markdown_blocks_with_options(
+                            text,
+                            false,
+                            true,
+                            code_highlight_cap,
+                        )
+                    },
+                );
                 Some(TimelineItemView::AssistantMessage {
                     seq: ev.seq,
                     turn_id,
@@ -2391,14 +2644,15 @@ pub(crate) fn render_timeline_event_view_in_session(
             } else {
                 crate::render::HISTORICAL_MARKDOWN_CODE_HIGHLIGHT_LINES
             };
-            let blocks = markdown_cache.get_or_insert_with(agent_id, ev.seq, parse_src, || {
-                crate::render::parse_markdown_blocks_with_options(
-                    parse_src,
-                    false,
-                    false,
-                    code_highlight_cap,
-                )
-            });
+            let blocks =
+                markdown_caches.get_or_insert_settled(agent_id, ev.seq, parse_src, None, || {
+                    crate::render::parse_markdown_blocks_with_options(
+                        parse_src,
+                        false,
+                        false,
+                        code_highlight_cap,
+                    )
+                });
             let folded = delivery_updates.get(message_id);
             let resolved_status = match (delivery_status, folded.and_then(|f| f.delivery_status)) {
                 (Some(a), Some(b)) => {
@@ -3755,6 +4009,30 @@ mod tests {
         assert!(
             cache.incremental_tail_parses > 0,
             "multi-block streaming must hit incremental tail parse fast path"
+        );
+
+        // Long flat bullet list without blank lines must also advance settled split incrementally
+        // and produce identical blocks to full parse at every chunk boundary.
+        let bullet_doc = (1..=16)
+            .map(|i| format!("- Item #{i} with [file{i}.rs](file:///tmp/file{i}.rs)\n"))
+            .collect::<String>();
+        let bullet_key = ("ag_bullets".to_string(), "msg_99".to_string());
+        let mut bullet_prefix = String::new();
+        for chunk in bullet_doc.as_bytes().chunks(17) {
+            let piece = std::str::from_utf8(chunk).expect("ascii bullet doc");
+            bullet_prefix.push_str(piece);
+            let cached_blocks = cache.parse_or_update(bullet_key.clone(), &bullet_prefix);
+            let fresh_blocks = crate::render::parse_markdown_blocks(&bullet_prefix, true);
+            assert_eq!(
+                cached_blocks,
+                fresh_blocks,
+                "bullet list incremental parse diverged at len {}",
+                bullet_prefix.len()
+            );
+        }
+        assert!(
+            find_settled_streaming_split(&bullet_doc) > 0,
+            "long flat unordered list must advance settled split without blank lines"
         );
 
         // Verify bounded eviction above STREAMING_MARKDOWN_CACHE_CAP without clearing to 0.

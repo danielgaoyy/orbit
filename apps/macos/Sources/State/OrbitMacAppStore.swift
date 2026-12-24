@@ -51,7 +51,7 @@ public final class OrbitMacAppStore {
     )
 
     public let fleet = OrbitFleetStore()
-    public let stagePool = OrbitStageStorePool(maxActiveStores: 24, defaultTurnLimit: 24)
+    public let stagePool = OrbitStageStorePool(maxActiveStores: 8, defaultTurnLimit: 24)
     public let composer = OrbitComposerDomainStore()
     public let composerParity = OrbitMacComposerParityState()
     public let sidePanel = OrbitSidePanelScopeStore()
@@ -311,6 +311,10 @@ public final class OrbitMacAppStore {
     @ObservationIgnored
     var memoryPressureSource: DispatchSourceMemoryPressure?
     @ObservationIgnored
+    var backgroundSoftTrimTask: Task<Void, Never>?
+    @ObservationIgnored
+    var idleMaintenanceTask: Task<Void, Never>?
+    @ObservationIgnored
     var reconciledOptimisticPairsByHost: [String: Set<String>] = [:]
     @ObservationIgnored
     var replacedOptimisticAgentMapByHost: [String: [String: String]] = [:]
@@ -389,6 +393,8 @@ public final class OrbitMacAppStore {
     var bootPrewarmTask: Task<Void, Never>?
     @ObservationIgnored
     var inFlightPrewarmScopes: Set<OrbitSessionScopeKey> = []
+    @ObservationIgnored
+    var inFlightPrewarmLanes: [OrbitSessionScopeKey: OrbitCoreLane] = [:]
     @ObservationIgnored
     var sidebarSearchTask: Task<Void, Never>?
     @ObservationIgnored

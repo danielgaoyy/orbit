@@ -11159,7 +11159,7 @@ final class OrbitMacTests: XCTestCase {
     func testSidebarClickRevealPolicyStagePoolDefaultsAndSingleHopOpenAndRefreshDelta() async throws {
         let store = OrbitMacAppStore()
         XCTAssertEqual(store.stagePool.defaultTurnLimit, 24, "macOS stagePool must align with Tauri INITIAL_STAGE_TURN_WINDOW (24)")
-        XCTAssertEqual(store.stagePool.maxActiveStores, 8)
+        XCTAssertEqual(store.stagePool.maxActiveStores, 12)
 
         // 1. Clicking a sidebar row (`revealInSidebar: false`) switches selection WITHOUT bumping `sidebarScrollToSelectedNonce`.
         let initialNonce = store.sidebarScrollToSelectedNonce
@@ -16110,11 +16110,11 @@ final class OrbitMacTests: XCTestCase {
         XCTAssertEqual(store.manualUnreadSuppressedAutoReadScopes[scope], 42)
         XCTAssertNil(store.lastMarkedSeenSeqByScope[scope])
 
-        // 3. Steady overscan stays compact (6/6) and decoupled from `isNearBottom` so fast
+        // 3. Steady overscan stays balanced (8/8) and decoupled from `isNearBottom` so fast
         //    conversation switching stays within budget AND crossing 96pt (Jump-to-Bottom appearing)
         //    triggers zero sudden turn-mount bursts mid-flick.
-        XCTAssertEqual(OrbitMacStageConversationView.restingBottomOverscanAbove, 6)
-        XCTAssertEqual(OrbitMacStageConversationView.restingBottomOverscanBelow, 6)
+        XCTAssertEqual(OrbitMacStageConversationView.restingBottomOverscanAbove, 8)
+        XCTAssertEqual(OrbitMacStageConversationView.restingBottomOverscanBelow, 8)
         XCTAssertEqual(OrbitMacStageConversationView.scrollingOverscanAbove, 10)
         XCTAssertEqual(OrbitMacStageConversationView.scrollingOverscanBelow, 10)
     }

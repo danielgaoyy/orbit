@@ -10,6 +10,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.16.13] - 2026-12-24
+
+### Fixed
+- **DeepSeek Harness (`dsh`) Live Model Discovery, Tuple Label Unwrapping & Adaptive Wide Model Picker (`orbit-providers`, `orbit-daemon`, `orbit-client-core`, `orbit-cli`, `apps/desktop`, `apps/apple-core`, `apps/macos`, `apps/harmony`)**: ([#377](https://github.com/danielgaoyy/orbit/pull/377))
+  - **Live Startup Model Probing & Config-Fingerprint Cache Invalidation**: live-probe installed DeepSeek Harness (`dsh`) concurrently during daemon startup model discovery instead of caching fabricated fallback placeholders (`deepseek-v4-flash` / `deepseek-v4-pro`), and fingerprint DSH config files (`cordis.patch.yml`, `.credentials.yaml`) in `model-catalog-cache.json` so local model list edits invalidate cache automatically.
+  - **Clean Cross-Client Tuple Label Display**: unwrap DSH opaque JSON `[provider, model]` tuple selectors into clean human-readable labels across Rust ACP parsing, Desktop (composer picker, tooltips, settings, usage, workflows), Apple (`OrbitAppleKit`, macOS composer/sidebar/overview), and HarmonyOS.
+  - **Adaptive Wide Model Picker for Long Model Names**: automatically expand `ComposerModelPicker` and `ModelEffortPillPicker` on Desktop (`226px` → `304px`) and `OrbitMacModelEffortPopoverView` on macOS (`→ 296pt`) whenever a provider exposes long model names (such as `DeepSeek-V4.1-Flash-1214` vs `DeepSeek-V4.1-Flash-1214-DERISKED`) so sibling model variants never collapse to identical truncated prefixes.
+
+---
+
 ## [0.16.12] - 2026-12-23
 
 ### Added

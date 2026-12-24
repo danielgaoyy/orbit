@@ -1010,6 +1010,32 @@ pub fn detect_pi_wrapper_override(executable: &Path) -> Option<String> {
     None
 }
 
+/// Resolve existing DeepSeek Harness (`dsh`) configuration file paths that affect live model
+/// discovery (e.g. `profiles/acp/cordis.patch.yml`, `cordis.patch.yml`, `.credentials.yaml`)
+/// so daemon model catalog caching invalidates automatically when local DSH model configs change.
+pub fn resolve_dsh_config_fingerprint_paths(executable: Option<&Path>) -> Vec<PathBuf> {
+    let env_home = std::env::var("DSH_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let wrapper_home = executable
+        .and_then(detect_dsh_wrapper_env)
+        .and_then(|(home, _)| home);
+    let default_home = resolve_home_dir().map(|h| h.join(".dsh"));
+    let Some(dsh_home) = env_home.or(wrapper_home).or(default_home) else {
+        return Vec::new();
+    };
+    let candidates = [
+        dsh_home.join(".credentials.yaml"),
+        dsh_home.join("cordis.patch.yml"),
+        dsh_home
+            .join("profiles")
+            .join("acp")
+            .join("cordis.patch.yml"),
+    ];
+    candidates.into_iter().filter(|p| p.is_file()).collect()
+}
+
 /// Inspect a `dsh` POSIX shell wrapper (`#!`) for exported `DSH_HOME` or DeepSeek/local API key
 /// configuration so readiness probing recognizes wrapper-configured installations without
 /// spawning the CLI or leaking credential values.
@@ -2005,6 +2031,14 @@ fn dsh_readiness_detects_wrapper_env_and_local_config() {
         .find(|i| i.kind == ProviderKind::Dsh)
         .expect("dsh home present");
     assert_eq!(dsh_home.auth_status, ProviderAuthStatus::Authenticated);
+
+    let cfg_paths = resolve_dsh_config_fingerprint_paths(Some(&wrapper));
+    assert!(
+        cfg_paths
+            .iter()
+            .any(|p| p == &custom_dsh_home.join("profiles/acp/cordis.patch.yml")),
+        "expected wrapper-resolved cordis.patch.yml in fingerprint paths: {cfg_paths:?}"
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

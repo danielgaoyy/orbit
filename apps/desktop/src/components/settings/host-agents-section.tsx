@@ -37,6 +37,7 @@ import { ModelEffortPillPicker } from "@/components/ui/model-effort-pill-picker"
 import { OrbitSpinner } from "@/components/ui/orbit-spinner";
 import { ProviderIcon } from "@/components/ui/provider-icons";
 import { shouldRunWithTtl, useAutoRevalidate } from "@/lib/auto-revalidate";
+import { prettifyModelSlug } from "@/lib/model-metadata";
 import { useI18n } from "@/lib/i18n";
 import {
   PROVIDER_LIST,
@@ -1162,7 +1163,10 @@ const HostAgentControls = memo(function HostAgentControls({ hostId }: { hostId: 
                 icon={<ProviderIcon provider={profile.provider} className="size-4" />}
                 title={profile.name}
                 description={profile.when_to_use}
-                status={[profile.model, profile.fast_mode && t("settings.agentFast")].filter(Boolean).join(" · ")}
+                status={[
+                  profile.model ? prettifyModelSlug(profile.model, profile.provider) : null,
+                  profile.fast_mode && t("settings.agentFast"),
+                ].filter(Boolean).join(" · ")}
                 onClick={() => setEditor(profile)}
                 action={
                   <Button variant="ghost" size="icon-sm" aria-label={t("settings.agentDeleteProfile", { name: profile.name })} onClick={() => setDeleting(profile)}>

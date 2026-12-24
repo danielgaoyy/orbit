@@ -426,6 +426,7 @@ pub use pi::{reap_snapshotted_pi_mcp_configs, snapshot_pi_mcp_config_files};
 pub use readiness::{
     HintTargetOs, PRIMARY_READINESS_PROVIDERS, ProviderAuthStatus, ProviderReadinessInfo,
     detect_pi_wrapper_override, probe_local_provider_readiness, provider_hints_for_os,
+    resolve_dsh_config_fingerprint_paths,
 };
 pub use shell_snapshot::{
     ShellSnapshotCache, ShellSnapshotStats, apply_cached_shell_env, apply_cached_std_shell_env,
@@ -1897,7 +1898,7 @@ pub async fn probe_all_provider_quotas() -> Vec<ProviderQuotaSnapshot> {
     probe_provider_quotas_with_options(false).await
 }
 
-/// Instant non-subprocess model catalogs across all 13 native providers.
+/// Instant non-subprocess model catalogs across all 14 native providers.
 pub async fn fallback_all_provider_models() -> Vec<ProviderModelCatalog> {
     let codex = codex::fallback_codex_models().await;
     let claude = claude::fallback_claude_models();
@@ -1939,6 +1940,7 @@ pub async fn probe_all_provider_models_with_overrides(
     let mut codex_path = None;
     let mut claude_path = None;
     let mut pi_path = None;
+    let mut dsh_path = None;
     let mut extra_installed: Vec<(ProviderKind, PathBuf)> = Vec::new();
 
     for p in installed {
@@ -1947,6 +1949,7 @@ pub async fn probe_all_provider_models_with_overrides(
             ProviderKind::Codex => codex_path = Some(p.executable_path),
             ProviderKind::ClaudeCode => claude_path = Some(p.executable_path),
             ProviderKind::Pi => pi_path = Some(p.executable_path),
+            ProviderKind::Dsh => dsh_path = Some(p.executable_path),
             ProviderKind::Acp => {}
             other => extra_installed.push((other, p.executable_path)),
         }
@@ -1955,6 +1958,19 @@ pub async fn probe_all_provider_models_with_overrides(
     let pi_fut = async {
         match pi_path.as_deref() {
             Some(path) => Some(pi::probe_pi_models(Some(path)).await),
+            None => None,
+        }
+    };
+
+    // DeepSeek Harness (`dsh`) defines its real local/remote models dynamically inside
+    // `$DSH_HOME/profiles/acp/cordis.patch.yml`, so always live-probe it alongside
+    // Claude/Codex/Antigravity/Pi (persisted in `model-catalog-cache.json`) instead of
+    // caching a generic static fallback on daemon startup.
+    let dsh_fut = async {
+        match dsh_path.as_deref() {
+            Some(path) => {
+                Some(acp_providers::probe_acp_provider_models(ProviderKind::Dsh, path).await)
+            }
             None => None,
         }
     };
@@ -1985,17 +2001,21 @@ pub async fn probe_all_provider_models_with_overrides(
         probed.into_iter().map(|(_, cat)| cat).collect()
     };
 
-    let (claude_cat, codex_cat, agy_cat, pi_cat, extra_cats) = tokio::join!(
+    let (claude_cat, codex_cat, agy_cat, pi_cat, dsh_cat, extra_cats) = tokio::join!(
         claude::probe_claude_models(claude_path.as_deref()),
         codex::probe_codex_models(codex_path.as_deref()),
         antigravity::probe_antigravity_models_in_dir(agy_path.as_deref(), antigravity_slot_dir),
         pi_fut,
+        dsh_fut,
         acp_fut,
     );
 
     let mut catalogs = vec![claude_cat, codex_cat, agy_cat];
     if let Some(pi_catalog) = pi_cat {
         catalogs.push(pi_catalog);
+    }
+    if let Some(dsh_catalog) = dsh_cat {
+        catalogs.push(dsh_catalog);
     }
     catalogs.extend(extra_cats);
     catalogs

@@ -33,6 +33,7 @@ import {
   formatProviderDisplayName,
   getCatalogForProvider,
   isAntigravityOrchestratorModel,
+  needsWideModelMenu,
   prettifyModelSlug,
   resolveActiveModelSpec,
   resolveSupportedEffortForModel,
@@ -472,7 +473,12 @@ export const ModelEffortPillPicker = memo(function ModelEffortPillPicker({
 
           <div
             ref={popoverRef}
-            className="text-popover-foreground floating-surface border-border-default pointer-events-auto relative w-[226px] rounded-[11px] border p-1"
+            className={cn(
+              "text-popover-foreground floating-surface border-border-default pointer-events-auto relative rounded-[11px] border p-1",
+              needsWideModelMenu(browsedRows.map((r) => r.label))
+                ? "w-[304px]"
+                : "w-[226px]",
+            )}
           >
             {allowAuto && (
               <>

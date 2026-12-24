@@ -23,6 +23,7 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/component
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Input } from "@/components/ui/input";
 import { shouldRunWithTtl, useAutoRevalidate } from "@/lib/auto-revalidate";
+import { prettifyModelSlug } from "@/lib/model-metadata";
 import {
   formatQuotaErrorSummary,
   formatQuotaWindowLabel,
@@ -341,7 +342,7 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
       }));
     }
     const models = insights?.by_model ?? [];
-    if (breakdownView === "model") return models.map((m) => usageRow(m, m.model));
+    if (breakdownView === "model") return models.map((m) => usageRow(m, prettifyModelSlug(m.model, m.provider)));
     const providers = new Map<string, BreakdownRow>();
     for (const model of models) {
       const row = usageRow(model, formatProviderLabel(model.provider));

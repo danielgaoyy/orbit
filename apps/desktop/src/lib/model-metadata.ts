@@ -46,23 +46,32 @@ export function stripAgyEffortSuffix(modelId: string): {
   };
 }
 
-export function prettifyModelSlug(rawId: string, provider?: ProviderKind): string {
-  let baseRaw = rawId.trim();
-  if (baseRaw.startsWith("[")) {
+/**
+ * Unwrap opaque JSON `[provider, model]` tuple selectors (used by DeepSeek Harness ACP)
+ * to the human-readable `model` segment while leaving plain model slugs untouched.
+ */
+export function unwrapModelSlugTuple(rawId: string): string {
+  const trimmed = rawId.trim();
+  if (trimmed.startsWith("[")) {
     try {
-      const parsed = JSON.parse(baseRaw);
+      const parsed = JSON.parse(trimmed);
       if (
         Array.isArray(parsed) &&
         parsed.length === 2 &&
         typeof parsed[1] === "string" &&
         parsed[1].trim().length > 0
       ) {
-        baseRaw = parsed[1].trim();
+        return parsed[1].trim();
       }
     } catch {
       // Keep raw string if not a JSON tuple
     }
   }
+  return trimmed;
+}
+
+export function prettifyModelSlug(rawId: string, provider?: ProviderKind | string): string {
+  const baseRaw = unwrapModelSlugTuple(rawId);
   let cleaned = baseRaw
     .replace(/-\d{8}$/, "")
     .replace(/-\d{4}-\d{2}-\d{2}$/, "")
@@ -155,6 +164,23 @@ export function resolveActiveModelSpec(
   }
 
   return null;
+}
+
+/**
+ * Detects when a provider's model picker rows contain long model labels (e.g., local / DSH /
+ * OpenRouter identifiers such as `DeepSeek-V4.1-Flash-1214-DERISKED`) that would collapse to
+ * identical truncated prefixes inside the compact `226px` menu card.
+ */
+export function needsWideModelMenu(labels: readonly string[]): boolean {
+  for (const raw of labels) {
+    const trimmed = raw.trim();
+    let units = 0;
+    for (const ch of trimmed) {
+      units += ch.charCodeAt(0) > 0x2e7f ? 1.8 : 1;
+    }
+    if (units > 18) return true;
+  }
+  return false;
 }
 
 export function formatCatalogModelLabel(

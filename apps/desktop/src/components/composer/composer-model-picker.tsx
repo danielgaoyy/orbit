@@ -37,10 +37,12 @@ import {
   getCatalogForProvider,
   groupAntigravityOrchestratorModels,
   modelSupportsFastMode,
+  needsWideModelMenu,
   prettifyModelSlug,
   resolveActiveModelSpec,
   resolveSupportedEffortForModel,
   stripAgyEffortSuffix,
+  unwrapModelSlugTuple,
   type BrowsedModelEntry,
   type BrowsedModelLeaf,
 } from "@/lib/model-catalog";
@@ -516,7 +518,7 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
               key: `custom:${rawActiveModel}`,
               id: rawActiveModel,
               label: prettifyModelSlug(rawActiveModel, effectiveBrowsedProvider),
-              desc: rawActiveModel,
+              desc: unwrapModelSlugTuple(rawActiveModel),
               defaultEffort: "medium" as ReasoningEffort,
               thinkingOptions: DEFAULT_CUSTOM_THINKING_OPTIONS,
               supportsFastMode: false,
@@ -926,12 +928,15 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
             </div>
           )}
 
-          {/* Compact Model Menu Card — shadcn-scale density, Level-2/3 cascading flyouts anchored flush */}
+          {/* Compact Model Menu Card — shadcn-scale density, expands to 304px for ACP or long model names */}
           <div
             ref={modelPopoverRef}
             className={cn(
               "text-popover-foreground floating-surface border-border-default pointer-events-auto relative rounded-[11px] border p-1",
-              effectiveBrowsedProvider === "acp" ? "w-[304px]" : "w-[226px]",
+              effectiveBrowsedProvider === "acp" ||
+                needsWideModelMenu(browsedRows.map((r) => r.label))
+                ? "w-[304px]"
+                : "w-[226px]",
             )}
           >
             <div

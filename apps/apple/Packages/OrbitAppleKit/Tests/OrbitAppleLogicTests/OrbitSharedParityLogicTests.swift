@@ -609,6 +609,30 @@ final class OrbitSharedParityLogicTests: XCTestCase {
             OrbitModelMetadataLogic.resolveActiveModelSpec(provider: "claude_code", models: claudeModels, rawModelId: "opus")?.id,
             "claude-opus-4-6"
         )
+
+        let dshModels = [
+            OrbitModelSpecItem(
+                id: "[\"deepseek-spark\",\"DeepSeek-V4.1-Flash-1214\"]",
+                label: "DeepSeek-V4.1-Flash-1214",
+                isDefault: true
+            ),
+        ]
+        XCTAssertEqual(
+            OrbitModelMetadataLogic.unwrapModelSlugTuple("[\"deepseek-spark\",\"DeepSeek-V4.1-Flash-1214\"]"),
+            "DeepSeek-V4.1-Flash-1214"
+        )
+        XCTAssertEqual(
+            OrbitModelMetadataLogic.prettifyModelSlug("[\"deepseek-spark\",\"DeepSeek-V4.1-Flash-1214\"]", provider: "dsh"),
+            "DeepSeek V4.1 Flash 1214"
+        )
+        XCTAssertEqual(
+            OrbitModelMetadataLogic.resolveActiveModelSpec(
+                provider: "dsh",
+                models: dshModels,
+                rawModelId: "DeepSeek-V4.1-Flash-1214"
+            )?.id,
+            "[\"deepseek-spark\",\"DeepSeek-V4.1-Flash-1214\"]"
+        )
     }
 
     // MARK: - 5. OrbitStageParityLogic

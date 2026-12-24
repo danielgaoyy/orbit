@@ -5,6 +5,7 @@ import {
   isAgentTimerWaiting,
 } from "./agent-status.ts";
 import { isSubagentCard } from "./session-tier.ts";
+import { unwrapModelSlugTuple } from "./model-metadata.ts";
 import {
   applyManualThreadOrder,
   compareAgentsByRecentHumanPrompt,
@@ -262,7 +263,8 @@ export function buildSessionTooltip(params: {
   unsentDraftLabel?: string;
 }): string {
   const header = params.projectName ? `${params.title} · ${params.projectName}` : params.title;
-  const runtime = [params.providerLabel, params.modelLabel].filter(Boolean).join(" · ");
+  const cleanModelLabel = params.modelLabel ? unwrapModelSlugTuple(params.modelLabel) : null;
+  const runtime = [params.providerLabel, cleanModelLabel].filter(Boolean).join(" · ");
   const cleanHandle = normalizeCompactText(params.handle).replace(/^@+/, "");
   const cleanSummary = normalizeCompactText(params.summary);
   const lines: string[] = [header];

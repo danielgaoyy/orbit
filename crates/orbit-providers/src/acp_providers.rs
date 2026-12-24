@@ -271,26 +271,12 @@ pub fn fallback_acp_provider_models(provider: ProviderKind) -> ProviderModelCata
             provider,
             configured_default_model: Some("default".into()),
             configured_default_effort: None,
-            models: vec![
-                spec(
-                    "default",
-                    "DeepSeek Harness Default",
-                    "Active model configured in DSH ACP profile",
-                    true,
-                ),
-                spec(
-                    "deepseek-v4-flash",
-                    "DeepSeek V4 Flash",
-                    "Fast agentic reasoning & coding in DSH",
-                    false,
-                ),
-                spec(
-                    "deepseek-v4-pro",
-                    "DeepSeek V4 Pro",
-                    "Deep reasoning & software engineering in DSH",
-                    false,
-                ),
-            ],
+            models: vec![spec(
+                "default",
+                "DeepSeek Harness Default",
+                "Active model configured in DSH ACP profile",
+                true,
+            )],
         },
         other => ProviderModelCatalog {
             provider: other,

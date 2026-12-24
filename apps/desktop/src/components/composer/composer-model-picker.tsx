@@ -41,6 +41,7 @@ import {
   resolveActiveModelSpec,
   resolveSupportedEffortForModel,
   stripAgyEffortSuffix,
+  unwrapModelSlugTuple,
   type BrowsedModelEntry,
   type BrowsedModelLeaf,
 } from "@/lib/model-catalog";
@@ -516,7 +517,7 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
               key: `custom:${rawActiveModel}`,
               id: rawActiveModel,
               label: prettifyModelSlug(rawActiveModel, effectiveBrowsedProvider),
-              desc: rawActiveModel,
+              desc: unwrapModelSlugTuple(rawActiveModel),
               defaultEffort: "medium" as ReasoningEffort,
               thinkingOptions: DEFAULT_CUSTOM_THINKING_OPTIONS,
               supportsFastMode: false,

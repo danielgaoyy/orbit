@@ -384,7 +384,7 @@ public enum OrbitMacSidebarPresentation {
             runtimeParts.append(providerLabel)
         }
         if let model = agent.model?.trimmingCharacters(in: .whitespacesAndNewlines), !model.isEmpty {
-            runtimeParts.append(model)
+            runtimeParts.append(OrbitModelMetadataLogic.unwrapModelSlugTuple(model))
         }
         let statusText: String = {
             if agent.isAwaitingPermission {

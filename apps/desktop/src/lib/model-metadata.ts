@@ -46,23 +46,32 @@ export function stripAgyEffortSuffix(modelId: string): {
   };
 }
 
-export function prettifyModelSlug(rawId: string, provider?: ProviderKind): string {
-  let baseRaw = rawId.trim();
-  if (baseRaw.startsWith("[")) {
+/**
+ * Unwrap opaque JSON `[provider, model]` tuple selectors (used by DeepSeek Harness ACP)
+ * to the human-readable `model` segment while leaving plain model slugs untouched.
+ */
+export function unwrapModelSlugTuple(rawId: string): string {
+  const trimmed = rawId.trim();
+  if (trimmed.startsWith("[")) {
     try {
-      const parsed = JSON.parse(baseRaw);
+      const parsed = JSON.parse(trimmed);
       if (
         Array.isArray(parsed) &&
         parsed.length === 2 &&
         typeof parsed[1] === "string" &&
         parsed[1].trim().length > 0
       ) {
-        baseRaw = parsed[1].trim();
+        return parsed[1].trim();
       }
     } catch {
       // Keep raw string if not a JSON tuple
     }
   }
+  return trimmed;
+}
+
+export function prettifyModelSlug(rawId: string, provider?: ProviderKind | string): string {
+  const baseRaw = unwrapModelSlugTuple(rawId);
   let cleaned = baseRaw
     .replace(/-\d{8}$/, "")
     .replace(/-\d{4}-\d{2}-\d{2}$/, "")

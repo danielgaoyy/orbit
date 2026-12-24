@@ -194,6 +194,24 @@ extension OrbitMacComposerLogic {
                     return matched
                 }
             }
+            if catalog.provider == .dsh {
+                let lowered = raw.lowercased()
+                if let byTuple = catalog.models.first(where: { spec in
+                    let trimmed = spec.id.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard trimmed.hasPrefix("["),
+                          let data = trimmed.data(using: .utf8),
+                          let parsed = try? JSONSerialization.jsonObject(with: data) as? [String],
+                          parsed.count == 2
+                    else {
+                        return false
+                    }
+                    let prov = parsed[0].lowercased()
+                    let mod = parsed[1].lowercased()
+                    return mod == lowered || "\(prov)/\(mod)" == lowered || "\(prov):\(mod)" == lowered
+                }) {
+                    return byTuple
+                }
+            }
             if catalog.provider == .claudeCode {
                 let lowered = raw.lowercased()
                 if let byFamily = catalog.models.first(where: { $0.id.lowercased().contains("-\(lowered)-") }) {
@@ -219,7 +237,7 @@ extension OrbitMacComposerLogic {
             return formatModelLabel(label, provider: provider)
         }
         if let raw = modelId?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
-            return formatModelLabel(raw, provider: provider)
+            return formatModelLabel(prettifyModelSlug(raw, provider: provider), provider: provider)
         }
         if let providerLabel = providerLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !providerLabel.isEmpty {
             return providerLabel
@@ -228,7 +246,7 @@ extension OrbitMacComposerLogic {
     }
 
     static func formatModelLabel(_ rawLabel: String, provider: FfiProviderKind) -> String {
-        let trimmed = rawLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = OrbitModelMetadataLogic.unwrapModelSlugTuple(rawLabel)
         if provider == .claudeCode,
            trimmed.lowercased().hasPrefix("claude "),
            trimmed.count > 7 {

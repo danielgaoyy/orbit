@@ -612,9 +612,25 @@ pub(crate) fn parse_available_models(
                 let is_default = effective_current
                     .as_deref()
                     .is_some_and(|cur| cur == opt.value);
+                let label = {
+                    let candidate = opt.name.trim();
+                    let raw = if candidate.is_empty() {
+                        opt.value.trim()
+                    } else {
+                        candidate
+                    };
+                    if raw.starts_with('[')
+                        && let Ok([_prov, model]) = serde_json::from_str::<[String; 2]>(raw)
+                        && !model.trim().is_empty()
+                    {
+                        model.trim().to_string()
+                    } else {
+                        raw.to_string()
+                    }
+                };
                 out.push(orbit_protocol::ProviderModelSpec {
                     id: opt.value,
-                    label: opt.name,
+                    label,
                     description: opt.description,
                     is_default,
                     default_effort,

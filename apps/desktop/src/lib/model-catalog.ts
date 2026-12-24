@@ -20,6 +20,7 @@ export {
   PROVIDER_DISPLAY_LABELS,
   resolveActiveModelSpec,
   stripAgyEffortSuffix,
+  unwrapModelSlugTuple,
   type BrowsedModelEntry,
   type BrowsedModelLeaf,
 } from "./model-metadata";

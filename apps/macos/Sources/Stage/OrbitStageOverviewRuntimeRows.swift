@@ -491,7 +491,7 @@ struct OrbitOverviewSubagentRow: View {
                                 OrbitProviderIcon(provider: provider, size: 11)
                             }
                             if let model = item.model, !model.isEmpty {
-                                Text(model)
+                                Text(OrbitModelMetadataLogic.unwrapModelSlugTuple(model))
                                     .lineLimit(1)
                             }
                             if let accountShortLabel, !accountShortLabel.isEmpty {

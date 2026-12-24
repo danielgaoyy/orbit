@@ -61,7 +61,7 @@ const HELP_EXAMPLES: &str = "Examples
     version,
     arg_required_else_help = true,
     after_help = HELP_EXAMPLES,
-    about = "Ultra-fast Multi-Host AI Coding Agent Orchestrator (13 Native Coding Agents)"
+    about = "Ultra-fast Multi-Host AI Coding Agent Orchestrator (14 Native Coding Agents)"
 )]
 struct Cli {
     /// Override Orbit state directory (defaults to `~/.orbit`).

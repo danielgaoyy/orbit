@@ -43,6 +43,7 @@ import {
   type SimpleSessionMode,
 } from "@/components/automations/automation-primitives";
 import { Button } from "@/components/ui/button";
+import { prettifyModelSlug } from "@/lib/model-metadata";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/dialog-tabs";
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
@@ -592,10 +593,10 @@ export const WorkflowsPanel = memo(function WorkflowsPanel({
                           <span className={cn("size-1.5 shrink-0 rounded-full", statusMeta.dot)} />
                           <span className="text-foreground truncate font-medium">{step.name}</span>
                           <span
-                            title={`${formatProviderLabel(step.provider)}${step.model ? ` · ${step.model}` : ""}`}
+                            title={`${formatProviderLabel(step.provider)}${step.model ? ` · ${prettifyModelSlug(step.model, step.provider)}` : ""}`}
                             className="text-muted-foreground/75 max-w-[45%] shrink-0 truncate text-[11px]"
                           >
-                            {formatProviderLabel(step.provider)}{step.model ? ` · ${step.model}` : ""}
+                            {formatProviderLabel(step.provider)}{step.model ? ` · ${prettifyModelSlug(step.model, step.provider)}` : ""}
                           </span>
                           <span className="bg-muted/80 text-muted-foreground shrink-0 rounded px-1.5 py-0.5 text-[10.5px]">
                             {statusMeta.label}

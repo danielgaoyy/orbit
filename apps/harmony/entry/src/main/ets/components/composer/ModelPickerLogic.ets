@@ -156,6 +156,31 @@ export function resolveActiveModelSpec(
     }
   }
 
+  if (cleanProvider === 'dsh') {
+    const lowered = cleanRaw.toLowerCase();
+    for (let i = 0; i < models.length; i++) {
+      const trimmedId = models[i].id.trim();
+      if (!trimmedId.startsWith('[')) {
+        continue;
+      }
+      try {
+        const parsed: Object = JSON.parse(trimmedId) as Object;
+        if (Array.isArray(parsed)) {
+          const tuple = parsed as Object[];
+          if (tuple.length === 2 && typeof tuple[0] === 'string' && typeof tuple[1] === 'string') {
+            const prov = (tuple[0] as string).toLowerCase();
+            const mod = (tuple[1] as string).toLowerCase();
+            if (mod === lowered || `${prov}/${mod}` === lowered || `${prov}:${mod}` === lowered) {
+              return models[i];
+            }
+          }
+        }
+      } catch {
+        // Ignore malformed tuple
+      }
+    }
+  }
+
   if (cleanProvider === 'claude_code') {
     const needle = `-${cleanRaw.toLowerCase()}-`;
     for (let i = 0; i < models.length; i++) {

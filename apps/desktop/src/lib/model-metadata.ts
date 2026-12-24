@@ -166,6 +166,23 @@ export function resolveActiveModelSpec(
   return null;
 }
 
+/**
+ * Detects when a provider's model picker rows contain long model labels (e.g., local / DSH /
+ * OpenRouter identifiers such as `DeepSeek-V4.1-Flash-1214-DERISKED`) that would collapse to
+ * identical truncated prefixes inside the compact `226px` menu card.
+ */
+export function needsWideModelMenu(labels: readonly string[]): boolean {
+  for (const raw of labels) {
+    const trimmed = raw.trim();
+    let units = 0;
+    for (const ch of trimmed) {
+      units += ch.charCodeAt(0) > 0x2e7f ? 1.8 : 1;
+    }
+    if (units > 18) return true;
+  }
+  return false;
+}
+
 export function formatCatalogModelLabel(
   catalog: ProviderModelCatalog,
   rawModelId: string | null,

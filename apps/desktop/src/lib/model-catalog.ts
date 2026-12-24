@@ -16,6 +16,7 @@ export {
   formatProviderDisplayName,
   groupAntigravityOrchestratorModels,
   isAntigravityOrchestratorModel,
+  needsWideModelMenu,
   prettifyModelSlug,
   PROVIDER_DISPLAY_LABELS,
   resolveActiveModelSpec,

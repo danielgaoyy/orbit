@@ -234,9 +234,9 @@ struct OrbitMacInspectorView: View {
             }
         }
         .task(id: "\(activeTabScope.hostId)::\(activeTabScope.workspaceId ?? "")") {
-            // Yield ~240ms so initial Inspector slide-open animation completes smoothly before
+            // Yield ~280ms so initial Inspector slide-open animation completes smoothly before
             // dispatching non-urgent workspace scripts / plugin catalog refreshes.
-            try? await Task.sleep(nanoseconds: 240_000_000)
+            try? await Task.sleep(nanoseconds: 280_000_000)
             guard !Task.isCancelled else { return }
             if let wsId = activeTabScope.workspaceId, !wsId.isEmpty {
                 store.requestWorkspaceScripts(hostId: activeTabScope.hostId, workspaceId: wsId)

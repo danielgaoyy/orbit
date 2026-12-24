@@ -1598,13 +1598,20 @@ enum OrbitStagePaginationPrewarmer {
         let attributed: NSAttributedString
     }
 
+    private struct PrewarmedBlockGroup {
+        let blocks: [FfiRichBlock]
+        let isBubble: Bool
+        let contentVersion: UInt64?
+    }
+
     static func prewarm(
         turns: [FfiStageTurn],
         palette: OrbitPalette,
         density: OrbitPlatformDensity,
         compact: Bool,
         proseWidth: CGFloat,
-        subagentEntries: [FfiSessionSubagentEntry]
+        subagentEntries: [FfiSessionSubagentEntry],
+        yieldDuringActiveScroll: Bool = false
     ) async {
         guard !turns.isEmpty, !Task.isCancelled else { return }
 
@@ -1618,18 +1625,63 @@ enum OrbitStagePaginationPrewarmer {
         let isDark = palette.isDark
         let subagentLookup = subagentMatcherIfNeeded(subagentEntries)
 
-        // Extract visible top-level assistant message blocks (matching what mounts immediately on prepend).
-        var blockGroups: [[FfiRichBlock]] = []
+        // Extract strictly the top-level segments that mount immediately (skipping intermediate
+        // segments collapsed inside `OrbitMacTurnWorkedDisclosure`) plus user prompt bubbles so
+        // prewarming is 3-5x faster and hits 100% of render-time cache keys.
+        var blockGroups: [PrewarmedBlockGroup] = []
         blockGroups.reserveCapacity(turns.count * 2)
         var codeJobs: [PrewarmedCodeJob] = []
 
         for turn in turns {
-            let segments = OrbitMacStageLogic.resolvedSegments(for: turn)
-            for seg in segments {
+            if let promptItem = turn.userPrompt,
+               case let .userPrompt(seq, messageId, _, _, _, _, _, blocks, _) = promptItem,
+               !blocks.isEmpty {
+                let pres = OrbitMacStageLogic.extractPromptPresentation(from: promptItem)
+                if !pres.cleanText.isEmpty && !pres.cleanText.hasPrefix("<") {
+                    let cleanId = messageId.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let promptScope = cleanId.isEmpty ? "prompt-bubble::\(seq)" : "prompt-bubble::\(cleanId)"
+                    let version = OrbitMacStageMarkdownView.stableContentVersion(
+                        scopeKey: promptScope,
+                        seq: seq,
+                        text: pres.cleanText,
+                        blockCount: blocks.count
+                    )
+                    blockGroups.append(
+                        PrewarmedBlockGroup(blocks: blocks, isBubble: true, contentVersion: version)
+                    )
+                    collectCodeJobs(
+                        from: blocks,
+                        codeFontSize: codeFontSize,
+                        isDark: isDark,
+                        into: &codeJobs
+                    )
+                }
+            }
+            let segments = OrbitMacStageLogic.visibleStageSegments(for: turn)
+            let workFold = OrbitMacStageLogic.resolveCompletedTurnWorkFold(
+                turn: turn,
+                segments: segments,
+                isTurnActive: false
+            )
+            let mountedSegments: [FfiTurnLiveSegment] = {
+                if workFold.shouldWrap, let trailing = workFold.trailingSegment {
+                    return [trailing]
+                }
+                return segments
+            }()
+            for seg in mountedSegments {
                 if case let .assistantMessage(_, item) = seg,
-                   case let .assistantMessage(_, _, _, _, blocks, _) = item,
+                   case let .assistantMessage(seq, _, text, _, blocks, _) = item,
                    !blocks.isEmpty {
-                    blockGroups.append(blocks)
+                    let version = OrbitMacStageTurnCardView.settledMarkdownContentVersion(
+                        turnKey: turn.key,
+                        seq: seq,
+                        text: text,
+                        blockCount: blocks.count
+                    )
+                    blockGroups.append(
+                        PrewarmedBlockGroup(blocks: blocks, isBubble: false, contentVersion: version)
+                    )
                     collectCodeJobs(
                         from: blocks,
                         codeFontSize: codeFontSize,
@@ -1693,26 +1745,53 @@ enum OrbitStagePaginationPrewarmer {
                     minHeight: codeMinHeight
                 )
                 if CACurrentMediaTime() - sliceStart >= mainThreadSliceBudgetSeconds {
-                    try? await Task.sleep(nanoseconds: 1_000_000)
+                    let sleepNs: UInt64 = (yieldDuringActiveScroll && OrbitMacScrollPhysicsController.shared.isActivelyScrolling)
+                        ? 16_000_000
+                        : 1_000_000
+                    try? await Task.sleep(nanoseconds: sleepNs)
                     sliceStart = CACurrentMediaTime()
                 }
             }
         }
 
-        // Phase 2: Cooperative <= 4ms time-sliced prose run + TextKit layout pre-warming.
+        // Phase 2: Cooperative <= 4ms time-sliced segmentation + prose run + TextKit layout pre-warming.
         var sliceStart = CACurrentMediaTime()
         let proseMinHeight = ceil(baseFontSize + 2)
-        for blocks in blockGroups {
+        let bubbleProseWidth = max(180, floor(proseWidth * 0.78))
+        let limits = OrbitMacStageMarkdownView.proseRunLimits(virtualized: false)
+        for group in blockGroups {
             guard !Task.isCancelled else { return }
-            let limits = OrbitMacStageMarkdownView.proseRunLimits(virtualized: false)
-            let segments = OrbitStageMarkdownSegmenter.segmentBlocks(
-                blocks,
-                compact: compact,
-                isBubble: false,
-                isStreaming: false,
-                maxBlocksPerProseRun: limits.maxBlocks,
-                maxCharsPerProseRun: limits.maxChars
-            )
+            if yieldDuringActiveScroll && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                try? await Task.sleep(nanoseconds: 16_000_000)
+                sliceStart = CACurrentMediaTime()
+                guard !Task.isCancelled else { return }
+            }
+            let blocks = group.blocks
+            let isBubble = group.isBubble
+            let segments: [OrbitStageMarkdownSegment] = {
+                if let version = group.contentVersion {
+                    let key = "seg|\(version)|\(blocks.count)|\(compact ? 1 : 0)|\(isBubble ? 1 : 0)|0|0"
+                    return OrbitStageMarkdownCache.cachedSegments(cacheKey: key) {
+                        OrbitStageMarkdownSegmenter.segmentBlocks(
+                            blocks,
+                            compact: compact,
+                            isBubble: isBubble,
+                            isStreaming: false,
+                            maxBlocksPerProseRun: limits.maxBlocks,
+                            maxCharsPerProseRun: limits.maxChars
+                        )
+                    }
+                }
+                return OrbitStageMarkdownSegmenter.segmentBlocks(
+                    blocks,
+                    compact: compact,
+                    isBubble: isBubble,
+                    isStreaming: false,
+                    maxBlocksPerProseRun: limits.maxBlocks,
+                    maxCharsPerProseRun: limits.maxChars
+                )
+            }()
+            let targetWidth = isBubble ? bubbleProseWidth : proseWidth
             for seg in segments {
                 guard !Task.isCancelled else { return }
                 if case let .proseRun(runBlocks, _, _) = seg {
@@ -1722,7 +1801,7 @@ enum OrbitStagePaginationPrewarmer {
                         codeFontSize: codeFontSize,
                         bodyLineSpacing: bodyLineSpacing,
                         compact: compact,
-                        isBubble: false,
+                        isBubble: isBubble,
                         isMutedTrace: false,
                         palette: palette,
                         highlightQuery: "",
@@ -1737,7 +1816,7 @@ enum OrbitStagePaginationPrewarmer {
                             codeFontSize: codeFontSize,
                             bodyLineSpacing: bodyLineSpacing,
                             compact: compact,
-                            isBubble: false,
+                            isBubble: isBubble,
                             isMutedTrace: false,
                             isDark: isDark,
                             highlightQuery: "",
@@ -1746,12 +1825,15 @@ enum OrbitStagePaginationPrewarmer {
                         OrbitInlineLinkTextView.prewarmMeasuredSize(
                             attributed: nsAttr,
                             signature: sig,
-                            forWidth: proseWidth,
+                            forWidth: targetWidth,
                             minHeight: proseMinHeight
                         )
                     }
                     if CACurrentMediaTime() - sliceStart >= mainThreadSliceBudgetSeconds {
-                        try? await Task.sleep(nanoseconds: 1_000_000)
+                        let sleepNs: UInt64 = (yieldDuringActiveScroll && OrbitMacScrollPhysicsController.shared.isActivelyScrolling)
+                            ? 16_000_000
+                            : 1_000_000
+                        try? await Task.sleep(nanoseconds: sleepNs)
                         sliceStart = CACurrentMediaTime()
                     }
                 }

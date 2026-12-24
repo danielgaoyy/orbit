@@ -697,6 +697,16 @@ final class OrbitInlineLinkTextView: NSTextView {
         }
     }
 
+    /// Non-scrolling inline prose cell embedded inside an outer `NSScrollView` (cross-block drag
+    /// autoscrolling is owned by `OrbitStageCrossBlockSelectionCoordinator`): never let `NSTextView`
+    /// or `NSLayoutManager` (`_resizeTextViewForTextContainer:`, `viewDidEndLiveResize`, focus, or
+    /// layout passes) hijack the ancestor scroll view via `scroll(_:)` or `scrollToVisible(_:)`.
+    override func scroll(_ point: NSPoint) {}
+
+    override func scrollToVisible(_ rect: NSRect) -> Bool {
+        false
+    }
+
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
         guard !isMeasuringLayout, newSize.width > 1.0, let container = textContainer else { return }

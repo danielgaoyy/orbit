@@ -62,9 +62,6 @@ final class OrbitStageContainerViewController: NSViewController {
     private var conversationLaneTrailingConstraint: NSLayoutConstraint?
     private var conversationLaneWidthConstraint: NSLayoutConstraint?
     private var conversationHostingView: NSHostingView<OrbitMacStageConversationView>?
-    private var conversationHostLeadingConstraint: NSLayoutConstraint?
-    private var conversationHostTrailingConstraint: NSLayoutConstraint?
-    private var conversationHostWidthConstraint: NSLayoutConstraint?
     private var workspacePanelHostingView: NSHostingView<OrbitMacWorkspacePanelsView>?
     private var emptyStateHostingView: NSHostingView<OrbitStageEmptyStateView>?
     private(set) var outlineRailHostingView: OrbitOutlineRailHostingView?
@@ -110,6 +107,18 @@ final class OrbitStageContainerViewController: NSViewController {
 
     var conversationHostingFrameForTest: NSRect {
         conversationHostingView?.frame ?? .zero
+    }
+
+    var conversationScrollViewForTest: NSScrollView? {
+        resolvedConversationScrollView()
+    }
+
+    var bottomDockHostingViewForTest: NSView? {
+        bottomDockHostingView
+    }
+
+    var lockedReadingLaneGeometryForTest: OrbitStageSyncLaneGeometry {
+        conversationController.syncReserveBox.geometry
     }
 
     var isLaunchpadCenteredForTest: Bool {
@@ -211,10 +220,11 @@ final class OrbitStageContainerViewController: NSViewController {
         clipView.syncCanvasColorImmediately()
         stageContentClipView = clipView
 
-        // 1. Native macOS Conversation Stream (full Stage width at rest so its native overlay
-        //    scrollbar sits pinned to the far-right window edge even when Overview is docked,
-        //    while locking to `lockedLaneWidth` during animated split transitions to guarantee
-        //    zero intermediate SwiftUI / TextKit reflows).
+        // 1. Native macOS Conversation Stream — ALWAYS pinned to 100% full Stage width so its
+        //    `NSScrollView`, vertical overlay scrollbar, hit-test region, and macOS 26 Liquid Glass
+        //    top scroll-edge pocket NEVER shrink or jump inward during sidebar/inspector transitions.
+        //    Inner reading-lane width locking & glide happen inside `OrbitStageLaneReserveLayout`
+        //    via `syncReserveBox` with zero intermediate SwiftUI / TextKit reflows.
         let conversationHost = NSHostingView(
             rootView: OrbitMacStageConversationView(
                 store: store,
@@ -225,16 +235,9 @@ final class OrbitStageContainerViewController: NSViewController {
         conversationHost.sizingOptions = []
         conversationHost.translatesAutoresizingMaskIntoConstraints = false
         clipView.addSubview(conversationHost)
-        let convLeading = conversationHost.leadingAnchor.constraint(equalTo: clipView.leadingAnchor)
-        let convTrailing = conversationHost.trailingAnchor.constraint(equalTo: clipView.trailingAnchor)
-        let convWidth = conversationHost.widthAnchor.constraint(equalToConstant: 760)
-        convWidth.isActive = false
-        conversationHostLeadingConstraint = convLeading
-        conversationHostTrailingConstraint = convTrailing
-        conversationHostWidthConstraint = convWidth
         NSLayoutConstraint.activate([
-            convLeading,
-            convTrailing,
+            conversationHost.leadingAnchor.constraint(equalTo: clipView.leadingAnchor),
+            conversationHost.trailingAnchor.constraint(equalTo: clipView.trailingAnchor),
             conversationHost.topAnchor.constraint(equalTo: clipView.topAnchor),
             conversationHost.bottomAnchor.constraint(equalTo: clipView.bottomAnchor),
         ])
@@ -512,14 +515,13 @@ final class OrbitStageContainerViewController: NSViewController {
         syncBottomDockHeightIfNeeded()
     }
 
-    // MARK: - Hybrid Split-Pane Transition Coordination (Locked Glide + Monotonic Fluid Width)
+    // MARK: - Zero-Reflow Split-Pane Transition Coordination
 
     /// Begins a coordinated Stage transition synchronized 1:1 with AppKit's split-pane
-    /// collapse/expand animation:
-    /// - `.lockedGlide` when reading width is unchanged (120fps pure-origin glide, 0 reflows);
-    /// - `.fluidWidth` when reading width genuinely compresses/expands (real continuous width
-    ///   change with monotonic `D_from → D_to` Overview reserve interpolation, zero initial snap,
-    ///   zero mid-flight Overview whiplash, and zero settle snap).
+    /// collapse/expand animation: `conversationHostingView` (`NSScrollView` + vertical scrollbar)
+    /// stays permanently pinned to 100% full Stage width while ONLY the inner reading lane &
+    /// Composer lock once to `min(laneTo, capWidth)` and glide horizontally at 120Hz with zero
+    /// intermediate TextKit / SwiftUI reflows and 0.0pt settle delta on completion.
     @discardableResult
     func beginSplitTransition(
         targetStageWidth: CGFloat,
@@ -548,16 +550,14 @@ final class OrbitStageContainerViewController: NSViewController {
         let hasActiveConversation = !store.isDraftNewSession && store.activeScope != nil
         let previousPlan = activeSplitTransitionPlan
         let overrideStartCenterX: CGFloat? = {
-            guard let prev = previousPlan, prev.mode == .lockedGlide else { return nil }
-            let currentMinX = conversationHostLeadingConstraint?.constant ?? prev.startMinX
+            guard let prev = previousPlan else { return nil }
+            let liveGeo = conversationController.syncReserveBox.geometry
+            let currentMinX = liveGeo.lockedLaneWidth != nil
+                ? liveGeo.lockedMinX
+                : (conversationLaneLeadingConstraint?.constant ?? prev.startMinX)
             return currentMinX + prev.lockedLaneWidth * 0.5
         }()
-        let liveCurrentReserve: CGFloat = {
-            if let prev = previousPlan, prev.mode == .fluidWidth {
-                return conversationController.syncReserveBox.trailingReserve
-            }
-            return currentOverviewReserveWidth
-        }()
+        let liveCurrentReserve = currentOverviewReserveWidth
         let scrollerAllowance: CGFloat = NSScroller.preferredScrollerStyle == .legacy
             ? NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy)
             : 0
@@ -572,7 +572,6 @@ final class OrbitStageContainerViewController: NSViewController {
             isPopoverOpen: store.isOverviewPopoverOpen,
             hasActiveConversation: hasActiveConversation,
             maxReadingWidth: preferences.density.stageMaxReadingWidth,
-            horizontalInset: 34,
             scrollerAllowance: scrollerAllowance,
             overrideStartCenterX: overrideStartCenterX
         )
@@ -580,7 +579,8 @@ final class OrbitStageContainerViewController: NSViewController {
         if splitTransitionPerfToken == nil {
             splitTransitionPerfToken = OrbitMacResizePerformanceState.shared.beginSplitTransition()
         }
-        if plan.readingColumnWidthChanges {
+        let willReflowAtStart = plan.readingColumnWidthChanges
+        if willReflowAtStart {
             conversationController.onPrepareForWidthTransition?()
         }
 
@@ -638,55 +638,39 @@ final class OrbitStageContainerViewController: NSViewController {
 
         activeSplitTransitionPlan = plan
         lastSplitSyncedStageWidth = currentStageWidth
+        syncOutlineRailVisibility(forLaneWidth: max(1, targetStageWidth - targetLayout.reserveWidth))
         stageContentClipView.syncCanvasColorImmediately()
 
-        switch plan.mode {
-        case .lockedGlide:
-            // Reading width is identical before and after: freeze lane width ONCE and glide
-            // `origin.x` cleanly at 120fps with zero TextKit / SwiftUI reflows.
-            Self.withoutImplicitAnimations {
-                conversationController.setOverviewReserveWidth(0)
-                if abs(bottomDockHostState.overviewReserveWidth) > 0.5 {
-                    bottomDockHostState.overviewReserveWidth = 0
-                }
-                conversationHostTrailingConstraint?.isActive = false
-                conversationHostWidthConstraint?.constant = plan.lockedLaneWidth
-                conversationHostWidthConstraint?.isActive = true
-                conversationHostLeadingConstraint?.constant = plan.startMinX
-
-                conversationLaneTrailingConstraint?.isActive = false
-                conversationLaneWidthConstraint?.constant = plan.lockedLaneWidth
-                conversationLaneWidthConstraint?.isActive = true
-                conversationLaneLeadingConstraint?.constant = plan.startMinX
-
-                stageContentClipView.layoutSubtreeIfNeeded()
+        // Lock ONLY the inner reading lane width (`syncReserveBox`) and Composer lane while
+        // keeping `conversationHostingView` (`NSScrollView` + vertical scrollbar) pinned to
+        // 100% full Stage width at all times — 0 TextKit reflows and 0 scrollbar/scroll-area shift!
+        Self.withoutImplicitAnimations {
+            let transitionOverlayReserve: CGFloat = splitTransitionNeedsDelayedOverviewReveal
+                ? 0
+                : plan.targetOverviewReserve
+            conversationController.setOverviewReserveWidth(transitionOverlayReserve)
+            conversationController.syncReserveBox.setLockedLane(
+                width: plan.lockedLaneWidth,
+                minX: plan.startMinX
+            )
+            conversationController.bumpLaneLayoutRevision()
+            if abs(bottomDockHostState.overviewReserveWidth) > 0.5 {
+                bottomDockHostState.overviewReserveWidth = 0
             }
 
-        case .fluidWidth:
-            // Reading width genuinely compresses/expands: stay on normal full-width constraints
-            // starting at exact `startOverviewReserve` (0.0pt jump at t = 0!) and interpolate
-            // `syncReserveBox.trailingReserve` + `conversationLaneTrailingConstraint` monotonically
-            // from `startOverviewReserve → targetOverviewReserve` as Stage changes width.
-            Self.withoutImplicitAnimations {
-                let needsConstraintRestore = (conversationHostWidthConstraint?.isActive == true)
-                    || (conversationLaneWidthConstraint?.isActive == true)
-                conversationController.syncReserveBox.trailingReserve = plan.startOverviewReserve
-                if abs(bottomDockHostState.overviewReserveWidth) > 0.5 {
-                    bottomDockHostState.overviewReserveWidth = 0
-                }
-                conversationHostWidthConstraint?.isActive = false
-                conversationHostLeadingConstraint?.constant = 0
-                conversationHostTrailingConstraint?.isActive = true
+            conversationLaneTrailingConstraint?.isActive = false
+            conversationLaneWidthConstraint?.constant = plan.lockedLaneWidth
+            conversationLaneWidthConstraint?.isActive = true
+            conversationLaneLeadingConstraint?.constant = plan.startMinX
 
-                conversationLaneWidthConstraint?.isActive = false
-                conversationLaneLeadingConstraint?.constant = 0
-                conversationLaneTrailingConstraint?.constant = -plan.startOverviewReserve
-                conversationLaneTrailingConstraint?.isActive = true
-
-                if needsConstraintRestore {
-                    stageContentClipView.layoutSubtreeIfNeeded()
-                }
-            }
+            conversationHostingView?.needsLayout = true
+            stageContentClipView.layoutSubtreeIfNeeded()
+        }
+        // Immediately sync Composer's laid-out `bottomDockInset` on Tick 0 whenever the reading
+        // column changed width so wrapped dock height settles BEFORE the slide starts instead
+        // of shifting bottom conversation content a second time after completion.
+        if willReflowAtStart {
+            syncBottomDockHeightIfNeeded(immediate: true)
         }
 
         if abs(currentOverviewReserveWidth - targetLayout.reserveWidth) > 0.5 {
@@ -710,38 +694,16 @@ final class OrbitStageContainerViewController: NSViewController {
     /// (invoked from `viewWillLayout()` BEFORE subviews lay out for zero 1-frame lag).
     func updateSplitTransitionProgress(forStageWidth stageWidth: CGFloat, fromWillLayout: Bool = false) {
         guard let plan = activeSplitTransitionPlan else { return }
-        switch plan.mode {
-        case .lockedGlide:
-            let nextMinX = plan.interpolatedMinX(forStageWidth: stageWidth)
-            let currentMinX = conversationHostLeadingConstraint?.constant ?? nextMinX
-            if abs(currentMinX - nextMinX) > 0.25 {
-                Self.withoutImplicitAnimations {
-                    conversationHostLeadingConstraint?.constant = nextMinX
-                    conversationLaneLeadingConstraint?.constant = nextMinX
-                    if !fromWillLayout {
-                        stageContentClipView.layoutSubtreeIfNeeded()
-                    }
-                }
-            }
-
-        case .fluidWidth:
-            let nextReserve = plan.interpolatedOverviewReserve(forStageWidth: stageWidth)
-            let prevReserve = conversationController.syncReserveBox.trailingReserve
-            let reserveChanged = abs(prevReserve - nextReserve) > 0.25
-            conversationController.syncReserveBox.trailingReserve = nextReserve
-            if let laneTrailing = conversationLaneTrailingConstraint,
-               abs(laneTrailing.constant - (-nextReserve)) > 0.25 {
-                Self.withoutImplicitAnimations {
-                    laneTrailing.constant = -nextReserve
-                    if !fromWillLayout {
-                        if reserveChanged {
-                            conversationHostingView?.needsLayout = true
-                        }
-                        stageContentClipView.layoutSubtreeIfNeeded()
-                    }
-                }
-            } else if !fromWillLayout && reserveChanged {
-                Self.withoutImplicitAnimations {
+        let nextMinX = plan.interpolatedMinX(forStageWidth: stageWidth)
+        let currentMinX = conversationController.syncReserveBox.geometry.lockedMinX
+        if abs(currentMinX - nextMinX) > 0.25 {
+            Self.withoutImplicitAnimations {
+                conversationController.syncReserveBox.setLockedLane(
+                    width: plan.lockedLaneWidth,
+                    minX: nextMinX
+                )
+                conversationLaneLeadingConstraint?.constant = nextMinX
+                if !fromWillLayout {
                     conversationHostingView?.needsLayout = true
                     stageContentClipView.layoutSubtreeIfNeeded()
                 }
@@ -749,6 +711,9 @@ final class OrbitStageContainerViewController: NSViewController {
         }
         if splitTransitionNeedsDelayedOverviewReveal && stageWidth >= plan.overviewRevealStageWidth {
             splitTransitionNeedsDelayedOverviewReveal = false
+            // Yield trailing bottom-fade / jump-to-latest reserve as Overview fades in; the inner
+            // reading lane remains locked at `(lockedLaneWidth, nextMinX)` so text never shifts.
+            conversationController.setOverviewReserveWidth(plan.targetOverviewReserve)
             let allowMotion = (view.window?.isVisible == true)
                 && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
             applyOverviewPanelVisibility(
@@ -760,7 +725,7 @@ final class OrbitStageContainerViewController: NSViewController {
     }
 
     /// Finalizes the split transition and reconciles resting `@Observable` reserve / scroll state
-    /// against Stage's exact final bounds (0.0pt visual shift on both `.lockedGlide` and `.fluidWidth`).
+    /// against Stage's exact final bounds (0.0pt visual shift on completion).
     func endSplitTransition(generation: UInt64? = nil) {
         if let generation, generation != splitTransitionGeneration {
             return
@@ -768,7 +733,8 @@ final class OrbitStageContainerViewController: NSViewController {
         splitTransitionFallbackWorkItem?.cancel()
         splitTransitionFallbackWorkItem = nil
 
-        let hadTransition = (activeSplitTransitionPlan != nil) || (splitTransitionPerfToken != nil)
+        let completedPlan = activeSplitTransitionPlan
+        let hadTransition = (completedPlan != nil) || (splitTransitionPerfToken != nil)
         activeSplitTransitionPlan = nil
         lastSplitSyncedStageWidth = -1
         splitTransitionNeedsDelayedOverviewReveal = false
@@ -802,30 +768,94 @@ final class OrbitStageContainerViewController: NSViewController {
                     && !store.isDraftNewSession
                     && store.activeScope != nil
             )
+            let liveGeo = conversationController.syncReserveBox.geometry
+            let finalLaneWidth = max(1, view.bounds.width - finalLayout.reserveWidth)
+            let scrollerAllowance: CGFloat = NSScroller.preferredScrollerStyle == .legacy
+                ? NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy)
+                : 0
+            let finalInset = OrbitStageLaneMetrics.horizontalInset(forLaneWidth: finalLaneWidth)
+            let expectedCap = preferences.density.stageMaxReadingWidth + finalInset * 2 + scrollerAllowance
+            let expectedFinalLockedWidth = max(1, min(finalLaneWidth, expectedCap))
+            let expectedFinalLockedMinX = max(0, (finalLaneWidth - expectedFinalLockedWidth) * 0.5)
+            let needsConversationLaneRelayout: Bool = {
+                guard let lockedW = liveGeo.lockedLaneWidth else { return true }
+                return abs(lockedW - expectedFinalLockedWidth) > 0.5
+                    || abs(liveGeo.lockedMinX - expectedFinalLockedMinX) > 0.5
+            }()
+            conversationController.syncReserveBox.clearLockedLane(trailingReserve: finalLayout.reserveWidth)
             conversationController.setOverviewReserveWidth(finalLayout.reserveWidth)
+            if needsConversationLaneRelayout {
+                conversationController.bumpLaneLayoutRevision()
+            }
             conversationLaneTrailingConstraint?.constant = -finalLayout.reserveWidth
-
-            conversationHostWidthConstraint?.isActive = false
-            conversationHostLeadingConstraint?.constant = 0
-            conversationHostTrailingConstraint?.isActive = true
 
             conversationLaneWidthConstraint?.isActive = false
             conversationLaneLeadingConstraint?.constant = 0
             conversationLaneTrailingConstraint?.isActive = true
 
             _ = syncOverviewLayout(deferStoreMutations: false)
+            if needsConversationLaneRelayout {
+                conversationHostingView?.needsLayout = true
+            }
             stageContentClipView.layoutSubtreeIfNeeded()
         }
         lastLayoutStageSize = view.bounds.size
+        syncRestingLaneMetrics()
         syncBottomDockHeightIfNeeded(immediate: true)
     }
 
-    func syncBottomDockHeightIfNeeded(immediate: Bool = false) {
-        // Skip intermediate dock-height recomputations during animated split transitions;
-        // `endSplitTransition()` performs one exact immediate sync once Stage lands.
-        if !immediate && activeSplitTransitionPlan != nil {
-            return
+    /// Reconciles exact 1pt TextKit wrapping, turn-height cache width bucket, Outline Rail
+    /// visibility, and bottom dock inset once a live split-divider drag ends (snapping cleanly
+    /// out of `8pt` coarse drag measurements with 0pt lingering scroll gap).
+    func finishLiveSplitDividerDrag() {
+        guard isViewLoaded, activeSplitTransitionPlan == nil else { return }
+        _ = syncOverviewLayout(deferStoreMutations: false)
+        syncRestingLaneMetrics()
+        Self.withoutImplicitAnimations {
+            conversationController.bumpLaneLayoutRevision()
+            conversationHostingView?.needsLayout = true
+            stageContentClipView.layoutSubtreeIfNeeded()
         }
+        syncBottomDockHeightIfNeeded(immediate: true)
+        conversationController.onDidEndWidthTransition?()
+    }
+
+    private func syncRestingLaneMetrics() {
+        let stageWidth = view.bounds.width
+        guard stageWidth > 1 else { return }
+        let laneWidth = max(1, stageWidth - currentOverviewReserveWidth)
+        let scrollerAllowance: CGFloat = NSScroller.preferredScrollerStyle == .legacy
+            ? NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy)
+            : 0
+        let colWidth = OrbitStageLaneMetrics.readingColumnWidth(
+            forLaneWidth: laneWidth,
+            maxReadingWidth: preferences.density.stageMaxReadingWidth,
+            compactMode: false,
+            scrollerAllowance: scrollerAllowance
+        )
+        conversationController.updateRestingReadingColumnWidth(colWidth)
+        syncOutlineRailVisibility(forLaneWidth: laneWidth)
+    }
+
+    private func syncOutlineRailVisibility(forLaneWidth laneWidth: CGFloat? = nil) {
+        let isConversationMode = store.workspacePanel == .conversation
+        let resolvedLaneWidth: CGFloat = {
+            if let laneWidth, laneWidth > 1 { return laneWidth }
+            let stageW = view.bounds.width
+            return stageW > 1 ? max(1, stageW - currentOverviewReserveWidth) : OrbitStageLaneMetrics.regularInsetMinLaneWidth
+        }()
+        let showOutline = isConversationMode
+            && outlineRailModel.entries.count >= 2
+            && OrbitStageLaneMetrics.showsOutlineRail(forLaneWidth: resolvedLaneWidth)
+        if outlineRailHostingView?.isHidden != !showOutline {
+            outlineRailHostingView?.isHidden = !showOutline
+        }
+        if outlineRailModel.isVisible != showOutline {
+            outlineRailModel.isVisible = showOutline
+        }
+    }
+
+    func syncBottomDockHeightIfNeeded(immediate: Bool = false) {
         // Gate bottom dock inset reactions strictly on visible laid-out height changes
         // without calling synchronous `fittingSize` inside `viewDidLayout()`.
         guard !bottomDockHostState.isCenteredLaunchpad,
@@ -917,8 +947,24 @@ final class OrbitStageContainerViewController: NSViewController {
             hasActiveConversation: hasActiveConversation
         )
         lastOverviewCanDock = layout.canDock
+        // Synchronously update the non-observed reserve mirror BEFORE SwiftUI lays out this frame
+        // so dragging across the `996pt` dock boundary never hits a 1-frame `(narrowWidth, 320pt)`
+        // text-column crush while `@Observable` host updates coalesce cleanly on the next turn.
+        conversationController.syncReserveBox.trailingReserve = layout.reserveWidth
         if deferStoreMutations {
+            let liveLaneWidth = max(1, stageWidth - layout.reserveWidth)
+            let wantsOutline = store.workspacePanel == .conversation
+                && outlineRailModel.entries.count >= 2
+                && OrbitStageLaneMetrics.showsOutlineRail(forLaneWidth: liveLaneWidth)
+            if outlineRailHostingView?.isHidden != !wantsOutline {
+                outlineRailHostingView?.isHidden = !wantsOutline
+            }
             if lastAppliedOverviewLayout == layout && pendingOverviewLayout == nil {
+                if !OrbitMacResizePerformanceState.shared.isSplitOrLiveResizeActive(for: view.window) {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.syncRestingLaneMetrics()
+                    }
+                }
                 return false
             }
             // Coalesce ALL @Observable host updates & constraint constant writes off `viewDidLayout()`
@@ -1170,6 +1216,11 @@ final class OrbitStageContainerViewController: NSViewController {
             currentOverviewReserveWidth = layout.reserveWidth
             onOverviewReserveWidthChanged?(layout.reserveWidth)
         }
+        if !OrbitMacResizePerformanceState.shared.isSplitOrLiveResizeActive(for: view.window) {
+            syncRestingLaneMetrics()
+        } else {
+            syncOutlineRailVisibility()
+        }
         return reserveChanged
     }
 
@@ -1296,11 +1347,7 @@ final class OrbitStageContainerViewController: NSViewController {
             outlineRailModel.activeTurnKey = nextActiveTurn
         }
 
-        let showOutline = isConversationMode && outlineRailModel.entries.count >= 2
-        outlineRailHostingView?.isHidden = !showOutline
-        if outlineRailModel.isVisible != showOutline {
-            outlineRailModel.isVisible = showOutline
-        }
+        syncOutlineRailVisibility()
     }
 
     private func applyBottomDockLaunchpadLayout(isCentered: Bool) {
@@ -1810,14 +1857,62 @@ private struct OrbitStageBottomDockView: View {
                 }
             }
         }
-        .padding(.leading, 34)
-        .padding(.trailing, 34 + hostState.overviewReserveWidth)
         .padding(.top, OrbitStageBottomDockLayout.topShadowBleedPadding)
         .padding(.bottom, hostState.isCenteredLaunchpad ? 12 : OrbitStageBottomDockLayout.bottomPadding)
+        .modifier(OrbitStageResponsiveDockHorizontalPadding(trailingReserve: hostState.overviewReserveWidth))
         .frame(maxWidth: .infinity)
         .environment(\.orbitPalette, palette)
         .environment(\.orbitDensity, preferences.density)
         .environment(\.orbitStageDockMetrics, dockMetrics)
+    }
+}
+
+/// Applies the exact same `OrbitStageLaneMetrics.horizontalInset(forLaneWidth:)` as
+/// `OrbitStageLaneReserveLayout` synchronously on the single SwiftUI layout pass so Composer
+/// and Stage prose align to `0.0pt` across `360pt..2560pt` with zero `@Observable` bounce.
+private struct OrbitStageResponsiveDockHorizontalLayout: Layout {
+    let trailingReserve: CGFloat
+
+    func sizeThatFits(
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) -> CGSize {
+        guard let child = subviews.first else { return .zero }
+        let effectiveLaneWidth = proposal.width.map { max(1, $0 - trailingReserve) }
+            ?? OrbitStageLaneMetrics.regularInsetMinLaneWidth
+        let inset = OrbitStageLaneMetrics.horizontalInset(forLaneWidth: effectiveLaneWidth)
+        let availableWidth = proposal.width.map { max(1, $0 - inset * 2 - trailingReserve) }
+        let childSize = child.sizeThatFits(ProposedViewSize(width: availableWidth, height: proposal.height))
+        let totalWidth = proposal.width ?? (childSize.width + inset * 2 + trailingReserve)
+        return CGSize(width: totalWidth, height: childSize.height)
+    }
+
+    func placeSubviews(
+        in bounds: CGRect,
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) {
+        guard let child = subviews.first else { return }
+        let effectiveLaneWidth = max(1, bounds.width - trailingReserve)
+        let inset = OrbitStageLaneMetrics.horizontalInset(forLaneWidth: effectiveLaneWidth)
+        let contentWidth = max(1, effectiveLaneWidth - inset * 2)
+        child.place(
+            at: CGPoint(x: bounds.minX + inset + contentWidth * 0.5, y: bounds.minY),
+            anchor: .top,
+            proposal: ProposedViewSize(width: contentWidth, height: bounds.height)
+        )
+    }
+}
+
+private struct OrbitStageResponsiveDockHorizontalPadding: ViewModifier {
+    let trailingReserve: CGFloat
+
+    func body(content: Content) -> some View {
+        OrbitStageResponsiveDockHorizontalLayout(trailingReserve: trailingReserve) {
+            content
+        }
     }
 }
 

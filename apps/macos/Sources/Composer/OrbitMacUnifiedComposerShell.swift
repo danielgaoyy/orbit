@@ -4,6 +4,43 @@ import OrbitAppleDesign
 import SwiftUI
 import UniformTypeIdentifiers
 
+// MARK: - Compact Composer Footer Environment (Unified Main Stage, Subagent, Peer & `/btw`)
+
+private struct OrbitComposerCompactControlsKey: EnvironmentKey {
+    static let defaultValue: Bool = false
+}
+
+extension EnvironmentValues {
+    var orbitComposerCompactControls: Bool {
+        get { self[OrbitComposerCompactControlsKey.self] }
+        set { self[OrbitComposerCompactControlsKey.self] = newValue }
+    }
+}
+
+private struct OrbitComposerWidthObserverModifier: ViewModifier {
+    let onWidthChange: (CGFloat) -> Void
+
+    func body(content: Content) -> some View {
+        if #available(macOS 15.0, *) {
+            content.onGeometryChange(for: CGFloat.self) { proxy in
+                floor(proxy.size.width)
+            } action: { nextWidth in
+                onWidthChange(nextWidth)
+            }
+        } else {
+            content.background(
+                GeometryReader { proxy in
+                    Color.clear
+                        .onAppear { onWidthChange(floor(proxy.size.width)) }
+                        .onChange(of: floor(proxy.size.width)) { _, nextWidth in
+                            onWidthChange(nextWidth)
+                        }
+                }
+            )
+        }
+    }
+}
+
 // MARK: - Canonical Floating Liquid Glass Composer Pill Shell (Main Stage, Subagent, Peer & `/btw` Parity)
 
 /// Single unified Liquid Glass Composer pill shell reused verbatim across **Main Stage**
@@ -38,6 +75,21 @@ struct OrbitMacComposerPillShell<
 
     @Environment(\.orbitPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isCompactControls: Bool = false
+
+    private static var compactControlsEnterWidth: CGFloat { 360 }
+    private static var compactControlsExitWidth: CGFloat { 376 }
+
+    private func updateCompactControls(forPillWidth width: CGFloat) {
+        guard width.isFinite, width > 1 else { return }
+        if isCompactControls {
+            if width >= Self.compactControlsExitWidth {
+                isCompactControls = false
+            }
+        } else if width < Self.compactControlsEnterWidth {
+            isCompactControls = true
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -56,20 +108,24 @@ struct OrbitMacComposerPillShell<
 
                 recordingStrip()
 
-                HStack(spacing: 6) {
-                    HStack(spacing: 4) {
+                HStack(spacing: isCompactControls ? 4 : 6) {
+                    HStack(spacing: isCompactControls ? 2 : 4) {
                         toolbarLeft()
                     }
 
-                    Spacer(minLength: 8)
+                    Spacer(minLength: isCompactControls ? 4 : 8)
 
-                    HStack(spacing: 6) {
+                    HStack(spacing: isCompactControls ? 4 : 6) {
                         toolbarRight()
                     }
                 }
+                .environment(\.orbitComposerCompactControls, isCompactControls)
                 .padding(.horizontal, OrbitMacComposerLogic.bottomBarHorizontalPadding)
                 .padding(.vertical, OrbitMacComposerLogic.bottomBarVerticalPadding)
             }
+            .modifier(OrbitComposerWidthObserverModifier { width in
+                updateCompactControls(forPillWidth: width)
+            })
             .orbitLiquidGlassSurface(cornerRadius: Self.pillCornerRadius)
             .overlay(alignment: .top) {
                 autocompleteOverlay()
@@ -157,6 +213,7 @@ struct OrbitMacComposerPermissionModeMenu: View {
     let onSelectMode: (FfiSessionMode) -> Void
 
     @Environment(\.orbitPalette) private var palette
+    @Environment(\.orbitComposerCompactControls) private var isCompactControls
 
     var body: some View {
         let normalizedActive = OrbitMacComposerLogic.normalizePermissionMode(activeMode)
@@ -193,10 +250,12 @@ struct OrbitMacComposerPermissionModeMenu: View {
                 Image(systemName: OrbitMacComposerLogic.permissionModeSymbol(normalizedActive))
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(palette.fgSecondary)
-                Text(OrbitMacComposerLogic.permissionModeLabel(normalizedActive))
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(palette.fgSecondary)
-                    .lineLimit(1)
+                if !isCompactControls {
+                    Text(OrbitMacComposerLogic.permissionModeLabel(normalizedActive))
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(palette.fgSecondary)
+                        .lineLimit(1)
+                }
                 Image(systemName: "chevron.down")
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(palette.fgMuted)

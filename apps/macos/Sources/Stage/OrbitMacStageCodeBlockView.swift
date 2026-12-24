@@ -702,7 +702,7 @@ struct OrbitMacCodeLineNumberGutterView: NSViewRepresentable {
         tc.widthTracksTextView = false
         lm.addTextContainer(tc)
 
-        let tv = NSTextView(frame: .zero, textContainer: tc)
+        let tv = OrbitCodeGutterTextView(frame: .zero, textContainer: tc)
         tv.wantsLayer = true
         tv.layerContentsRedrawPolicy = .onSetNeedsDisplay
         tv.isEditable = false
@@ -780,5 +780,15 @@ struct OrbitMacCodeLineNumberGutterView: NSViewRepresentable {
             textView.invalidateIntrinsicContentSize()
             textView.needsDisplay = true
         }
+    }
+}
+
+/// Non-scrolling, non-selectable line-number gutter `NSTextView` that never allows AppKit
+/// `viewDidEndLiveResize` or `NSLayoutManager` layout passes to hijack Stage's `NSScrollView`.
+private final class OrbitCodeGutterTextView: NSTextView {
+    override func scroll(_ point: NSPoint) {}
+
+    override func scrollToVisible(_ rect: NSRect) -> Bool {
+        false
     }
 }

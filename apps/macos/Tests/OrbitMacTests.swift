@@ -1044,6 +1044,9 @@ final class OrbitMacTests: XCTestCase {
             store: store,
             preferences: prefs,
             isPrimaryWindow: false,
+            windowAutosaveName: "",
+            splitViewAutosaveName: "",
+            sidebarMigrationDefaultsKey: "orbit.test.sidebar.\(UUID().uuidString)",
             onOpenCommandPalette: {},
             onOpenSettings: {}
         )
@@ -1501,6 +1504,9 @@ final class OrbitMacTests: XCTestCase {
             store: store,
             preferences: prefs,
             isPrimaryWindow: false,
+            windowAutosaveName: "",
+            splitViewAutosaveName: "",
+            sidebarMigrationDefaultsKey: "orbit.test.sidebar.\(UUID().uuidString)",
             onOpenCommandPalette: {},
             onOpenSettings: {}
         )
@@ -1843,6 +1849,9 @@ final class OrbitMacTests: XCTestCase {
             store: store,
             preferences: prefs,
             isPrimaryWindow: false,
+            windowAutosaveName: "",
+            splitViewAutosaveName: "",
+            sidebarMigrationDefaultsKey: "orbit.test.sidebar.\(UUID().uuidString)",
             onOpenCommandPalette: {},
             onOpenSettings: {}
         )
@@ -2189,6 +2198,9 @@ final class OrbitMacTests: XCTestCase {
             store: store,
             preferences: prefs,
             isPrimaryWindow: false,
+            windowAutosaveName: "",
+            splitViewAutosaveName: "",
+            sidebarMigrationDefaultsKey: "orbit.test.sidebar.\(UUID().uuidString)",
             onOpenCommandPalette: {},
             onOpenSettings: {}
         )
@@ -7332,6 +7344,9 @@ final class OrbitMacTests: XCTestCase {
             store: store,
             preferences: prefs,
             isPrimaryWindow: false,
+            windowAutosaveName: "",
+            splitViewAutosaveName: "",
+            sidebarMigrationDefaultsKey: "orbit.test.sidebar.\(UUID().uuidString)",
             onOpenCommandPalette: {},
             onOpenSettings: {}
         )
@@ -15740,6 +15755,9 @@ final class OrbitMacTests: XCTestCase {
             store: store,
             preferences: prefs,
             isPrimaryWindow: false,
+            windowAutosaveName: "",
+            splitViewAutosaveName: "",
+            sidebarMigrationDefaultsKey: "orbit.test.sidebar.\(UUID().uuidString)",
             onOpenCommandPalette: {},
             onOpenSettings: {}
         )
@@ -15849,9 +15867,11 @@ final class OrbitMacTests: XCTestCase {
 
     @MainActor
     func testLiquidGlassPromptBubbleCacheWindowingAndLazyFooterHeightParity() {
-        // 1. Long-transcript windowing activates at 20 turns so simultaneous off-screen Liquid Glass
-        //    bubbles collapse to exact-height placeholders without altering on-screen visuals.
-        XCTAssertEqual(OrbitMacStageConversationView.longTranscriptWindowThreshold, 20)
+        // 1. Long-transcript sliding window activates strictly above `defaultTurnLimit = 24` (at 32
+        //    turns) so normal loaded conversations finish progressive backfill with zero white-screen
+        //    unmount churn on fast scroll, while deeply paginated transcripts bound off-screen Liquid Glass layers.
+        XCTAssertEqual(OrbitMacStageConversationView.longTranscriptWindowThreshold, 32)
+        XCTAssertGreaterThan(OrbitMacStageConversationView.longTranscriptWindowThreshold, 24)
 
         // 2. Plain prose NSAttributedString builder caches repeated evaluations in O(1) and invalidates
         //    on highlight/font/color changes or explicit cache purge.
@@ -16181,7 +16201,7 @@ final class OrbitMacTests: XCTestCase {
     @MainActor
     func testSplitTransitionZeroIntermediateReflowOverviewChoreographyAndInspectorSlideLock() throws {
         // 1. Pure transition planner: wide viewport with unchanged reading width (1320 -> 840, Overview 320 -> 0)
-        //    selects `.lockedGlide` (120fps pure-origin glide, 0 reflows).
+        //    locks inner reading lane width to 808pt and glides horizontally with 0 reflows.
         let widePlan = OrbitMacStageOverviewLogic.planSplitTransition(
             currentStageWidth: 1320,
             targetStageWidth: 840,
@@ -16194,7 +16214,6 @@ final class OrbitMacTests: XCTestCase {
             hasActiveConversation: true,
             maxReadingWidth: 740
         )
-        XCTAssertEqual(widePlan.mode, .lockedGlide)
         XCTAssertFalse(widePlan.readingColumnWidthChanges)
         XCTAssertFalse(widePlan.targetOverviewLayout.isVisible)
         XCTAssertEqual(widePlan.lockedLaneWidth, 808, accuracy: 0.5)
@@ -16205,8 +16224,8 @@ final class OrbitMacTests: XCTestCase {
         XCTAssertEqual(widePlan.interpolatedMinX(forStageWidth: 840), 16, accuracy: 0.5)
 
         // 2. Pure transition planner: 1440pt MacBook open Inspector (1160 -> 680, Overview 320 -> 0)
-        //    selects `.fluidWidth` with strictly monotonic reserve interpolation (`320 -> 0`) so
-        //    effective lane width smoothly compresses `840 -> 800 -> 760 -> 720 -> 680` with 0 initial snap.
+        //    locks inner reading lane to exact target `min(laneTo, capWidth) == 680pt` so
+        //    120Hz frames perform 0 TextKit/SwiftUI/Composer reflows with 0 settle jump.
         let openPlan = OrbitMacStageOverviewLogic.planSplitTransition(
             currentStageWidth: 1160,
             targetStageWidth: 680,
@@ -16219,16 +16238,18 @@ final class OrbitMacTests: XCTestCase {
             hasActiveConversation: true,
             maxReadingWidth: 740
         )
-        XCTAssertEqual(openPlan.mode, .fluidWidth)
         XCTAssertTrue(openPlan.readingColumnWidthChanges)
         XCTAssertFalse(openPlan.targetOverviewLayout.isVisible)
-        XCTAssertEqual(openPlan.interpolatedOverviewReserve(forStageWidth: 1160), 320, accuracy: 0.5)
-        XCTAssertEqual(openPlan.interpolatedOverviewReserve(forStageWidth: 920), 160, accuracy: 0.5)
-        XCTAssertEqual(openPlan.interpolatedOverviewReserve(forStageWidth: 680), 0, accuracy: 0.5)
+        XCTAssertEqual(openPlan.lockedLaneWidth, 680, accuracy: 0.5)
+        XCTAssertEqual(openPlan.startMinX, 80, accuracy: 0.5)
+        XCTAssertEqual(openPlan.targetMinX, 0, accuracy: 0.5)
+        XCTAssertEqual(openPlan.interpolatedMinX(forStageWidth: 1160), 80, accuracy: 0.5)
+        XCTAssertEqual(openPlan.interpolatedMinX(forStageWidth: 920), 40, accuracy: 0.5)
+        XCTAssertEqual(openPlan.interpolatedMinX(forStageWidth: 680), 0, accuracy: 0.5)
 
         // 3. Pure transition planner: 1440pt MacBook close Inspector (680 -> 1160, Overview 0 -> 320)
-        //    selects `.fluidWidth` with strictly monotonic reserve interpolation (`0 -> 320`) so
-        //    effective lane width smoothly expands `680 -> 720 -> 760 -> 800 -> 840` with 0 initial snap.
+        //    locks inner reading lane to exact target `min(laneTo, capWidth) == 808pt`
+        //    so 120Hz frames glide `0 -> 8 -> 16` with 0 intermediate reflows and 0.0pt jump on settle!
         let closePlan = OrbitMacStageOverviewLogic.planSplitTransition(
             currentStageWidth: 680,
             targetStageWidth: 1160,
@@ -16241,15 +16262,19 @@ final class OrbitMacTests: XCTestCase {
             hasActiveConversation: true,
             maxReadingWidth: 740
         )
-        XCTAssertEqual(closePlan.mode, .fluidWidth)
         XCTAssertTrue(closePlan.readingColumnWidthChanges)
         XCTAssertTrue(closePlan.targetOverviewLayout.isDocked)
-        XCTAssertEqual(closePlan.interpolatedOverviewReserve(forStageWidth: 680), 0, accuracy: 0.5)
-        XCTAssertEqual(closePlan.interpolatedOverviewReserve(forStageWidth: 920), 160, accuracy: 0.5)
-        XCTAssertEqual(closePlan.interpolatedOverviewReserve(forStageWidth: 1160), 320, accuracy: 0.5)
+        XCTAssertEqual(closePlan.lockedLaneWidth, 808, accuracy: 0.5)
+        XCTAssertEqual(closePlan.startMinX, 0, accuracy: 0.5)
+        XCTAssertEqual(closePlan.targetMinX, 16, accuracy: 0.5)
+        XCTAssertEqual(closePlan.interpolatedMinX(forStageWidth: 680), 0, accuracy: 0.5)
+        XCTAssertEqual(closePlan.interpolatedMinX(forStageWidth: 920), 8, accuracy: 0.5)
+        XCTAssertEqual(closePlan.interpolatedMinX(forStageWidth: 1160), 16, accuracy: 0.5)
         XCTAssertGreaterThanOrEqual(closePlan.overviewRevealStageWidth, OrbitMacStageOverviewLogic.dockMinStageWidth)
 
-        // 4A. Live AppKit `.lockedGlide` (1320 -> 840): zero intermediate width changes across split frames.
+        // 4A. Live AppKit wide transition (1320 -> 840): `conversationHostingView` (NSScrollView +
+        //     scrollbar) stays permanently pinned to 100% full Stage width while ONLY the inner
+        //     reading lane & Composer lock to 808pt and glide smoothly with 0 intermediate reflows.
         let store = OrbitMacAppStore()
         let prefs = OrbitMacWindowPreferences()
         prefs.isOverviewPanelOpen = true
@@ -16269,30 +16294,42 @@ final class OrbitMacTests: XCTestCase {
         stageVC.syncOverviewLayout(deferStoreMutations: false)
         stageVC.view.layoutSubtreeIfNeeded()
 
-        let wideGen = stageVC.beginSplitTransition(targetStageWidth: 840, duration: 0.22)
+        let wideGen = stageVC.beginSplitTransition(targetStageWidth: 840, duration: 0.24)
         let activeWidePlan = try XCTUnwrap(stageVC.currentSplitTransitionPlanForTest)
-        XCTAssertEqual(activeWidePlan.mode, .lockedGlide)
-        var prevWideMinX = stageVC.conversationHostingFrameForTest.minX
+        var prevWideMinX = stageVC.lockedReadingLaneGeometryForTest.lockedMinX
         for intermediateWidth: CGFloat in [1200, 1080, 960, 840] {
             hostWin.setContentSize(NSSize(width: intermediateWidth, height: 800))
             stageVC.view.layoutSubtreeIfNeeded()
             XCTAssertEqual(
+                stageVC.conversationHostingFrameForTest.minX,
+                0,
+                accuracy: 0.5,
+                "Scroll host must never shift inward during split transitions"
+            )
+            XCTAssertEqual(
                 stageVC.conversationHostingFrameForTest.width,
+                intermediateWidth,
+                accuracy: 0.5,
+                "Scroll host must stay 100% full Stage width across every split frame"
+            )
+            XCTAssertEqual(
+                stageVC.lockedReadingLaneGeometryForTest.lockedLaneWidth ?? -1,
                 activeWidePlan.lockedLaneWidth,
                 accuracy: 0.5,
-                "Wide unchanged-column transition must stay width-locked at \(activeWidePlan.lockedLaneWidth)"
+                "Wide unchanged-column transition must keep inner reading lane locked at \(activeWidePlan.lockedLaneWidth)"
             )
-            XCTAssertLessThanOrEqual(stageVC.conversationHostingFrameForTest.minX, prevWideMinX + 0.5)
-            prevWideMinX = stageVC.conversationHostingFrameForTest.minX
+            XCTAssertLessThanOrEqual(stageVC.lockedReadingLaneGeometryForTest.lockedMinX, prevWideMinX + 0.5)
+            prevWideMinX = stageVC.lockedReadingLaneGeometryForTest.lockedMinX
             XCTAssertEqual(stageVC.outlineRailHostingView?.frame.minX ?? -1, 0, accuracy: 0.5)
         }
         stageVC.endSplitTransition(generation: wideGen)
         XCTAssertFalse(stageVC.isSplitTransitionActive)
+        XCTAssertNil(stageVC.lockedReadingLaneGeometryForTest.lockedLaneWidth)
         XCTAssertEqual(stageVC.conversationHostingFrameForTest.width, 840, accuracy: 0.5)
 
-        // 4B. Live AppKit `.fluidWidth` (1160 -> 680 open & 680 -> 1160 close): real monotonic
-        //     compression/expansion with 0pt initial jump, 0pt Overview whiplash, exact 1pt TextKit,
-        //     and 0pt settle jump!
+        // 4B. Live AppKit MacBook 1440pt OPEN (1160 -> 680) & CLOSE (680 -> 1160):
+        //     `conversationHostingView` stays 100% full Stage width while inner reading lane &
+        //     Composer stay locked with 0 intermediate reflows across ALL 24 frames!
         hostWin.setContentSize(NSSize(width: 1160, height: 800))
         stageVC.syncOverviewLayout(deferStoreMutations: false)
         stageVC.view.layoutSubtreeIfNeeded()
@@ -16312,79 +16349,103 @@ final class OrbitMacTests: XCTestCase {
             widthTransitionEndCount += 1
         }
 
-        let openGen = stageVC.beginSplitTransition(targetStageWidth: 680, duration: 0.22)
+        let openGen = stageVC.beginSplitTransition(targetStageWidth: 680, duration: 0.24)
         XCTAssertTrue(stageVC.isSplitTransitionActive)
         XCTAssertTrue(OrbitMacResizePerformanceState.shared.isAnimatingSplitTransition)
         XCTAssertTrue(OrbitMacResizePerformanceState.shared.isSplitOrLiveResizeActive(for: hostWin))
         XCTAssertFalse(
             OrbitMacResizePerformanceState.shared.isCoarseTextMeasurementActive(for: hostWin),
-            "Programmatic split transition must keep exact 1pt TextKit measurement so text never re-wraps vertically on settle"
+            "Programmatic split transition locks inner reading width once so text always measures at exact 1pt precision"
         )
-        XCTAssertEqual(widthTransitionPrepCount, 1)
+        XCTAssertEqual(widthTransitionPrepCount, 1, "Narrowing OPEN must arm scroll anchor before Frame-0 lock")
         XCTAssertFalse(
             store.stageCanDockOverview,
             "Overview dock capability must update immediately at Frame 0 to prevent mid-flight whiplash"
         )
-        let activeOpenPlan = try XCTUnwrap(stageVC.currentSplitTransitionPlanForTest)
-        XCTAssertEqual(activeOpenPlan.mode, .fluidWidth)
-        // Frame 0: zero initial snap! Lane starts smoothly at 840pt with reserve 320pt.
-        XCTAssertEqual(stageVC.conversationController.syncReserveBox.trailingReserve, 320, accuracy: 0.5)
-        XCTAssertEqual(stageVC.conversationLaneView.frame.width, 840, accuracy: 0.5)
+        _ = try XCTUnwrap(stageVC.currentSplitTransitionPlanForTest)
+        XCTAssertEqual(stageVC.conversationHostingFrameForTest.minX, 0, accuracy: 0.5)
+        XCTAssertEqual(stageVC.conversationHostingFrameForTest.width, 1160, accuracy: 0.5)
+        XCTAssertEqual(stageVC.lockedReadingLaneGeometryForTest.lockedLaneWidth ?? -1, 680, accuracy: 0.5)
+        XCTAssertEqual(stageVC.lockedReadingLaneGeometryForTest.lockedMinX, 80, accuracy: 0.5)
+        XCTAssertEqual(stageVC.conversationLaneView.frame.width, 680, accuracy: 0.5)
+        XCTAssertEqual(stageVC.conversationLaneView.frame.minX, 80, accuracy: 0.5)
 
-        var previousLaneWidth = stageVC.conversationLaneView.frame.width
-        for intermediateWidth: CGFloat in [1040, 920, 800, 680] {
+        var prevOpenMinX = stageVC.lockedReadingLaneGeometryForTest.lockedMinX
+        for step in 1...24 {
+            let intermediateWidth = 1160 - CGFloat(step) * 20
             hostWin.setContentSize(NSSize(width: intermediateWidth, height: 800))
             stageVC.view.layoutSubtreeIfNeeded()
-            let expectedReserve = activeOpenPlan.interpolatedOverviewReserve(forStageWidth: intermediateWidth)
-            let expectedLaneWidth = intermediateWidth - expectedReserve
             XCTAssertEqual(
-                stageVC.conversationController.syncReserveBox.trailingReserve,
-                expectedReserve,
+                stageVC.conversationHostingFrameForTest.minX,
+                0,
                 accuracy: 0.5
             )
             XCTAssertEqual(
-                stageVC.conversationLaneView.frame.width,
-                expectedLaneWidth,
-                accuracy: 1.0,
-                "Fluid open must compress lane monotonically without Overview whiplash"
+                stageVC.conversationHostingFrameForTest.width,
+                intermediateWidth,
+                accuracy: 0.5,
+                "OPEN split animation must keep scroll host 100% full Stage width across every 120Hz frame"
             )
-            XCTAssertLessThan(
-                stageVC.conversationLaneView.frame.width,
-                previousLaneWidth,
-                "Lane width must narrow strictly monotonically on open (no jump wider at 996pt)"
+            XCTAssertEqual(
+                stageVC.lockedReadingLaneGeometryForTest.lockedLaneWidth ?? -1,
+                680,
+                accuracy: 0.5,
+                "OPEN split animation must keep inner reading lane locked at 680pt across every 120Hz frame"
             )
-            previousLaneWidth = stageVC.conversationLaneView.frame.width
+            XCTAssertEqual(
+                stageVC.conversationLaneView.frame.width,
+                680,
+                accuracy: 0.5,
+                "OPEN split animation must keep Composer lane width locked at 680pt across every 120Hz frame"
+            )
+            XCTAssertLessThanOrEqual(stageVC.lockedReadingLaneGeometryForTest.lockedMinX, prevOpenMinX + 0.5)
+            prevOpenMinX = stageVC.lockedReadingLaneGeometryForTest.lockedMinX
             XCTAssertEqual(stageVC.outlineRailHostingView?.frame.minX ?? -1, 0, accuracy: 0.5)
         }
 
         stageVC.endSplitTransition(generation: openGen)
         XCTAssertFalse(stageVC.isSplitTransitionActive)
         XCTAssertFalse(OrbitMacResizePerformanceState.shared.isAnimatingSplitTransition)
+        XCTAssertNil(stageVC.lockedReadingLaneGeometryForTest.lockedLaneWidth)
         XCTAssertEqual(widthTransitionEndCount, 1)
         XCTAssertEqual(stageVC.conversationHostingFrameForTest.width, 680, accuracy: 0.5)
         XCTAssertEqual(stageVC.conversationLaneView.frame.width, 680, accuracy: 0.5)
         XCTAssertEqual(stageVC.conversationController.syncReserveBox.trailingReserve, 0, accuracy: 0.5)
 
-        // Reverse CLOSE transition (680 -> 1160): lane expands strictly monotonically 680 -> 840,
-        // Overview stays hidden until Stage clears `overviewRevealStageWidth`, and settle delta is 0pt.
-        let closeGen = stageVC.beginSplitTransition(targetStageWidth: 1160, duration: 0.22)
+        // Reverse CLOSE transition (680 -> 1160): inner reading lane locks immediately to exact
+        // target `808pt` (0 intermediate reflows across 24 frames), scroll host stays 100% full
+        // Stage width, glides smoothly `0 -> 16pt`, Overview reveals past `overviewRevealStageWidth`,
+        // and settle changes reading width by 0.0pt!
+        let closeGen = stageVC.beginSplitTransition(targetStageWidth: 1160, duration: 0.26)
         let activeClosePlan = try XCTUnwrap(stageVC.currentSplitTransitionPlanForTest)
-        XCTAssertEqual(activeClosePlan.mode, .fluidWidth)
+        XCTAssertEqual(widthTransitionPrepCount, 2, "CLOSE arms scroll anchor on Tick 0 before locking to target 808pt")
         XCTAssertTrue(stageVC.overviewPanelHostingView?.isHidden ?? false)
-        XCTAssertEqual(stageVC.conversationLaneView.frame.width, 680, accuracy: 0.5)
-        previousLaneWidth = stageVC.conversationLaneView.frame.width
-        for intermediateWidth: CGFloat in [800, 920, 1040, 1160] {
+        XCTAssertEqual(stageVC.conversationLaneView.frame.width, 808, accuracy: 0.5)
+        XCTAssertEqual(stageVC.lockedReadingLaneGeometryForTest.lockedLaneWidth ?? -1, 808, accuracy: 0.5)
+        var prevCloseMinX = stageVC.lockedReadingLaneGeometryForTest.lockedMinX
+        for step in 1...24 {
+            let intermediateWidth = 680 + CGFloat(step) * 20
             hostWin.setContentSize(NSSize(width: intermediateWidth, height: 800))
             stageVC.view.layoutSubtreeIfNeeded()
-            let expectedReserve = activeClosePlan.interpolatedOverviewReserve(forStageWidth: intermediateWidth)
-            let expectedLaneWidth = intermediateWidth - expectedReserve
-            XCTAssertEqual(stageVC.conversationLaneView.frame.width, expectedLaneWidth, accuracy: 1.0)
-            XCTAssertGreaterThan(
-                stageVC.conversationLaneView.frame.width,
-                previousLaneWidth,
-                "Lane width must expand strictly monotonically on close"
+            XCTAssertEqual(
+                stageVC.conversationHostingFrameForTest.minX,
+                0,
+                accuracy: 0.5
             )
-            previousLaneWidth = stageVC.conversationLaneView.frame.width
+            XCTAssertEqual(
+                stageVC.conversationHostingFrameForTest.width,
+                intermediateWidth,
+                accuracy: 0.5,
+                "CLOSE split animation must keep scroll host 100% full Stage width across every 120Hz frame"
+            )
+            XCTAssertEqual(
+                stageVC.lockedReadingLaneGeometryForTest.lockedLaneWidth ?? -1,
+                808,
+                accuracy: 0.5,
+                "CLOSE split animation must keep inner reading lane locked at target 808pt across every 120Hz frame"
+            )
+            XCTAssertGreaterThanOrEqual(stageVC.lockedReadingLaneGeometryForTest.lockedMinX, prevCloseMinX - 0.5)
+            prevCloseMinX = stageVC.lockedReadingLaneGeometryForTest.lockedMinX
             if intermediateWidth >= activeClosePlan.overviewRevealStageWidth {
                 XCTAssertFalse(
                     stageVC.overviewPanelHostingView?.isHidden ?? true,
@@ -16393,7 +16454,9 @@ final class OrbitMacTests: XCTestCase {
             }
         }
         stageVC.endSplitTransition(generation: closeGen)
+        XCTAssertEqual(widthTransitionPrepCount, 2, "CLOSE settle changes reading width by 0.0pt (no second reflow!)")
         XCTAssertEqual(widthTransitionEndCount, 2)
+        XCTAssertNil(stageVC.lockedReadingLaneGeometryForTest.lockedLaneWidth)
         XCTAssertEqual(stageVC.conversationHostingFrameForTest.width, 1160, accuracy: 0.5)
         XCTAssertEqual(
             stageVC.conversationController.overviewReserveWidth,
@@ -16415,7 +16478,9 @@ final class OrbitMacTests: XCTestCase {
         OrbitMacResizePerformanceState.shared.isDraggingSplitDivider = false
         XCTAssertFalse(OrbitMacResizePerformanceState.shared.isCoarseTextMeasurementActive(for: hostWin))
 
-        // 5. OrbitInspectorSlideContainerViewController locks inner hosting width across 0->480pt slide.
+        // 5. OrbitInspectorSlideContainerViewController locks inner hosting width across 0->480pt slide
+        //    and parked-inspector idle teardown delay matches Overview's 20s warm park.
+        XCTAssertEqual(MainWorkspaceWindowController.parkedInspectorIdleTeardownDelayNs, 20_000_000_000)
         let hostState = OrbitMacInspectorHostState()
         hostState.isVisible = false
         let inspHost = NSHostingController(
@@ -17066,6 +17131,9 @@ final class OrbitMacTests: XCTestCase {
             store: store,
             preferences: prefs,
             isPrimaryWindow: false,
+            windowAutosaveName: "",
+            splitViewAutosaveName: "",
+            sidebarMigrationDefaultsKey: "orbit.test.sidebar.\(UUID().uuidString)",
             onOpenCommandPalette: {},
             onOpenSettings: {}
         )
@@ -17588,6 +17656,9 @@ final class OrbitMacTests: XCTestCase {
             store: store,
             preferences: prefs,
             isPrimaryWindow: false,
+            windowAutosaveName: "",
+            splitViewAutosaveName: "",
+            sidebarMigrationDefaultsKey: "orbit.test.sidebar.\(UUID().uuidString)",
             onOpenCommandPalette: {},
             onOpenSettings: {}
         )
@@ -18103,6 +18174,9 @@ final class OrbitMacTests: XCTestCase {
             store: store,
             preferences: prefs,
             isPrimaryWindow: false,
+            windowAutosaveName: "",
+            splitViewAutosaveName: "",
+            sidebarMigrationDefaultsKey: "orbit.test.sidebar.\(UUID().uuidString)",
             onOpenCommandPalette: {},
             onOpenSettings: {}
         )
@@ -19937,6 +20011,9 @@ final class OrbitMacTests: XCTestCase {
             store: store,
             preferences: prefs,
             isPrimaryWindow: false,
+            windowAutosaveName: "",
+            splitViewAutosaveName: "",
+            sidebarMigrationDefaultsKey: "orbit.test.sidebar.\(UUID().uuidString)",
             onOpenCommandPalette: {},
             onOpenSettings: {}
         )
@@ -20221,6 +20298,1035 @@ final class OrbitMacTests: XCTestCase {
         win.layoutIfNeeded()
         RunLoop.current.run(until: Date().addingTimeInterval(0.15))
         assertBottomReachable("AFTER_INSPECTOR_CLOSE")
+    }
+
+    @MainActor
+    func testFastScrollViewportWindowPlannerLookaheadHysteresisAndAntiChurn() {
+        // Build 100 turns with mixed realistic heights (alternating short 140pt & medium 360pt).
+        var orderedKeys: [String] = []
+        var framesByKey: [String: CGRect] = [:]
+        var cursorY: CGFloat = 0
+        for idx in 0..<100 {
+            let key = "turn_\(idx)"
+            let height: CGFloat = (idx % 2 == 0) ? 140 : 360
+            orderedKeys.append(key)
+            framesByKey[key] = CGRect(x: 0, y: cursorY, width: 760, height: height)
+            cursorY += height
+        }
+        let totalHeight = cursorY
+        let viewportHeight: CGFloat = 800
+
+        // 1. Resting at bottom: pre-expands a generous multi-viewport runway above the viewport.
+        let bottomTopY = totalHeight - viewportHeight
+        guard case let .update(initialPlan)? = OrbitStageViewportWindowPlanner.plan(
+            framesByKey: framesByKey,
+            orderedTurnKeys: orderedKeys,
+            topY: bottomTopY,
+            visibleHeight: viewportHeight,
+            velocityPtPerSec: 0,
+            isActivelyScrolling: false,
+            currentMountedRange: nil
+        ) else {
+            return XCTFail("Expected initial bottom plan update")
+        }
+        XCTAssertEqual(initialPlan.mountedRange.upperBound, 99)
+        let mountedTopEdgeY = framesByKey[orderedKeys[initialPlan.mountedRange.lowerBound]]!.minY
+        XCTAssertGreaterThanOrEqual(
+            bottomTopY - mountedTopEdgeY,
+            2_100,
+            "Initial bottom resting runway must mount at least ~2,200pt above viewport"
+        )
+
+        // 2. High-speed upward trackpad flick (-4,000 pt/s): immediately extends directional
+        //    lookahead far ahead of the viewport WITHOUT tearing down passed bottom turns!
+        let flickTopY = bottomTopY - 600
+        guard case let .update(flickPlan)? = OrbitStageViewportWindowPlanner.plan(
+            framesByKey: framesByKey,
+            orderedTurnKeys: orderedKeys,
+            topY: flickTopY,
+            visibleHeight: viewportHeight,
+            velocityPtPerSec: -4_000,
+            isActivelyScrolling: true,
+            currentMountedRange: initialPlan.mountedRange
+        ) else {
+            return XCTFail("Expected fast upward flick to expand directional lookahead runway")
+        }
+        XCTAssertEqual(
+            flickPlan.mountedRange.upperBound,
+            99,
+            "Active momentum flick must NOT tear down passed turns while under maxLiveMountedTurns"
+        )
+        let flickMountedTopY = framesByKey[orderedKeys[flickPlan.mountedRange.lowerBound]]!.minY
+        XCTAssertGreaterThanOrEqual(
+            flickTopY - flickMountedTopY,
+            3_800,
+            "Fast upward flick (-4000 pt/s) must pre-mount >= 3,800pt runway ahead to eliminate white screens"
+        )
+
+        // 3. Hysteresis inside mounted runway: continuing upward inside the pre-mounted runway
+        //    returns `.keepCurrent` (0 SwiftUI body evaluations!).
+        let midRunwayDecision = OrbitStageViewportWindowPlanner.plan(
+            framesByKey: framesByKey,
+            orderedTurnKeys: orderedKeys,
+            topY: flickTopY - 700,
+            visibleHeight: viewportHeight,
+            velocityPtPerSec: -2_000,
+            isActivelyScrolling: true,
+            currentMountedRange: flickPlan.mountedRange
+        )
+        XCTAssertEqual(
+            midRunwayDecision,
+            .keepCurrent,
+            "Scrolling within already-mounted runway must suppress redundant window updates"
+        )
+
+        // 4. Direction reversal (flicking back down toward bottom) hits already-mounted turns
+        //    with `.keepCurrent` (zero white flash, zero remount!).
+        let reverseDecision = OrbitStageViewportWindowPlanner.plan(
+            framesByKey: framesByKey,
+            orderedTurnKeys: orderedKeys,
+            topY: bottomTopY - 200,
+            visibleHeight: viewportHeight,
+            velocityPtPerSec: 3_000,
+            isActivelyScrolling: true,
+            currentMountedRange: flickPlan.mountedRange
+        )
+        XCTAssertEqual(
+            reverseDecision,
+            .keepCurrent,
+            "Reversing direction during/after flick must reuse kept turns with zero remount churn"
+        )
+
+        // 5. Post-scroll settle trim: once live scrolling ends with > restingTrimThresholdTurns
+        //    mounted (e.g. after a long marathon flick across 46 turns), far-offscreen turns trim cleanly.
+        let oversizedMounted = 40...85 // 46 turns (> 36 resting threshold)
+        let settleTopY = framesByKey["turn_50"]!.minY
+        guard case let .update(trimmedPlan)? = OrbitStageViewportWindowPlanner.plan(
+            framesByKey: framesByKey,
+            orderedTurnKeys: orderedKeys,
+            topY: settleTopY,
+            visibleHeight: viewportHeight,
+            velocityPtPerSec: 0,
+            isActivelyScrolling: false,
+            currentMountedRange: oversizedMounted
+        ) else {
+            return XCTFail("Expected settled oversized mounted window to trim far-offscreen turns")
+        }
+        XCTAssertLessThan(trimmedPlan.mountedRange.count, oversizedMounted.count)
+        XCTAssertTrue(trimmedPlan.mountedRange.contains(50))
+    }
+
+    @MainActor
+    func testPreExpandedVisibleTurnWindowSurvivesTopPrependAndScrollbarThumbDrag() {
+        // 1. Pre-expanded `OrbitVisibleTurnWindow` unions `mountedFirstKey...mountedLastKey` with
+        //    minimum overscan above `firstKey...lastKey` so prepending 10 older turns at index 0
+        //    immediately mounts newly prepended turns right above the viewport while keeping
+        //    existing mounted turns warm.
+        let windowBeforePrepend = OrbitVisibleTurnWindow(
+            firstKey: "turn_100",
+            lastKey: "turn_102",
+            mountedFirstKey: "turn_100",
+            mountedLastKey: "turn_120"
+        )
+        let postPrependKeys = (90..<140).map { "turn_\($0)" }
+        let indexByKey = Dictionary(uniqueKeysWithValues: postPrependKeys.enumerated().map { ($0.element, $0.offset) })
+        let resolved = OrbitMacStageConversationView.resolveMountedWindowRange(
+            visibleTurnWindow: windowBeforePrepend,
+            turnCount: postPrependKeys.count,
+            overscanAbove: 8,
+            overscanBelow: 8,
+            indexOfKey: { indexByKey[$0] }
+        )
+        // turn_100 moved to index 10 -> 10 - 8 = 2 covers newly prepended turns 2..9; mountedLastKey turn_120 = 30 stays warm.
+        XCTAssertEqual(resolved, 2...30)
+
+        // 2. Dragging the macOS scrollbar thumb in `.eventTracking` runloop mode (0 height delta,
+        //    0 visibleHeight delta, mouse drag event) must NOT be misclassified as a live resize
+        //    (otherwise `followBottomForwardIfPinned` fights upward thumb dragging and blanks Stage).
+        XCTAssertFalse(
+            OrbitMacScrollViewObserver.isEffectiveLiveResize(
+                isSplitOrWindowLiveResize: false,
+                isLiveScrolling: false,
+                isEventTrackingRunLoop: true,
+                visibleHeightDelta: 0,
+                heightDelta: 0,
+                isMouseDragEvent: true
+            )
+        )
+        // Real split-divider drag or window resize MUST still classify as live resize.
+        XCTAssertTrue(
+            OrbitMacScrollViewObserver.isEffectiveLiveResize(
+                isSplitOrWindowLiveResize: true,
+                isLiveScrolling: false,
+                isEventTrackingRunLoop: true,
+                visibleHeightDelta: 0,
+                heightDelta: 0,
+                isMouseDragEvent: true
+            )
+        )
+        XCTAssertTrue(
+            OrbitMacScrollViewObserver.isEffectiveLiveResize(
+                isSplitOrWindowLiveResize: false,
+                isLiveScrolling: false,
+                isEventTrackingRunLoop: true,
+                visibleHeightDelta: -24,
+                heightDelta: 0,
+                isMouseDragEvent: true
+            )
+        )
+    }
+
+    @MainActor
+    func testInspectorWarmParkMemoryPurgeAndZeroReflow24TurnSplitSlideSpeed() throws {
+        let suite = "orbit.test.inspectorWarmPark.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = OrbitMacAppStore()
+        let prefs = OrbitMacWindowPreferences(defaults: defaults)
+        prefs.isOverviewPanelOpen = true
+
+        let scope = OrbitSessionScopeKey(hostId: "h_perf", agentId: "ag_perf_split")
+        store.sidePanel.setActiveScope(hostId: scope.hostId, agentId: scope.agentId)
+        store.sidePanel.openTab(OrbitSidePanelTab(id: "review", kind: .review, title: "Review"))
+        store.selectSession(hostId: scope.hostId, agentId: scope.agentId, revealInSidebar: false)
+
+        // Populate 24 rich prose turns into the active Stage store.
+        let emptyCounts = FfiTurnWorkCounts(
+            editedFileCount: 0, createdFileCount: 0, commandCount: 0, readFileCount: 0,
+            searchCount: 0, subagentCount: 0, mcpServerCount: 0, otherToolCount: 0,
+            thoughtCount: 0, narrationCount: 0, actionSteps: 0, totalSteps: 0,
+            failedCount: 0, deniedCount: 0, unrecoveredFailureCount: 0, additions: 0, deletions: 0
+        )
+        let sampleSpan = FfiInlineSpan(
+            text: "Smooth 120fps right side panel expand and collapse transition without intermediate TextKit reflows across all 24 mounted turns.",
+            bold: false, italic: false, strikethrough: false,
+            inlineCode: false, linkUrl: nil, mathMl: nil, mathUnicode: nil, mathComplex: false
+        )
+        let turns: [FfiStageTurn] = (0..<24).map { idx in
+            let seq = UInt64(idx * 4 + 1)
+            let reply = FfiTimelineItem.assistantMessage(
+                seq: seq + 1,
+                itemId: "m_\(idx)",
+                text: sampleSpan.text,
+                streaming: false,
+                blocks: [.paragraph(spans: [sampleSpan]), .paragraph(spans: [sampleSpan])],
+                timestampMs: 1_700_000_000 + Int64(idx)
+            )
+            return FfiStageTurn(
+                key: "turn_\(idx)",
+                turnIndex: UInt32(idx),
+                anchorSeq: seq,
+                userPrompt: .userPrompt(
+                    seq: seq, messageId: "u_\(idx)", text: "Turn \(idx)", displayText: "Turn \(idx)",
+                    slashDirective: nil, badges: [], inferredBadges: [], blocks: [], timestampMs: nil
+                ),
+                agentMessage: nil,
+                isCompactionCommand: false,
+                foldedSteps: [],
+                workCounts: emptyCounts,
+                workSummaryLabel: "",
+                workSummaryLiveLabel: "",
+                workSummaryLiveDetail: nil,
+                workSummaryIncludesFailure: false,
+                thoughtDurationMs: nil,
+                workDurationMs: nil,
+                turnDurationMs: nil,
+                terminalReply: reply,
+                lastAssistantReply: reply,
+                notices: [],
+                compactions: [],
+                liveSegments: [.assistantMessage(key: "seg_\(idx)", item: reply)],
+                turnDiffs: [],
+                hasError: false,
+                hasUnrecoveredError: false,
+                hasActiveItem: false,
+                startedAtMs: 1_700_000_000,
+                completedAtMs: 1_700_000_001,
+                latestActivityMs: 1_700_000_001,
+                latestVisibleProgressMs: 1_700_000_001
+            )
+        }
+        store.stagePool.store(for: scope).applyFullStage(
+            FfiAgentStage(
+                revision: 1,
+                hostId: scope.hostId,
+                agent: nil,
+                turns: turns,
+                pendingPermissions: [],
+                pendingQuestions: [],
+                sessionTurnDiffs: [],
+                insights: FfiSessionInsights(touchedFiles: [], backgroundTasks: [], subagents: [], detectedLocalUrls: []),
+                latestSeq: 200
+            )
+        )
+
+        let controller = MainWorkspaceWindowController(
+            store: store,
+            preferences: prefs,
+            isPrimaryWindow: false,
+            windowAutosaveName: "",
+            splitViewAutosaveName: "",
+            sidebarMigrationDefaultsKey: "orbit.test.sidebar.\(UUID().uuidString)",
+            onOpenCommandPalette: {},
+            onOpenSettings: {}
+        )
+        defer { controller.close() }
+        let win = try XCTUnwrap(controller.window)
+        win.setContentSize(NSSize(width: 1440, height: 860))
+        controller.stageController.viewDidAppear()
+        win.layoutIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+
+        // 1. Simulate 24 animation frames of Stage narrowing (1160 -> 680) on 24 live turns:
+        //    zero intermediate width reflows keeps total 24-frame layout cost ultra-low (< 200ms even in Debug).
+        let stageVC = controller.stageController
+        let gen = stageVC.beginSplitTransition(targetStageWidth: 680, duration: 0.24)
+        let t0 = CFAbsoluteTimeGetCurrent()
+        for step in 1...24 {
+            let w = 1160 - CGFloat(step) * 20
+            stageVC.updateSplitTransitionProgress(forStageWidth: w, fromWillLayout: false)
+            XCTAssertEqual(stageVC.lockedReadingLaneGeometryForTest.lockedLaneWidth ?? -1, 680, accuracy: 0.5)
+            XCTAssertEqual(stageVC.conversationHostingFrameForTest.minX, 0, accuracy: 0.5)
+        }
+        let elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+        stageVC.endSplitTransition(generation: gen)
+        XCTAssertLessThan(
+            elapsedMs,
+            250.0,
+            "24 split glide frames across 24 turns must run with zero TextKit reflows (took \(String(format: "%.1f", elapsedMs))ms)"
+        )
+
+        // 2. Warm-parked hidden Inspector tears down immediately on `teardownParkedInspectorIfHidden()`.
+        controller.applyInspectorCollapsed(true, animated: false)
+        controller.inspectorHostState.isVisible = true // simulate 20s warm park while hidden
+        XCTAssertTrue(controller.inspectorSplitItem.isCollapsed)
+        XCTAssertTrue(controller.inspectorContainerController.view.isHidden)
+        controller.teardownParkedInspectorIfHidden()
+        XCTAssertFalse(
+            controller.inspectorHostState.isVisible,
+            "Memory pressure purge hook must tear down warm-parked hidden Inspector immediately"
+        )
+
+        // 3. Live visible-window 120Hz CADisplayLink OPEN + CLOSE verification matching
+        //    1512x949 + panelWidth=615 + Overview open:
+        //    - Must animate smoothly all the way past 320pt -> 615pt (never stopping at 320pt and
+        //      teleporting after completion!).
+        //    - Must keep `convHost.width` locked at 616pt across all OPEN frames with 0.0pt secondary
+        //      shift after completion.
+        //    - Animated CLOSE must glide cleanly to collapsed + warm-parked and restore split item bounds.
+        XCTAssertEqual(OrbitSplitSlideDisplayLinkDriver.easeOutApple(0), 0, accuracy: 0.0001)
+        XCTAssertEqual(OrbitSplitSlideDisplayLinkDriver.easeOutApple(1), 1, accuracy: 0.0001)
+        XCTAssertGreaterThan(OrbitSplitSlideDisplayLinkDriver.easeOutApple(0.5), 0.7)
+        XCTAssertLessThan(OrbitSplitSlideDisplayLinkDriver.easeOutApple(0.5), 0.95)
+
+        store.sidePanel.setWidth(615, viewportWidth: 1230, persistImmediately: false)
+        win.setContentSize(NSSize(width: 1512, height: 949))
+        controller.showWindow(nil)
+        controller.applyInspectorCollapsed(true, animated: false)
+        win.layoutIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        let panes = controller.splitViewController.splitView.arrangedSubviews
+        XCTAssertEqual(panes[1].frame.width, 1232, accuracy: 1.0)
+
+        controller.applyInspectorCollapsed(false, animated: true)
+        var maxMidAnimationInspectorWidth: CGFloat = 0
+        var settledFrameAtFinish: CGRect?
+        var settledP1WidthAtFinish: CGFloat?
+        var settledP2WidthAtFinish: CGFloat?
+        for _ in 1...14 {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.04))
+            if controller.isInspectorTransitionAnimating {
+                maxMidAnimationInspectorWidth = max(maxMidAnimationInspectorWidth, panes[2].frame.width)
+                XCTAssertEqual(
+                    stageVC.conversationHostingFrameForTest.minX,
+                    0,
+                    accuracy: 0.5,
+                    "Scroll host must stay pinned to leading=0 throughout OPEN slide"
+                )
+                XCTAssertEqual(
+                    stageVC.conversationHostingFrameForTest.width,
+                    panes[1].frame.width,
+                    accuracy: 1.0,
+                    "Scroll host must stay 100% full Stage width throughout OPEN slide"
+                )
+                XCTAssertEqual(
+                    stageVC.lockedReadingLaneGeometryForTest.lockedLaneWidth ?? -1,
+                    616,
+                    accuracy: 1.0,
+                    "Inner reading lane width must remain locked at final 616pt throughout OPEN slide"
+                )
+            } else if settledFrameAtFinish == nil {
+                settledFrameAtFinish = stageVC.conversationHostingFrameForTest
+                settledP1WidthAtFinish = panes[1].frame.width
+                settledP2WidthAtFinish = panes[2].frame.width
+            } else {
+                // Verify 0.0pt secondary change after expansion completes!
+                XCTAssertEqual(stageVC.conversationHostingFrameForTest.minX, settledFrameAtFinish!.minX, accuracy: 0.5)
+                XCTAssertEqual(stageVC.conversationHostingFrameForTest.width, settledFrameAtFinish!.width, accuracy: 0.5)
+                XCTAssertEqual(panes[1].frame.width, settledP1WidthAtFinish!, accuracy: 0.5)
+                XCTAssertEqual(panes[2].frame.width, settledP2WidthAtFinish!, accuracy: 0.5)
+            }
+        }
+        XCTAssertFalse(controller.isInspectorTransitionAnimating)
+        XCTAssertFalse(stageVC.isSplitTransitionActive)
+        XCTAssertGreaterThan(
+            maxMidAnimationInspectorWidth,
+            400,
+            "120Hz CADisplayLink must animate Inspector smoothly past 320pt toward 615pt (never stall at 320pt)"
+        )
+        XCTAssertEqual(panes[2].frame.width, 615, accuracy: 1.0)
+        XCTAssertEqual(panes[1].frame.width, 616, accuracy: 1.0)
+        XCTAssertEqual(stageVC.conversationHostingFrameForTest.minX, 0, accuracy: 0.5)
+        XCTAssertEqual(stageVC.conversationHostingFrameForTest.width, 616, accuracy: 1.0)
+        XCTAssertEqual(controller.inspectorSplitItem.minimumThickness, CGFloat(OrbitSidePanelScopeModel.minWidth), accuracy: 0.5)
+        XCTAssertTrue(controller.inspectorSplitItem.canCollapse)
+
+        // Animated CLOSE: glides cleanly back to collapsed + warm-parked + re-docks Overview.
+        controller.applyInspectorCollapsed(true, animated: true)
+        for _ in 1...12 {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.04))
+            if !controller.isInspectorTransitionAnimating { break }
+        }
+        XCTAssertFalse(controller.isInspectorTransitionAnimating)
+        XCTAssertTrue(controller.inspectorSplitItem.isCollapsed)
+        XCTAssertTrue(controller.inspectorContainerController.view.isHidden)
+        XCTAssertTrue(controller.inspectorHostState.isVisible, "Recently collapsed Inspector stays warm-parked for 20s")
+        XCTAssertEqual(controller.inspectorSplitItem.minimumThickness, CGFloat(OrbitSidePanelScopeModel.minWidth), accuracy: 0.5)
+        XCTAssertTrue(controller.inspectorSplitItem.canCollapse)
+        XCTAssertEqual(panes[1].frame.width, 1232, accuracy: 1.0)
+        XCTAssertEqual(stageVC.conversationController.overviewReserveWidth, 320, accuracy: 1.0)
+    }
+
+    @MainActor
+    func testSidebarAndInspectorSplitTransitionsPreserveScrollAreaAndScrollPosition() throws {
+        let suite = "orbit.test.scrollregion.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = OrbitMacAppStore()
+        let prefs = OrbitMacWindowPreferences(defaults: defaults)
+        prefs.isOverviewPanelOpen = true
+        store.workspacePanel = .conversation
+        let scope = OrbitSessionScopeKey(hostId: "h1", agentId: "ag_scroll_region_diag")
+        store.sidePanel.setActiveScope(hostId: scope.hostId, agentId: scope.agentId)
+        store.sidePanel.openTab(OrbitSidePanelTab(id: "review", kind: .review, title: "Review"))
+        store.selectSession(hostId: scope.hostId, agentId: scope.agentId, revealInSidebar: false)
+        let emptyCounts = FfiTurnWorkCounts(
+            editedFileCount: 0, createdFileCount: 0, commandCount: 0, readFileCount: 0,
+            searchCount: 0, subagentCount: 0, mcpServerCount: 0, otherToolCount: 0,
+            thoughtCount: 0, narrationCount: 0, actionSteps: 0, totalSteps: 0,
+            failedCount: 0, deniedCount: 0, unrecoveredFailureCount: 0, additions: 0, deletions: 0
+        )
+        let longBody = String(
+            repeating: "This is a realistic multi-sentence paragraph of assistant prose designed to wrap across multiple lines when the stage column narrows or widens during sidebar and inspector split animations. ",
+            count: 6
+        )
+        let turns: [FfiStageTurn] = (0..<24).map { idx in
+            let seq = UInt64(idx * 2 + 1)
+            let reply = FfiTimelineItem.assistantMessage(
+                seq: seq + 1,
+                itemId: "m_\(idx)",
+                text: "Turn \(idx) summary: \(longBody)",
+                streaming: false,
+                blocks: [
+                    .paragraph(spans: [
+                        FfiInlineSpan(
+                            text: "Turn \(idx) summary: \(longBody)",
+                            bold: false, italic: false, strikethrough: false,
+                            inlineCode: false, linkUrl: nil, mathMl: nil, mathUnicode: nil, mathComplex: false
+                        )
+                    ])
+                ],
+                timestampMs: 1_700_000_001
+            )
+            return FfiStageTurn(
+                key: "turn_\(idx)",
+                turnIndex: UInt32(idx),
+                anchorSeq: seq,
+                userPrompt: .userPrompt(
+                    seq: seq, messageId: "u_\(idx)", text: "Question \(idx)", displayText: "Question \(idx)",
+                    slashDirective: nil, badges: [], inferredBadges: [], blocks: [], timestampMs: nil
+                ),
+                agentMessage: nil,
+                isCompactionCommand: false,
+                foldedSteps: [],
+                workCounts: emptyCounts,
+                workSummaryLabel: "",
+                workSummaryLiveLabel: "",
+                workSummaryLiveDetail: nil,
+                workSummaryIncludesFailure: false,
+                thoughtDurationMs: nil,
+                workDurationMs: nil,
+                turnDurationMs: nil,
+                terminalReply: reply,
+                lastAssistantReply: reply,
+                notices: [],
+                compactions: [],
+                liveSegments: [.assistantMessage(key: "seg_\(idx)", item: reply)],
+                turnDiffs: [],
+                hasError: false,
+                hasUnrecoveredError: false,
+                hasActiveItem: false,
+                startedAtMs: 1_700_000_000,
+                completedAtMs: 1_700_000_001,
+                latestActivityMs: 1_700_000_001,
+                latestVisibleProgressMs: 1_700_000_001
+            )
+        }
+        store.stagePool.store(for: scope).applyFullStage(
+            FfiAgentStage(
+                revision: 1,
+                hostId: scope.hostId,
+                agent: nil,
+                turns: turns,
+                pendingPermissions: [],
+                pendingQuestions: [],
+                sessionTurnDiffs: [],
+                insights: FfiSessionInsights(touchedFiles: [], backgroundTasks: [], subagents: [], detectedLocalUrls: []),
+                latestSeq: 200
+            )
+        )
+
+        let controller = MainWorkspaceWindowController(
+            store: store,
+            preferences: prefs,
+            isPrimaryWindow: false,
+            windowAutosaveName: "",
+            splitViewAutosaveName: "",
+            sidebarMigrationDefaultsKey: "orbit.test.sidebar.\(UUID().uuidString)",
+            onOpenCommandPalette: {},
+            onOpenSettings: {}
+        )
+        defer { controller.close() }
+        let win = try XCTUnwrap(controller.window)
+        win.setContentSize(NSSize(width: 1512, height: 949))
+        controller.showWindow(nil)
+        controller.stageController.viewDidAppear()
+        controller.applyInspectorCollapsed(true, animated: false)
+        store.sidePanel.setWidth(615, viewportWidth: 1230, persistImmediately: false)
+        win.layoutIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.35))
+
+        let stageVC = controller.stageController
+        let panes = controller.splitViewController.splitView.arrangedSubviews
+        let scrollView = try XCTUnwrap(stageVC.conversationScrollViewForTest)
+        let docView = try XCTUnwrap(scrollView.documentView)
+
+        func currentGeometry() -> OrbitMacStageScrollGeometry {
+            let clip = scrollView.contentView
+            let insets = clip.contentInsets
+            return OrbitMacStageScrollGeometry(
+                documentHeight: docView.frame.height,
+                visibleHeight: clip.bounds.height,
+                contentOriginY: clip.bounds.origin.y,
+                topInset: insets.top,
+                bottomInset: insets.bottom,
+                isFlipped: docView.isFlipped
+            )
+        }
+
+        func assertFullStageScrollArea(_ context: String) {
+            let stageW = panes[1].frame.width
+            let svInStage = stageVC.view.convert(scrollView.bounds, from: scrollView)
+            XCTAssertEqual(stageVC.conversationHostingFrameForTest.minX, 0, accuracy: 0.5, "\(context): convHost minX")
+            XCTAssertEqual(stageVC.conversationHostingFrameForTest.width, stageW, accuracy: 1.0, "\(context): convHost width")
+            XCTAssertEqual(svInStage.minX, 0, accuracy: 0.5, "\(context): NSScrollView minX must stay pinned at 0")
+            XCTAssertEqual(svInStage.width, stageW, accuracy: 1.0, "\(context): NSScrollView width must equal full Stage width")
+            XCTAssertEqual(
+                docView.frame.width,
+                scrollView.contentView.bounds.width,
+                accuracy: 1.0,
+                "\(context): documentView width must match clipView width (zero horizontal overflow)"
+            )
+        }
+
+        assertFullStageScrollArea("REST_BOTTOM")
+        XCTAssertEqual(currentGeometry().distanceFromBottom, 0, accuracy: 1.0)
+        XCTAssertTrue(stageVC.conversationController.isNearBottom)
+
+        // A. Right Inspector OPEN while pinned at bottom (1232 -> 616, doc wraps taller)
+        controller.applyInspectorCollapsed(false, animated: true)
+        for step in 1...12 {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.035))
+            assertFullStageScrollArea("RIGHT_OPEN_BOT_\(step)")
+            XCTAssertEqual(currentGeometry().distanceFromBottom, 0, accuracy: 1.5, "RIGHT_OPEN_BOT_\(step): stays pinned at bottom")
+        }
+        XCTAssertFalse(controller.isInspectorTransitionAnimating)
+        XCTAssertGreaterThan(docView.frame.height, 11_500, "Narrowing reading column must wrap prose taller")
+
+        // B. Right Inspector CLOSE while pinned at bottom (616 -> 1232, doc wraps shorter)
+        controller.applyInspectorCollapsed(true, animated: true)
+        for step in 1...12 {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.035))
+            assertFullStageScrollArea("RIGHT_CLOSE_BOT_\(step)")
+            XCTAssertEqual(currentGeometry().distanceFromBottom, 0, accuracy: 1.5, "RIGHT_CLOSE_BOT_\(step): stays pinned at bottom")
+        }
+        XCTAssertFalse(controller.isInspectorTransitionAnimating)
+
+        // C. Left Sidebar CLOSE & OPEN while pinned at bottom (1232 <-> 1512):
+        //    verifies full scroll area, active split protection, and zero `NSTextView.viewDidEndLiveResize` hijack!
+        controller.toggleSidebar()
+        var sawActiveLeftCloseTransition = false
+        for step in 1...10 {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.035))
+            if stageVC.isSplitTransitionActive { sawActiveLeftCloseTransition = true }
+            assertFullStageScrollArea("LEFT_CLOSE_BOT_\(step)")
+            XCTAssertEqual(currentGeometry().distanceFromBottom, 0, accuracy: 1.5, "LEFT_CLOSE_BOT_\(step): stays pinned at bottom")
+        }
+        XCTAssertTrue(sawActiveLeftCloseTransition, "Left sidebar collapse must retain active split transition instead of cancelling on Frame 1")
+
+        controller.toggleSidebar()
+        var sawActiveLeftOpenTransition = false
+        for step in 1...10 {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.035))
+            if stageVC.isSplitTransitionActive { sawActiveLeftOpenTransition = true }
+            assertFullStageScrollArea("LEFT_OPEN_BOT_\(step)")
+            XCTAssertEqual(currentGeometry().distanceFromBottom, 0, accuracy: 1.5, "LEFT_OPEN_BOT_\(step): zero -58pt viewDidEndLiveResize drift")
+        }
+        XCTAssertTrue(sawActiveLeftOpenTransition, "Left sidebar expand must retain active split transition")
+        XCTAssertEqual(currentGeometry().distanceFromBottom, 0, accuracy: 1.0)
+
+        // D. Scrolled UP to middle of conversation:
+        //    verifies 0.0pt round-trip drift across Right OPEN -> CLOSE (no -96pt `NSLayoutManager.scrollPoint:` hijack!)
+        //    and across Left CLOSE -> OPEN!
+        let midTarget = floor((docView.frame.height - scrollView.contentView.bounds.height) * 0.45)
+        scrollView.contentView.setBoundsOrigin(NSPoint(x: 0, y: midTarget))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+        let restMidOriginY = currentGeometry().contentOriginY
+        let restMidActiveTurn = stageVC.conversationController.activeVisibleTurnKey
+        XCTAssertEqual(restMidActiveTurn, "turn_10")
+
+        controller.applyInspectorCollapsed(false, animated: true)
+        for step in 1...14 {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.035))
+            assertFullStageScrollArea("RIGHT_OPEN_MID_\(step)")
+        }
+        XCTAssertEqual(stageVC.conversationController.activeVisibleTurnKey, restMidActiveTurn)
+
+        controller.applyInspectorCollapsed(true, animated: true)
+        for step in 1...14 {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.035))
+            assertFullStageScrollArea("RIGHT_CLOSE_MID_\(step)")
+        }
+        XCTAssertEqual(stageVC.conversationController.activeVisibleTurnKey, restMidActiveTurn)
+        XCTAssertEqual(
+            currentGeometry().contentOriginY,
+            restMidOriginY,
+            accuracy: 1.5,
+            "Round-trip Right Inspector OPEN -> CLOSE must return to exact scrolled-up viewport origin (0pt drift)"
+        )
+
+        // Left sidebar CLOSE -> OPEN while scrolled up in middle:
+        controller.toggleSidebar()
+        for step in 1...10 {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.035))
+            assertFullStageScrollArea("LEFT_CLOSE_MID_\(step)")
+        }
+        XCTAssertEqual(currentGeometry().contentOriginY, restMidOriginY, accuracy: 1.5)
+        controller.toggleSidebar()
+        for step in 1...10 {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.035))
+            assertFullStageScrollArea("LEFT_OPEN_MID_\(step)")
+        }
+        XCTAssertEqual(currentGeometry().contentOriginY, restMidOriginY, accuracy: 1.5)
+
+        // E. Scrolled deep inside Turn 0 (where `turn_0.minY` is constant and only its height changes):
+        //    proportional intra-turn anchoring must scale down on narrow and return cleanly on widen!
+        let turn0TargetY: CGFloat = 180
+        scrollView.contentView.setBoundsOrigin(NSPoint(x: 0, y: turn0TargetY))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+        let restTurn0OriginY = currentGeometry().contentOriginY
+
+        controller.applyInspectorCollapsed(false, animated: true)
+        for _ in 1...14 {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.035))
+        }
+        XCTAssertGreaterThan(
+            currentGeometry().contentOriginY,
+            restTurn0OriginY + 20,
+            "Proportional anchoring inside Turn 0 must advance origin when Turn 0 wraps taller"
+        )
+
+        controller.applyInspectorCollapsed(true, animated: true)
+        for _ in 1...14 {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.035))
+        }
+        XCTAssertEqual(
+            currentGeometry().contentOriginY,
+            restTurn0OriginY,
+            accuracy: 2.0,
+            "Round-trip OPEN -> CLOSE inside Turn 0 must return to exact reading line"
+        )
+    }
+
+    @MainActor
+    func testNarrowStageToolbarAlignmentResponsiveLaneMetricsAndDragSettle() throws {
+        // 1. Pure unit invariants for `OrbitStageLaneMetrics` & ultra-narrow toolbar title/branch allocation.
+        XCTAssertEqual(OrbitStageLaneMetrics.horizontalInset(forLaneWidth: 360), 14, accuracy: 0.1)
+        XCTAssertEqual(OrbitStageLaneMetrics.horizontalInset(forLaneWidth: 400), 14, accuracy: 0.1)
+        XCTAssertEqual(OrbitStageLaneMetrics.horizontalInset(forLaneWidth: 460), 24, accuracy: 0.1)
+        XCTAssertEqual(OrbitStageLaneMetrics.horizontalInset(forLaneWidth: 520), 34, accuracy: 0.1)
+        XCTAssertEqual(OrbitStageLaneMetrics.horizontalInset(forLaneWidth: 1200), 34, accuracy: 0.1)
+        XCTAssertEqual(OrbitStageLaneMetrics.horizontalInset(forLaneWidth: 900, compactMode: true), 14, accuracy: 0.1)
+        XCTAssertFalse(OrbitStageLaneMetrics.showsOutlineRail(forLaneWidth: 360))
+        XCTAssertFalse(OrbitStageLaneMetrics.showsOutlineRail(forLaneWidth: 459))
+        XCTAssertTrue(OrbitStageLaneMetrics.showsOutlineRail(forLaneWidth: 460))
+        XCTAssertEqual(
+            OrbitStageLaneMetrics.readingColumnWidth(forLaneWidth: 360, maxReadingWidth: 740),
+            332,
+            accuracy: 0.1
+        )
+
+        let ultraNarrowTitle = OrbitToolbarTitleAndBranchLayout.allocateWidths(
+            availableWidth: 100,
+            titleNaturalWidth: 260,
+            branchNaturalWidth: 180,
+            spacing: 7,
+            maxBranchWidth: 380,
+            minTitleFloor: 110
+        )
+        XCTAssertEqual(ultraNarrowTitle.branchWidth, 0, accuracy: 0.1, "Ultra-narrow toolbar should yield branch stub to title")
+        XCTAssertEqual(ultraNarrowTitle.titleWidth, 100, accuracy: 0.1)
+
+        // 2. End-to-end AppKit split window + toolbar + narrow Stage drag settle verification.
+        let suite = "orbit.test.narrowstage.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = OrbitMacAppStore()
+        let prefs = OrbitMacWindowPreferences(defaults: defaults)
+        prefs.isOverviewPanelOpen = true
+        store.workspacePanel = .conversation
+        let scope = OrbitSessionScopeKey(hostId: "h1", agentId: "ag_narrow_stage")
+        store.sidePanel.setActiveScope(hostId: scope.hostId, agentId: scope.agentId)
+        store.sidePanel.openTab(OrbitSidePanelTab(id: "side_question", kind: .sideQuestion, title: "侧栏速问"))
+        store.selectSession(hostId: scope.hostId, agentId: scope.agentId, revealInSidebar: false)
+        let agentCard = FfiAgentCard(
+            agentId: scope.agentId,
+            workspaceId: "ws1",
+            cwd: "/Users/jess/Code/orbit",
+            title: "Add fleet upgrades to OrbitMacUpdaterController",
+            provider: .antigravity,
+            providerLabel: "Antigravity",
+            model: "gemini-4-neon",
+            effort: .xhigh,
+            fastMode: false,
+            mode: .fullAccess,
+            statusLabel: "Running",
+            isRunning: true,
+            hasBackgroundTasks: false,
+            hasArmedTimers: false,
+            hasRunningSubagents: false,
+            hasPendingAsyncWork: false,
+            isAwaitingPermission: false,
+            parentAgentId: nil,
+            parentHostId: nil,
+            archivedAtRfc3339: nil,
+            handle: nil,
+            clusterSuggestion: nil,
+            worktreeBranch: "feat/macos-perf-streaming-memory",
+            taskSummary: nil,
+            forkedFromAgentId: nil,
+            forkedAtSeq: nil,
+            acpAgentId: nil,
+            attentionLabel: nil,
+            latestSeq: 500,
+            createdAtRfc3339: "2026-12-24T00:00:00Z",
+            lastHumanPromptAtRfc3339: "2026-12-24T07:00:00Z",
+            updatedAtRfc3339: "2026-12-24T07:00:00Z",
+            isPinned: false,
+            seenSeq: 500,
+            isUnread: false,
+            queuedPrompts: [],
+            labels: [:],
+            isPersonalRouter: false,
+            isForegroundRunning: true,
+            foregroundPhase: .thinking
+        )
+        let emptyCounts = FfiTurnWorkCounts(
+            editedFileCount: 0, createdFileCount: 0, commandCount: 0, readFileCount: 0,
+            searchCount: 0, subagentCount: 0, mcpServerCount: 0, otherToolCount: 0,
+            thoughtCount: 0, narrationCount: 0, actionSteps: 0, totalSteps: 0,
+            failedCount: 0, deniedCount: 0, unrecoveredFailureCount: 0, additions: 0, deletions: 0
+        )
+        let longBody = String(
+            repeating: "This is a multi-line paragraph verifying narrow Stage wrapping and scroll bottom alignment when the right side panel takes most of the window width. ",
+            count: 5
+        )
+        let makeSpan: (String, Bool) -> FfiInlineSpan = { text, bold in
+            FfiInlineSpan(
+                text: text, bold: bold, italic: false, strikethrough: false,
+                inlineCode: false, linkUrl: nil, mathMl: nil, mathUnicode: nil, mathComplex: false
+            )
+        }
+        let heavyTableRows: [FfiTableRow] = (0..<5).map { r in
+            FfiTableRow(cells: [
+                FfiTableCell(spans: [makeSpan("M-0\(r + 1)", true)]),
+                FfiTableCell(spans: [makeSpan("Narrow Stage layout & toolbar constraint parity", false)]),
+                FfiTableCell(spans: [makeSpan("Reclaim 40pt horizontal inset and keep titleBreadcrumb strictly inside Stage segment.", false)]),
+            ])
+        }
+        var turns: [FfiStageTurn] = (0..<36).map { idx in
+            let seq = UInt64(idx * 4 + 1)
+            var blocks: [FfiRichBlock] = [
+                .heading(level: 3, spans: [makeSpan("Heading \(idx): Narrow Stage Verification", true)]),
+                .paragraph(spans: [makeSpan("Turn \(idx): \(longBody)", false)]),
+            ]
+            if idx == 35 {
+                blocks.append(
+                    .table(
+                        alignments: [.left, .left, .left],
+                        headers: [
+                            FfiTableCell(spans: [makeSpan("ID", true)]),
+                            FfiTableCell(spans: [makeSpan("Area", true)]),
+                            FfiTableCell(spans: [makeSpan("Verification", true)]),
+                        ],
+                        rows: heavyTableRows
+                    )
+                )
+            }
+            let reply = FfiTimelineItem.assistantMessage(
+                seq: seq + 1, itemId: "m_\(idx)", text: "Turn \(idx): \(longBody)",
+                streaming: false,
+                blocks: blocks,
+                timestampMs: 1_700_000_001
+            )
+            return FfiStageTurn(
+                key: "turn_\(idx)", turnIndex: UInt32(idx), anchorSeq: seq,
+                userPrompt: .userPrompt(
+                    seq: seq, messageId: "u_\(idx)", text: "Prompt \(idx)", displayText: "Prompt \(idx)",
+                    slashDirective: nil, badges: [], inferredBadges: [], blocks: [], timestampMs: nil
+                ),
+                agentMessage: nil, isCompactionCommand: false, foldedSteps: [],
+                workCounts: emptyCounts, workSummaryLabel: "", workSummaryLiveLabel: "",
+                workSummaryLiveDetail: nil, workSummaryIncludesFailure: false,
+                thoughtDurationMs: nil, workDurationMs: nil, turnDurationMs: nil,
+                terminalReply: reply, lastAssistantReply: reply, notices: [], compactions: [],
+                liveSegments: [.assistantMessage(key: "seg_\(idx)", item: reply)],
+                turnDiffs: [], hasError: false, hasUnrecoveredError: false, hasActiveItem: false,
+                startedAtMs: 1_700_000_000, completedAtMs: 1_700_000_001,
+                latestActivityMs: 1_700_000_001, latestVisibleProgressMs: 1_700_000_001
+            )
+        }
+        let activeItems: [FfiTimelineItem] = [
+            .assistantThinking(seq: 491, itemId: "th_1", text: "Checking toolbar and narrow stage", headline: "Checking", timestampMs: 1_700_000_010),
+            .toolCall(seq: 492, callId: "c1", status: .completed, summaryTitle: "Read OrbitStageContainerViewController.swift", previewBody: nil, detail: .fileRead(path: "apps/macos/Sources/Stage/OrbitStageContainerViewController.swift", startLine: nil, endLine: nil), stepDescriptor: nil, diffFiles: [], timestampMs: 1_700_000_011),
+            .assistantThinking(seq: 493, itemId: "th_2", text: "Still thinking...", headline: "Thinking", timestampMs: 1_700_000_012),
+        ]
+        let activeSummary = FfiWorkSummaryResult(counts: emptyCounts, label: "Worked", liveLabel: "Thinking…", liveDetail: nil, labelIncludesFailure: false)
+        turns.append(FfiStageTurn(
+            key: "turn_36", turnIndex: 36, anchorSeq: 490,
+            userPrompt: .userPrompt(
+                seq: 490, messageId: "u_36", text: "Narrow Stage active turn", displayText: "Narrow Stage active turn",
+                slashDirective: nil, badges: [], inferredBadges: [], blocks: [], timestampMs: nil
+            ),
+            agentMessage: nil, isCompactionCommand: false, foldedSteps: [],
+            workCounts: emptyCounts, workSummaryLabel: "Worked", workSummaryLiveLabel: "Thinking…",
+            workSummaryLiveDetail: nil, workSummaryIncludesFailure: false,
+            thoughtDurationMs: 4000, workDurationMs: nil, turnDurationMs: nil,
+            terminalReply: nil, lastAssistantReply: nil, notices: [], compactions: [],
+            liveSegments: [.stepGroup(key: "sg_36", firstSeq: 491, items: activeItems, summary: activeSummary, thoughtDurationMs: 4000, workDurationMs: nil, startedAtMs: 1_700_000_010, latestActivityMs: 1_700_000_012, hasFollowingContent: false, hasRunningStep: true, workOrdinal: 0, foldHint: nil)],
+            turnDiffs: [], hasError: false, hasUnrecoveredError: false, hasActiveItem: true,
+            startedAtMs: 1_700_000_010, completedAtMs: nil,
+            latestActivityMs: 1_700_000_012, latestVisibleProgressMs: 1_700_000_012
+        ))
+        store.stagePool.store(for: scope).applyFullStage(
+            FfiAgentStage(
+                revision: 1, hostId: scope.hostId, agent: agentCard, turns: turns,
+                pendingPermissions: [], pendingQuestions: [], sessionTurnDiffs: [],
+                insights: FfiSessionInsights(touchedFiles: [], backgroundTasks: [], subagents: [], detectedLocalUrls: []),
+                latestSeq: 500
+            )
+        )
+
+        let controller = MainWorkspaceWindowController(
+            store: store, preferences: prefs, isPrimaryWindow: false,
+            windowAutosaveName: "",
+            splitViewAutosaveName: "",
+            sidebarMigrationDefaultsKey: "orbit.test.sidebar.\(UUID().uuidString)",
+            onOpenCommandPalette: {}, onOpenSettings: {}
+        )
+        defer { controller.close() }
+        let win = try XCTUnwrap(controller.window)
+        win.setContentSize(NSSize(width: 1512, height: 949))
+        controller.showWindow(nil)
+        controller.stageController.viewDidAppear()
+        controller.applyInspectorCollapsed(false, animated: false)
+        win.layoutIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.30))
+
+        let splitView = controller.splitViewController.splitView
+        let panes = splitView.arrangedSubviews
+        let stageVC = controller.stageController
+        let scrollView = try XCTUnwrap(stageVC.conversationScrollViewForTest)
+        let docView = try XCTUnwrap(scrollView.documentView)
+
+        XCTAssertEqual(stageVC.outlineRailHostingView?.isHidden, false, "Outline rail should show on wide Stage")
+
+        func widestTextView(in root: NSView) -> NSTextView? {
+            var best: NSTextView?
+            func visit(_ view: NSView) {
+                if let tv = view as? NSTextView, !tv.isHidden, tv.frame.width > 40 {
+                    if best == nil || tv.frame.width > (best?.frame.width ?? 0) {
+                        best = tv
+                    }
+                }
+                for child in view.subviews {
+                    visit(child)
+                }
+            }
+            visit(root)
+            return best
+        }
+
+        // Verify wide Stage (Inspector closed, Overview docked -> laneWidth ~912pt > 808pt)
+        // centers BOTH the conversation column AND the bottom Composer symmetrically to 0pt delta.
+        controller.applyInspectorCollapsed(true, animated: false)
+        win.layoutIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+
+        let wideDockedLaneFrame = stageVC.conversationLaneView.frame
+        XCTAssertGreaterThan(wideDockedLaneFrame.width, 820, "Wide docked lane must exceed 740+68pt to exercise horizontal centering")
+        let bottomHost = try XCTUnwrap(stageVC.bottomDockHostingViewForTest)
+        let composerTV = try XCTUnwrap(widestTextView(in: bottomHost), "Expected rendered Composer NSTextView")
+        let wideDockedComposerRect = composerTV.convert(composerTV.bounds, to: stageVC.view)
+        let wideDockedLeftGutter = wideDockedComposerRect.minX - wideDockedLaneFrame.minX
+        let wideDockedRightGutter = wideDockedLaneFrame.maxX - wideDockedComposerRect.maxX
+        XCTAssertEqual(
+            wideDockedComposerRect.midX,
+            wideDockedLaneFrame.midX,
+            accuracy: 2.0,
+            "Wide docked Stage Composer must be centered inside conversationLaneView (not flush left)"
+        )
+        XCTAssertEqual(
+            wideDockedLeftGutter,
+            wideDockedRightGutter,
+            accuracy: 2.0,
+            "Wide docked Stage Composer left/right gutters must be symmetric"
+        )
+        let stageProseTV = try XCTUnwrap(
+            widestTextView(in: docView),
+            "Expected rendered full-width Stage prose NSTextView"
+        )
+        XCTAssertGreaterThan(stageProseTV.frame.width, 500, "Expected full-width assistant paragraph, not narrow user bubble")
+        let stageProseRect = stageProseTV.convert(stageProseTV.bounds, to: stageVC.view)
+        XCTAssertEqual(
+            wideDockedComposerRect.midX,
+            stageProseRect.midX,
+            accuracy: 2.0,
+            "Wide Stage Composer and conversation prose column must share the exact same center axis"
+        )
+
+        // Verify wide Stage with Overview CLOSED (laneWidth ~1232pt) also centers symmetrically.
+        prefs.isOverviewPanelOpen = false
+        stageVC.syncOverviewLayout(deferStoreMutations: false)
+        win.layoutIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+        let wideFullLaneFrame = stageVC.conversationLaneView.frame
+        XCTAssertGreaterThan(wideFullLaneFrame.width, 1100, "Undocked wide Stage lane should span full Stage width")
+        let wideFullComposerRect = composerTV.convert(composerTV.bounds, to: stageVC.view)
+        XCTAssertEqual(
+            wideFullComposerRect.midX,
+            wideFullLaneFrame.midX,
+            accuracy: 2.0,
+            "Undocked wide Stage Composer must stay centered inside full Stage lane"
+        )
+        prefs.isOverviewPanelOpen = true
+        stageVC.syncOverviewLayout(deferStoreMutations: false)
+
+        // Re-open Inspector for the narrow-Stage drag test below.
+        controller.applyInspectorCollapsed(false, animated: false)
+        win.layoutIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+
+        // Live-drag Divider 1 down to minimum Stage width (360pt) and settle.
+        OrbitMacResizePerformanceState.shared.isDraggingSplitDivider = true
+        for targetStageW: CGFloat in [750, 560, 440, 360] {
+            let sidebarEdge = panes[0].frame.maxX
+            splitView.setPosition(sidebarEdge + targetStageW, ofDividerAt: 1)
+            splitView.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+        }
+        OrbitMacResizePerformanceState.shared.isDraggingSplitDivider = false
+        controller.updateTitleBreadcrumbMaxWidth()
+        stageVC.finishLiveSplitDividerDrag()
+        win.layoutIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+
+        let narrowLaneFrame = stageVC.conversationLaneView.frame
+        let narrowComposerRect = composerTV.convert(composerTV.bounds, to: stageVC.view)
+        XCTAssertEqual(
+            narrowComposerRect.midX,
+            narrowLaneFrame.midX,
+            accuracy: 2.0,
+            "Narrow Stage Composer must remain symmetrically centered inside the 360pt lane"
+        )
+        XCTAssertGreaterThan(
+            narrowComposerRect.width,
+            285,
+            "Narrow Stage Composer must benefit from the reclaimed 14pt horizontal inset"
+        )
+
+        let div1X = panes[1].frame.maxX
+        let stageW = panes[1].frame.width
+        XCTAssertLessThanOrEqual(stageW, 365, "Stage should be squeezed to minimum thickness ~360pt")
+        XCTAssertEqual(stageVC.outlineRailHostingView?.isHidden, true, "Outline rail should tuck cleanly when Stage < 460pt")
+        XCTAssertLessThanOrEqual(
+            stageVC.conversationController.effectiveReadingColumnWidth ?? 740,
+            340,
+            "Resting reading column width must update for narrow Stage turn-height caching"
+        )
+
+        // Verify toolbar `titleBreadcrumb` stays strictly left of Divider 1 with room for `[☰ ···]`
+        // and `inspectorTabStrip` starts cleanly to the right of Divider 1!
+        let toolbar = try XCTUnwrap(win.toolbar)
+        let titleItem = try XCTUnwrap(toolbar.items.first(where: { $0.itemIdentifier == MainWorkspaceWindowController.ToolbarID.titleBreadcrumb }))
+        let titleView = try XCTUnwrap(titleItem.view)
+        let titleRect = titleView.convert(titleView.bounds, to: nil)
+        XCTAssertLessThanOrEqual(
+            titleRect.maxX,
+            div1X - 80,
+            "titleBreadcrumb (\(Int(titleRect.maxX))) must stay well left of Divider 1 (\(Int(div1X))) so [☰ ···] never collides with the divider"
+        )
+        let tabItem = try XCTUnwrap(toolbar.items.first(where: { $0.itemIdentifier == MainWorkspaceWindowController.ToolbarID.inspectorTabStrip }))
+        let tabView = try XCTUnwrap(tabItem.view)
+        let tabRect = tabView.convert(tabView.bounds, to: nil)
+        XCTAssertGreaterThanOrEqual(
+            tabRect.minX,
+            div1X - 1.0,
+            "inspectorTabStrip (\(Int(tabRect.minX))) must stay right of Divider 1 (\(Int(div1X)))"
+        )
+
+        // Verify exact scroll bottom pinning & zero phantom trailing white gap after narrow drag settle.
+        let clip = scrollView.contentView
+        let geo = OrbitMacStageScrollGeometry(
+            documentHeight: docView.frame.height,
+            visibleHeight: clip.bounds.height,
+            contentOriginY: clip.bounds.origin.y,
+            topInset: clip.contentInsets.top,
+            bottomInset: clip.contentInsets.bottom,
+            isFlipped: docView.isFlipped
+        )
+        XCTAssertLessThanOrEqual(geo.distanceFromBottom, 2.0, "Narrow Stage drag must preserve exact bottom pin")
+        XCTAssertTrue(stageVC.conversationController.isNearBottom)
+
+        // Widen back to wide Stage and verify Outline Rail restores + reading column width bucket updates.
+        let sidebarEdge = panes[0].frame.maxX
+        splitView.setPosition(sidebarEdge + 760, ofDividerAt: 1)
+        splitView.layoutSubtreeIfNeeded()
+        controller.updateTitleBreadcrumbMaxWidth()
+        stageVC.finishLiveSplitDividerDrag()
+        win.layoutIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.20))
+
+        XCTAssertEqual(stageVC.outlineRailHostingView?.isHidden, false, "Outline rail must restore when Stage widens >= 460pt")
+        XCTAssertGreaterThanOrEqual(
+            stageVC.conversationController.effectiveReadingColumnWidth ?? 0,
+            680,
+            "Resting reading column width must restore when Stage widens"
+        )
     }
 }
 

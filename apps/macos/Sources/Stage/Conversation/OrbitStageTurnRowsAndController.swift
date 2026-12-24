@@ -7,20 +7,64 @@ import SwiftUI
 // MARK: - Observable Stage Viewport Controller (Bridges AppKit Container & Native SwiftUI Stream)
 
 /// Key-stable visible turn bounds immune to index shifts when older pages prepend at index 0.
+/// Carries optional pixel- and velocity-expanded mount bounds (`mountedFirstKey` / `mountedLastKey`)
+/// computed by `OrbitStageViewportWindowPlanner` so fast trackpad flicks keep multi-viewport
+/// directional runway mounted without mid-flick teardown or white-screen flashes.
 struct OrbitVisibleTurnWindow: Equatable {
     let firstKey: String
     let lastKey: String
+    var mountedFirstKey: String? = nil
+    var mountedLastKey: String? = nil
 }
 
-/// Non-observed synchronous mirror of `overviewReserveWidth` read inside `OrbitStageLaneReserveLayout`
-/// so simultaneous AppKit width-constraint transitions and Overview reserve changes always observe
-/// the matching `(hostWidth, trailingReserve)` pair in the exact same synchronous layout pass.
-final class OrbitStageSyncReserveBox: Sendable {
-    private let state = OSAllocatedUnfairLock<CGFloat>(initialState: 0)
+/// Synchronous reading-lane geometry mirror read inside `OrbitStageLaneReserveLayout`:
+/// - At rest (`lockedLaneWidth == nil`): reserves `trailingReserve` for a docked Overview panel.
+/// - During `.lockedGlide` split transitions (`lockedLaneWidth != nil`): freezes ONLY the inner
+///   reading lane to `(lockedLaneWidth, lockedMinX)` while `conversationHostingView` & its
+///   `NSScrollView` stay permanently pinned to 100% full Stage width — so the scroll area,
+///   vertical scrollbar, hit-test region, and top Liquid Glass scroll-edge pocket NEVER shrink
+///   or teleport inward while still delivering 0 intermediate TextKit / SwiftUI reflows at 120fps.
+struct OrbitStageSyncLaneGeometry: Equatable, Sendable {
+    var trailingReserve: CGFloat = 0
+    var lockedLaneWidth: CGFloat? = nil
+    var lockedMinX: CGFloat = 0
+}
 
-    var trailingReserve: CGFloat {
+/// Non-observed synchronous mirror of Stage lane geometry read inside `OrbitStageLaneReserveLayout`
+/// so simultaneous AppKit width/split updates and Overview reserve switches always observe the
+/// exact matching `(hostWidth, laneGeometry)` pair in the same synchronous layout pass.
+final class OrbitStageSyncReserveBox: Sendable {
+    private let state = OSAllocatedUnfairLock<OrbitStageSyncLaneGeometry>(
+        initialState: OrbitStageSyncLaneGeometry()
+    )
+
+    var geometry: OrbitStageSyncLaneGeometry {
         get { state.withLock { $0 } }
         set { state.withLock { $0 = newValue } }
+    }
+
+    var trailingReserve: CGFloat {
+        get { state.withLock { $0.trailingReserve } }
+        set { state.withLock { $0.trailingReserve = newValue } }
+    }
+
+    func setLockedLane(width: CGFloat, minX: CGFloat) {
+        let clampedW = width.isFinite ? max(1, width) : 1
+        let clampedX = minX.isFinite ? max(0, minX) : 0
+        state.withLock {
+            $0.lockedLaneWidth = clampedW
+            $0.lockedMinX = clampedX
+        }
+    }
+
+    func clearLockedLane(trailingReserve: CGFloat? = nil) {
+        state.withLock {
+            $0.lockedLaneWidth = nil
+            $0.lockedMinX = 0
+            if let trailingReserve {
+                $0.trailingReserve = trailingReserve.isFinite ? max(0, trailingReserve) : 0
+            }
+        }
     }
 }
 
@@ -43,6 +87,15 @@ final class OrbitMacStageConversationController {
     var visibleTurnWindow: OrbitVisibleTurnWindow?
     var highlightedTurnKey: String?
     var bottomDockInset: CGFloat = 118
+    /// Resting effective reading-column width (`<= stageMaxReadingWidth`) quantized to
+    /// `OrbitStageTurnHeightCache.widthBucket` steps, updated ONLY when Stage settles at rest
+    /// (never mid-drag or mid-animation) so narrow panes keep accurate turn-height caches and
+    /// offscreen placeholder estimates without mixing `360pt` and `740pt` heights.
+    var effectiveReadingColumnWidth: CGFloat? = nil
+    /// Leaf-isolated revision observed ONLY by `OrbitMacStageTrailingReservePadding` to force a
+    /// synchronous Tick-0 layout pass when locking/unlocking the inner reading lane at unchanged
+    /// full-Stage host width (never bumped on intermediate 120Hz animation frames).
+    var laneLayoutRevision: UInt64 = 0
     var overviewReserveWidth: CGFloat = 0 {
         didSet {
             syncReserveBox.trailingReserve = overviewReserveWidth
@@ -54,6 +107,22 @@ final class OrbitMacStageConversationController {
     /// preserves the user's exact visible turn anchor without triggering any SwiftUI invalidation.
     @ObservationIgnored var onPrepareForWidthTransition: (() -> Void)?
     @ObservationIgnored var onDidEndWidthTransition: (() -> Void)?
+    /// Non-observed hook invoked immediately before idle progressive backfill mounts turns above
+    /// a scrolled-up viewport so `OrbitMacScrollViewObserver` preserves exact visual anchor position.
+    @ObservationIgnored var onPrepareForWindowMaterialize: (() -> Void)?
+
+    func bumpLaneLayoutRevision() {
+        laneLayoutRevision &+= 1
+    }
+
+    func updateRestingReadingColumnWidth(_ nextWidth: CGFloat) {
+        guard nextWidth.isFinite, nextWidth > 1 else { return }
+        let quantized = max(200, (nextWidth / 16.0).rounded() * 16.0)
+        if let existing = effectiveReadingColumnWidth, abs(existing - quantized) < 1.0 {
+            return
+        }
+        effectiveReadingColumnWidth = quantized
+    }
 
     func setOverviewReserveWidth(_ nextReserve: CGFloat) {
         let clamped = nextReserve.isFinite ? max(0, nextReserve) : 0

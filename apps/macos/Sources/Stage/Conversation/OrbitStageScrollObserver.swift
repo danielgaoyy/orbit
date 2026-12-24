@@ -12,6 +12,7 @@ struct OrbitMacStageScrollObserverBridge: View {
     let scopeKey: String
     let compactMode: Bool
     var isTurnWindowingActive: Bool = false
+    var shouldPreExpandWindowAtBottom: Bool = false
     var visibleTurnsOverride: [FfiStageTurn]? = nil
     let anchorRegistry: OrbitMacStageTurnAnchorRegistry
     let onFallbackScrollToTurn: (String) -> Void
@@ -45,6 +46,7 @@ struct OrbitMacStageScrollObserverBridge: View {
             canPaginateTop: canPaginateTop,
             isLoadingOlderTurns: isLoadingOlder,
             isTurnWindowingActive: isTurnWindowingActive,
+            shouldPreExpandWindowAtBottom: shouldPreExpandWindowAtBottom,
             scrollToBottomNonce: controller.scrollToBottomNonce,
             scrollToTurnKey: controller.scrollToTurnKey,
             scrollToTurnNonce: controller.scrollToTurnNonce,
@@ -71,6 +73,9 @@ struct OrbitMacStageScrollObserverBridge: View {
             onRegisterWidthTransitionEnd: { handler in
                 controller.onDidEndWidthTransition = handler
             },
+            onRegisterWindowMaterializePrep: { handler in
+                controller.onPrepareForWindowMaterialize = handler
+            },
             onFallbackScrollToTurn: onFallbackScrollToTurn,
             onReachedTop: { observedViewportWidth in
                 guard let stageStore,
@@ -84,12 +89,18 @@ struct OrbitMacStageScrollObserverBridge: View {
                 let palette = preferences.resolvedPalette(for: colorScheme)
                 let density = preferences.density
                 let maxColumnWidth = compactMode ? 680.0 : density.stageMaxReadingWidth
-                let horizontalInset: CGFloat = compactMode ? 14 : 34
                 let effectiveColumnWidth: CGFloat = {
                     guard let observedViewportWidth, observedViewportWidth > 0 else {
                         return maxColumnWidth
                     }
-                    return min(maxColumnWidth, max(200, observedViewportWidth - horizontalInset * 2))
+                    return max(
+                        200,
+                        OrbitStageLaneMetrics.readingColumnWidth(
+                            forLaneWidth: observedViewportWidth,
+                            maxReadingWidth: maxColumnWidth,
+                            compactMode: compactMode
+                        )
+                    )
                 }()
                 let proseWidth = max(200, floor(effectiveColumnWidth - 16))
                 let subagents = stageStore.insights?.subagents ?? []
@@ -131,6 +142,217 @@ private final class OrbitMacScrollProbeView: NSView {
     }
 }
 
+// MARK: - Pixel-Height + Scroll-Velocity Viewport Window Planner (Zero White Screen at 120Hz)
+
+/// Pure, unit-testable sliding-window planner for long (`> 32`-turn) conversations.
+/// Uses **pixel-height margins + directional scroll velocity lookahead** instead of a fixed
+/// 2-turn count so rapid macOS trackpad flicks pre-mount multi-viewport runway well ahead of the
+/// visible viewport, suppress redundant SwiftUI updates while scrolling inside the mounted runway,
+/// avoid tearing down passed turns during active momentum, and cleanly trim far-offscreen turns
+/// once scrolling settles.
+enum OrbitStageViewportWindowPlanner {
+    struct Plan: Equatable {
+        let visibleRange: ClosedRange<Int>
+        let mountedRange: ClosedRange<Int>
+    }
+
+    enum Decision: Equatable {
+        case keepCurrent
+        case update(Plan)
+    }
+
+    static let minimumViewportHeightPt: CGFloat = 480
+    static let triggerBaseAbovePt: CGFloat = 960
+    static let triggerBaseBelowPt: CGFloat = 960
+    static let triggerViewportMultiplier: CGFloat = 1.35
+    static let triggerVelocitySeconds: CGFloat = 0.35
+    static let triggerVelocityCapPt: CGFloat = 2_400
+
+    static let refillBaseAbovePt: CGFloat = 2_200
+    static let refillBaseBelowPt: CGFloat = 2_200
+    static let refillViewportMultiplier: CGFloat = 2.8
+    static let refillVelocitySeconds: CGFloat = 0.50
+    static let refillVelocityCapPt: CGFloat = 3_400
+
+    static let minTriggerTurnsOverscan: Int = 2
+    static let minRefillTurnsOverscan: Int = 6
+    static let maxLiveMountedTurns: Int = 48
+    static let restingTrimThresholdTurns: Int = 36
+    static let minimumTrimSavingsTurns: Int = 5
+
+    static func resolveTurnIndexRange(
+        framesByKey: [String: CGRect],
+        orderedTurnKeys: [String],
+        topY: CGFloat,
+        bottomY: CGFloat
+    ) -> ClosedRange<Int>? {
+        let count = orderedTurnKeys.count
+        guard count > 0, !framesByKey.isEmpty else { return nil }
+        let clampedTop = min(topY, bottomY)
+        let clampedBottom = max(topY, bottomY)
+
+        var lo = 0
+        var hi = count - 1
+        var firstVisible: Int?
+        var missing = false
+        while lo <= hi {
+            let mid = (lo + hi) >> 1
+            guard let rect = framesByKey[orderedTurnKeys[mid]] else {
+                missing = true
+                break
+            }
+            if rect.maxY >= clampedTop {
+                firstVisible = mid
+                hi = mid - 1
+            } else {
+                lo = mid + 1
+            }
+        }
+        if !missing, let startIdx = firstVisible {
+            var endIdx = startIdx
+            var elo = startIdx
+            var ehi = count - 1
+            while elo <= ehi {
+                let mid = (elo + ehi) >> 1
+                guard let rect = framesByKey[orderedTurnKeys[mid]] else {
+                    missing = true
+                    break
+                }
+                if rect.minY <= clampedBottom {
+                    endIdx = mid
+                    elo = mid + 1
+                } else {
+                    ehi = mid - 1
+                }
+            }
+            if !missing {
+                return startIdx...max(startIdx, endIdx)
+            }
+        }
+
+        var firstIdx: Int?
+        var lastIdx: Int?
+        var nearestIdx: Int?
+        var nearestDistance: CGFloat = .greatestFiniteMagnitude
+        for (idx, key) in orderedTurnKeys.enumerated() {
+            guard let rect = framesByKey[key] else { continue }
+            let dist = abs(rect.minY - clampedTop)
+            if dist < nearestDistance {
+                nearestDistance = dist
+                nearestIdx = idx
+            }
+            if rect.maxY >= clampedTop && rect.minY <= clampedBottom {
+                if firstIdx == nil { firstIdx = idx }
+                lastIdx = idx
+            }
+        }
+        if let firstIdx, let lastIdx {
+            return firstIdx...lastIdx
+        }
+        if let nearestIdx {
+            return nearestIdx...nearestIdx
+        }
+        return nil
+    }
+
+    static func plan(
+        framesByKey: [String: CGRect],
+        orderedTurnKeys: [String],
+        topY: CGFloat,
+        visibleHeight: CGFloat,
+        velocityPtPerSec: CGFloat,
+        isActivelyScrolling: Bool,
+        currentMountedRange: ClosedRange<Int>?
+    ) -> Decision? {
+        let count = orderedTurnKeys.count
+        guard count > 0, !framesByKey.isEmpty else { return nil }
+        let maxIdx = count - 1
+        let vh = max(minimumViewportHeightPt, visibleHeight.isFinite ? visibleHeight : minimumViewportHeightPt)
+        let safeTopY = topY.isFinite ? topY : 0
+        let bottomY = safeTopY + vh
+        guard let visibleRange = resolveTurnIndexRange(
+            framesByKey: framesByKey,
+            orderedTurnKeys: orderedTurnKeys,
+            topY: safeTopY,
+            bottomY: bottomY
+        ) else {
+            return nil
+        }
+
+        let safeVelocity = velocityPtPerSec.isFinite ? velocityPtPerSec : 0
+        let upwardSpeed = max(0, -safeVelocity)
+        let downwardSpeed = max(0, safeVelocity)
+
+        let triggerAbove = max(triggerBaseAbovePt, vh * triggerViewportMultiplier)
+            + min(triggerVelocityCapPt, upwardSpeed * triggerVelocitySeconds)
+        let triggerBelow = max(triggerBaseBelowPt, vh * triggerViewportMultiplier)
+            + min(triggerVelocityCapPt, downwardSpeed * triggerVelocitySeconds)
+        let pixelRequired = resolveTurnIndexRange(
+            framesByKey: framesByKey,
+            orderedTurnKeys: orderedTurnKeys,
+            topY: safeTopY - triggerAbove,
+            bottomY: bottomY + triggerBelow
+        ) ?? visibleRange
+        let requiredLo = max(0, min(pixelRequired.lowerBound, visibleRange.lowerBound - minTriggerTurnsOverscan))
+        let requiredHi = min(maxIdx, max(pixelRequired.upperBound, visibleRange.upperBound + minTriggerTurnsOverscan))
+        let requiredRange = requiredLo...requiredHi
+
+        func resolveDesiredRange(upSpeed: CGFloat, downSpeed: CGFloat) -> ClosedRange<Int> {
+            let refillAbove = max(refillBaseAbovePt, vh * refillViewportMultiplier)
+                + min(refillVelocityCapPt, upSpeed * refillVelocitySeconds)
+            let refillBelow = max(refillBaseBelowPt, vh * refillViewportMultiplier)
+                + min(refillVelocityCapPt, downSpeed * refillVelocitySeconds)
+            let pixelDesired = resolveTurnIndexRange(
+                framesByKey: framesByKey,
+                orderedTurnKeys: orderedTurnKeys,
+                topY: safeTopY - refillAbove,
+                bottomY: bottomY + refillBelow
+            ) ?? visibleRange
+            let desLo = max(0, min(pixelDesired.lowerBound, visibleRange.lowerBound - minRefillTurnsOverscan))
+            let desHi = min(maxIdx, max(pixelDesired.upperBound, visibleRange.upperBound + minRefillTurnsOverscan))
+            return desLo...desHi
+        }
+
+        if let current = currentMountedRange,
+           current.lowerBound <= requiredRange.lowerBound,
+           current.upperBound >= requiredRange.upperBound {
+            if isActivelyScrolling {
+                return .keepCurrent
+            }
+            if current.count > restingTrimThresholdTurns {
+                let restingDesired = resolveDesiredRange(upSpeed: 0, downSpeed: 0)
+                if restingDesired.count + minimumTrimSavingsTurns <= current.count {
+                    return .update(Plan(visibleRange: visibleRange, mountedRange: restingDesired))
+                }
+            }
+            return .keepCurrent
+        }
+
+        var nextMounted = resolveDesiredRange(upSpeed: upwardSpeed, downSpeed: downwardSpeed)
+        if isActivelyScrolling, let current = currentMountedRange {
+            let unionLo = min(current.lowerBound, nextMounted.lowerBound)
+            let unionHi = max(current.upperBound, nextMounted.upperBound)
+            let unionCount = unionHi - unionLo + 1
+            if unionCount <= maxLiveMountedTurns {
+                nextMounted = unionLo...unionHi
+            } else if safeVelocity <= 0 {
+                // Scrolling UP (toward index 0): keep leading edge `unionLo`, trim far trailing edge.
+                let cappedHi = min(maxIdx, max(nextMounted.upperBound, unionLo + maxLiveMountedTurns - 1))
+                nextMounted = unionLo...cappedHi
+            } else {
+                // Scrolling DOWN (toward `maxIdx`): keep leading edge `unionHi`, trim far trailing edge.
+                let cappedLo = max(0, min(nextMounted.lowerBound, unionHi - maxLiveMountedTurns + 1))
+                nextMounted = cappedLo...unionHi
+            }
+        }
+
+        if currentMountedRange == nextMounted {
+            return .keepCurrent
+        }
+        return .update(Plan(visibleRange: visibleRange, mountedRange: nextMounted))
+    }
+}
+
 struct OrbitMacScrollViewObserver: NSViewRepresentable {
     static func isContentShrinkBoundsClamp(
         heightDelta: CGFloat,
@@ -144,7 +366,8 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
     }
 
     /// Returns `true` when an upward `origin.y` shift was caused by window/pane resize or clip-view
-    /// re-anchoring rather than an explicit user scroll gesture, so `isPinnedToBottom` stays locked.
+    /// re-anchoring rather than an explicit user scroll gesture (including scrollbar thumb dragging),
+    /// so `isPinnedToBottom` stays locked during resizes without fighting scrollbar knob drags.
     static func shouldPreserveBottomPinOnResize(
         isLiveResize: Bool,
         visibleHeightDelta: CGFloat,
@@ -152,6 +375,29 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
     ) -> Bool {
         guard !hasUpwardWheelIntent else { return false }
         return isLiveResize || abs(visibleHeightDelta) > 0.5
+    }
+
+    /// Distinguishes genuine AppKit live-resize / split-divider tracking from dragging the native
+    /// `NSScroller` thumb/track inside `.eventTracking` runloop mode (where `visibleHeightDelta`
+    /// and `heightDelta` are both ~0 while only `contentOriginY` moves).
+    static func isEffectiveLiveResize(
+        isSplitOrWindowLiveResize: Bool,
+        isLiveScrolling: Bool,
+        isEventTrackingRunLoop: Bool,
+        visibleHeightDelta: CGFloat,
+        heightDelta: CGFloat,
+        isMouseDragEvent: Bool
+    ) -> Bool {
+        if isSplitOrWindowLiveResize {
+            return true
+        }
+        guard !isLiveScrolling && isEventTrackingRunLoop else {
+            return false
+        }
+        if isMouseDragEvent && abs(visibleHeightDelta) <= 0.5 && abs(heightDelta) <= 0.5 {
+            return false
+        }
+        return abs(visibleHeightDelta) > 0.5 || abs(heightDelta) > 0.5
     }
 
     let scopeKey: String
@@ -164,6 +410,7 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
     let canPaginateTop: Bool
     let isLoadingOlderTurns: Bool
     var isTurnWindowingActive: Bool = false
+    var shouldPreExpandWindowAtBottom: Bool = false
     let scrollToBottomNonce: Int
     let scrollToTurnKey: String?
     let scrollToTurnNonce: Int
@@ -174,6 +421,7 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
     let onVisibleTurnWindowChanged: (OrbitVisibleTurnWindow?) -> Void
     var onRegisterWidthTransitionPrep: ((@escaping @MainActor () -> Void) -> Void)? = nil
     var onRegisterWidthTransitionEnd: ((@escaping @MainActor () -> Void) -> Void)? = nil
+    var onRegisterWindowMaterializePrep: ((@escaping @MainActor () -> Void) -> Void)? = nil
     let onFallbackScrollToTurn: (String) -> Void
     let onReachedTop: (CGFloat?) -> Void
 
@@ -213,6 +461,7 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
         private var onFallbackScrollToTurn: ((String) -> Void)?
         private var onTop: ((CGFloat?) -> Void)?
         private var orderedTurnKeys: [String] = []
+        private var turnIndexByKey: [String: Int] = [:]
         private var anchorRegistry: OrbitMacStageTurnAnchorRegistry?
 
         private var lastScopeKey: String = ""
@@ -234,6 +483,9 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
         private var lastReportedVisibleRange: ClosedRange<Int>?
         private var lastReportedVisibleWindow: OrbitVisibleTurnWindow?
         private var lastReportedVisibleTurnCount: Int = 0
+        private var scrollVelocityPtPerSec: CGFloat = 0
+        private var lastVelocitySampleMediaTime: CFTimeInterval = 0
+        private var postScrollTrimWorkItem: DispatchWorkItem?
 
         private var isPinnedToBottom: Bool = true
         private var isLiveScrolling: Bool = false
@@ -244,6 +496,7 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
         private var canPaginateTop: Bool = false
         private var lastIsLoadingOlderTurns: Bool = false
         private var isTurnWindowingActive: Bool = false
+        private var shouldPreExpandWindowAtBottom: Bool = false
         private var topPaginationLatched: Bool = false
         private var initialScrollToken: UInt64 = 0
         private var explicitScrollBottomToken: UInt64 = 0
@@ -252,6 +505,7 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
         private static let prependMaxStabilizeDuration: TimeInterval = 1.10
         private static let windowMaterializeQuietSettleDelay: TimeInterval = 0.20
         private static let windowMaterializeMaxDuration: TimeInterval = 0.60
+        private static let postScrollTrimDelay: TimeInterval = 0.24
 
         private var lastStablePrependAnchor: OrbitPrependAnchorState?
         private var lastStablePrependFirstKey: String?
@@ -266,6 +520,7 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
         deinit {
             prependSettleWorkItem?.cancel()
             windowMaterializeSettleWorkItem?.cancel()
+            postScrollTrimWorkItem?.cancel()
             if let boundsObserver { NotificationCenter.default.removeObserver(boundsObserver) }
             if let clipFrameObserver { NotificationCenter.default.removeObserver(clipFrameObserver) }
             if let docFrameObserver { NotificationCenter.default.removeObserver(docFrameObserver) }
@@ -284,6 +539,9 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
             }
             rep.onRegisterWidthTransitionEnd? { [weak self] in
                 self?.finishWidthTransitionSync()
+            }
+            rep.onRegisterWindowMaterializePrep? { [weak self] in
+                self?.armWindowMaterializeAnchorIfNeeded()
             }
             if anchorRegistry !== rep.anchorRegistry {
                 anchorRegistry?.onFrameUpdated = nil
@@ -313,6 +571,7 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
             canPaginateTop = rep.canPaginateTop
             lastIsLoadingOlderTurns = rep.isLoadingOlderTurns
             isTurnWindowingActive = rep.isTurnWindowingActive
+            shouldPreExpandWindowAtBottom = rep.shouldPreExpandWindowAtBottom
 
             let turnsOrderChanged = !scopeChanged && rep.turnsOrderVersion != lastTurnsOrderVersion
             let keysChanged = scopeChanged
@@ -324,6 +583,12 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
                 || orderedTurnKeys.last != rep.orderedTurnKeys.last
             if keysChanged {
                 orderedTurnKeys = rep.orderedTurnKeys
+                var nextIndexMap: [String: Int] = [:]
+                nextIndexMap.reserveCapacity(rep.orderedTurnKeys.count)
+                for (idx, key) in rep.orderedTurnKeys.enumerated() {
+                    nextIndexMap[key] = idx
+                }
+                turnIndexByKey = nextIndexMap
                 rep.anchorRegistry.prune(keeping: Set(rep.orderedTurnKeys))
                 if !prependChanged && !scopeChanged && prevOrderedKeys.first != rep.orderedTurnKeys.first {
                     lastStablePrependFirstKey = rep.orderedTurnKeys.first
@@ -365,6 +630,10 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
                 lastReportedVisibleRange = nil
                 lastReportedVisibleWindow = nil
                 lastReportedVisibleTurnCount = 0
+                scrollVelocityPtPerSec = 0
+                lastVelocitySampleMediaTime = 0
+                postScrollTrimWorkItem?.cancel()
+                postScrollTrimWorkItem = nil
                 DispatchQueue.main.async { [weak self] in
                     self?.onNearBottom?(true)
                     self?.onVisibleTurnWindowChanged?(nil)
@@ -495,7 +764,10 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     self.isLiveScrolling = false
+                    self.scrollVelocityPtPerSec = 0
+                    self.lastVelocitySampleMediaTime = 0
                     self.handleBoundsDidChange()
+                    self.schedulePostScrollWindowTrimIfNeeded()
                 }
             }
 
@@ -549,50 +821,83 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
             }
         }
 
-        private func publishVisibleTurnWindow(for range: ClosedRange<Int>?) {
-            guard pendingPrepend == nil else { return }
-            let nextWindow: OrbitVisibleTurnWindow? = {
-                guard let range,
-                      orderedTurnKeys.indices.contains(range.lowerBound),
-                      orderedTurnKeys.indices.contains(range.upperBound) else {
-                    return nil
-                }
-                return OrbitVisibleTurnWindow(
-                    firstKey: orderedTurnKeys[range.lowerBound],
-                    lastKey: orderedTurnKeys[range.upperBound]
-                )
-            }()
-            let prevRange = lastReportedVisibleRange
-            if let prev = prevRange,
-               let next = range,
-               lastReportedVisibleWindow != nil,
-               lastReportedVisibleTurnCount == orderedTurnKeys.count {
-                // Slide windowed turns in small 2-turn increments during live 120Hz scrolling so
-                // upward flicks trickle turns smoothly with >= 4 buffered turns always ahead.
-                // NEVER suppress transitions that reach the first or last turn boundary (otherwise
-                // smaller windowed conversations could get trapped away from the bottom turn).
-                let maxIdx = orderedTurnKeys.count - 1
-                let reachedTopBoundary = (next.lowerBound == 0 && prev.lowerBound > 0)
-                let reachedBottomBoundary = (next.upperBound == maxIdx && prev.upperBound < maxIdx)
-                let hysteresis = 2
-                if !reachedTopBoundary
-                    && !reachedBottomBoundary
-                    && abs(prev.lowerBound - next.lowerBound) < hysteresis
-                    && abs(prev.upperBound - next.upperBound) < hysteresis {
-                    return
-                }
-            } else if lastReportedVisibleWindow == nil && nextWindow == nil {
+        private func currentPublishedMountedRange() -> ClosedRange<Int>? {
+            guard let existing = lastReportedVisibleWindow,
+                  !orderedTurnKeys.isEmpty else {
+                return nil
+            }
+            let firstKey = existing.mountedFirstKey ?? existing.firstKey
+            let lastKey = existing.mountedLastKey ?? existing.lastKey
+            guard let lo = turnIndexByKey[firstKey] ?? turnIndexByKey[existing.firstKey],
+                  let hi = turnIndexByKey[lastKey] ?? turnIndexByKey[existing.lastKey] else {
+                return nil
+            }
+            return min(lo, hi)...max(lo, hi)
+        }
+
+        private func schedulePostScrollWindowTrimIfNeeded() {
+            guard isTurnWindowingActive,
+                  let mounted = currentPublishedMountedRange(),
+                  mounted.count > OrbitStageViewportWindowPlanner.restingTrimThresholdTurns else {
+                postScrollTrimWorkItem?.cancel()
+                postScrollTrimWorkItem = nil
                 return
             }
+            postScrollTrimWorkItem?.cancel()
+            let item = DispatchWorkItem { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self,
+                          !self.isLiveScrolling,
+                          !OrbitMacScrollPhysicsController.shared.isActivelyScrolling else {
+                        return
+                    }
+                    self.postScrollTrimWorkItem = nil
+                    self.scrollVelocityPtPerSec = 0
+                    self.updateActiveTurnFromCurrentBounds()
+                }
+            }
+            postScrollTrimWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.postScrollTrimDelay, execute: item)
+        }
+
+        private func publishVisibleTurnWindowPlan(_ plan: OrbitStageViewportWindowPlanner.Plan?) {
+            guard pendingPrepend == nil else { return }
+            guard let plan else {
+                guard lastReportedVisibleWindow != nil else { return }
+                lastReportedVisibleRange = nil
+                lastReportedVisibleWindow = nil
+                lastReportedVisibleTurnCount = orderedTurnKeys.count
+                DispatchQueue.main.async { [weak self] in
+                    self?.onVisibleTurnWindowChanged?(nil)
+                }
+                return
+            }
+            guard orderedTurnKeys.indices.contains(plan.visibleRange.lowerBound),
+                  orderedTurnKeys.indices.contains(plan.visibleRange.upperBound),
+                  orderedTurnKeys.indices.contains(plan.mountedRange.lowerBound),
+                  orderedTurnKeys.indices.contains(plan.mountedRange.upperBound) else {
+                return
+            }
+            let nextWindow = OrbitVisibleTurnWindow(
+                firstKey: orderedTurnKeys[plan.visibleRange.lowerBound],
+                lastKey: orderedTurnKeys[plan.visibleRange.upperBound],
+                mountedFirstKey: orderedTurnKeys[plan.mountedRange.lowerBound],
+                mountedLastKey: orderedTurnKeys[plan.mountedRange.upperBound]
+            )
+            if lastReportedVisibleWindow == nextWindow
+                && lastReportedVisibleTurnCount == orderedTurnKeys.count {
+                return
+            }
+            let prevMounted = currentPublishedMountedRange()
             let expandedUpward: Bool = {
-                guard !isPinnedToBottom, let next = range else { return false }
-                guard let prev = prevRange else { return true }
-                return next.lowerBound < prev.lowerBound
+                guard !isPinnedToBottom else { return false }
+                guard let prev = prevMounted else { return true }
+                return plan.mountedRange.lowerBound < prev.lowerBound
             }()
             if expandedUpward {
                 armWindowMaterializeAnchorIfNeeded()
             }
-            lastReportedVisibleRange = range
+            lastReportedVisibleRange = plan.visibleRange
             lastReportedVisibleWindow = nextWindow
             lastReportedVisibleTurnCount = orderedTurnKeys.count
             DispatchQueue.main.async { [weak self] in
@@ -644,7 +949,7 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
         }
 
         /// Captures the currently visible top turn immediately before a split-pane width transition
-        /// changes the reading column width so scrolled-up readers stay anchored to the exact turn
+        /// changes the reading column width so scrolled-up readers stay anchored to the exact line
         /// they were viewing across re-wrapping (applies to conversations of any turn count).
         func armWidthTransitionAnchorIfNeeded() {
             guard !isPinnedToBottom,
@@ -660,7 +965,8 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
                 scrollView: scrollView,
                 docView: docView,
                 turnKeys: orderedTurnKeys,
-                token: token
+                token: token,
+                scaleIntraOffsetWithHeight: true
             )
             guard anchor.anchorTurnKey != nil else { return }
             windowMaterializeAnchor = anchor
@@ -669,6 +975,9 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
 
         func finishWidthTransitionSync() {
             guard !isLiveScrolling, !isRestoringPrepend else { return }
+            if windowMaterializeAnchor?.scaleIntraOffsetWithHeight == true {
+                cancelWindowMaterializeAnchor()
+            }
             if isPinnedToBottom {
                 followBottomForwardIfPinned()
             } else {
@@ -742,7 +1051,7 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
                     }
                     if settled {
                         self.initialScrollSettled = true
-                        if !firstPassOk {
+                        if !firstPassOk || (self.shouldPreExpandWindowAtBottom && self.lastReportedVisibleWindow == nil) {
                             self.updateActiveTurnFromCurrentBounds()
                         }
                     }
@@ -903,12 +1212,17 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
             // Eagerly move the mounted turn window onto `key` so long windowed transcripts never
             // scroll into a blank viewport of `Color.clear` placeholders during the 0.2s jump.
             if (isTurnWindowingActive || orderedTurnKeys.count > OrbitMacStageConversationView.longTranscriptWindowThreshold),
-               orderedTurnKeys.contains(key) {
-                let targetWindow = OrbitVisibleTurnWindow(firstKey: key, lastKey: key)
+               let idx = turnIndexByKey[key] ?? orderedTurnKeys.firstIndex(of: key) {
+                let lo = max(0, idx - OrbitMacStageConversationView.restingBottomOverscanAbove)
+                let hi = min(orderedTurnKeys.count - 1, idx + OrbitMacStageConversationView.restingBottomOverscanBelow)
+                let targetWindow = OrbitVisibleTurnWindow(
+                    firstKey: key,
+                    lastKey: key,
+                    mountedFirstKey: orderedTurnKeys[lo],
+                    mountedLastKey: orderedTurnKeys[hi]
+                )
                 lastReportedVisibleWindow = targetWindow
-                if let idx = orderedTurnKeys.firstIndex(of: key) {
-                    lastReportedVisibleRange = idx...idx
-                }
+                lastReportedVisibleRange = idx...idx
                 lastReportedVisibleTurnCount = orderedTurnKeys.count
                 DispatchQueue.main.async { [weak self] in
                     self?.onVisibleTurnWindowChanged?(targetWindow)
@@ -961,12 +1275,14 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
             scrollView: NSScrollView,
             docView: NSView,
             turnKeys: [String],
-            token: UInt64
+            token: UInt64,
+            scaleIntraOffsetWithHeight: Bool = false
         ) -> OrbitPrependAnchorState {
             let geometry = makeGeometry(scrollView: scrollView, docView: docView)
             let topY = geometry.distanceFromTop
             var anchorKey: String?
             var anchorPrevMinY: CGFloat = 0
+            var anchorPrevHeight: CGFloat = 0
             var intraOffset: CGFloat = 0
             if let anchorRegistry {
                 let resolvedKey = OrbitMacStageLogic.resolveActiveVisibleTurnKey(
@@ -977,13 +1293,16 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
                 if let resolved = resolvedKey, let rect = anchorRegistry.frame(for: resolved) {
                     anchorKey = resolved
                     anchorPrevMinY = rect.minY
+                    anchorPrevHeight = rect.height
                     intraOffset = topY - rect.minY
                 }
             }
             return OrbitPrependAnchorState(
                 anchorTurnKey: anchorKey,
                 lastAnchorMinY: anchorPrevMinY,
+                lastAnchorHeight: anchorPrevHeight,
                 anchorIntraOffsetY: intraOffset,
+                scaleIntraOffsetWithHeight: scaleIntraOffsetWithHeight,
                 lastDocHeight: docView.frame.height,
                 lastObservedTopY: topY,
                 token: token,
@@ -1247,17 +1566,40 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
             let deltaFromLast = geometry.isFlipped
                 ? (geometry.contentOriginY - lastKnownOriginY)
                 : (lastKnownOriginY - geometry.contentOriginY)
-            let isLiveResize = OrbitMacResizePerformanceState.shared.isSplitOrLiveResizeActive(for: scrollView.window)
-                || (!isLiveScrolling && RunLoop.main.currentMode == .eventTracking)
+            let currentEvent = NSApp?.currentEvent
+            let isMouseDragEvent = currentEvent?.type == .leftMouseDragged || currentEvent?.type == .leftMouseDown
+            let isLiveResize = OrbitMacScrollViewObserver.isEffectiveLiveResize(
+                isSplitOrWindowLiveResize: OrbitMacResizePerformanceState.shared.isSplitOrLiveResizeActive(for: scrollView.window),
+                isLiveScrolling: isLiveScrolling,
+                isEventTrackingRunLoop: RunLoop.main.currentMode == .eventTracking,
+                visibleHeightDelta: visibleHeightDelta,
+                heightDelta: heightDelta,
+                isMouseDragEvent: isMouseDragEvent
+            )
             let hasUpwardWheelIntent: Bool = {
                 guard geometry.scrollableHeight > 16,
-                      let ev = NSApp?.currentEvent,
+                      let ev = currentEvent,
                       ev.type == .scrollWheel,
                       ev.window === scrollView.window else {
                     return false
                 }
                 return ev.scrollingDeltaY > 0.5
             }()
+            // Track smoothed vertical scroll velocity (negative = scrolling UP toward older turns,
+            // positive = scrolling DOWN toward newer turns) for directional window lookahead.
+            let now = CACurrentMediaTime()
+            if !isLiveResize && abs(deltaFromLast) > 0.25 {
+                let dt = now - lastVelocitySampleMediaTime
+                if lastVelocitySampleMediaTime > 0 && dt > 0.001 && dt < 0.16 {
+                    let instant = max(-12_000, min(12_000, deltaFromLast / CGFloat(dt)))
+                    scrollVelocityPtPerSec = scrollVelocityPtPerSec * 0.45 + instant * 0.55
+                } else {
+                    scrollVelocityPtPerSec = max(-8_000, min(8_000, deltaFromLast * 60.0))
+                }
+                lastVelocitySampleMediaTime = now
+            } else if lastVelocitySampleMediaTime > 0 && (now - lastVelocitySampleMediaTime) > 0.16 {
+                scrollVelocityPtPerSec = 0
+            }
             // Only fold genuine user scroll gestures into `windowMaterializeAnchor`; never let
             // AppKit's resize/width-transition bounds clamping corrupt `anchorIntraOffsetY`!
             if var materialize = windowMaterializeAnchor,
@@ -1328,6 +1670,9 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
 
             publishNearBottom(geometry.isNearBottom)
             updateActiveTurn(using: geometry)
+            if isTurnWindowingActive && !isLiveScrolling {
+                schedulePostScrollWindowTrimIfNeeded()
+            }
 
             if geometry.distanceFromTop > OrbitMacStageLogic.topPaginateThresholdPx + 60 {
                 topPaginationLatched = false
@@ -1368,98 +1713,36 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
             )
             publishActiveTurn(resolved)
 
-            // Keep `visibleTurnWindow` populated whenever windowing is active or scrolled away from
-            // bottom so crossing `longTranscriptWindowThreshold` or scrolling down in heavy 4–8 turn
-            // transcripts ALWAYS tracks visible turns and materializes the bottom turn reliably.
-            if (isTurnWindowingActive || orderedTurnKeys.count > OrbitMacStageConversationView.windowingTurnThreshold)
-                && (!isPinnedToBottom
-                    || isTurnWindowingActive
-                    || orderedTurnKeys.count > OrbitMacStageConversationView.longTranscriptWindowThreshold) {
-                let range = resolveVisibleTurnIndexRange(
-                    framesByKey: anchorRegistry.framesByKey,
-                    orderedTurnKeys: orderedTurnKeys,
-                    topY: geometry.distanceFromTop,
-                    bottomY: geometry.distanceFromTop + geometry.visibleHeight
-                )
-                publishVisibleTurnWindow(for: range)
+            // Plan pixel+velocity-buffered mounted turn window ONLY while turn windowing is active.
+            // - Standard `<= 32`-turn conversations drop `isTurnWindowingActive` to `false` once
+            //   progressive backfill finishes, incurring 0 windowing work during steady-state 120Hz scrolling.
+            // - While resting at bottom on Frame 0 (`!initialScrollSettled`), defer expansion so
+            //   conversation switches stay instant (<10ms), then pre-expand resting runway on settle
+            //   for long (`> 32`-turn) transcripts.
+            if isTurnWindowingActive {
+                let shouldPlanNow = !isPinnedToBottom
+                    || (shouldPreExpandWindowAtBottom && initialScrollSettled)
+                if shouldPlanNow {
+                    let activelyScrolling = isLiveScrolling
+                        || OrbitMacScrollPhysicsController.shared.isActivelyScrolling
+                        || RunLoop.main.currentMode == .eventTracking
+                    if let decision = OrbitStageViewportWindowPlanner.plan(
+                        framesByKey: anchorRegistry.framesByKey,
+                        orderedTurnKeys: orderedTurnKeys,
+                        topY: geometry.distanceFromTop,
+                        visibleHeight: geometry.visibleHeight,
+                        velocityPtPerSec: scrollVelocityPtPerSec,
+                        isActivelyScrolling: activelyScrolling,
+                        currentMountedRange: currentPublishedMountedRange()
+                    ) {
+                        if case let .update(plan) = decision {
+                            publishVisibleTurnWindowPlan(plan)
+                        }
+                    }
+                }
             } else if lastReportedVisibleWindow != nil {
-                publishVisibleTurnWindow(for: nil)
+                publishVisibleTurnWindowPlan(nil)
             }
-        }
-
-        private func resolveVisibleTurnIndexRange(
-            framesByKey: [String: CGRect],
-            orderedTurnKeys: [String],
-            topY: CGFloat,
-            bottomY: CGFloat
-        ) -> ClosedRange<Int>? {
-            let count = orderedTurnKeys.count
-            guard count > 0, !framesByKey.isEmpty else { return nil }
-
-            var lo = 0
-            var hi = count - 1
-            var firstVisible: Int?
-            var missing = false
-            while lo <= hi {
-                let mid = (lo + hi) >> 1
-                guard let rect = framesByKey[orderedTurnKeys[mid]] else {
-                    missing = true
-                    break
-                }
-                if rect.maxY >= topY {
-                    firstVisible = mid
-                    hi = mid - 1
-                } else {
-                    lo = mid + 1
-                }
-            }
-            if !missing, let startIdx = firstVisible {
-                var endIdx = startIdx
-                var elo = startIdx
-                var ehi = count - 1
-                while elo <= ehi {
-                    let mid = (elo + ehi) >> 1
-                    guard let rect = framesByKey[orderedTurnKeys[mid]] else {
-                        missing = true
-                        break
-                    }
-                    if rect.minY <= bottomY {
-                        endIdx = mid
-                        elo = mid + 1
-                    } else {
-                        ehi = mid - 1
-                    }
-                }
-                if !missing {
-                    return startIdx...max(startIdx, endIdx)
-                }
-            }
-
-            var firstIdx: Int?
-            var lastIdx: Int?
-            var nearestIdx: Int?
-            var nearestDistance: CGFloat = .greatestFiniteMagnitude
-            for (idx, key) in orderedTurnKeys.enumerated() {
-                guard let rect = framesByKey[key] else { continue }
-                let dist = abs(rect.minY - topY)
-                if dist < nearestDistance {
-                    nearestDistance = dist
-                    nearestIdx = idx
-                }
-                if rect.maxY >= topY && rect.minY <= bottomY {
-                    if firstIdx == nil { firstIdx = idx }
-                    lastIdx = idx
-                }
-            }
-            if let firstIdx, let lastIdx {
-                return firstIdx...lastIdx
-            }
-            // Never return `nil` on transient mid-jump frames when we have at least one measured
-            // anchor — collapsing back to `initialTailStartIndex` paints a pure white viewport.
-            if let nearestIdx {
-                return nearestIdx...nearestIdx
-            }
-            return nil
         }
     }
 }

@@ -388,8 +388,13 @@ public struct OrbitMacStageScrollGeometry: Equatable, Sendable {
 public struct OrbitPrependAnchorState: Equatable, Sendable {
     public let anchorTurnKey: String?
     public var lastAnchorMinY: CGFloat
+    public var lastAnchorHeight: CGFloat
     /// Signed offset `viewportTopY - anchorMinY`. Shifts with live user scroll so inertia never snaps back.
     public var anchorIntraOffsetY: CGFloat
+    /// Scales `anchorIntraOffsetY` proportionally when the anchored turn itself re-wraps to a new
+    /// height during a width transition (keeping the exact reading line anchored even inside Turn 0
+    /// or tall multi-paragraph turns), while prepend pagination keeps exact pixel offset.
+    public let scaleIntraOffsetWithHeight: Bool
     public var lastDocHeight: CGFloat
     public var lastObservedTopY: CGFloat
     public let token: UInt64
@@ -399,7 +404,9 @@ public struct OrbitPrependAnchorState: Equatable, Sendable {
     public init(
         anchorTurnKey: String?,
         lastAnchorMinY: CGFloat,
+        lastAnchorHeight: CGFloat = 0,
         anchorIntraOffsetY: CGFloat,
+        scaleIntraOffsetWithHeight: Bool = false,
         lastDocHeight: CGFloat,
         lastObservedTopY: CGFloat,
         token: UInt64,
@@ -408,7 +415,9 @@ public struct OrbitPrependAnchorState: Equatable, Sendable {
     ) {
         self.anchorTurnKey = anchorTurnKey
         self.lastAnchorMinY = lastAnchorMinY
+        self.lastAnchorHeight = lastAnchorHeight
         self.anchorIntraOffsetY = anchorIntraOffsetY
+        self.scaleIntraOffsetWithHeight = scaleIntraOffsetWithHeight
         self.lastDocHeight = lastDocHeight
         self.lastObservedTopY = lastObservedTopY
         self.token = token
@@ -433,13 +442,23 @@ public struct OrbitPrependAnchorState: Equatable, Sendable {
     ) -> CGFloat? {
         guard let anchorKey = anchorTurnKey,
               anchorKey == turnKey,
-              rect.height > 0,
-              abs(rect.minY - lastAnchorMinY) > 0.5 else {
+              rect.height > 0 else {
             return nil
+        }
+        let minYChanged = abs(rect.minY - lastAnchorMinY) > 0.5
+        let heightChanged = scaleIntraOffsetWithHeight
+            && lastAnchorHeight > 1
+            && abs(rect.height - lastAnchorHeight) > 0.5
+        guard minYChanged || heightChanged else {
+            return nil
+        }
+        if heightChanged && anchorIntraOffsetY > 0 && anchorIntraOffsetY < lastAnchorHeight {
+            anchorIntraOffsetY *= (rect.height / lastAnchorHeight)
         }
         let desiredTopY = rect.minY + anchorIntraOffsetY
         let clampedTopY = min(geometry.scrollableHeight, max(0, desiredTopY))
         lastAnchorMinY = rect.minY
+        lastAnchorHeight = rect.height
         lastDocHeight = geometry.documentHeight
         lastObservedTopY = clampedTopY
         hasAppliedInitialShift = true

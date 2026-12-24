@@ -454,16 +454,22 @@ pub(super) struct CachedAgentStage {
 #[cfg(any(target_os = "ios", target_os = "android", target_env = "ohos"))]
 pub(super) const MAX_CACHED_STAGES_PER_HOST: usize = 8;
 #[cfg(not(any(target_os = "ios", target_os = "android", target_env = "ohos")))]
-pub(super) const MAX_CACHED_STAGES_PER_HOST: usize = 8;
+pub(super) const MAX_CACHED_STAGES_PER_HOST: usize = 12;
 #[cfg(any(target_os = "ios", target_os = "android", target_env = "ohos"))]
 pub(super) const MAX_CACHED_TIMELINES_PER_HOST: usize = 10;
 #[cfg(not(any(target_os = "ios", target_os = "android", target_env = "ohos")))]
-pub(super) const MAX_CACHED_TIMELINES_PER_HOST: usize = 12;
+pub(super) const MAX_CACHED_TIMELINES_PER_HOST: usize = 16;
 
 /// Global cross-host ceilings so pairing multiple daemons never multiplies cached stage or
-/// timeline RAM linearly by host count.
+/// timeline RAM linearly by host count while keeping desktop switching warm.
+#[cfg(any(target_os = "ios", target_os = "android", target_env = "ohos"))]
 pub(super) const MAX_GLOBAL_CACHED_STAGES: usize = 10;
+#[cfg(not(any(target_os = "ios", target_os = "android", target_env = "ohos")))]
+pub(super) const MAX_GLOBAL_CACHED_STAGES: usize = 16;
+#[cfg(any(target_os = "ios", target_os = "android", target_env = "ohos"))]
 pub(super) const MAX_GLOBAL_CACHED_TIMELINES: usize = 16;
+#[cfg(not(any(target_os = "ios", target_os = "android", target_env = "ohos")))]
+pub(super) const MAX_GLOBAL_CACHED_TIMELINES: usize = 24;
 
 #[derive(Default)]
 pub(crate) struct StageMarkdownCaches {
@@ -1893,9 +1899,9 @@ impl HostMemoryState {
     }
 
     /// Reclaim per-host caches according to severity:
-    /// - `level == 0` (soft background / idle): keep active + running + up to 3 most-recent warm
-    ///   sessions, clear settled/streaming markdown caches, tighten diffs/files, and prune
-    ///   `subscribed_timelines` for evicted idle agents.
+    /// - `level == 0` (soft background / idle): keep active + running + up to 6 most-recent warm
+    ///   sessions, preserve bounded markdown caches for instant switches on return, tighten
+    ///   diffs/files, and prune `subscribed_timelines` for evicted idle agents.
     /// - `level == 1` (moderate pressure): keep active + running agents only, clear markdown caches.
     /// - `level >= 2` (critical pressure): keep active agent only, clear markdown/diff/file/board/
     ///   provider-subagent caches.
@@ -1903,7 +1909,7 @@ impl HostMemoryState {
         let critical = level >= 2;
         let soft = level == 0;
         let keep_agent = self.active_timeline_agent_id.clone().unwrap_or_default();
-        if let Ok(mut caches) = self.markdown_caches.lock() {
+        if !soft && let Ok(mut caches) = self.markdown_caches.lock() {
             caches.clear();
         }
         let warm_keep: HashSet<String> = if soft {
@@ -1911,7 +1917,7 @@ impl HostMemoryState {
                 .iter()
                 .rev()
                 .filter(|id| id.as_str() != keep_agent.as_str())
-                .take(3)
+                .take(6)
                 .cloned()
                 .collect()
         } else {

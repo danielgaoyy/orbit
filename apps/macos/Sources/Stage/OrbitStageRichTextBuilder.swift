@@ -156,7 +156,10 @@ public enum OrbitStageRichTextBuilder {
                         )
                     )
                 }
-            } else if case let .agentMessage(_, _, _, _, _, _, _, _, _, _, _, text, _, _, _, _, _, _, _, _, cleanText, _, _)? = turn.agentMessage {
+            } else if let openingMsg = turn.agentMessage,
+                      !OrbitMacStageLogic.isSuppressedStageAgentMessage(openingMsg),
+                      case let .agentMessage(_, _, _, _, _, _, _, _, _, _, _, text, _, _, _, _, _, _, _, visibility, cleanText, _, _) = openingMsg,
+                      visibility == .directPromptBubble {
                 let resolved = (cleanText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? cleanText! : text)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 if !resolved.isEmpty {

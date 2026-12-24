@@ -741,7 +741,9 @@ public final class OrbitStageStore {
             }
             if let adoptedDelta {
                 _ = applyDelta(adoptedDelta, isFullRead: true)
-                _ = await openTimelineTask?.value
+                // Do NOT block returning (and unblocking `selectSession` derived state) on the
+                // background `openAgentTimeline` subscription task once the adopted stage delta
+                // has already rendered cleanly on screen.
                 return
             }
             _ = await openTimelineTask?.value

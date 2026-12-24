@@ -25035,11 +25035,11 @@ fn memory_pressure_soft_and_hard_trim_and_global_cache_caps_prune_subscriptions(
         st.active_timeline_agent_id = Some(format!("{prefix}_0"));
     };
 
-    seed_host(&h1, "ag1", 10);
-    seed_host(&h2, "ag2", 10);
+    seed_host(&h1, "ag1", 14);
+    seed_host(&h2, "ag2", 14);
 
     // Populate stage caches + markdown caches across both hosts.
-    for i in 0..10 {
+    for i in 0..14 {
         let _ = core.agent_stage(&h1, &format!("ag1_{i}"));
         let _ = core.agent_stage(&h2, &format!("ag2_{i}"));
     }
@@ -25076,14 +25076,14 @@ fn memory_pressure_soft_and_hard_trim_and_global_cache_caps_prune_subscriptions(
         }
     }
 
-    // 2. Soft memory trim (level 0) clears markdown caches & trims stages to active + running + <=3 warm.
+    // 2. Soft memory trim (level 0) preserves markdown caches & trims stages to active + running + <=6 warm.
     core.on_memory_pressure(0);
     {
         let guard = core.hosts.read().expect("hosts");
         let s1 = guard.get(&h1).expect("h1");
         assert!(
-            s1.markdown_caches.lock().expect("md").is_empty(),
-            "soft trim must clear markdown_caches"
+            !s1.markdown_caches.lock().expect("md").is_empty(),
+            "soft trim must preserve bounded markdown_caches so next switch stays instant"
         );
         assert!(
             s1.stage_cache.contains_key("ag1_0"),
@@ -25094,8 +25094,8 @@ fn memory_pressure_soft_and_hard_trim_and_global_cache_caps_prune_subscriptions(
             "running stage preserved"
         );
         assert!(
-            s1.stage_cache.len() <= 5,
-            "soft trim keeps active + running + <=3 warm, got {}",
+            s1.stage_cache.len() <= 8,
+            "soft trim keeps active + running + <=6 warm, got {}",
             s1.stage_cache.len()
         );
         for sub in &s1.subscribed_timelines {
@@ -25139,11 +25139,11 @@ fn memory_pressure_soft_and_hard_trim_and_global_cache_caps_prune_subscriptions(
         assert!(s1.workspace_files.is_empty());
         assert_eq!(s1.subscribed_timelines.len(), 1);
         assert!(
-            !s1.caught_up_agents.contains("ag1_9"),
+            !s1.caught_up_agents.contains("ag1_13"),
             "evicted timeline must also be cleared from caught_up_agents"
         );
         assert!(
-            s1.evicted_timelines.contains("ag1_9"),
+            s1.evicted_timelines.contains("ag1_13"),
             "evicted timeline must be tracked in evicted_timelines"
         );
     }

@@ -19688,6 +19688,540 @@ final class OrbitMacTests: XCTestCase {
             1
         )
     }
+
+    @MainActor
+    func testStageSuppressesInlineAgentMessageStatusCardsWhilePreservingDirectPromptBubblesAndHeartbeats() {
+        func makeAgentMsg(
+            seq: UInt64,
+            kind: FfiAgentMessageKind,
+            visibility: FfiAgentMessageVisibility,
+            text: String,
+            permissionContext: FfiPermissionCheckpointRef? = nil
+        ) -> FfiTimelineItem {
+            .agentMessage(
+                seq: seq,
+                messageId: "am_\(seq)",
+                kind: kind,
+                sourceAgentId: "ag_child",
+                sourceHostId: "h1",
+                sourceTitle: "Audit Round 1 — Opus 5.5 High",
+                event: kind == .finishNotification ? "failed" : nil,
+                displaySourceAgentId: "ag_child",
+                displaySourceHostId: "h1",
+                displaySourceTitle: "Audit Round 1 — Opus 5.5 High",
+                displayEvent: kind == .finishNotification ? "failed" : nil,
+                text: text,
+                permissionContext: permissionContext,
+                deliveryStatus: .settled,
+                deliveryTurnId: nil,
+                blockingTurnId: nil,
+                queuedAtMs: nil,
+                dispatchedAtMs: nil,
+                settledAtMs: nil,
+                visibility: visibility,
+                cleanText: text,
+                blocks: [],
+                timestampMs: 1_700_000_000
+            )
+        }
+
+        let failedFinishCard = makeAgentMsg(
+            seq: 10,
+            kind: .finishNotification,
+            visibility: .inlineCard,
+            text: "Error: API Error: 422 Budget has been exceeded!"
+        )
+        let peerInlineCard = makeAgentMsg(
+            seq: 11,
+            kind: .directMessage,
+            visibility: .inlineCard,
+            text: "Peer status update card"
+        )
+        let hiddenCard = makeAgentMsg(
+            seq: 12,
+            kind: .finishNotification,
+            visibility: .hidden,
+            text: "Hidden report"
+        )
+        let directBubble = makeAgentMsg(
+            seq: 13,
+            kind: .directMessage,
+            visibility: .directPromptBubble,
+            text: "Delegated task prompt for worker"
+        )
+        let heartbeatRow = makeAgentMsg(
+            seq: 14,
+            kind: .heartbeat,
+            visibility: .inlineCard,
+            text: "Scheduled wakeup"
+        )
+        let permCard = makeAgentMsg(
+            seq: 15,
+            kind: .finishNotification,
+            visibility: .inlineCard,
+            text: "Needs permission",
+            permissionContext: FfiPermissionCheckpointRef(
+                childAgentId: "ag_child",
+                childHostId: "h1",
+                permissionRequestId: "req_1",
+                title: "Run shell",
+                allowedDecisions: ["allow", "deny"]
+            )
+        )
+
+        XCTAssertTrue(OrbitMacStageLogic.isSuppressedStageAgentMessage(failedFinishCard))
+        XCTAssertTrue(OrbitMacStageLogic.isSuppressedStageAgentMessage(peerInlineCard))
+        XCTAssertTrue(OrbitMacStageLogic.isSuppressedStageAgentMessage(hiddenCard))
+        XCTAssertTrue(OrbitMacStageLogic.isSuppressedStageAgentMessage(permCard))
+        XCTAssertFalse(OrbitMacStageLogic.isSuppressedStageAgentMessage(directBubble))
+        XCTAssertFalse(OrbitMacStageLogic.isSuppressedStageAgentMessage(heartbeatRow))
+
+        XCTAssertTrue(OrbitMacStageLogic.extractPromptPresentation(from: failedFinishCard).isEmpty)
+        XCTAssertTrue(OrbitMacStageLogic.extractPromptPresentation(from: peerInlineCard).isEmpty)
+        XCTAssertFalse(OrbitMacStageLogic.extractPromptPresentation(from: directBubble).isEmpty)
+
+        let emptyCounts = FfiTurnWorkCounts(
+            editedFileCount: 0, createdFileCount: 0, commandCount: 0, readFileCount: 0,
+            searchCount: 0, subagentCount: 0, mcpServerCount: 0, otherToolCount: 0,
+            thoughtCount: 0, narrationCount: 0, actionSteps: 0, totalSteps: 0,
+            failedCount: 0, deniedCount: 0, unrecoveredFailureCount: 0, additions: 0, deletions: 0
+        )
+        let cardOnlyTurn = FfiStageTurn(
+            key: "turn_card_only",
+            turnIndex: 0,
+            anchorSeq: 10,
+            userPrompt: nil,
+            agentMessage: failedFinishCard,
+            isCompactionCommand: false,
+            foldedSteps: [],
+            workCounts: emptyCounts,
+            workSummaryLabel: "",
+            workSummaryLiveLabel: "",
+            workSummaryLiveDetail: nil,
+            workSummaryIncludesFailure: false,
+            thoughtDurationMs: nil,
+            workDurationMs: nil,
+            turnDurationMs: nil,
+            terminalReply: nil,
+            lastAssistantReply: nil,
+            notices: [],
+            compactions: [],
+            liveSegments: [.agentMessage(key: "seg_card", item: failedFinishCard)],
+            turnDiffs: [],
+            hasError: false,
+            hasUnrecoveredError: false,
+            hasActiveItem: false,
+            startedAtMs: 1_700_000_000,
+            completedAtMs: 1_700_000_010,
+            latestActivityMs: 1_700_000_010,
+            latestVisibleProgressMs: 1_700_000_010,
+            hasVisibleBody: true
+        )
+        let replyItem = FfiTimelineItem.assistantMessage(
+            seq: 21, itemId: "a_21", text: "Visible final answer", streaming: false,
+            blocks: [], timestampMs: 1_700_000_020
+        )
+        let mixedTurn = FfiStageTurn(
+            key: "turn_mixed",
+            turnIndex: 1,
+            anchorSeq: 20,
+            userPrompt: nil,
+            agentMessage: directBubble,
+            isCompactionCommand: false,
+            foldedSteps: [],
+            workCounts: emptyCounts,
+            workSummaryLabel: "",
+            workSummaryLiveLabel: "",
+            workSummaryLiveDetail: nil,
+            workSummaryIncludesFailure: false,
+            thoughtDurationMs: nil,
+            workDurationMs: nil,
+            turnDurationMs: nil,
+            terminalReply: replyItem,
+            lastAssistantReply: replyItem,
+            notices: [],
+            compactions: [],
+            liveSegments: [
+                .agentMessage(key: "seg_suppressed", item: failedFinishCard),
+                .assistantMessage(key: "seg_reply", item: replyItem),
+            ],
+            turnDiffs: [],
+            hasError: false,
+            hasUnrecoveredError: false,
+            hasActiveItem: false,
+            startedAtMs: 1_700_000_015,
+            completedAtMs: 1_700_000_025,
+            latestActivityMs: 1_700_000_025,
+            latestVisibleProgressMs: 1_700_000_025,
+            hasVisibleBody: true
+        )
+
+        XCTAssertTrue(OrbitMacStageLogic.isSuppressedEmptyStageTurn(cardOnlyTurn))
+        XCTAssertFalse(OrbitMacStageLogic.turnHasVisibleBody(cardOnlyTurn))
+        XCTAssertFalse(OrbitMacStageLogic.isSuppressedEmptyStageTurn(mixedTurn))
+        XCTAssertTrue(OrbitMacStageLogic.turnHasVisibleBody(mixedTurn))
+        XCTAssertEqual(OrbitMacStageLogic.visibleStageSegments(for: mixedTurn).count, 1)
+        XCTAssertEqual(OrbitMacStageLogic.countRenderedEntries(turns: [cardOnlyTurn, mixedTurn]), 2)
+        XCTAssertEqual(OrbitStageOutlineBuilder.build(turns: [cardOnlyTurn, mixedTurn]).map(\.turnKey), ["turn_mixed"])
+        XCTAssertTrue(
+            OrbitMacStageLogic.findMatches(query: "Budget has been exceeded", in: [cardOnlyTurn, mixedTurn]).isEmpty,
+            "Cmd+F must not match suppressed inline agent-message status cards"
+        )
+        XCTAssertEqual(
+            OrbitMacStageLogic.findMatches(query: "Delegated task prompt", in: [cardOnlyTurn, mixedTurn]).map(\.turnKey),
+            ["turn_mixed"]
+        )
+    }
+
+    @MainActor
+    func testSoftMemoryTrimPreservesMarkdownCacheAndSixWarmStageStores() {
+        let store = OrbitMacAppStore()
+        var seededScopes: [OrbitSessionScopeKey] = []
+        for idx in 0..<10 {
+            let scope = OrbitSessionScopeKey(hostId: "h_mem", agentId: "ag_\(idx)")
+            _ = store.stagePool.store(for: scope)
+            seededScopes.append(scope)
+        }
+        let active = seededScopes[9]
+        store.stagePool.pin(active)
+        store.fleet.selectSession(hostId: active.hostId, agentId: active.agentId, cwd: "/tmp/proj")
+        store.activeStageStore = store.stagePool.existingStore(for: active)
+
+        // Seed OrbitStageMarkdownCache to confirm soft trim does NOT purge hot formatted text,
+        // while OS memory pressure (`handleMemoryPressure`) still purges it completely.
+        var computeCount = 0
+        let key = "soft-trim-preserve-\(UUID().uuidString)"
+        _ = OrbitStageMarkdownCache.cachedSegments(cacheKey: key) {
+            computeCount += 1
+            return []
+        }
+        XCTAssertEqual(computeCount, 1)
+
+        store.performSoftMemoryTrim()
+
+        _ = OrbitStageMarkdownCache.cachedSegments(cacheKey: key) {
+            computeCount += 1
+            return []
+        }
+        XCTAssertEqual(computeCount, 1, "Soft background/idle trim must keep OrbitStageMarkdownCache warm for instant switching")
+        // 1 pinned active + 6 recent unpinned = 7 retained warm stores.
+        let retainedCount = seededScopes.filter { store.stagePool.existingStoreUntracked(for: $0) != nil }.count
+        XCTAssertEqual(retainedCount, 7, "Soft trim must keep active + 6 recent warm stores")
+
+        store.handleMemoryPressure()
+        _ = OrbitStageMarkdownCache.cachedSegments(cacheKey: key) {
+            computeCount += 1
+            return []
+        }
+        XCTAssertEqual(computeCount, 2, "OS memory pressure must still purge OrbitStageMarkdownCache")
+    }
+
+    @MainActor
+    func testInspectorSwitchesSynchronouslyWithoutFlickerOrStaleOverviewReserve() throws {
+        let suite = "dev.orbit.macos.tests.inspector.switch.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = OrbitMacAppStore()
+        let prefs = OrbitMacWindowPreferences(defaults: defaults)
+        prefs.isOverviewPanelOpen = true
+
+        // Scope A: Inspector OPEN with Review tab.
+        store.sidePanel.setActiveScope(hostId: "h_sw", agentId: "ag_open")
+        store.sidePanel.openTab(OrbitSidePanelTab(id: "review", kind: .review, title: "Review"))
+        // Scope B: Inspector CLOSED.
+        store.sidePanel.setActiveScope(hostId: "h_sw", agentId: "ag_closed")
+        store.sidePanel.setOpen(false, in: OrbitSessionScopeKey(hostId: "h_sw", agentId: "ag_closed"))
+
+        let controller = MainWorkspaceWindowController(
+            store: store,
+            preferences: prefs,
+            isPrimaryWindow: false,
+            onOpenCommandPalette: {},
+            onOpenSettings: {}
+        )
+        defer { controller.close() }
+        let win = try XCTUnwrap(controller.window)
+        win.setContentSize(NSSize(width: 1440, height: 860))
+        controller.stageController.viewDidAppear()
+        win.layoutIfNeeded()
+        let toolbar = try XCTUnwrap(win.toolbar)
+
+        // 1. Switch to Conversation B (Inspector CLOSED) -> synchronously collapsed + Overview docked.
+        store.selectSession(hostId: "h_sw", agentId: "ag_closed")
+        XCTAssertTrue(controller.inspectorSplitItem.isCollapsed)
+        XCTAssertFalse(controller.inspectorHostState.isVisible)
+        XCTAssertTrue(controller.inspectorContainerController.view.isHidden)
+        XCTAssertFalse(toolbar.items.contains { $0.itemIdentifier == MainWorkspaceWindowController.ToolbarID.inspectorTabStrip })
+        XCTAssertEqual(controller.stageController.conversationController.overviewReserveWidth, 320, accuracy: 0.5)
+
+        // 2. Switch to Conversation A (Inspector OPEN) -> synchronously expanded BEFORE next tick,
+        //    toolbar tab strip mounted immediately, and Overview undocked synchronously (`0pt` reserve,
+        //    zero stale `320pt` crush!).
+        store.workbench.focusedInspectorSlot = 1
+        store.selectSession(hostId: "h_sw", agentId: "ag_open")
+        XCTAssertFalse(controller.inspectorSplitItem.isCollapsed, "Inspector must expand synchronously on Frame 0")
+        XCTAssertTrue(controller.inspectorHostState.isVisible)
+        XCTAssertFalse(controller.inspectorContainerController.view.isHidden)
+        XCTAssertTrue(toolbar.items.contains { $0.itemIdentifier == MainWorkspaceWindowController.ToolbarID.inspectorTabStrip })
+        XCTAssertEqual(controller.stageController.conversationController.overviewReserveWidth, 0, accuracy: 0.5)
+        XCTAssertEqual(store.workbench.focusedInspectorSlot, 0, "Scope switch must reset transient split focus slot")
+        XCTAssertFalse(controller.isInspectorFocused)
+
+        // 3. Switch back to Conversation B (Inspector CLOSED) -> synchronously collapsed on Frame 0
+        //    with zero 1-frame linger and Overview immediately re-docked.
+        store.selectSession(hostId: "h_sw", agentId: "ag_closed")
+        XCTAssertTrue(controller.inspectorSplitItem.isCollapsed, "Inspector must collapse synchronously on Frame 0")
+        XCTAssertFalse(controller.inspectorHostState.isVisible)
+        XCTAssertTrue(controller.inspectorContainerController.view.isHidden)
+        XCTAssertFalse(toolbar.items.contains { $0.itemIdentifier == MainWorkspaceWindowController.ToolbarID.inspectorTabStrip })
+        XCTAssertEqual(controller.stageController.conversationController.overviewReserveWidth, 320, accuracy: 0.5)
+
+        // 4. Switch to Conversation A -> Automations -> back to Conversation A:
+        //    Automations collapses Inspector non-destructively and returning to A restores it synchronously.
+        store.selectSession(hostId: "h_sw", agentId: "ag_open")
+        XCTAssertFalse(controller.inspectorSplitItem.isCollapsed)
+        store.openAutomations()
+        XCTAssertTrue(controller.inspectorSplitItem.isCollapsed)
+        XCTAssertTrue(store.sidePanel.isActiveScopeOpen, "Leaving to Automations must not overwrite persisted scope open flag")
+        store.selectSession(hostId: "h_sw", agentId: "ag_open")
+        XCTAssertFalse(controller.inspectorSplitItem.isCollapsed, "Returning from Automations must restore Inspector synchronously")
+
+        // 5. Narrow window (< 800pt): switching to an open scope keeps Inspector auto-collapsed
+        //    until the window widens back >= 824pt.
+        win.setContentSize(NSSize(width: 740, height: 760))
+        controller.updateResponsiveSidebarCollapseIfNeeded(animated: false)
+        store.selectSession(hostId: "h_sw", agentId: "ag_closed")
+        store.selectSession(hostId: "h_sw", agentId: "ag_open")
+        XCTAssertTrue(controller.inspectorSplitItem.isCollapsed)
+        XCTAssertTrue(controller.inspectorAutoCollapsedForNarrowWidth)
+        win.setContentSize(NSSize(width: 1440, height: 860))
+        controller.updateResponsiveSidebarCollapseIfNeeded(animated: false)
+        XCTAssertFalse(controller.inspectorSplitItem.isCollapsed)
+        XCTAssertFalse(controller.inspectorAutoCollapsedForNarrowWidth)
+    }
+
+    @MainActor
+    func testStageTableResizePreservesExactScrollDocumentHeightAndBottomClearance() async throws {
+        let store = OrbitMacAppStore()
+        let prefs = OrbitMacWindowPreferences()
+        prefs.isOverviewPanelOpen = true
+        let scope = OrbitSessionScopeKey(hostId: "h_tbl", agentId: "ag_tbl")
+        let stageStore = store.stagePool.store(for: scope)
+        store.stagePool.pin(scope)
+        store.activeStageStore = stageStore
+        store.fleet.selectSession(hostId: "h_tbl", agentId: "ag_tbl", cwd: "/tmp/proj")
+        store.workspacePanel = .conversation
+        store.isDraftNewSession = false
+
+        func span(_ text: String, bold: Bool = false) -> FfiInlineSpan {
+            FfiInlineSpan(
+                text: text, bold: bold, italic: false, strikethrough: false,
+                inlineCode: false, linkUrl: nil, mathMl: nil, mathUnicode: nil, mathComplex: false
+            )
+        }
+        let emptyCounts = FfiTurnWorkCounts(
+            editedFileCount: 0, createdFileCount: 0, commandCount: 0, readFileCount: 0,
+            searchCount: 0, subagentCount: 0, mcpServerCount: 0, otherToolCount: 0,
+            thoughtCount: 0, narrationCount: 0, actionSteps: 0, totalSteps: 0,
+            failedCount: 0, deniedCount: 0, unrecoveredFailureCount: 0, additions: 0, deletions: 0
+        )
+        func makeAgent(running: Bool, latestSeq: UInt64) -> FfiAgentCard {
+            FfiAgentCard(
+                agentId: "ag_tbl", workspaceId: "ws_tbl", cwd: "/tmp/proj", title: "Table Scroll",
+                provider: .antigravity, providerLabel: "Antigravity", model: "gemini-4-neon",
+                effort: .xhigh, fastMode: false, mode: .fullAccess,
+                statusLabel: running ? "running" : "idle",
+                isRunning: running, hasBackgroundTasks: false, hasArmedTimers: false,
+                hasRunningSubagents: false, hasPendingAsyncWork: false, isAwaitingPermission: false,
+                parentAgentId: nil, parentHostId: nil, archivedAtRfc3339: nil, handle: nil,
+                clusterSuggestion: nil, worktreeBranch: nil, taskSummary: nil,
+                forkedFromAgentId: nil, forkedAtSeq: nil, acpAgentId: nil, attentionLabel: nil,
+                latestSeq: latestSeq, createdAtRfc3339: "2026-12-24T00:00:00Z",
+                lastHumanPromptAtRfc3339: "2026-12-24T05:24:30Z",
+                updatedAtRfc3339: "2026-12-24T05:24:30Z", isPinned: false, seenSeq: latestSeq,
+                isUnread: false, queuedPrompts: [], labels: [:], isPersonalRouter: false,
+                isForegroundRunning: running
+            )
+        }
+        let richTableBlock = FfiRichBlock.table(
+            alignments: [.left, .left, .left, .left],
+            headers: (0..<4).map { FfiTableCell(spans: [span("Col \($0)", bold: true)]) },
+            rows: (0..<12).map { r in
+                FfiTableRow(cells: (0..<4).map { c in
+                    FfiTableCell(spans: [span("Row \(r) Col \(c) with long descriptive Chinese text 测试较长单元格内容换行效果")])
+                })
+            }
+        )
+        var turns: [FfiStageTurn] = (0..<26).map { idx in
+            let seq = UInt64(idx * 10 + 1)
+            let pText = "User prompt \(idx): 测试消息内容"
+            let prompt = FfiTimelineItem.userPrompt(
+                seq: seq, messageId: "p_\(idx)", text: pText, displayText: pText,
+                slashDirective: nil, badges: [], inferredBadges: [],
+                blocks: [.paragraph(spans: [span(pText)])],
+                timestampMs: 1_700_000_000 + Int64(seq)
+            )
+            let replyBlocks: [FfiRichBlock] = (idx == 25)
+                ? [
+                    .heading(level: 3, spans: [span("Summary Table")]),
+                    richTableBlock,
+                    .paragraph(spans: [span("Final paragraph after table.")]),
+                ]
+                : (0..<2).map { p in .paragraph(spans: [span("Turn \(idx) paragraph \(p): " + String(repeating: "详细说明文字 ", count: 10))]) }
+            let reply = FfiTimelineItem.assistantMessage(
+                seq: seq + 1, itemId: "a_\(idx)", text: "Reply \(idx)", streaming: false,
+                blocks: replyBlocks, timestampMs: 1_700_000_005 + Int64(seq)
+            )
+            let diffs: [FfiTurnFileDiffSummary] = (idx == 25)
+                ? (0..<12).map { d in FfiTurnFileDiffSummary(path: "apps/macos/Sources/File\(d).swift", additions: 20, deletions: 5) }
+                : []
+            return FfiStageTurn(
+                key: "turn_\(idx)", turnIndex: UInt32(idx), anchorSeq: seq,
+                userPrompt: prompt, agentMessage: nil, isCompactionCommand: false,
+                foldedSteps: [], workCounts: emptyCounts, workSummaryLabel: "", workSummaryLiveLabel: "",
+                workSummaryLiveDetail: nil, workSummaryIncludesFailure: false,
+                thoughtDurationMs: nil, workDurationMs: nil, turnDurationMs: nil,
+                terminalReply: reply, lastAssistantReply: reply, notices: [], compactions: [],
+                liveSegments: [.assistantMessage(key: "seg_\(idx)", item: reply)],
+                turnDiffs: diffs, hasError: false, hasUnrecoveredError: false, hasActiveItem: false,
+                startedAtMs: 1_700_000_000, completedAtMs: 1_700_000_010,
+                latestActivityMs: 1_700_000_010, latestVisibleProgressMs: 1_700_000_010
+            )
+        }
+        stageStore.applyFullStage(
+            FfiAgentStage(
+                revision: 1, hostId: "h_tbl", agent: makeAgent(running: false, latestSeq: 300), turns: turns,
+                pendingPermissions: [], pendingQuestions: [], sessionTurnDiffs: [],
+                insights: FfiSessionInsights(touchedFiles: [], backgroundTasks: [], subagents: [], detectedLocalUrls: []),
+                latestSeq: 300
+            )
+        )
+
+        let winController = MainWorkspaceWindowController(
+            store: store,
+            preferences: prefs,
+            isPrimaryWindow: false,
+            onOpenCommandPalette: {},
+            onOpenSettings: {}
+        )
+        defer { winController.close() }
+        let win = try XCTUnwrap(winController.window)
+        win.setContentSize(NSSize(width: 1440, height: 860))
+        let stageVC = winController.stageController
+        stageVC.viewDidAppear()
+        win.layoutIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+        win.layoutIfNeeded()
+
+        func findScrollView(in view: NSView) -> NSScrollView? {
+            if let sv = view as? NSScrollView { return sv }
+            for sub in view.subviews { if let f = findScrollView(in: sub) { return f } }
+            return nil
+        }
+        func measureDescendants(in root: NSView, relativeTo doc: NSView) -> (maxY: CGFloat, textMaxY: CGFloat) {
+            var maxY: CGFloat = 0
+            var textMaxY: CGFloat = 0
+            func walk(_ v: NSView) {
+                let rect = v.convert(v.bounds, to: doc)
+                if rect.maxY.isFinite {
+                    maxY = max(maxY, rect.maxY)
+                    if v is NSTextView {
+                        textMaxY = max(textMaxY, rect.maxY)
+                    }
+                }
+                for sub in v.subviews { walk(sub) }
+            }
+            walk(root)
+            return (maxY, textMaxY)
+        }
+
+        let sv = try XCTUnwrap(findScrollView(in: stageVC.view))
+        let doc = try XCTUnwrap(sv.documentView)
+        let clip = sv.contentView
+
+        func assertBottomReachable(_ step: String) {
+            win.layoutIfNeeded()
+            let maxY = max(-clip.contentInsets.top, doc.frame.height + clip.contentInsets.bottom - clip.bounds.height)
+            clip.setBoundsOrigin(NSPoint(x: 0, y: maxY))
+            sv.reflectScrolledClipView(clip)
+            RunLoop.current.run(until: Date().addingTimeInterval(0.08))
+            win.layoutIfNeeded()
+            let desc = measureDescendants(in: doc, relativeTo: doc)
+            XCTAssertLessThanOrEqual(
+                desc.maxY,
+                doc.frame.height + 2.0,
+                "[\(step)] descendant maxY (\(desc.maxY)) must never overflow NSScrollView document height (\(doc.frame.height))"
+            )
+            let clearanceAboveDock = (clip.bounds.maxY - stageVC.visibleBottomDockHeightForTest) - desc.textMaxY
+            XCTAssertGreaterThan(
+                clearanceAboveDock,
+                20.0,
+                "[\(step)] bottom text must remain cleanly visible above Composer dock (clearance=\(clearanceAboveDock))"
+            )
+        }
+
+        // Append running prompt-only turn below the table turn.
+        let newPromptText = "请帮我解决下面几件事情：\n1. 去掉卡片展示\n2. 优化切换对话速度\n3. 修复右侧边栏切换闪烁与底部滚动截断"
+        let newPrompt = FfiTimelineItem.userPrompt(
+            seq: 301, messageId: "p_26", text: newPromptText, displayText: newPromptText,
+            slashDirective: nil, badges: [], inferredBadges: [],
+            blocks: [
+                .paragraph(spans: [span("请帮我解决下面几件事情：")]),
+                .listItem(ordered: true, index: 1, checked: nil, depth: 0, spans: [span("去掉卡片展示")]),
+                .listItem(ordered: true, index: 2, checked: nil, depth: 0, spans: [span("优化切换对话速度")]),
+                .listItem(ordered: true, index: 3, checked: nil, depth: 0, spans: [span("修复右侧边栏切换闪烁与底部滚动截断")]),
+            ],
+            timestampMs: 1_700_000_500
+        )
+        let promptTurn = FfiStageTurn(
+            key: "turn_26", turnIndex: 26, anchorSeq: 301,
+            userPrompt: newPrompt, agentMessage: nil, isCompactionCommand: false,
+            foldedSteps: [], workCounts: emptyCounts, workSummaryLabel: "", workSummaryLiveLabel: "",
+            workSummaryLiveDetail: nil, workSummaryIncludesFailure: false,
+            thoughtDurationMs: nil, workDurationMs: nil, turnDurationMs: nil,
+            terminalReply: nil, lastAssistantReply: nil, notices: [], compactions: [],
+            liveSegments: [], turnDiffs: [], hasError: false, hasUnrecoveredError: false, hasActiveItem: true,
+            startedAtMs: 1_700_000_500, completedAtMs: nil, latestActivityMs: 1_700_000_500, latestVisibleProgressMs: 1_700_000_500
+        )
+        turns.append(promptTurn)
+        stageStore.applyDelta(
+            FfiAgentStageDelta(
+                revision: 2, hostId: "h_tbl", agent: makeAgent(running: true, latestSeq: 301),
+                replaceFromTurnIndex: 26, changedTurns: [promptTurn], totalTurnCount: 27,
+                pendingPermissions: [], pendingQuestions: [], sessionTurnDiffs: [],
+                insights: FfiSessionInsights(touchedFiles: [], backgroundTasks: [], subagents: [], detectedLocalUrls: []),
+                latestSeq: 301, reset: false, auxRevision: 1, auxUnchanged: false,
+                windowStartTurnIndex: 0, hasOlderTurns: false, oldestLoadedSeq: 1,
+                hasOlderHistory: false, activeTurnKey: "turn_26", pendingPlanApproval: nil
+            )
+        )
+        win.layoutIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.20))
+        assertBottomReachable("INITIAL_AFTER_PROMPT_APPEND")
+
+        // Narrow -> wide window resize across horizontal-table breakpoint (previously clipped by -504pt!).
+        win.setContentSize(NSSize(width: 1100, height: 760))
+        win.layoutIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.20))
+        assertBottomReachable("AFTER_NARROW_RESIZE")
+
+        win.setContentSize(NSSize(width: 1440, height: 860))
+        win.layoutIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.20))
+        assertBottomReachable("AFTER_WIDE_RESIZE")
+
+        // Inspector open -> close transition across table width change.
+        winController.applyInspectorCollapsed(false, animated: false)
+        win.layoutIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+        assertBottomReachable("AFTER_INSPECTOR_OPEN")
+
+        winController.applyInspectorCollapsed(true, animated: false)
+        win.layoutIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+        assertBottomReachable("AFTER_INSPECTOR_CLOSE")
+    }
 }
 
 private final class OrbitMockLinkURLProtocol: URLProtocol {

@@ -208,6 +208,13 @@ struct OrbitMacInspectorView: View {
         .environment(\.orbitDensity, preferences.density)
         .onChange(of: scopeKey) { _, _ in
             pendingUnsavedCloseQueue.removeAll()
+            if tabDragSession != nil {
+                tabDragSession = nil
+            }
+            tabDragInterruptMonitor.deactivate()
+            if store.workbench.focusedInspectorSlot != 0 {
+                store.workbench.focusedInspectorSlot = 0
+            }
         }
         .onChange(of: hasSplit) { _, splitNow in
             if !splitNow && store.workbench.focusedInspectorSlot != 0 {

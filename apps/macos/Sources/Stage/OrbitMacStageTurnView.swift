@@ -185,7 +185,7 @@ struct OrbitMacStageTurnCardView: View, Equatable {
 
     var body: some View {
         let _ = OrbitLocalizationState.shared.revision
-        let rawSegments = OrbitMacStageLogic.resolvedSegments(for: turn)
+        let rawSegments = OrbitMacStageLogic.visibleStageSegments(for: turn)
         let segments = OrbitSubagentTreeLogic.filterPlanNoticeSegments(
             rawSegments,
             hasPlanSteps: hasPlanSteps
@@ -392,41 +392,19 @@ struct OrbitMacStageTurnCardView: View, Equatable {
                     .equatable()
                 }
             case .inlineCard:
-                if kind == .finishNotification {
-                    OrbitMacPersonalAgentFinishReportCard(
-                        sourceTitle: resolvedTitle,
+                if kind == .heartbeat && permissionContext == nil {
+                    let resolvedBody = OrbitStepTracePresentationCache.directAgentMessage(
+                        text: cleanText ?? text,
                         sourceAgentId: resolvedAgentId,
                         sourceHostId: resolvedHostId,
-                        event: resolvedEvent,
-                        text: cleanText ?? text,
-                        blocks: blocks,
-                        timestampMs: timestampMs,
-                        permissionContext: permissionContext,
-                        density: density,
-                        highlightQuery: highlightQuery,
-                        liveSubagents: liveSubagents,
-                        subagentEntries: subagentEntries,
-                        router: router,
-                        onResolvePermissionCheckpoint: onResolvePermissionCheckpoint
+                        sourceTitle: resolvedTitle,
+                        event: resolvedEvent
+                    ).resolvedBody
+                    OrbitMacWakeupRow(
+                        label: resolvedBody.isEmpty ? OrbitL10n.tr("Heartbeat") : resolvedBody
                     )
                 } else {
-                    OrbitMacInlineAgentMessageCard(
-                        sourceTitle: resolvedTitle,
-                        sourceAgentId: resolvedAgentId,
-                        sourceHostId: resolvedHostId,
-                        text: cleanText ?? text,
-                        blocks: blocks,
-                        density: density,
-                        highlightQuery: highlightQuery,
-                        liveSubagents: liveSubagents,
-                        subagentEntries: subagentEntries,
-                        router: router,
-                        kind: kind,
-                        event: resolvedEvent,
-                        permissionContext: permissionContext,
-                        deliveryStatus: deliveryStatus,
-                        onResolvePermissionCheckpoint: onResolvePermissionCheckpoint
-                    )
+                    EmptyView()
                 }
             }
         }

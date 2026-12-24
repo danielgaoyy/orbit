@@ -877,11 +877,12 @@ impl OrbitAppCore {
             require_exclusive_lock: opts.require_exclusive_lock,
             lock_retry_timeout: opts.lock_retry_timeout,
             backup_seed_from: opts.backup_seed_from,
-            // Client replica DBs sit on top of OS page cache; 2 read-pool connections × 4 MiB
-            // (+ 1 write connection × 4 MiB = 12 MiB ceiling vs 80 MiB) keeps concurrent WAL
-            // reads fast while reclaiming up to ~68 MiB of redundant user-space SQLite cache.
-            read_pool_size: Some(2),
-            cache_size_kib: Some(4_000),
+            // Client replica DBs sit on top of OS page cache; 4 read-pool connections × 2 MiB
+            // (+ 1 write connection × 2 MiB = 10 MiB ceiling vs 80 MiB) preserves full concurrent
+            // WAL read throughput during sidebar switches (stage hydration + composer draft +
+            // read watermark + prewarm) while keeping user-space SQLite cache lean.
+            read_pool_size: Some(4),
+            cache_size_kib: Some(2_000),
         };
         let auto_discover_local_daemon = opts.auto_discover_local_daemon;
         let worker_threads = opts.worker_threads.unwrap_or(2).clamp(1, 8);
@@ -1493,21 +1494,30 @@ impl OrbitAppCore {
     }
 
     /// Reclaim Rust-side in-memory caches in response to OS memory pressure or idle/background
-    /// maintenance (`0` = soft idle/background trim keeping up to 3 warm sessions, `1` = moderate,
-    /// `2+` = critical). Preserves active sessions and persisted SQLite state.
+    /// maintenance:
+    /// - `0` (soft background/idle trim): preserves `SyntaxSet`, bounded highlight/diagram caches,
+    ///   `sidebar_cache`, and per-host markdown caches while keeping up to 6 warm sessions so
+    ///   returning to the app never suffers cold syntax-set deserialization or re-highlight stalls.
+    /// - `1` (moderate OS pressure): also clears `sidebar_cache`, diagram, highlight, and markdown
+    ///   caches while keeping active + running sessions.
+    /// - `2+` (critical OS pressure): additionally drops `SyntaxSet` and keeps only the active session.
     pub fn on_memory_pressure(&self, level: u8) {
         if let Ok(mut cache) = self.usage_insights_cache.lock() {
             cache.clear();
         }
-        if let Ok(mut sb) = self.sidebar_cache.lock() {
-            *sb = SidebarViewCache::default();
-        }
         if let Ok(mut gr) = self.git_review_cache.lock() {
             *gr = GitReviewViewCache::default();
         }
-        crate::diagram::clear_diagram_render_cache();
-        crate::render::clear_code_highlight_cache();
-        crate::render::clear_syntax_set_cache();
+        if level >= 1 {
+            if let Ok(mut sb) = self.sidebar_cache.lock() {
+                *sb = SidebarViewCache::default();
+            }
+            crate::diagram::clear_diagram_render_cache();
+            crate::render::clear_code_highlight_cache();
+        }
+        if level >= 2 {
+            crate::render::clear_syntax_set_cache();
+        }
         if let Ok(mut guard) = self.hosts.write() {
             for h in guard.values_mut() {
                 h.trim_for_memory_pressure_level(level);

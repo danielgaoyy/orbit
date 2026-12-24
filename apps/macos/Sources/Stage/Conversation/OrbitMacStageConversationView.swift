@@ -212,7 +212,23 @@ struct OrbitMacStageConversationView: View {
         let maxColumnWidth = compactMode ? 680.0 : density.stageMaxReadingWidth
         let horizontalInset: CGFloat = compactMode ? 14 : 34
         let scopeKey = effectiveScope?.storageKey ?? "__none__"
-        let currentTurns = turns
+        let rawTurns = turns
+        let currentTurns: [FfiStageTurn] = {
+            let hasSuppressedTurn = rawTurns.contains { OrbitMacStageLogic.isSuppressedEmptyStageTurn($0) }
+            guard hasSuppressedTurn else { return rawTurns }
+            return rawTurns.filter { !OrbitMacStageLogic.isSuppressedEmptyStageTurn($0) }
+        }()
+        let didFilterSuppressedTurns = currentTurns.count != rawTurns.count
+        let filteredTurnIndexByKey: [String: Int]? = didFilterSuppressedTurns
+            ? Dictionary(uniqueKeysWithValues: currentTurns.enumerated().map { ($0.element.key, $0.offset) })
+            : nil
+        let indexOfVisibleTurnKey: (String) -> Int? = { key in
+            if let filteredTurnIndexByKey {
+                return filteredTurnIndexByKey[key]
+            }
+            return stageStore?.turnIndex(forKey: key)
+                ?? currentTurns.firstIndex(where: { $0.key == key })
+        }
         let lastTurnKey = currentTurns.last?.key
         let activeHighlightQuery = controller.effectiveHighlightQuery
         let matchingFindKeys = controller.matchingFindTurnKeys
@@ -341,8 +357,7 @@ struct OrbitMacStageConversationView: View {
             guard shouldWindowTurns,
                   let jumpKey = controller.scrollToTurnKey,
                   !jumpKey.isEmpty,
-                  let jumpIdx = stageStore?.turnIndex(forKey: jumpKey)
-                      ?? currentTurns.firstIndex(where: { $0.key == jumpKey }) else {
+                  let jumpIdx = indexOfVisibleTurnKey(jumpKey) else {
                 return nil
             }
             let lower = max(0, jumpIdx - Self.scrollingOverscanAbove)
@@ -376,10 +391,7 @@ struct OrbitMacStageConversationView: View {
                 overscanBelow: hasHeavyMultiSegmentTranscript
                     ? Self.heavyTranscriptOverscanBelow
                     : Self.restingBottomOverscanBelow,
-                indexOfKey: { key in
-                    stageStore?.turnIndex(forKey: key)
-                        ?? currentTurns.firstIndex(where: { $0.key == key })
-                }
+                indexOfKey: indexOfVisibleTurnKey
             ) ?? jumpTargetWindowRange
         }()
 
@@ -490,6 +502,7 @@ struct OrbitMacStageConversationView: View {
                                 scopeKey: scopeKey,
                                 compactMode: compactMode,
                                 isTurnWindowingActive: shouldWindowTurns,
+                                visibleTurnsOverride: didFilterSuppressedTurns ? currentTurns : nil,
                                 anchorRegistry: turnAnchorRegistry,
                                 onFallbackScrollToTurn: { key in
                                     withAnimation(.easeOut(duration: 0.2)) {

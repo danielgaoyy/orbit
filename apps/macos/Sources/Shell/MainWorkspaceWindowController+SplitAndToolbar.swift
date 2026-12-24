@@ -184,15 +184,20 @@ extension MainWorkspaceWindowController {
             })
         } else {
             stageController.endSplitTransition()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
             sidebarSplitItem.isCollapsed = collapsed
+            splitViewController.splitView.layoutSubtreeIfNeeded()
+            CATransaction.commit()
+            _ = stageController.syncOverviewLayout(deferStoreMutations: false)
         }
     }
 
-    func updateResponsiveSidebarCollapseIfNeeded() {
+    func updateResponsiveSidebarCollapseIfNeeded(animated: Bool? = nil) {
         guard !isUpdatingResponsiveSidebar, let width = window?.frame.width else { return }
         isUpdatingResponsiveSidebar = true
         defer { isUpdatingResponsiveSidebar = false }
-        let animateSidebar = !isWindowInLiveResize
+        let animateSidebar = (animated ?? true) && !isWindowInLiveResize
 
         if width < Self.sidebarAutoCollapseWidth {
             if !sidebarSplitItem.isCollapsed {
@@ -201,13 +206,23 @@ extension MainWorkspaceWindowController {
             }
             if !inspectorSplitItem.isCollapsed && !inspectorAutoCollapsedForNarrowWidth {
                 inspectorAutoCollapsedForNarrowWidth = true
-                applyInspectorCollapsed(true, animated: false, persistModelState: false)
+                applyInspectorCollapsed(
+                    true,
+                    animated: false,
+                    persistModelState: false,
+                    allowSidebarAutoRestoreAnimation: animateSidebar
+                )
             }
         } else if width >= Self.sidebarAutoRestoreWidth {
             if inspectorAutoCollapsedForNarrowWidth && inspectorSplitItem.isCollapsed {
                 inspectorAutoCollapsedForNarrowWidth = false
-                if store.sidePanel.isActiveScopeOpen {
-                    applyInspectorCollapsed(false, animated: false, persistModelState: false)
+                if store.workspacePanel == .conversation && store.sidePanel.isActiveScopeOpen {
+                    applyInspectorCollapsed(
+                        false,
+                        animated: false,
+                        persistModelState: false,
+                        allowSidebarAutoRestoreAnimation: animateSidebar
+                    )
                 }
             }
             if sidebarAutoCollapsedForNarrowWidth && sidebarSplitItem.isCollapsed {
@@ -423,6 +438,7 @@ extension MainWorkspaceWindowController {
     }
 
     func toggleInspector() {
+        guard store.workspacePanel == .conversation else { return }
         if let scope = store.activeInspectorScope {
             let isVisuallyCollapsed = inspectorSplitItem.isCollapsed
             inspectorAutoCollapsedForNarrowWidth = false
@@ -471,7 +487,63 @@ extension MainWorkspaceWindowController {
         applyInspectorCollapsed(collapsed, animated: true)
     }
 
-    func applyInspectorCollapsed(_ collapsed: Bool, animated: Bool, persistModelState: Bool = true) {
+    /// Synchronously reconciles the Right Side Panel, any in-flight split transition, leading
+    /// sidebar auto-yield restoration, toolbar tab strip, and Stage Overview width in the EXACT
+    /// same RunLoop tick as `selectSession` / `startNewSessionDraft` / `openAutomations` /
+    /// `openPersonalAgent` — eliminating 1-frame Inspector open/close flashes and double Stage reflows.
+    func handleStageContextDidChange() {
+        guard isObservingWindowState else { return }
+
+        // Cancel any in-flight split transition, delayed teardown, or stale refresh from the
+        // previous conversation so animations/tasks never bleed across a scope switch.
+        if isInspectorTransitionAnimating
+            || isInspectorCollapseAnimating
+            || stageController.isSplitTransitionActive
+            || inspectorContainerController.isWidthLockedForSlide {
+            inspectorTransitionGeneration &+= 1
+            isInspectorTransitionAnimating = false
+            isInspectorCollapseAnimating = false
+            stageController.endSplitTransition()
+            inspectorContainerController.unlockWidthAfterSlide()
+        }
+        pendingInspectorTeardownTask?.cancel()
+        pendingInspectorTeardownTask = nil
+        pendingInspectorRefreshTask?.cancel()
+        pendingInspectorRefreshTask = nil
+
+        // Reset Inspector focus & split-pane slot cleanly on scope transition.
+        setWindowInspectorFocused(false)
+        if store.workbench.focusedInspectorSlot != 0 {
+            store.workbench.focusedInspectorSlot = 0
+        }
+
+        let desiredOpen = (store.workspacePanel == .conversation) && store.sidePanel.isActiveScopeOpen
+        if let width = window?.frame.width, width > 0, width < Self.sidebarAutoCollapseWidth {
+            inspectorAutoCollapsedForNarrowWidth = desiredOpen
+            applyInspectorCollapsed(
+                true,
+                animated: false,
+                persistModelState: false,
+                allowSidebarAutoRestoreAnimation: false
+            )
+            return
+        }
+
+        inspectorAutoCollapsedForNarrowWidth = false
+        applyInspectorCollapsed(
+            !desiredOpen,
+            animated: false,
+            persistModelState: false,
+            allowSidebarAutoRestoreAnimation: false
+        )
+    }
+
+    func applyInspectorCollapsed(
+        _ collapsed: Bool,
+        animated: Bool,
+        persistModelState: Bool = true,
+        allowSidebarAutoRestoreAnimation: Bool = true
+    ) {
         let wasHidden = !inspectorHostState.isVisible || inspectorSplitItem.isCollapsed
         let shouldAnimate = animated
             && !isWindowInLiveResize
@@ -595,19 +667,27 @@ extension MainWorkspaceWindowController {
                 isInspectorCollapseAnimating = false
                 stageController.endSplitTransition()
                 inspectorContainerController.unlockWidthAfterSlide()
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
                 inspectorSplitItem.isCollapsed = collapsed
                 if collapsed {
                     inspectorContainerController.view.isHidden = true
                     if inspectorHostState.isVisible {
                         inspectorHostState.isVisible = false
                     }
-                } else if wasHidden {
+                } else {
                     applyStoredInspectorWidth(animated: false)
                 }
+                splitViewController.splitView.layoutSubtreeIfNeeded()
+                CATransaction.commit()
+                // Synchronously reconcile Stage's Overview column against the new Stage width
+                // (prevents stale `overviewReserveWidth == 320` crushing Stage text when Inspector opens!).
+                _ = stageController.syncOverviewLayout(deferStoreMutations: false)
                 syncDynamicToolbarItems()
                 if !collapsed {
                     updateInspectorTabStripMaxWidth()
                 }
+                refreshNativeToolbarToggleAppearance()
             }
             if !collapsed && shouldAnimate {
                 syncDynamicToolbarItems()
@@ -615,17 +695,32 @@ extension MainWorkspaceWindowController {
             }
             isSyncingInspectorCollapse = false
             if collapsed && !shouldAnimate {
-                updateResponsiveSidebarCollapseIfNeeded()
+                updateResponsiveSidebarCollapseIfNeeded(animated: allowSidebarAutoRestoreAnimation)
             }
         } else {
             if !isInspectorTransitionAnimating && inspectorContainerController.isWidthLockedForSlide {
                 inspectorContainerController.unlockWidthAfterSlide()
             }
+            if !shouldAnimate && !collapsed {
+                applyStoredInspectorWidth(animated: false)
+                splitViewController.splitView.layoutSubtreeIfNeeded()
+                _ = stageController.syncOverviewLayout(deferStoreMutations: false)
+            }
+            if collapsed && !inspectorContainerController.view.isHidden && !isInspectorTransitionAnimating {
+                inspectorContainerController.view.isHidden = true
+            }
             if inspectorHostState.isVisible == collapsed && !isInspectorCollapseAnimating {
                 inspectorHostState.isVisible = !collapsed
             }
+            if !shouldAnimate {
+                syncDynamicToolbarItems()
+                if !collapsed {
+                    updateInspectorTabStripMaxWidth()
+                }
+                refreshNativeToolbarToggleAppearance()
+            }
             if collapsed && sidebarAutoCollapsedForNarrowWidth && sidebarSplitItem.isCollapsed {
-                updateResponsiveSidebarCollapseIfNeeded()
+                updateResponsiveSidebarCollapseIfNeeded(animated: allowSidebarAutoRestoreAnimation)
             }
         }
         if !collapsed && wasHidden && persistModelState {
@@ -699,19 +794,50 @@ extension MainWorkspaceWindowController {
         guard isObservingWindowState else { return }
         withObservationTracking {
             _ = store.sidePanel.isActiveScopeOpen
+            _ = store.workspacePanel
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self, self.isObservingWindowState else { return }
-                let desiredCollapsed = !self.store.sidePanel.isActiveScopeOpen
+                let desiredOpen = (self.store.workspacePanel == .conversation) && self.store.sidePanel.isActiveScopeOpen
+                let desiredCollapsed = !desiredOpen
+                let isScopeSwitch = self.store.sidePanel.lastOpenTransitionWasScopeSwitch
+                if isScopeSwitch,
+                   let width = self.window?.frame.width,
+                   width > 0,
+                   width < Self.sidebarAutoCollapseWidth {
+                    self.inspectorAutoCollapsedForNarrowWidth = desiredOpen
+                    if !self.inspectorSplitItem.isCollapsed {
+                        self.applyInspectorCollapsed(
+                            true,
+                            animated: false,
+                            persistModelState: false,
+                            allowSidebarAutoRestoreAnimation: false
+                        )
+                    }
+                    self.observeInspectorOpenState()
+                    return
+                }
+                // Short-circuit when `handleStageContextDidChange()` already snapped Inspector
+                // synchronously on Frame 0 so we never trigger redundant post-switch re-layout.
+                if self.inspectorSplitItem.isCollapsed == desiredCollapsed
+                    && !self.isInspectorTransitionAnimating
+                    && self.inspectorHostState.isVisible == desiredOpen {
+                    self.observeInspectorOpenState()
+                    return
+                }
                 if self.isInspectorTransitionAnimating && self.isInspectorCollapseAnimating == desiredCollapsed {
                     self.observeInspectorOpenState()
                     return
                 }
-                let shouldAnimate = !self.store.sidePanel.lastOpenTransitionWasScopeSwitch
+                let shouldAnimate = !isScopeSwitch
                 if !desiredCollapsed {
                     self.inspectorAutoCollapsedForNarrowWidth = false
                 }
-                self.applyInspectorCollapsed(desiredCollapsed, animated: shouldAnimate)
+                self.applyInspectorCollapsed(
+                    desiredCollapsed,
+                    animated: shouldAnimate,
+                    allowSidebarAutoRestoreAnimation: shouldAnimate
+                )
                 self.observeInspectorOpenState()
             }
         }
@@ -804,8 +930,10 @@ extension MainWorkspaceWindowController {
         }
 
         if let inspectorItem = inspectorToolbarItem {
-            let isOpen = store.sidePanel.isActiveScopeOpen
-            let hasUnseen = !isOpen && !store.sidePanel.unseenTabIDs.isEmpty
+            let isConversation = store.workspacePanel == .conversation
+            let isOpen = isConversation && store.sidePanel.isActiveScopeOpen && !inspectorSplitItem.isCollapsed
+            let hasUnseen = isConversation && !isOpen && !store.sidePanel.unseenTabIDs.isEmpty
+            inspectorItem.isEnabled = isConversation
             inspectorItem.label = OrbitL10n.tr("Inspector")
             if inspectorItem.image == nil || inspectorItem.image?.isTemplate == false {
                 inspectorItem.image = Self.makeNativeToolbarSymbolImage(

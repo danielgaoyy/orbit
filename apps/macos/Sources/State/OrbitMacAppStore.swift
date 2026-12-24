@@ -51,7 +51,7 @@ public final class OrbitMacAppStore {
     )
 
     public let fleet = OrbitFleetStore()
-    public let stagePool = OrbitStageStorePool(maxActiveStores: 8, defaultTurnLimit: 24)
+    public let stagePool = OrbitStageStorePool(maxActiveStores: 12, defaultTurnLimit: 24)
     public let composer = OrbitComposerDomainStore()
     public let composerParity = OrbitMacComposerParityState()
     public let sidePanel = OrbitSidePanelScopeStore()

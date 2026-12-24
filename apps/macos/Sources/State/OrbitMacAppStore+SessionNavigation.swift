@@ -605,7 +605,7 @@ extension OrbitMacAppStore {
 
     /// Collects up to `limit` top visible non-active sidebar conversations (`Needs Attention` ->
     /// `Pinned` -> top project conversations) for gentle post-bootstrap `.utility` prewarming.
-    func topPrewarmCandidateScopes(limit: Int = 2) -> [OrbitSessionScopeKey] {
+    func topPrewarmCandidateScopes(limit: Int = 4) -> [OrbitSessionScopeKey] {
         guard limit > 0, let sidebar = fleet.sidebar else { return [] }
         var seen = Set<OrbitSessionScopeKey>()
         if let activeScope {

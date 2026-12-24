@@ -58,6 +58,32 @@ private struct OrbitTableViewportWidthCaptureLayout: Layout {
     }
 }
 
+private struct OrbitTableViewportWidthObserverModifier: ViewModifier {
+    let onWidthChange: (CGFloat) -> Void
+
+    func body(content: Content) -> some View {
+        if #available(macOS 15.0, *) {
+            content.onGeometryChange(for: CGFloat.self) { proxy in
+                floor(proxy.size.width)
+            } action: { nextWidth in
+                onWidthChange(nextWidth)
+            }
+        } else {
+            content.background(
+                GeometryReader { proxy in
+                    Color.clear
+                        .onAppear {
+                            onWidthChange(floor(proxy.size.width))
+                        }
+                        .onChange(of: floor(proxy.size.width)) { _, nextWidth in
+                            onWidthChange(nextWidth)
+                        }
+                }
+            )
+        }
+    }
+}
+
 /// Forwarding alias around `OrbitAppleDesign.OrbitTableColumnWidthSolver` preserving 100% test & call-site compatibility.
 enum OrbitMacTableColumnWidthSolver {
     static let minCellFloor: CGFloat = OrbitTableColumnWidthSolver.minCellFloor
@@ -151,6 +177,13 @@ struct OrbitMacStageTableView: View, Equatable {
     var preferLightweightCells: Bool = false
 
     @State private var viewportWidthBox = OrbitTableViewportWidthBox()
+    /// Observed value-type viewport width feeding `OrbitMacTableGridLayout.viewportWidth`.
+    /// Passing a value-type `CGFloat` into the layout inside `ScrollView(.horizontal)` forces
+    /// SwiftUI's AttributeGraph to invalidate BOTH the inner grid layout AND the enclosing
+    /// horizontal `ScrollView`'s cached outer `sizeThatFits` height whenever Stage width changes
+    /// (window resize, Inspector open/close, Overview dock/undock), preventing stale document
+    /// heights (`docH < descMaxY`) that clip the bottom of the conversation beneath Composer.
+    @State private var measuredViewportWidth: CGFloat = 0
 
     static func == (lhs: OrbitMacStageTableView, rhs: OrbitMacStageTableView) -> Bool {
         lhs.fontSize == rhs.fontSize
@@ -175,6 +208,15 @@ struct OrbitMacStageTableView: View, Equatable {
         preferLightweightCells || (totalRowCount * columnCount > Self.maxInteractiveAppKitCells)
     }
 
+    private func syncMeasuredViewportWidth(_ rawWidth: CGFloat) {
+        guard rawWidth.isFinite, rawWidth > 1 else { return }
+        let quantized = floor(rawWidth)
+        viewportWidthBox.update(quantized)
+        if abs(measuredViewportWidth - quantized) > 0.5 {
+            measuredViewportWidth = quantized
+        }
+    }
+
     var body: some View {
         let cols = columnCount
         let totalRows = totalRowCount
@@ -189,8 +231,8 @@ struct OrbitMacStageTableView: View, Equatable {
                         rowCount: totalRows,
                         hasHeader: hasHeader,
                         alignments: alignments,
-                        viewportWidth: 0,
-                        viewportWidthBox: viewportWidthBox
+                        viewportWidth: measuredViewportWidth,
+                        viewportWidthBox: measuredViewportWidth > 1 ? nil : viewportWidthBox
                     ) {
                         if hasHeader {
                             Rectangle()
@@ -236,6 +278,11 @@ struct OrbitMacStageTableView: View, Equatable {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            .modifier(
+                OrbitTableViewportWidthObserverModifier { nextWidth in
+                    syncMeasuredViewportWidth(nextWidth)
+                }
+            )
             .background(palette.isDark ? palette.elevated.opacity(0.55) : palette.elevated)
             .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
             .overlay(

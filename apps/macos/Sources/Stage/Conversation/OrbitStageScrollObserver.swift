@@ -12,14 +12,20 @@ struct OrbitMacStageScrollObserverBridge: View {
     let scopeKey: String
     let compactMode: Bool
     var isTurnWindowingActive: Bool = false
+    var visibleTurnsOverride: [FfiStageTurn]? = nil
     let anchorRegistry: OrbitMacStageTurnAnchorRegistry
     let onFallbackScrollToTurn: (String) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        let currentTurns = stageStore?.turns ?? []
-        let orderedKeys = stageStore?.cachedOrderedTurnKeys ?? currentTurns.map(\.key)
+        let currentTurns = visibleTurnsOverride ?? (stageStore?.turns ?? [])
+        let orderedKeys: [String] = {
+            if let override = visibleTurnsOverride {
+                return override.map(\.key)
+            }
+            return stageStore?.cachedOrderedTurnKeys ?? currentTurns.map(\.key)
+        }()
         let turnsOrderVersion = stageStore?.turnsOrderVersion ?? 0
         let revision = stageStore?.revision ?? 0
         let latestSeq = stageStore?.latestSeq ?? 0
@@ -789,7 +795,10 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
 
             isPinnedToBottom = true
             programmaticScrollDepth += 1
-            if animated {
+            let shouldAnimate = animated
+                && (scrollView.window?.isVisible == true)
+                && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            if shouldAnimate {
                 NSAnimationContext.runAnimationGroup({ ctx in
                     ctx.duration = 0.16
                     ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)

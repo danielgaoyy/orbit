@@ -82,7 +82,8 @@ public enum OrbitStageOutlineBuilder {
         result.reserveCapacity(turns.count)
 
         for turn in turns {
-            if OrbitMacStageLogic.isCompactionMarkerTurn(turn) {
+            if OrbitMacStageLogic.isCompactionMarkerTurn(turn)
+                || OrbitMacStageLogic.isSuppressedEmptyStageTurn(turn) {
                 continue
             }
             let displayIndex = result.count
@@ -129,7 +130,8 @@ public enum OrbitStageOutlineBuilder {
         // Map loaded entries by both `turn.anchorSeq` and `userPrompt.seq` for exact reconciliation.
         var loadedIndexBySeq: [UInt64: Int] = Dictionary(minimumCapacity: loaded.count * 2)
         var loadedTurnCursor = 0
-        for turn in turns where !OrbitMacStageLogic.isCompactionMarkerTurn(turn) {
+        for turn in turns where !OrbitMacStageLogic.isCompactionMarkerTurn(turn)
+            && !OrbitMacStageLogic.isSuppressedEmptyStageTurn(turn) {
             guard loadedTurnCursor < loaded.count else { break }
             if turn.anchorSeq > 0 {
                 loadedIndexBySeq[turn.anchorSeq] = loadedTurnCursor

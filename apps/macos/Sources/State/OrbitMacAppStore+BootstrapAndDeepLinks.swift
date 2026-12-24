@@ -166,15 +166,17 @@ extension OrbitMacAppStore {
                     return
                 }
                 if !self.activeAgentBusy {
-                    self.performSoftMemoryTrim(keepRecentUnpinned: 3)
+                    self.performSoftMemoryTrim(keepRecentUnpinned: 6)
                 }
             }
         }
     }
 
     /// Proactive, non-disruptive cache reclamation invoked after sustained background/idle periods
-    /// so long-running macOS sessions stay lean without waiting for OS critical memory warnings.
-    public func performSoftMemoryTrim(keepRecentUnpinned: Int = 3) {
+    /// so long-running macOS sessions stay lean without hurting conversation-switch latency.
+    /// Keeps `OrbitStageMarkdownCache` intact (its bounded `NSCache` cost limits self-evict under
+    /// real OS pressure; full purge remains in `handleMemoryPressure()`).
+    public func performSoftMemoryTrim(keepRecentUnpinned: Int = 6) {
         hoverPrewarmTask?.cancel()
         hoverPrewarmTask = nil
         hoverPrewarmScope = nil
@@ -183,7 +185,6 @@ extension OrbitMacAppStore {
             extraProtected.insert(activeScope)
         }
         stagePool.trimToRecent(maxUnpinned: keepRecentUnpinned, keeping: extraProtected)
-        OrbitStageMarkdownCache.purgeMemoryPressure()
         ui.trimFilePreviews(maxKeep: 3)
         workbench.trimToBudget(
             keepingHostId: activeComposerHostId,

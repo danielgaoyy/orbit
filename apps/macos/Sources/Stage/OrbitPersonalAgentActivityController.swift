@@ -244,6 +244,7 @@ enum OrbitBriefingBridgeHelpers {
         case .cline: return "cline"
         case .mistralVibe: return "mistral_vibe"
         case .augment: return "augment"
+        case .dsh: return "dsh"
         case .acp: return "acp"
         }
     }
@@ -264,6 +265,7 @@ enum OrbitBriefingBridgeHelpers {
         case "cline": return "Cline"
         case "mistral_vibe": return "Mistral Vibe"
         case "augment": return "Augment"
+        case "dsh", "deepseek": return "DSH"
         default: return slug
         }
     }
@@ -283,6 +285,7 @@ enum OrbitBriefingBridgeHelpers {
         case "cline": return .cline
         case "mistral_vibe": return .mistralVibe
         case "augment": return .augment
+        case "dsh", "deepseek": return .dsh
         case "acp": return .acp
         default: return .claudeCode
         }

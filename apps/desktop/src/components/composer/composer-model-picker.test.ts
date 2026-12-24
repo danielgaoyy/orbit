@@ -110,5 +110,19 @@ describe("PopoverContent frameless surface & composer model picker", () => {
     // Profile and group rows expose native tooltips for truncated labels.
     assert.match(source, /title=\{\[prof\.name, profMeta\]\.filter\(Boolean\)\.join\(" — "\)\}/);
     assert.match(source, /:\s*\[row\.label, rowSecondary\]\.filter\(Boolean\)\.join\(" — "\)/);
+    // Both ComposerModelPicker and ModelEffortPillPicker expand to 304px for long model labels.
+    assert.match(source, /needsWideModelMenu\(browsedRows\.map\(\(r\) => r\.label\)\)/);
+    const pillSource = readFileSync(new URL("../ui/model-effort-pill-picker.tsx", import.meta.url), "utf8");
+    assert.match(pillSource, /needsWideModelMenu\(browsedRows\.map\(\(r\) => r\.label\)\)/);
+  });
+
+  it("widens model picker cards when labels would collide under compact truncation", async () => {
+    const { needsWideModelMenu } = await server.ssrLoadModule("/src/lib/model-metadata.ts");
+    assert.equal(needsWideModelMenu(["Opus 4.6", "GPT-5.4", "Gemini 2.5 Pro"]), false);
+    assert.equal(needsWideModelMenu(["V4.1-1214 标准版", "V4.1-1214 无审查"]), false);
+    assert.equal(
+      needsWideModelMenu(["DeepSeek-V4.1-Flash-1214", "DeepSeek-V4.1-Flash-1214-DERISKED"]),
+      true,
+    );
   });
 });

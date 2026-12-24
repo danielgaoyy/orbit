@@ -44,28 +44,43 @@ fn now_unix_secs() -> u64 {
 }
 
 pub(crate) fn compute_installed_provider_fingerprints() -> Vec<ProviderBinaryFingerprint> {
-    let mut fps: Vec<ProviderBinaryFingerprint> = discover_installed_providers()
-        .into_iter()
-        .map(|p| {
-            let (mtime_secs, len) = std::fs::metadata(&p.executable_path)
-                .map(|m| {
-                    let mtime = m
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    (mtime, m.len())
-                })
-                .unwrap_or((0, 0));
-            ProviderBinaryFingerprint {
-                provider: p.kind.slug().to_string(),
-                path: p.executable_path.to_string_lossy().into_owned(),
-                mtime_secs,
-                len,
+    let stat_file = |path: &Path| -> (u64, u64) {
+        std::fs::metadata(path)
+            .map(|m| {
+                let mtime = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                (mtime, m.len())
+            })
+            .unwrap_or((0, 0))
+    };
+
+    let mut fps: Vec<ProviderBinaryFingerprint> = Vec::new();
+    for p in discover_installed_providers() {
+        let (mtime_secs, len) = stat_file(&p.executable_path);
+        fps.push(ProviderBinaryFingerprint {
+            provider: p.kind.slug().to_string(),
+            path: p.executable_path.to_string_lossy().into_owned(),
+            mtime_secs,
+            len,
+        });
+        if p.kind == orbit_protocol::ProviderKind::Dsh {
+            for cfg_path in
+                orbit_providers::resolve_dsh_config_fingerprint_paths(Some(&p.executable_path))
+            {
+                let (cfg_mtime, cfg_len) = stat_file(&cfg_path);
+                fps.push(ProviderBinaryFingerprint {
+                    provider: "dsh:config".to_string(),
+                    path: cfg_path.to_string_lossy().into_owned(),
+                    mtime_secs: cfg_mtime,
+                    len: cfg_len,
+                });
             }
-        })
-        .collect();
+        }
+    }
     fps.sort_by(|a, b| {
         a.provider
             .cmp(&b.provider)

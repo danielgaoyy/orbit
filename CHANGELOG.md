@@ -10,6 +10,39 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.16.13] - 2026-12-24
+
+### Fixed
+- **DeepSeek Harness (`dsh`) Live Model Discovery, Tuple Label Unwrapping & Adaptive Wide Model Picker (`orbit-providers`, `orbit-daemon`, `orbit-client-core`, `orbit-cli`, `apps/desktop`, `apps/apple-core`, `apps/macos`, `apps/harmony`)**: ([#377](https://github.com/danielgaoyy/orbit/pull/377))
+  - **Live Startup Model Probing & Config-Fingerprint Cache Invalidation**: live-probe installed DeepSeek Harness (`dsh`) concurrently during daemon startup model discovery instead of caching fabricated fallback placeholders (`deepseek-v4-flash` / `deepseek-v4-pro`), and fingerprint DSH config files (`cordis.patch.yml`, `.credentials.yaml`) in `model-catalog-cache.json` so local model list edits invalidate cache automatically.
+  - **Clean Cross-Client Tuple Label Display**: unwrap DSH opaque JSON `[provider, model]` tuple selectors into clean human-readable labels across Rust ACP parsing, Desktop (composer picker, tooltips, settings, usage, workflows), Apple (`OrbitAppleKit`, macOS composer/sidebar/overview), and HarmonyOS.
+  - **Adaptive Wide Model Picker for Long Model Names**: automatically expand `ComposerModelPicker` and `ModelEffortPillPicker` on Desktop (`226px` → `304px`) and `OrbitMacModelEffortPopoverView` on macOS (`→ 296pt`) whenever a provider exposes long model names (such as `DeepSeek-V4.1-Flash-1214` vs `DeepSeek-V4.1-Flash-1214-DERISKED`) so sibling model variants never collapse to identical truncated prefixes.
+
+---
+
+## [0.16.12] - 2026-12-23
+
+### Added
+- **First-Class DeepSeek Harness (`dsh`, `@deepseek-ai/dsh`) ACP 1.0 Provider Support (`orbit-protocol`, `orbit-providers`, `orbit-shim`, `orbit-daemon`, `orbit-client-core`, `orbit-cli`, `orbit-ffi-uniffi`, `apps/desktop`, `apps/macos`, `apps/ios`, `apps/android`, `apps/harmony`)**: brings DeepSeek Harness to full feature parity with `codex` and `agy` across the entire Orbit fleet ([#374](https://github.com/danielgaoyy/orbit/pull/374)):
+  - **ACP 1.0 Dialect Parity**: added `ProviderKind::Dsh` (`dsh --profile acp`, `ORBIT_DSH_BIN`), grouped `configOptions` parsing (`model` JSON `[provider, model]` tuples + `reasoning_effort` thinking options via `session/set_config_option`), `session/resume` & `session/close` lifecycle, first-prompt `[System Instructions]` injection, 1M context window `usage_update` occupancy, inline image attachments, and `@deepseek-ai/dsh` install/update recipes.
+  - **Native Tool Details, Diff Synthesis & Permission Enforcement**: mapped DSH `kind: "other"` tools (`bash`, `read`, `edit`, `apply_patch`, `str_replace_editor`, `grep`, `glob`, `web_search`, `web_fetch`) to native Orbit tool cards with synthesized `FileEdit.unified_diff`, cached tool metadata to enrich minimal `{ toolCall: { toolCallId } }` permission prompts, mapped `SessionMode` to `DSH_PERMISSION_MODE` (`danger-full-access` / `read-only` / `workspace-write`), and added shell-wrapper-aware readiness probing.
+  - **Zero-Mutation `/btw` Kernel Sandbox & Cross-Client Parity**: seeded an RAII ephemeral `$DSH_HOME` copy (static profile/credential config only, excluding `sessions/`) inside Linux `bwrap` alongside `DSH_PERMISSION_MODE=read-only` so `/btw` side sessions run cleanly without touching host `$DSH_HOME` or workspace files; synchronized UniFFI Swift/Kotlin bindings and UI metadata across Desktop, Apple (`OrbitAppleKit` / macOS / iOS), Android, and HarmonyOS.
+
+---
+
+## [0.16.11] - 2026-12-23
+
+### Fixed
+
+- **Previously paired devices** ([#372](https://github.com/danielgaoyy/orbit/pull/372)) — When a saved Cloudflare Quick Tunnel fails, desktop and mobile clients in Auto or Relay Only mode can find an encrypted replacement address without signing in or scanning a new code. Orbit checks the original host identity and pairing before saving the address. This requires a reachable remote host, its original pairing and fleet credentials, and a current recovery record.
+- **Cloudflare tunnel recovery** ([#370](https://github.com/danielgaoyy/orbit/pull/370)) — The Quick Tunnel supervisor checks public connectivity even when the local relay is healthy. It rebuilds a lost registration with bounded retries and reports public health separately. Direct connections, SSH and named tunnels retain their existing behavior.
+
+### Operator rollout
+
+Deploy the [directory migration](services/cloud-sync-worker/README.md) and upgrade the remote daemons while they are reachable. Follow the [relay migration steps](deploy/README.md) to enable supervision on a legacy Quick Tunnel. The migration changes the hostname. Keep an independent access path until you have verified reconnection. Records refresh every 12 hours and expire after seven days without renewal. DNS propagation and registration can delay recovery.
+
+---
+
 ## [0.16.10] - 2026-12-23
 
 ### Added
@@ -543,7 +576,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 Earlier releases (`v0.1.0` – `v0.15.3`) are listed with full auto-generated notes on [GitHub Releases](https://github.com/danielgaoyy/orbit/releases).
 
-[Unreleased]: https://github.com/danielgaoyy/orbit/compare/v0.15.38...HEAD
+[Unreleased]: https://github.com/danielgaoyy/orbit/compare/v0.16.11...HEAD
+[0.16.11]: https://github.com/danielgaoyy/orbit/compare/v0.16.10...v0.16.11
 [0.15.38]: https://github.com/danielgaoyy/orbit/compare/v0.15.37...v0.15.38
 [0.15.37]: https://github.com/danielgaoyy/orbit/compare/v0.15.36...v0.15.37
 [0.15.36]: https://github.com/danielgaoyy/orbit/compare/v0.15.35...v0.15.36

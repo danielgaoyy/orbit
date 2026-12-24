@@ -339,9 +339,29 @@ function capitalizeSlugWords(raw: string, preserveLeadingDigit: boolean): string
   return out.join(' ');
 }
 
+export function unwrapModelSlugTuple(rawId: string): string {
+  const trimmed = rawId.trim();
+  if (trimmed.startsWith('[')) {
+    try {
+      const parsed: Object = JSON.parse(trimmed) as Object;
+      if (Array.isArray(parsed)) {
+        const tuple = parsed as Object[];
+        if (tuple.length === 2 && typeof tuple[1] === 'string') {
+          const model = (tuple[1] as string).trim();
+          if (model.length > 0) {
+            return model;
+          }
+        }
+      }
+    } catch {
+      // Keep raw string if not a JSON tuple
+    }
+  }
+  return trimmed;
+}
+
 export function prettifyModelSlug(rawId: string, providerRaw?: string | null): string {
-  let cleaned = rawId
-    .trim()
+  let cleaned = unwrapModelSlugTuple(rawId)
     .replace(DATE_COMPACT_SUFFIX_RE, '')
     .replace(DATE_ISO_SUFFIX_RE, '')
     .replace(PREVIEW_SUFFIX_RE, '');

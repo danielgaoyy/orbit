@@ -331,6 +331,7 @@ public struct OrbitPalette: Equatable, Sendable {
         case .cline: return Color(hex: "#14B8A6")
         case .mistralVibe: return Color(hex: "#F97316")
         case .augment: return Color(hex: "#3B82F6")
+        case .dsh: return Color(hex: "#4D6BFE")
         case .acp: return Color(hex: "#64748B")
         }
     }

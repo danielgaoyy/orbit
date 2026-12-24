@@ -6,6 +6,7 @@
 //! `--allow-pubkey` admission control.
 
 pub mod checksum;
+pub mod route;
 pub mod vault;
 pub use checksum::{
     ChecksumError, SHA256SUMS_FILENAME, Sha256Hasher, find_expected_sha256, parse_sha256sums,

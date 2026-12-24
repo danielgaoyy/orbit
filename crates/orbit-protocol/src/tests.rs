@@ -1094,9 +1094,9 @@ fn rewind_agent_wire_roundtrip() {
 }
 
 #[test]
-fn provider_kind_all_14_metadata_slugs_and_serde_roundtrip() {
-    assert_eq!(ProviderKind::native_all().len(), 13);
-    assert_eq!(ProviderKind::all().len(), 14);
+fn provider_kind_all_15_metadata_slugs_and_serde_roundtrip() {
+    assert_eq!(ProviderKind::native_all().len(), 14);
+    assert_eq!(ProviderKind::all().len(), 15);
     let mut seen_slugs = std::collections::HashSet::new();
     let mut seen_env_keys = std::collections::HashSet::new();
     for &kind in ProviderKind::all() {
@@ -1134,6 +1134,9 @@ fn provider_kind_all_14_metadata_slugs_and_serde_roundtrip() {
         ("vibe", ProviderKind::MistralVibe),
         ("vibe_acp", ProviderKind::MistralVibe),
         ("auggie", ProviderKind::Augment),
+        ("deepseek", ProviderKind::Dsh),
+        ("deepseek-harness", ProviderKind::Dsh),
+        ("deepseek_harness", ProviderKind::Dsh),
         ("acp", ProviderKind::Acp),
     ];
     for (alias, expected) in aliases {

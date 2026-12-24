@@ -45,6 +45,9 @@ export function formatProviderLabel(provider: string): string {
   if (clean === 'augment' || clean === 'auggie' || clean === 'augment_code' || clean === 'augment-code') {
     return 'Augment';
   }
+  if (clean === 'dsh' || clean === 'deepseek' || clean === 'deepseek-harness' || clean === 'deepseek_harness') {
+    return 'DeepSeek Harness';
+  }
   if (clean === 'acp') {
     return 'ACP Agent';
   }

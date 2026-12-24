@@ -427,6 +427,7 @@ pub enum ProviderKind {
     Cline,
     MistralVibe,
     Augment,
+    Dsh,
     Acp,
 }
 use orbit_protocol::PushPreferences;

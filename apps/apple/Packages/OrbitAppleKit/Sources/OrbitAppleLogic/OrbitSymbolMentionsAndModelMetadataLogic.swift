@@ -375,6 +375,7 @@ public enum OrbitModelMetadataLogic {
         "cline": "Cline",
         "mistral_vibe": "Mistral Vibe",
         "augment": "Augment",
+        "dsh": "DeepSeek Harness",
         "acp": "ACP Agent",
     ]
 
@@ -415,8 +416,25 @@ public enum OrbitModelMetadataLogic {
         return String(first).uppercased() + word.dropFirst()
     }
 
+    /// Unwrap opaque JSON `[provider, model]` tuple selectors (used by DeepSeek Harness ACP)
+    /// into the human-readable `model` segment while leaving plain model slugs untouched.
+    public static func unwrapModelSlugTuple(_ rawId: String) -> String {
+        let trimmed = rawId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("["),
+           let data = trimmed.data(using: .utf8),
+           let parsed = try? JSONSerialization.jsonObject(with: data) as? [String],
+           parsed.count == 2
+        {
+            let model = parsed[1].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !model.isEmpty {
+                return model
+            }
+        }
+        return trimmed
+    }
+
     public static func prettifyModelSlug(_ rawId: String, provider: String? = nil) -> String {
-        var cleaned = rawId.trimmingCharacters(in: .whitespacesAndNewlines)
+        var cleaned = unwrapModelSlugTuple(rawId)
         cleaned = replaceRegex(cleaned, date8SuffixRegex, with: "")
         cleaned = replaceRegex(cleaned, dateIsoSuffixRegex, with: "")
         cleaned = replaceRegex(cleaned, tagSuffixRegex, with: "")
@@ -495,6 +513,23 @@ public enum OrbitModelMetadataLogic {
             let stripped = stripAgyEffortSuffix(rawModelId).baseId.lowercased()
             if let byBase = models.first(where: { $0.id.lowercased() == stripped }) {
                 return byBase
+            }
+        }
+        if provider == "dsh" {
+            if let byTuple = models.first(where: { spec in
+                let trimmed = spec.id.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard trimmed.hasPrefix("["),
+                      let data = trimmed.data(using: .utf8),
+                      let parsed = try? JSONSerialization.jsonObject(with: data) as? [String],
+                      parsed.count == 2
+                else {
+                    return false
+                }
+                let prov = parsed[0].lowercased()
+                let mod = parsed[1].lowercased()
+                return mod == lowered || "\(prov)/\(mod)" == lowered || "\(prov):\(mod)" == lowered
+            }) {
+                return byTuple
             }
         }
         if provider == "claude_code" {
@@ -613,13 +648,15 @@ public enum OrbitModelMetadataLogic {
         if m.contains("gpt-4.1") { return "1M" }
         if m.contains("gpt-4o") { return "128K" }
         if m.contains("gemini") { return "1M" }
-        if m.contains("deepseek") { return "128K" }
+        if m.contains("deepseek") {
+            return (m.contains("v4") || m.contains("1214")) ? "1M" : "128K"
+        }
         if m.contains("kimi") || m.contains("moonshot") || m.contains("qwen") { return "256K" }
 
         switch provider {
         case "claude_code": return "200K"
         case "codex": return "272K"
-        case "antigravity", "gemini_cli": return "1M"
+        case "antigravity", "gemini_cli", "dsh": return "1M"
         case "kimi": return "256K"
         default: return nil
         }

@@ -39,6 +39,7 @@ public extension OrbitProviderBrand {
         case .cline: self = .cline
         case .mistralVibe: self = .mistralVibe
         case .augment: self = .augment
+        case .dsh: self = .dsh
         case .acp: self = .acp
         }
     }

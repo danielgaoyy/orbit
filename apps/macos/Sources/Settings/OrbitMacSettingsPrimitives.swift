@@ -168,6 +168,7 @@ enum OrbitSettingsProviderCatalog {
         OrbitSettingsProviderOption(slug: "cline", label: "Cline", protocolKind: .cline, ffiKind: .cline),
         OrbitSettingsProviderOption(slug: "mistral_vibe", label: "Mistral Vibe", protocolKind: .mistralVibe, ffiKind: .mistralVibe),
         OrbitSettingsProviderOption(slug: "augment", label: "Augment", protocolKind: .augment, ffiKind: .augment),
+        OrbitSettingsProviderOption(slug: "dsh", label: "DeepSeek Harness", protocolKind: .dsh, ffiKind: .dsh),
     ]
 
     static func jsonQuoted(_ raw: String) -> String {
@@ -196,6 +197,7 @@ enum OrbitSettingsProviderCatalog {
         case .cline: return "cline"
         case .mistralVibe: return "mistral_vibe"
         case .augment: return "augment"
+        case .dsh: return "dsh"
         case .acp: return "acp"
         }
     }
@@ -215,6 +217,7 @@ enum OrbitSettingsProviderCatalog {
         case .cline: return "cline"
         case .mistralVibe: return "mistral_vibe"
         case .augment: return "augment"
+        case .dsh: return "dsh"
         case .acp: return "acp"
         }
     }
@@ -234,6 +237,7 @@ enum OrbitSettingsProviderCatalog {
         case "cline": return "Cline"
         case "mistral_vibe", "vibe": return "Mistral Vibe"
         case "augment", "auggie": return "Augment"
+        case "dsh", "deepseek", "deepseek-harness", "deepseek_harness": return "DeepSeek Harness"
         case "acp", "hermes": return "Hermes / Custom Agent"
         default: return slug
         }
@@ -254,6 +258,7 @@ enum OrbitSettingsProviderCatalog {
         case .cline: return .cline
         case .mistralVibe: return .mistralVibe
         case .augment: return .augment
+        case .dsh: return .dsh
         case .acp: return .acp
         }
     }
@@ -273,6 +278,7 @@ enum OrbitSettingsProviderCatalog {
         case .cline: return .cline
         case .mistralVibe: return .mistralVibe
         case .augment: return .augment
+        case .dsh: return .dsh
         case .acp: return .acp
         }
     }

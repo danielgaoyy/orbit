@@ -16,10 +16,12 @@ export {
   formatProviderDisplayName,
   groupAntigravityOrchestratorModels,
   isAntigravityOrchestratorModel,
+  needsWideModelMenu,
   prettifyModelSlug,
   PROVIDER_DISPLAY_LABELS,
   resolveActiveModelSpec,
   stripAgyEffortSuffix,
+  unwrapModelSlugTuple,
   type BrowsedModelEntry,
   type BrowsedModelLeaf,
 } from "./model-metadata";

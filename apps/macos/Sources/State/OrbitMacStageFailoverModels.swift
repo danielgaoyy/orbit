@@ -432,6 +432,7 @@ public enum OrbitStageFailoverLogic {
         case "cline": return .cline
         case "mistral_vibe", "vibe", "vibe_acp", "vibe-acp", "mistral-vibe": return .mistralVibe
         case "augment": return .augment
+        case "dsh", "deepseek", "deepseek-harness", "deepseek_harness": return .dsh
         case "acp": return .acp
         default: return nil
         }
@@ -452,6 +453,7 @@ public enum OrbitStageFailoverLogic {
         case .cline: return "cline"
         case .mistralVibe: return "mistral_vibe"
         case .augment: return "augment"
+        case .dsh: return "dsh"
         case .acp: return "acp"
         }
     }
@@ -471,6 +473,7 @@ public enum OrbitStageFailoverLogic {
         case "cline": return "Cline"
         case "mistral_vibe", "vibe": return "Mistral Vibe"
         case "augment": return "Augment"
+        case "dsh", "deepseek": return "DSH"
         case "acp": return "ACP"
         default:
             let clean = rawProvider.replacingOccurrences(of: "_", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)

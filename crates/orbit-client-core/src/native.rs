@@ -396,6 +396,9 @@ pub struct HostSessionHandle {
     pub mode: HostConnectionState,
     pub via_ssh_tunnel: bool,
     pub welcome_host: Option<HostInfo>,
+    // Only set after the original host key and pairing secret authenticated
+    // a session through a discovered successor.
+    pub(crate) recovered_relay: Option<String>,
     out_tx: mpsc::Sender<OutboundPayload>,
     bus: SessionInboundBus,
     shutdown_guard: Option<Arc<SessionShutdownGuard>>,
@@ -412,6 +415,7 @@ impl HostSessionHandle {
             mode: HostConnectionState::OnlineDirect,
             via_ssh_tunnel: false,
             welcome_host: None,
+            recovered_relay: None,
             out_tx,
             bus: SessionInboundBus::new(16),
             shutdown_guard: Some(Arc::new(SessionShutdownGuard::new(shutdown_tx))),
@@ -1290,6 +1294,7 @@ async fn connect_direct_with_mesh_and_timeouts(
         mode: HostConnectionState::OnlineDirect,
         via_ssh_tunnel: ssh_tunnel.is_some(),
         welcome_host,
+        recovered_relay: None,
         out_tx,
         bus,
         shutdown_guard: Some(shutdown_guard),
@@ -2061,6 +2066,7 @@ async fn complete_e2ee_session_tasks(
         mode: HostConnectionState::OnlineRelay,
         via_ssh_tunnel: false,
         welcome_host: None,
+        recovered_relay: None,
         out_tx,
         bus,
         shutdown_guard: Some(shutdown_guard),
@@ -2277,21 +2283,53 @@ async fn try_connect_relay_candidates(
     mesh_id: Option<&str>,
     app_in_background: Option<Arc<AtomicBool>>,
 ) -> Result<HostSessionHandle, ClientCoreError> {
-    let candidates = build_relay_candidates(profile.relay_url.as_deref(), fallback_relays);
-    if candidates.is_empty() {
-        return Err(ClientCoreError::Unreachable);
-    }
-    if candidates.len() == 1 {
-        return connect_via_relay_with_mesh(
+    let configured = build_relay_candidates(profile.relay_url.as_deref(), fallback_relays);
+    let error = match dial_relay_candidates(
+        profile,
+        configured,
+        replica.clone(),
+        mesh_id,
+        app_in_background.clone(),
+    )
+    .await
+    {
+        Ok((handle, _)) => return Ok(handle),
+        Err(e)
+            if e.is_auth_error() || matches!(e, ClientCoreError::HostIdentityMismatch { .. }) =>
+        {
+            return Err(e);
+        }
+        Err(e) => e,
+    };
+    let Some(candidates) = crate::relay_discovery::discover_paired(profile).await else {
+        return Err(error);
+    };
+    let (mut session, next) =
+        dial_relay_candidates(profile, candidates, replica, mesh_id, app_in_background).await?;
+    session.recovered_relay = Some(next);
+    Ok(session)
+}
+
+async fn dial_relay_candidates(
+    profile: &SavedHostProfile,
+    mut candidates: Vec<String>,
+    replica: Option<Arc<OrbitStore>>,
+    mesh_id: Option<&str>,
+    app_in_background: Option<Arc<AtomicBool>>,
+) -> Result<(HostSessionHandle, String), ClientCoreError> {
+    if candidates.len() <= 1 {
+        let url = candidates.pop().ok_or(ClientCoreError::Unreachable)?;
+        let session = connect_via_relay_with_mesh(
             &profile.host_id,
-            &candidates[0],
+            &url,
             &profile.daemon_pubkey_b64,
             &profile.pairing_secret,
             replica,
             mesh_id,
             app_in_background,
         )
-        .await;
+        .await?;
+        return Ok((session, url));
     }
 
     // Staggered parallel relay race (250ms head-start per candidate) so a dead primary
@@ -2319,6 +2357,7 @@ async fn try_connect_relay_candidates(
                 bg,
             )
             .await
+            .map(|session| (session, relay_url))
         });
     }
 

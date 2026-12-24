@@ -110,6 +110,16 @@ export default function modelPickerLogicTest(): void {
       ];
       const agyMatch = resolveActiveModelSpec('antigravity', agyModels, 'gemini-4-carbon-high');
       expect(agyMatch !== null ? agyMatch.id : '').assertEqual('gemini-4-carbon');
+
+      // DeepSeek Harness JSON [provider, model] tuple resolves by bare model slug
+      const dshModels: ProviderModelSpecDto[] = [
+        makeModel('["deepseek-spark","DeepSeek-V4.1-Flash-1214"]', 'DeepSeek-V4.1-Flash-1214', true, 'high', [
+          makeOption('low', 'Low'),
+          makeOption('high', 'High', true)
+        ])
+      ];
+      const dshMatch = resolveActiveModelSpec('dsh', dshModels, 'DeepSeek-V4.1-Flash-1214');
+      expect(dshMatch !== null ? dshMatch.id : '').assertEqual('["deepseek-spark","DeepSeek-V4.1-Flash-1214"]');
     });
 
     it('preserves user effort across compatible models, matches Rust unmatched fallback, and omits effort for ACP', 0, () => {

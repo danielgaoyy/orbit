@@ -254,6 +254,15 @@ pub fn builtin_acp_catalog() -> Vec<AcpAgentSpec> {
             "https://www.augmentcode.com",
         ),
         builtin_entry(
+            "dsh",
+            "DeepSeek Harness",
+            "DeepSeek's extensible terminal coding agent with native ACP support.",
+            "dsh",
+            &["--profile", "acp"],
+            "npm install -g @deepseek-ai/dsh",
+            "https://github.com/deepseek-ai/dsh",
+        ),
+        builtin_entry(
             "qwen-code",
             "Qwen Code",
             "Alibaba Qwen terminal coding agent with ACP mode.",
@@ -2069,14 +2078,10 @@ pub async fn probe_acp_agent_models(
                     return Err(format!("ACP session/new error: {err}"));
                 }
                 let res = val.get("result").cloned().unwrap_or(Value::Null);
-                let current_model = res
-                    .pointer("/models/currentModelId")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
+                let current_model = crate::acp::protocol::extract_current_model_from_session(&res);
                 return Ok(crate::acp::protocol::parse_available_models(
                     &res,
-                    current_model,
+                    current_model.as_deref(),
                 ));
             }
         }

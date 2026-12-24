@@ -113,6 +113,7 @@ public enum OrbitMacSidebarPresentation {
         case .cline: return "cline"
         case .mistralVibe: return "mistral"
         case .augment: return "augment"
+        case .dsh: return "dsh"
         case .acp: return "acp"
         }
     }
@@ -383,7 +384,7 @@ public enum OrbitMacSidebarPresentation {
             runtimeParts.append(providerLabel)
         }
         if let model = agent.model?.trimmingCharacters(in: .whitespacesAndNewlines), !model.isEmpty {
-            runtimeParts.append(model)
+            runtimeParts.append(OrbitModelMetadataLogic.unwrapModelSlugTuple(model))
         }
         let statusText: String = {
             if agent.isAwaitingPermission {

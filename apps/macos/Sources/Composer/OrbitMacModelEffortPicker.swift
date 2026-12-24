@@ -108,8 +108,24 @@ struct OrbitMacModelEffortPopoverView: View {
         return agent.acpAgentId == "hermes" && (agent.isForegroundRunning || agent.isAwaitingPermission)
     }
 
-    static func resolvedPopoverWidth(canSwitchProvider: Bool, providerCount: Int, isAcp: Bool) -> CGFloat {
-        if isAcp { return 296 }
+    static func hasLongModelLabels(_ labels: [String]) -> Bool {
+        labels.contains { raw in
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            var units: Double = 0
+            for scalar in trimmed.unicodeScalars {
+                units += scalar.value > 0x2E7F ? 1.8 : 1.0
+            }
+            return units > 22
+        }
+    }
+
+    static func resolvedPopoverWidth(
+        canSwitchProvider: Bool,
+        providerCount: Int,
+        isAcp: Bool,
+        hasLongModelLabels: Bool = false
+    ) -> CGFloat {
+        if isAcp || hasLongModelLabels { return 296 }
         if canSwitchProvider && providerCount > 1 { return 276 }
         return 248
     }
@@ -120,10 +136,15 @@ struct OrbitMacModelEffortPopoverView: View {
         let showProfiles = canSwitchProvider
             && !profiles.isEmpty
             && (effectiveBrowsedProvider != .acp || selectedProfileId != nil)
+        let browsedCatalogLabels = hostProviderCatalogs
+            .first(where: { $0.provider == effectiveBrowsedProvider })?
+            .models
+            .map(\.label) ?? []
         let popoverWidth = Self.resolvedPopoverWidth(
             canSwitchProvider: canSwitchProvider,
             providerCount: selectableProviders.count,
-            isAcp: effectiveBrowsedProvider == .acp
+            isAcp: effectiveBrowsedProvider == .acp,
+            hasLongModelLabels: Self.hasLongModelLabels(browsedCatalogLabels)
         )
 
         VStack(alignment: .leading, spacing: 4) {

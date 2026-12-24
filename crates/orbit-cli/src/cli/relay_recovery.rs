@@ -1,7 +1,9 @@
 //! Relay discovery uses the existing encrypted vault. The tunnel child never
 //! receives a vault key or fleet credential, and the daemon never needs SSH.
 use anyhow::{Context, ensure};
+use futures_util::{StreamExt, stream};
 use orbit_client_core::cloud_sync::{OrbitCloudClient, load_cli_sync_config, now_unix_ms};
+use orbit_client_core::relay_discovery;
 use orbit_crypto::{DerivedVaultKey, decrypt_vault_json, encrypt_vault_json, sha256_hex_bytes};
 use orbit_daemon::{DaemonPersistedConfig, DaemonRuntime};
 use orbit_relay::RelayPersistedConfig;
@@ -16,6 +18,7 @@ use tokio::time::{Instant, sleep, timeout};
 use super::quick_tunnel::READY_FILE;
 
 const STATE_FILE: &str = "quick-tunnel.json";
+pub(super) const REFRESH: Duration = Duration::from_secs(12 * 3600);
 const MAX_HISTORY: usize = 16;
 const MAX_DELAY: Duration = Duration::from_secs(300);
 
@@ -210,6 +213,36 @@ impl Cloud {
     }
 }
 
+/// The directory has no dependency on account sign-in or vault configuration.
+/// Each predecessor is a separate opaque slot so two relays sharing the same
+/// admission token cannot redirect one another.
+pub(super) async fn publish_predecessors(home: &Path) -> bool {
+    let Some(state) = state(home) else {
+        return false;
+    };
+    let (Some(current), Some(history), Ok(token)) = (
+        state["host"].as_str(),
+        state["previous"].as_array(),
+        token(home),
+    ) else {
+        return false;
+    };
+    if state["fleet"] != sha256_hex_bytes(token.as_bytes())
+        || std::fs::read_to_string(home.join(READY_FILE))
+            .ok()
+            .as_deref()
+            != Some(current)
+    {
+        return false;
+    }
+    let results = stream::iter(history.iter().take(MAX_HISTORY).filter_map(Value::as_str))
+        .map(|old| relay_discovery::publish_successor(old, current, &token))
+        .buffer_unordered(4)
+        .collect::<Vec<_>>()
+        .await;
+    results.into_iter().all(|published| published)
+}
+
 pub(super) async fn publish(home: &Path) -> bool {
     let Some(state) = state(home) else {
         return false;
@@ -276,9 +309,52 @@ async fn probe(next: &str, pk: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn cloud_replacement(home: &Path, current: &str, id: &str, pk: &str) -> Option<String> {
+    let cloud = Cloud::load(home)?;
+    let (vault, _, _) = timeout(Duration::from_secs(15), cloud.fetch())
+        .await
+        .ok()?
+        .ok()?;
+    cloud_candidate(&vault, current, id, pk)
+}
+
+#[derive(Default)]
+struct PairPublisher {
+    identity: Option<(String, String)>,
+    refresh: Option<Instant>,
+}
+
+impl PairPublisher {
+    async fn announce(&mut self, runtime: &DaemonRuntime, current: &str, pk: &str) {
+        if !relay_discovery::enabled() {
+            return;
+        }
+        let Some(secret) = runtime.active_pairing_secret() else {
+            return;
+        };
+        let tag = (
+            sha256_hex_bytes(current.as_bytes()),
+            sha256_hex_bytes(secret.as_bytes()),
+        );
+        if self.identity.as_ref() == Some(&tag)
+            && self.refresh.is_some_and(|at| Instant::now() < at)
+        {
+            return;
+        }
+        // A loopback hairpin alone is insufficient proof of public health.
+        let ready = probe(current, pk).await.is_ok()
+            && runtime.is_relay_connected()
+            && runtime.relay_url.read().await.as_deref() == Some(current);
+        let published = ready && relay_discovery::publish_pair(current, pk, &secret).await;
+        self.identity = Some(tag);
+        self.refresh = Some(Instant::now() + if published { REFRESH } else { MAX_DELAY });
+    }
+}
+
 /// One cancellable loop per CLI daemon. A connected loopback hairpin may hide
 /// a broken public route, so local supervisor changes are checked independently.
 pub(crate) async fn maintain(runtime: Arc<DaemonRuntime>) {
+    let mut publisher = PairPublisher::default();
     let mut retry = Instant::now();
     let mut delay = Duration::from_secs(15);
     loop {
@@ -293,23 +369,21 @@ pub(crate) async fn maintain(runtime: Arc<DaemonRuntime>) {
         let next = if let Some(next) = local {
             Some(next)
         } else if runtime.is_relay_connected() {
+            publisher.announce(&runtime, &current, pk).await;
             retry = Instant::now();
             delay = Duration::from_secs(15);
             continue;
         } else if retry <= Instant::now() {
             retry = Instant::now() + delay;
             delay = (delay * 2).min(MAX_DELAY);
-            let Some(cloud) = Cloud::load(home) else {
-                continue;
-            };
-            let Ok(Ok((vault, _, _))) = timeout(Duration::from_secs(15), cloud.fetch()).await
-            else {
-                continue;
+            let candidate = match relay_discovery::discover_successor(&current).await {
+                Some(next) => Some(next),
+                None => cloud_replacement(home, &current, &runtime.host_info.host_id, pk).await,
             };
             if runtime.is_relay_connected() {
                 continue;
             }
-            cloud_candidate(&vault, &current, &runtime.host_info.host_id, pk)
+            candidate
         } else {
             continue;
         };

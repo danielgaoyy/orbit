@@ -41,11 +41,17 @@ pub enum ProviderKind {
     MistralVibe,
     #[serde(alias = "auggie", alias = "augment_code", alias = "augment-code")]
     Augment,
+    #[serde(
+        alias = "deepseek",
+        alias = "deepseek-harness",
+        alias = "deepseek_harness"
+    )]
+    Dsh,
     Acp,
 }
 
 impl ProviderKind {
-    const NATIVE_PROVIDERS: [Self; 13] = [
+    const NATIVE_PROVIDERS: [Self; 14] = [
         Self::ClaudeCode,
         Self::Codex,
         Self::Antigravity,
@@ -59,9 +65,10 @@ impl ProviderKind {
         Self::Cline,
         Self::MistralVibe,
         Self::Augment,
+        Self::Dsh,
     ];
 
-    const ALL_PROVIDERS: [Self; 14] = [
+    const ALL_PROVIDERS: [Self; 15] = [
         Self::ClaudeCode,
         Self::Codex,
         Self::Antigravity,
@@ -75,15 +82,16 @@ impl ProviderKind {
         Self::Cline,
         Self::MistralVibe,
         Self::Augment,
+        Self::Dsh,
         Self::Acp,
     ];
 
-    /// All 13 first-class native coding agent providers in canonical display order.
+    /// All 14 first-class native coding agent providers in canonical display order.
     pub const fn native_all() -> &'static [Self] {
         &Self::NATIVE_PROVIDERS
     }
 
-    /// All 14 coding agent providers (13 native + Universal ACP) in canonical display order.
+    /// All 15 coding agent providers (14 native + Universal ACP) in canonical display order.
     pub const fn all() -> &'static [Self] {
         &Self::ALL_PROVIDERS
     }
@@ -104,6 +112,7 @@ impl ProviderKind {
             Self::Cline => "cline",
             Self::MistralVibe => "mistral_vibe",
             Self::Augment => "augment",
+            Self::Dsh => "dsh",
             Self::Acp => "acp",
         }
     }
@@ -126,6 +135,7 @@ impl ProviderKind {
                 Some(Self::MistralVibe)
             }
             "augment" | "auggie" | "augment_code" | "augment-code" => Some(Self::Augment),
+            "dsh" | "deepseek" | "deepseek-harness" | "deepseek_harness" => Some(Self::Dsh),
             "acp" => Some(Self::Acp),
             _ => None,
         }
@@ -146,6 +156,7 @@ impl ProviderKind {
             Self::Cline => "cline",
             Self::MistralVibe => "vibe-acp",
             Self::Augment => "auggie",
+            Self::Dsh => "dsh",
             Self::Acp => "acp",
         }
     }
@@ -173,6 +184,7 @@ impl ProviderKind {
             Self::Cline => "Cline",
             Self::MistralVibe => "Mistral Vibe",
             Self::Augment => "Augment",
+            Self::Dsh => "DeepSeek Harness",
             Self::Acp => "ACP Agent",
         }
     }
@@ -192,6 +204,7 @@ impl ProviderKind {
             Self::Cline => "Cline",
             Self::MistralVibe => "Vibe",
             Self::Augment => "Augment",
+            Self::Dsh => "DSH",
             Self::Acp => "ACP",
         }
     }
@@ -211,6 +224,7 @@ impl ProviderKind {
             Self::Cline => "ORBIT_CLINE_BIN",
             Self::MistralVibe => "ORBIT_VIBE_BIN",
             Self::Augment => "ORBIT_AUGGIE_BIN",
+            Self::Dsh => "ORBIT_DSH_BIN",
             Self::Acp => "ORBIT_ACP_BIN",
         }
     }
@@ -229,12 +243,13 @@ impl ProviderKind {
             | Self::Kimi
             | Self::Cline
             | Self::MistralVibe
-            | Self::Augment => "acp-stdio",
+            | Self::Augment
+            | Self::Dsh => "acp-stdio",
             Self::Acp => "acp-generic-stdio",
         }
     }
 
-    /// Returns `true` for the 9 first-class ACP stdio providers powered by `acp_providers`.
+    /// Returns `true` for the 10 first-class ACP stdio providers powered by `acp_providers`.
     pub const fn is_acp_stdio_provider(self) -> bool {
         matches!(
             self,
@@ -247,6 +262,7 @@ impl ProviderKind {
                 | Self::Cline
                 | Self::MistralVibe
                 | Self::Augment
+                | Self::Dsh
         )
     }
 }

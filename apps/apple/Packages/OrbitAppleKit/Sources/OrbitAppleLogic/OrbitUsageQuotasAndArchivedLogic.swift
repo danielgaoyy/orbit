@@ -228,6 +228,7 @@ public enum OrbitUsageQuotasLogic {
         case "cline": return "Cline"
         case "mistral_vibe": return "Mistral Vibe"
         case "augment": return "Augment"
+        case "dsh", "deepseek": return "DSH"
         case "acp": return "ACP"
         default:
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)

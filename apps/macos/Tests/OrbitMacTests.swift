@@ -2479,6 +2479,24 @@ final class OrbitMacTests: XCTestCase {
             OrbitMacModelEffortPopoverView.resolvedPopoverWidth(canSwitchProvider: true, providerCount: 3, isAcp: true),
             296
         )
+        XCTAssertEqual(
+            OrbitMacModelEffortPopoverView.resolvedPopoverWidth(
+                canSwitchProvider: false,
+                providerCount: 1,
+                isAcp: false,
+                hasLongModelLabels: true
+            ),
+            296
+        )
+        XCTAssertTrue(
+            OrbitMacModelEffortPopoverView.hasLongModelLabels([
+                "DeepSeek-V4.1-Flash-1214",
+                "DeepSeek-V4.1-Flash-1214-DERISKED"
+            ])
+        )
+        XCTAssertFalse(
+            OrbitMacModelEffortPopoverView.hasLongModelLabels(["Opus 4.6", "V4.1-1214 标准版"])
+        )
 
         let popoverHost = NSHostingController(
             rootView: OrbitMacModelEffortPopoverView(

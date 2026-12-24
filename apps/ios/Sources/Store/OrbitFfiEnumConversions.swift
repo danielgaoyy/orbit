@@ -18,6 +18,7 @@ extension FfiProviderKind {
         case .cline: return .cline
         case .mistralVibe: return .mistralVibe
         case .augment: return .augment
+        case .dsh: return .dsh
         case .acp: return .acp
         }
     }
@@ -39,6 +40,7 @@ extension ProviderKind {
         case .cline: return .cline
         case .mistralVibe: return .mistralVibe
         case .augment: return .augment
+        case .dsh: return .dsh
         case .acp: return .acp
         }
     }

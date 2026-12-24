@@ -63,6 +63,13 @@ pub enum CliProvider {
     MistralVibe,
     #[value(name = "augment", alias = "auggie", alias = "augment-code")]
     Augment,
+    #[value(
+        name = "dsh",
+        alias = "deepseek",
+        alias = "deepseek-harness",
+        alias = "deepseek_harness"
+    )]
+    Dsh,
     Acp,
 }
 
@@ -82,6 +89,7 @@ impl From<CliProvider> for ProviderKind {
             CliProvider::Cline => ProviderKind::Cline,
             CliProvider::MistralVibe => ProviderKind::MistralVibe,
             CliProvider::Augment => ProviderKind::Augment,
+            CliProvider::Dsh => ProviderKind::Dsh,
             CliProvider::Acp => ProviderKind::Acp,
         }
     }

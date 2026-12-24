@@ -737,6 +737,20 @@ pub fn fallback_provider_catalog(provider: ProviderKind) -> ProviderModelCatalog
                 ),
             ],
         },
+        ProviderKind::Dsh => ProviderModelCatalog {
+            provider: ProviderKind::Dsh,
+            configured_default_model: Some("default".to_string()),
+            configured_default_effort: None,
+            models: vec![make_spec(
+                "default",
+                "DeepSeek Harness Default",
+                "Active model configured in DSH ACP profile",
+                true,
+                None,
+                &[],
+                false,
+            )],
+        },
         ProviderKind::Acp => ProviderModelCatalog {
             provider: ProviderKind::Acp,
             configured_default_model: None,
@@ -790,6 +804,14 @@ pub fn strip_agy_effort_suffix(model_id: &str) -> (String, Option<ReasoningEffor
 
 pub fn prettify_model_slug(raw_id: &str, provider: Option<ProviderKind>) -> String {
     let mut cleaned = raw_id.trim().to_string();
+    // Unwrap opaque JSON `[provider, model]` tuple selectors (used by DeepSeek Harness ACP)
+    // so archived/offline model badges stay human-readable instead of showing raw JSON brackets.
+    if cleaned.starts_with('[')
+        && let Ok([_prov, model]) = serde_json::from_str::<[String; 2]>(&cleaned)
+        && !model.trim().is_empty()
+    {
+        cleaned = model.trim().to_string();
+    }
     cleaned = strip_trailing_yyyymmdd(&cleaned);
     cleaned = strip_trailing_yyyy_mm_dd(&cleaned);
     cleaned = strip_trailing_release_tag(&cleaned);
@@ -864,6 +886,20 @@ pub fn resolve_active_model_spec<'a>(
         {
             return Some(by_base);
         }
+    }
+
+    if catalog.provider == ProviderKind::Dsh
+        && let Some(by_tuple) = catalog.models.iter().find(|m| {
+            serde_json::from_str::<[String; 2]>(&m.id)
+                .ok()
+                .is_some_and(|[prov, model]| {
+                    model.eq_ignore_ascii_case(raw)
+                        || format!("{prov}/{model}").eq_ignore_ascii_case(raw)
+                        || format!("{prov}:{model}").eq_ignore_ascii_case(raw)
+                })
+        })
+    {
+        return Some(by_tuple);
     }
 
     if catalog.provider == ProviderKind::ClaudeCode {
@@ -1551,5 +1587,56 @@ mod tests {
             None,
         );
         assert!(!agy_flash.supports_fast_mode);
+    }
+
+    #[test]
+    fn dsh_tuple_model_slugs_prettify_and_resolve_cleanly() {
+        let live_dsh = ProviderModelCatalog {
+            provider: ProviderKind::Dsh,
+            configured_default_model: Some(
+                "[\"deepseek-spark\",\"DeepSeek-V4.1-Flash-1214\"]".into(),
+            ),
+            configured_default_effort: Some(ReasoningEffort::High),
+            models: vec![make_spec(
+                "[\"deepseek-spark\",\"DeepSeek-V4.1-Flash-1214\"]",
+                "DeepSeek-V4.1-Flash-1214 Local",
+                "Local 2x DGX Spark",
+                true,
+                Some(ReasoningEffort::High),
+                &[
+                    ReasoningEffort::Off,
+                    ReasoningEffort::Low,
+                    ReasoningEffort::Medium,
+                    ReasoningEffort::High,
+                    ReasoningEffort::Max,
+                ],
+                false,
+            )],
+        };
+        let catalogs = effective_provider_catalogs(&[live_dsh]);
+        let by_bare = resolve_model_selection(
+            &catalogs,
+            ProviderKind::Dsh,
+            Some("DeepSeek-V4.1-Flash-1214"),
+            None,
+        );
+        assert_eq!(
+            by_bare.selected_model_id.as_deref(),
+            Some("[\"deepseek-spark\",\"DeepSeek-V4.1-Flash-1214\"]")
+        );
+        assert_eq!(
+            by_bare.selected_model_label,
+            "DeepSeek-V4.1-Flash-1214 Local"
+        );
+        assert_eq!(by_bare.selected_effort, Some(ReasoningEffort::High));
+        assert_eq!(by_bare.thinking_options.len(), 5);
+
+        assert_eq!(
+            prettify_model_slug(
+                "[\"deepseek-spark\",\"DeepSeek-V4.1-Flash-1214\"]",
+                Some(ProviderKind::Dsh)
+            ),
+            "DeepSeek V4.1 Flash 1214"
+        );
     }
 }

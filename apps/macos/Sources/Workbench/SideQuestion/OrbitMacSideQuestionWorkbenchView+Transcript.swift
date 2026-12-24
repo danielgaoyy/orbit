@@ -48,10 +48,12 @@ extension OrbitMacSideQuestionWorkbenchView {
                     cwd: effectiveCwd,
                     agentId: agentId,
                     store: store,
-                    preferences: preferences,
+                    density: preferences.density,
+                    stepDisplayMode: preferences.stepDisplayMode,
                     router: stageActionRouter,
                     palette: palette
                 )
+                .equatable()
                 .background(
                     OrbitMacTurnFrameReporter(
                         turnKey: turn.id,
@@ -99,18 +101,32 @@ extension OrbitMacSideQuestionWorkbenchView {
 
 // MARK: - Main-Stage-Aligned `/btw` Turn Row (Liquid Glass Prompt Bubble + Step Group Disclosure + Borderless Prose)
 
-private struct OrbitSideQuestionTurnRowView: View {
+private struct OrbitSideQuestionTurnRowView: View, Equatable {
     let turn: OrbitProjectedSideQuestionTurn
     let isLastTurn: Bool
     let scope: OrbitInspectorTabScopeContext
     let cwd: String
     let agentId: String
-    @Bindable var store: OrbitMacAppStore
-    @Bindable var preferences: OrbitMacWindowPreferences
+    let store: OrbitMacAppStore
+    let density: OrbitPlatformDensity
+    let stepDisplayMode: OrbitMacWindowPreferences.StepDisplayMode
     let router: OrbitMacStageActionRouter
     let palette: OrbitPalette
 
     @State private var hoverState = OrbitTurnHoverState()
+
+    static func == (lhs: OrbitSideQuestionTurnRowView, rhs: OrbitSideQuestionTurnRowView) -> Bool {
+        lhs.turn == rhs.turn
+            && lhs.isLastTurn == rhs.isLastTurn
+            && lhs.scope == rhs.scope
+            && lhs.cwd == rhs.cwd
+            && lhs.agentId == rhs.agentId
+            && lhs.store === rhs.store
+            && lhs.density == rhs.density
+            && lhs.stepDisplayMode == rhs.stepDisplayMode
+            && lhs.router === rhs.router
+            && lhs.palette.isDark == rhs.palette.isDark
+    }
 
     var body: some View {
         let projectedSteps: OrbitProjectedStepGroup? = turn.traceSteps.isEmpty
@@ -134,7 +150,7 @@ private struct OrbitSideQuestionTurnRowView: View {
                         item: promptItem,
                         presentation: pres,
                         cwd: cwd,
-                        density: preferences.density,
+                        density: density,
                         highlightQuery: "",
                         allowRewind: false,
                         router: router
@@ -153,14 +169,14 @@ private struct OrbitSideQuestionTurnRowView: View {
                     liveStartedAtMs: nil,
                     foldHint: nil,
                     cwd: cwd,
-                    density: preferences.density,
+                    density: density,
                     highlightQuery: "",
                     router: router,
                     agentId: agentId,
                     turnIndex: turn.turnIndex,
                     workOrdinal: 0,
                     anchorSeq: Int64(turn.turnIndex + 1),
-                    stepDisplayMode: preferences.stepDisplayMode
+                    stepDisplayMode: stepDisplayMode
                 )
                 .equatable()
             }
@@ -168,12 +184,13 @@ private struct OrbitSideQuestionTurnRowView: View {
             if hasAssistantText {
                 OrbitInspectorAsyncMarkdownView(
                     markdown: turn.assistantText,
-                    density: preferences.density,
+                    density: density,
                     compact: false,
                     store: store,
                     cacheKey: "btw::\(turn.assistantMessage?.id ?? turn.id)::\(turn.assistantText.utf8.count)",
                     scope: scope,
                     streaming: turn.isStreaming,
+                    preferLightweightTables: !turn.isStreaming,
                     externalRouter: router
                 )
             } else if showsThinkingRow {

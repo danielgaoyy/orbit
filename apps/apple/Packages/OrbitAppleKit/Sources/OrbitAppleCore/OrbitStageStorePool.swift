@@ -119,11 +119,28 @@ public final class OrbitStageStorePool {
 
     /// Trims unpinned cached stage stores under OS memory warnings.
     public func trimForMemoryPressure(keeping extraProtected: Set<OrbitSessionScopeKey> = []) {
+        trimToRecent(maxUnpinned: 0, keeping: extraProtected)
+    }
+
+    /// Trims unpinned cached stage stores down to the `maxUnpinned` most recently accessed entries
+    /// (used for idle/background soft memory reclamation while keeping instant switching for recent tabs).
+    public func trimToRecent(
+        maxUnpinned: Int,
+        keeping extraProtected: Set<OrbitSessionScopeKey> = []
+    ) {
         let protected = pinnedScopes.union(extraProtected)
-        let toEvict = untrackedStoresByScope.keys.filter { !protected.contains($0) }
-        guard !toEvict.isEmpty else { return }
-        for key in toEvict {
-            untrackedStoresByScope.removeValue(forKey: key)?.invalidateScopeGeneration()
+        let keepCount = max(0, maxUnpinned)
+        let unpinned = untrackedStoresByScope
+            .filter { !protected.contains($0.key) }
+            .sorted { lhs, rhs in
+                if lhs.value.lastAccessedMs != rhs.value.lastAccessedMs {
+                    return lhs.value.lastAccessedMs > rhs.value.lastAccessedMs
+                }
+                return lhs.key.storageKey < rhs.key.storageKey
+            }
+        guard unpinned.count > keepCount else { return }
+        for entry in unpinned.dropFirst(keepCount) {
+            untrackedStoresByScope.removeValue(forKey: entry.key)?.invalidateScopeGeneration()
         }
         storesByScope = untrackedStoresByScope
     }

@@ -119,7 +119,11 @@ public final class OrbitSidePanelScopeStore {
         guard activeScope != next else { return }
         activeScope = next
         scopeSwitchNonce &+= 1
-        mutateModelTrackingEvictions { $0.touch(next, nowMs: clockMs()) }
+        // Only touch `model` when `next` actually has persisted side-panel state so switching
+        // between conversations without side-panel tabs triggers zero `@Observable model` fan-out.
+        if model.scopes[next] != nil {
+            mutateModelTrackingEvictions { $0.touch(next, nowMs: clockMs()) }
+        }
         syncActiveOpenFlag(fromScopeSwitch: true)
     }
 

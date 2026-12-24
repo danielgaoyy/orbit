@@ -113,6 +113,7 @@ impl OrbitAppCore {
             host_state
                 .timelines
                 .insert(agent_id.to_string(), coalesced.into());
+            host_state.evicted_timelines.remove(agent_id);
             host_state
                 .timeline_has_older
                 .insert(agent_id.to_string(), local_has_older || remote_has_older);
@@ -246,39 +247,34 @@ impl OrbitAppCore {
         let highlight_floor = events.len().saturating_sub(48);
         let markdown_caches = Arc::clone(&host_state.markdown_caches);
         drop(guard);
-        {
-            let mut caches = markdown_caches.lock().unwrap_or_else(|p| p.into_inner());
-            let StageMarkdownCaches { settled, streaming } = &mut *caches;
-            for (ev_idx, ev) in events.iter().enumerate() {
-                let is_local_notice =
-                    ev.seq == 0 && matches!(ev.payload, TimelinePayload::Notice { .. });
-                let is_updated_prompt = matches!(
-                    &ev.payload,
-                    TimelinePayload::AgentMessage { message_id, .. }
-                    | TimelinePayload::UserPrompt { message_id, .. }
-                        if touched_delivery_ids.contains(message_id)
-                );
-                if effective_since_seq > 0
-                    && ev.seq <= effective_since_seq
-                    && !is_local_notice
-                    && !is_updated_prompt
-                {
-                    continue;
-                }
-                if let Some(item) = render_timeline_event_view_in_session(
-                    agent_id,
-                    agent_cwd.as_deref(),
-                    ev,
-                    &all_resolved_perms,
-                    &all_resolved_questions,
-                    &delivery_updates,
-                    ev_idx >= highlight_floor,
-                    settled,
-                    streaming,
-                    &agent_message_context,
-                ) {
-                    upserted_items.push(item);
-                }
+        for (ev_idx, ev) in events.iter().enumerate() {
+            let is_local_notice =
+                ev.seq == 0 && matches!(ev.payload, TimelinePayload::Notice { .. });
+            let is_updated_prompt = matches!(
+                &ev.payload,
+                TimelinePayload::AgentMessage { message_id, .. }
+                | TimelinePayload::UserPrompt { message_id, .. }
+                    if touched_delivery_ids.contains(message_id)
+            );
+            if effective_since_seq > 0
+                && ev.seq <= effective_since_seq
+                && !is_local_notice
+                && !is_updated_prompt
+            {
+                continue;
+            }
+            if let Some(item) = render_timeline_event_view_in_session_with_shared_caches(
+                agent_id,
+                agent_cwd.as_deref(),
+                ev,
+                &all_resolved_perms,
+                &all_resolved_questions,
+                &delivery_updates,
+                ev_idx >= highlight_floor,
+                &markdown_caches,
+                &agent_message_context,
+            ) {
+                upserted_items.push(item);
             }
         }
 

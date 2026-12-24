@@ -56,6 +56,9 @@ struct OrbitReviewFilePickerPopover: View {
             }
             .buttonStyle(.plain)
             .onHover { hovering in
+                if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                    return
+                }
                 hoveredPath = hovering ? "__all__" : (hoveredPath == "__all__" ? nil : hoveredPath)
             }
 
@@ -69,7 +72,7 @@ struct OrbitReviewFilePickerPopover: View {
                     .frame(maxWidth: .infinity, alignment: .center)
             } else {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 2) {
+                    LazyVStack(alignment: .leading, spacing: 2) {
                         ForEach(filtered, id: \.path) { file in
                             let isSelected = !showAllFiles && selectedFilePath == file.path
                             let isViewed = viewedPaths.contains(file.path)
@@ -261,7 +264,7 @@ struct OrbitMacGitBranchSwitcherPopover: View {
             OrbitMacHairline()
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 3) {
+                LazyVStack(alignment: .leading, spacing: 3) {
                     if ordered.isEmpty && remoteTrackingRefs.isEmpty {
                         Text(isLoading ? OrbitL10n.tr("Loading branches…") : OrbitL10n.tr("No matching branches"))
                             .font(.system(size: 11))
@@ -551,7 +554,7 @@ struct OrbitMacGitStashAndRebasePopover: View {
                     .padding(.vertical, 4)
             } else {
                 ScrollView {
-                    VStack(spacing: 6) {
+                    LazyVStack(spacing: 6) {
                         ForEach(stashes, id: \.stashRef) { entry in
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack(spacing: 5) {

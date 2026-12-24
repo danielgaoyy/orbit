@@ -376,13 +376,24 @@ extension OrbitMacAppStore {
             return
         }
         // Mark the newly selected conversation read IMMEDIATELY (outside the cancellable
-        // `selectSessionTask` / `openAndRefreshDelta` chain) so fast switching across sidebar rows
-        // never cancels the read RPC and leaves a completed blue dot behind on switch-away.
+        // `selectSessionTask` / `openAndRefreshDelta` chain) when it actually has unread state or
+        // clearable attention so fast switching never leaves a blue dot behind, while skipping
+        // redundant `markAgentRead` RPCs + `refreshSidebar` storms on already-read conversations.
+        let targetCard = resolvedFleetAgentCard(hostId: hostId, agentId: resolvedAgentId)
+        let targetAttention = targetCard?.attentionLabel?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let shouldForceReadOnSwitch = manualUnreadSuppressedAutoReadScopes[nextScope] != nil
+            || targetCard == nil
+            || targetCard?.isUnread == true
+            || targetAttention == "finished"
+            || targetAttention == "manual_unread"
+            || targetAttention == "error"
         markScopeReadImmediately(
             hostId: hostId,
             agentId: resolvedAgentId,
             latestSeqHint: stageStore.latestSeq,
-            force: true
+            force: shouldForceReadOnSwitch
         )
         let shouldConnectHost = fleet.hosts.first(where: { $0.hostId == hostId })?.connectionState == .disconnected
         selectSessionTask = Task { @MainActor [weak self] in
@@ -482,9 +493,7 @@ extension OrbitMacAppStore {
                         cwd: normCwd,
                         staged: preferStaged
                     )
-                    if self.workbench.gitReviewByModeKey[modeKey] != review {
-                        self.workbench.gitReviewByModeKey[modeKey] = review
-                    }
+                    self.workbench.setGitReview(review, forModeKey: modeKey)
                     if self.workbench.gitReviewPhaseByKey[modeKey] != .loaded {
                         self.workbench.gitReviewPhaseByKey[modeKey] = .loaded
                     }
@@ -546,27 +555,38 @@ extension OrbitMacAppStore {
     }
 
     /// Passively warms local SQLite replica, Rust `stage_cache`, and Swift `stagePool` for
-    /// `(hostId, agentId)` strictly on the `.utility` lane without mutating `active_timeline_agent_id`
-    /// or blocking interactive clicks/streaming.
-    public func prewarmSession(hostId: String, agentId: String) {
+    /// `(hostId, agentId)` without mutating `active_timeline_agent_id` or blocking interactive
+    /// streaming. Hover prewarm uses `.utility`; pointer-down intent uses `.userInitiated` so
+    /// clicking never stalls behind `.utility` backlog and `openAndRefreshDelta` adopts the result.
+    public func prewarmSession(hostId: String, agentId: String, lane: OrbitCoreLane = .utility) {
         let rawScope = OrbitSessionScopeKey(hostId: hostId, agentId: agentId)
         guard rawScope.isValid, !agentId.hasPrefix("opt_") else { return }
         let scope = resolvedCanonicalScope(for: rawScope)
         guard activeScope != scope,
-              let core = session?.core,
-              !inFlightPrewarmScopes.contains(scope) else {
+              let core = session?.core else {
             return
+        }
+        if inFlightPrewarmScopes.contains(scope) {
+            let existingLane = inFlightPrewarmLanes[scope] ?? .utility
+            // Allow an explicit `mouseDown` `.userInitiated` prewarm to overtake a queued `.utility` hover prewarm.
+            guard lane != .utility && existingLane == .utility else {
+                return
+            }
         }
         if let existing = stagePool.existingStoreUntracked(for: scope),
            existing.hasLoadedStage && !existing.needsRefresh {
             return
         }
         inFlightPrewarmScopes.insert(scope)
+        inFlightPrewarmLanes[scope] = lane
         let capturedGen = sessionGeneration
         Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
-                self.inFlightPrewarmScopes.remove(scope)
+                if self.inFlightPrewarmLanes[scope] == lane {
+                    self.inFlightPrewarmScopes.remove(scope)
+                    self.inFlightPrewarmLanes.removeValue(forKey: scope)
+                }
             }
             guard self.session != nil,
                   self.sessionGeneration == capturedGen,
@@ -574,11 +594,12 @@ extension OrbitMacAppStore {
                 return
             }
             let targetStore = self.stagePool.store(for: scope)
-            guard !targetStore.isHydrating,
+            let canUpgradeUtilityPrewarm = lane != .utility && !targetStore.hasLoadedStage
+            guard (!targetStore.isHydrating || canUpgradeUtilityPrewarm),
                   (!targetStore.hasLoadedStage || targetStore.needsRefresh) else {
                 return
             }
-            await targetStore.refreshDelta(core: core, lane: .utility)
+            await targetStore.refreshDelta(core: core, lane: lane)
         }
     }
 
@@ -640,7 +661,7 @@ extension OrbitMacAppStore {
                   let core = self.session?.core else {
                 return
             }
-            let candidates = self.topPrewarmCandidateScopes(limit: 4)
+            let candidates = self.topPrewarmCandidateScopes(limit: 2)
             for scope in candidates {
                 guard !Task.isCancelled,
                       self.session != nil,
@@ -654,8 +675,14 @@ extension OrbitMacAppStore {
                 let targetStore = self.stagePool.store(for: scope)
                 if !targetStore.isHydrating && (!targetStore.hasLoadedStage || targetStore.needsRefresh) {
                     self.inFlightPrewarmScopes.insert(scope)
+                    self.inFlightPrewarmLanes[scope] = .utility
+                    defer {
+                        if self.inFlightPrewarmLanes[scope] == .utility {
+                            self.inFlightPrewarmScopes.remove(scope)
+                            self.inFlightPrewarmLanes.removeValue(forKey: scope)
+                        }
+                    }
                     await targetStore.refreshDelta(core: core, lane: .utility)
-                    self.inFlightPrewarmScopes.remove(scope)
                 }
                 do {
                     try await Task.sleep(nanoseconds: 40_000_000)
@@ -905,7 +932,13 @@ extension OrbitMacAppStore {
         let card = resolvedFleetAgentCard(hostId: scope.hostId, agentId: scope.agentId)
         let stageLatest = stagePool.existingStoreUntracked(for: scope)?.latestSeq ?? 0
         let targetSeq = max(latestSeqHint, card?.latestSeq ?? 0, stageLatest)
-        let lastMarked = lastMarkedSeenSeqByScope[scope]
+        let knownSeenSeq = card?.seenSeq ?? 0
+        let lastMarked: UInt64? = {
+            if let existing = lastMarkedSeenSeqByScope[scope] {
+                return max(existing, knownSeenSeq)
+            }
+            return knownSeenSeq > 0 ? knownSeenSeq : nil
+        }()
         let attention = card?.attentionLabel?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
@@ -925,6 +958,11 @@ extension OrbitMacAppStore {
         }
         guard let core = session?.core else { return }
         let useAuthoritativeRead = force || needsAttentionClear || targetSeq == 0
+        let shouldRefreshSidebarAfterRead = useAuthoritativeRead && (
+            needsAttentionClear
+                || card == nil
+                || (targetSeq > knownSeenSeq)
+        )
         let targetHost = scope.hostId
         let targetAgent = scope.agentId
         Task { @MainActor [weak self] in
@@ -935,7 +973,7 @@ extension OrbitMacAppStore {
                     core.markAgentSeen(hostId: targetHost, agentId: targetAgent, seq: targetSeq)
                 }
             }
-            guard let self, self.session != nil, useAuthoritativeRead else { return }
+            guard let self, self.session != nil, shouldRefreshSidebarAfterRead else { return }
             await self.fleet.refreshSidebar(core: core)
         }
     }

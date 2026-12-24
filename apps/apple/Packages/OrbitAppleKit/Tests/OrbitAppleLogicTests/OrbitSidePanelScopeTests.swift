@@ -1,3 +1,4 @@
+import os
 import OrbitAppleLogic
 import XCTest
 
@@ -539,5 +540,50 @@ final class OrbitSidePanelScopeTests: XCTestCase {
         store.removeSubagentTabs(hostId: "host-b", agentId: "ag_worker")
         XCTAssertFalse(store.tabs.contains(where: { $0.id == "peer:ag_worker" }))
         XCTAssertFalse(store.activeState.mruTabIds.contains("peer:ag_worker"))
+    }
+
+    @MainActor
+    func testSetActiveScopeSkipsModelObservationWhenTargetHasNoPersistedState() {
+        let store = OrbitSidePanelScopeStore(defaults: nil)
+        store.setActiveScope(hostId: "host-a", agentId: "ag-1")
+        let initialNonce = store.scopeSwitchNonce
+
+        let modelInvalidations = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = store.model
+        } onChange: {
+            modelInvalidations.withLock { $0 += 1 }
+        }
+
+        // Switching to a conversation with no persisted side-panel tabs must NOT mutate `model`
+        // (avoiding spurious `@Observable` fan-out across side-panel observers on every switch).
+        store.setActiveScope(hostId: "host-a", agentId: "ag-2")
+        XCTAssertEqual(store.activeScope, OrbitSessionScopeKey(hostId: "host-a", agentId: "ag-2"))
+        XCTAssertEqual(store.scopeSwitchNonce, initialNonce + 1)
+        XCTAssertEqual(
+            modelInvalidations.withLock { $0 },
+            0,
+            "Switching to a scope without side-panel state must not fire model invalidation"
+        )
+        XCTAssertFalse(store.isActiveScopeOpen)
+
+        // Switching to a scope that DOES have persisted state still updates its LRU touch timestamp.
+        store.openTab(
+            OrbitSidePanelTab(id: "review", kind: .review, title: "Review"),
+            in: OrbitSessionScopeKey(hostId: "host-a", agentId: "ag-3")
+        )
+        let persistedInvalidations = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = store.model
+        } onChange: {
+            persistedInvalidations.withLock { $0 += 1 }
+        }
+        store.setActiveScope(hostId: "host-a", agentId: "ag-3")
+        XCTAssertTrue(store.isActiveScopeOpen)
+        XCTAssertEqual(
+            persistedInvalidations.withLock { $0 },
+            1,
+            "Switching to a scope with persisted tabs must still refresh LRU touch"
+        )
     }
 }

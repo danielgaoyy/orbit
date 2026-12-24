@@ -514,6 +514,10 @@ impl OrbitMobileCore {
         self.inner.on_app_background();
     }
 
+    pub fn on_memory_pressure(&self, level: u8) {
+        self.inner.on_memory_pressure(level);
+    }
+
     pub fn on_network_changed(&self) {
         self.inner.on_network_changed();
     }

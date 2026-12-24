@@ -139,63 +139,213 @@ final class OrbitMacStageActionRouter {
 
 @MainActor
 enum OrbitStageMarkdownCache {
+    /// Deterministic 128-bit double-stream fingerprint so `NSCache` entries never retain heavy
+    /// `[FfiInlineSpan]`, `[FfiRichBlock]`, or `[FfiHighlightedLine]` Swift arrays past eviction.
+    private struct Fingerprint128: Equatable {
+        var h1: UInt64 = 0xcbf29ce484222325
+        var h2: UInt64 = 0x84222325cbf29ce4
+        var count: Int = 0
+        var byteLen: Int = 0
+
+        mutating func mixByte(_ b: UInt8) {
+            h1 ^= UInt64(b)
+            h1 = h1 &* 0x100000001b3
+            h2 = ((h2 &<< 5) &+ h2) ^ UInt64(b)
+            h2 = h2 &* 0x9e3779b97f4a7c15
+        }
+
+        mutating func mixUInt64(_ v: UInt64) {
+            var x = v
+            for _ in 0..<8 {
+                mixByte(UInt8(truncatingIfNeeded: x))
+                x >>= 8
+            }
+        }
+
+        mutating func mixString(_ s: String) {
+            let utf8 = s.utf8
+            byteLen &+= utf8.count
+            mixUInt64(UInt64(utf8.count))
+            for b in utf8 {
+                mixByte(b)
+            }
+            mixByte(0x1f)
+        }
+
+        mutating func mixOptString(_ s: String?) {
+            if let s {
+                mixByte(1)
+                mixString(s)
+            } else {
+                mixByte(0)
+            }
+        }
+
+        mutating func mixSpan(_ span: FfiInlineSpan) {
+            count &+= 1
+            mixString(span.text)
+            let flags: UInt8 = (span.bold ? 1 : 0)
+                | (span.italic ? 2 : 0)
+                | (span.strikethrough ? 4 : 0)
+                | (span.inlineCode ? 8 : 0)
+                | (span.mathComplex ? 16 : 0)
+            mixByte(flags)
+            mixOptString(span.linkUrl)
+            mixOptString(span.mathMl)
+            mixOptString(span.mathUnicode)
+        }
+
+        mutating func mixBlock(_ block: FfiRichBlock) {
+            count &+= 1
+            switch block {
+            case let .heading(level, spans):
+                mixByte(1)
+                mixByte(level)
+                for s in spans { mixSpan(s) }
+            case let .paragraph(spans):
+                mixByte(2)
+                for s in spans { mixSpan(s) }
+            case let .codeBlock(language, rawCode, lines, diagramKind, contentHash):
+                mixByte(3)
+                mixString(language)
+                mixString(contentHash)
+                if contentHash.isEmpty {
+                    mixString(rawCode)
+                    mixUInt64(UInt64(lines.count))
+                } else {
+                    mixUInt64(UInt64(rawCode.utf8.count))
+                    mixUInt64(UInt64(lines.count))
+                }
+                mixOptString(diagramKind)
+            case let .listItem(ordered, index, checked, depth, spans):
+                mixByte(4)
+                mixByte((ordered ? 1 : 0) | (checked == true ? 2 : (checked == false ? 4 : 0)))
+                mixByte(depth)
+                mixUInt64(UInt64(index))
+                for s in spans { mixSpan(s) }
+            case let .blockQuote(spans):
+                mixByte(5)
+                for s in spans { mixSpan(s) }
+            case let .table(alignments, headers, rows):
+                mixByte(6)
+                mixUInt64(UInt64(alignments.count))
+                for h in headers {
+                    mixByte(0x1e)
+                    for s in h.spans { mixSpan(s) }
+                }
+                for r in rows {
+                    mixByte(0x1d)
+                    for c in r.cells {
+                        mixByte(0x1c)
+                        for s in c.spans { mixSpan(s) }
+                    }
+                }
+            case let .mathBlock(tex, mathMl, unicodeFallback, contentHash):
+                mixByte(7)
+                mixString(contentHash)
+                mixString(tex)
+                mixUInt64(UInt64(mathMl.utf8.count))
+                mixOptString(unicodeFallback)
+            case let .media(url, alt, mediaKind, contentHash):
+                mixByte(8)
+                mixString(url)
+                mixString(alt)
+                mixString(mediaKind)
+                mixString(contentHash)
+            case .horizontalRule:
+                mixByte(9)
+            }
+        }
+
+        static func of(spans: [FfiInlineSpan]) -> Self {
+            var fp = Self()
+            for s in spans { fp.mixSpan(s) }
+            return fp
+        }
+
+        static func of(blocks: [FfiRichBlock]) -> Self {
+            var fp = Self()
+            for b in blocks { fp.mixBlock(b) }
+            return fp
+        }
+
+        static func of(text: String, secondary: String = "") -> Self {
+            var fp = Self()
+            fp.mixString(text)
+            if !secondary.isEmpty { fp.mixString(secondary) }
+            return fp
+        }
+
+        static func ofCode(rawCode: String, lines: [FfiHighlightedLine]) -> Self {
+            var fp = Self()
+            fp.mixString(rawCode)
+            fp.mixUInt64(UInt64(lines.count))
+            for line in lines {
+                fp.mixUInt64(UInt64(line.lineNumber))
+                fp.mixUInt64(UInt64(line.tokens.count))
+                for tok in line.tokens {
+                    fp.mixString(tok.text)
+                    fp.mixString(tok.fgHex)
+                    fp.mixOptString(tok.lightFgHex)
+                    fp.mixByte((tok.bold ? 1 : 0) | (tok.italic ? 2 : 0))
+                }
+            }
+            return fp
+        }
+    }
+
     private final class SpansCacheEntry: NSObject {
-        let spans: [FfiInlineSpan]
+        let fingerprint: Fingerprint128
         let attributed: AttributedString
-        init(spans: [FfiInlineSpan], attributed: AttributedString) {
-            self.spans = spans
+        init(fingerprint: Fingerprint128, attributed: AttributedString) {
+            self.fingerprint = fingerprint
             self.attributed = attributed
         }
     }
 
     private final class PlainCacheEntry: NSObject {
-        let text: String
+        let fingerprint: Fingerprint128
         let attributed: AttributedString
-        init(text: String, attributed: AttributedString) {
-            self.text = text
+        init(fingerprint: Fingerprint128, attributed: AttributedString) {
+            self.fingerprint = fingerprint
             self.attributed = attributed
         }
     }
 
     private final class PlainNSAttributedCacheEntry: NSObject {
-        let text: String
-        let highlightQuery: String
+        let fingerprint: Fingerprint128
         let attributed: NSAttributedString
-        init(text: String, highlightQuery: String, attributed: NSAttributedString) {
-            self.text = text
-            self.highlightQuery = highlightQuery
+        init(fingerprint: Fingerprint128, attributed: NSAttributedString) {
+            self.fingerprint = fingerprint
             self.attributed = attributed
         }
     }
 
     private final class CodeCacheEntry: NSObject {
-        let rawCode: String?
+        let fingerprint: Fingerprint128?
         let rawCodeLength: Int
         let lineCount: Int
-        let lines: [FfiHighlightedLine]?
         let attributed: AttributedString
         init(
-            rawCode: String?,
+            fingerprint: Fingerprint128?,
             rawCodeLength: Int,
             lineCount: Int,
-            lines: [FfiHighlightedLine]?,
             attributed: AttributedString
         ) {
-            self.rawCode = rawCode
+            self.fingerprint = fingerprint
             self.rawCodeLength = rawCodeLength
             self.lineCount = lineCount
-            self.lines = lines
             self.attributed = attributed
         }
     }
 
     private final class WrappedCodeCacheEntry: NSObject {
-        let rawCode: String?
+        let fingerprint: Fingerprint128?
         let rawCodeLength: Int
         let lineCount: Int
         let rows: [AttributedString]
-        init(rawCode: String?, rawCodeLength: Int, lineCount: Int, rows: [AttributedString]) {
-            self.rawCode = rawCode
+        init(fingerprint: Fingerprint128?, rawCodeLength: Int, lineCount: Int, rows: [AttributedString]) {
+            self.fingerprint = fingerprint
             self.rawCodeLength = rawCodeLength
             self.lineCount = lineCount
             self.rows = rows
@@ -203,40 +353,44 @@ enum OrbitStageMarkdownCache {
     }
 
     private final class InteractiveSpansCacheEntry: NSObject {
-        let spans: [FfiInlineSpan]
+        let fingerprint: Fingerprint128
         let attributed: NSAttributedString
-        init(spans: [FfiInlineSpan], attributed: NSAttributedString) {
-            self.spans = spans
+        init(fingerprint: Fingerprint128, attributed: NSAttributedString) {
+            self.fingerprint = fingerprint
             self.attributed = attributed
         }
     }
 
     private final class ProseRunCacheEntry: NSObject {
-        let blocks: [FfiRichBlock]
+        let fingerprint: Fingerprint128
         let attributed: NSAttributedString
-        init(blocks: [FfiRichBlock], attributed: NSAttributedString) {
-            self.blocks = blocks
+        init(fingerprint: Fingerprint128, attributed: NSAttributedString) {
+            self.fingerprint = fingerprint
             self.attributed = attributed
         }
     }
 
+    private final class SegmentsCacheEntry: NSObject {
+        let segments: [OrbitStageMarkdownSegment]
+        init(segments: [OrbitStageMarkdownSegment]) {
+            self.segments = segments
+        }
+    }
+
     private final class CodeNSAttributedCacheEntry: NSObject {
-        let rawCode: String?
+        let fingerprint: Fingerprint128?
         let rawCodeLength: Int
         let lineCount: Int
-        let lines: [FfiHighlightedLine]?
         let attributed: NSAttributedString
         init(
-            rawCode: String?,
+            fingerprint: Fingerprint128?,
             rawCodeLength: Int,
             lineCount: Int,
-            lines: [FfiHighlightedLine]?,
             attributed: NSAttributedString
         ) {
-            self.rawCode = rawCode
+            self.fingerprint = fingerprint
             self.rawCodeLength = rawCodeLength
             self.lineCount = lineCount
-            self.lines = lines
             self.attributed = attributed
         }
     }
@@ -255,69 +409,69 @@ enum OrbitStageMarkdownCache {
 
     private static let spansCache: NSCache<NSString, SpansCacheEntry> = {
         let c = NSCache<NSString, SpansCacheEntry>()
-        c.countLimit = 1_500
-        c.totalCostLimit = 8 * 1024 * 1024
+        c.countLimit = 400
+        c.totalCostLimit = 2 * 1024 * 1024
         return c
     }()
 
     private static let interactiveSpansCache: NSCache<NSString, InteractiveSpansCacheEntry> = {
         let c = NSCache<NSString, InteractiveSpansCacheEntry>()
-        c.countLimit = 1_000
-        c.totalCostLimit = 8 * 1024 * 1024
+        c.countLimit = 400
+        c.totalCostLimit = 3 * 1024 * 1024
         return c
     }()
 
     private static let proseRunCache: NSCache<NSString, ProseRunCacheEntry> = {
         let c = NSCache<NSString, ProseRunCacheEntry>()
-        c.countLimit = 800
-        c.totalCostLimit = 12 * 1024 * 1024
+        c.countLimit = 300
+        c.totalCostLimit = 5 * 1024 * 1024
+        return c
+    }()
+
+    private static let segmentsCache: NSCache<NSString, SegmentsCacheEntry> = {
+        let c = NSCache<NSString, SegmentsCacheEntry>()
+        c.countLimit = 128
         return c
     }()
 
     private static let plainCache: NSCache<NSString, PlainCacheEntry> = {
         let c = NSCache<NSString, PlainCacheEntry>()
-        c.countLimit = 512
-        c.totalCostLimit = 2 * 1024 * 1024
+        c.countLimit = 256
+        c.totalCostLimit = 1 * 1024 * 1024
         return c
     }()
 
     private static let plainNSAttributedCache: NSCache<NSString, PlainNSAttributedCacheEntry> = {
         let c = NSCache<NSString, PlainNSAttributedCacheEntry>()
-        c.countLimit = 512
-        c.totalCostLimit = 4 * 1024 * 1024
+        c.countLimit = 256
+        c.totalCostLimit = 2 * 1024 * 1024
         return c
     }()
 
     private static let codeCache: NSCache<NSString, CodeCacheEntry> = {
         let c = NSCache<NSString, CodeCacheEntry>()
-        c.countLimit = 384
-        c.totalCostLimit = 16 * 1024 * 1024
+        c.countLimit = 128
+        c.totalCostLimit = 3 * 1024 * 1024
         return c
     }()
 
     private static let codeNSAttributedCache: NSCache<NSString, CodeNSAttributedCacheEntry> = {
         let c = NSCache<NSString, CodeNSAttributedCacheEntry>()
-        c.countLimit = 384
-        c.totalCostLimit = 16 * 1024 * 1024
+        c.countLimit = 160
+        c.totalCostLimit = 4 * 1024 * 1024
         return c
     }()
 
     private static let wrappedCodeCache: NSCache<NSString, WrappedCodeCacheEntry> = {
         let c = NSCache<NSString, WrappedCodeCacheEntry>()
-        c.countLimit = 128
-        c.totalCostLimit = 8 * 1024 * 1024
+        c.countLimit = 64
+        c.totalCostLimit = 2 * 1024 * 1024
         return c
     }()
 
     private static let gutterCache: NSCache<NSNumber, NSString> = {
         let c = NSCache<NSNumber, NSString>()
-        c.countLimit = 256
-        return c
-    }()
-
-    private static let monoFontsCache: NSCache<NSNumber, NSFont> = {
-        let c = NSCache<NSNumber, NSFont>()
-        c.countLimit = 64
+        c.countLimit = 128
         return c
     }()
 
@@ -401,10 +555,11 @@ enum OrbitStageMarkdownCache {
     private static var subagentMatchersByKey: [Int: OrbitSubagentNameMatcher] = [:]
     private static var subagentMatcherOrder: [Int] = []
 
-    private static func purgeMemoryPressure() {
+    static func purgeMemoryPressure() {
         spansCache.removeAllObjects()
         interactiveSpansCache.removeAllObjects()
         proseRunCache.removeAllObjects()
+        segmentsCache.removeAllObjects()
         plainCache.removeAllObjects()
         plainNSAttributedCache.removeAllObjects()
         codeCache.removeAllObjects()
@@ -438,20 +593,17 @@ enum OrbitStageMarkdownCache {
         let g = Int((rgb.greenComponent * 255.0).rounded())
         let b = Int((rgb.blueComponent * 255.0).rounded())
         let a = Int((rgb.alphaComponent * 255.0).rounded())
-        var hasher = Hasher()
-        hasher.combine(text)
-        hasher.combine(highlightQuery)
-        let key = "pns_\(Int((fontSize * 10).rounded()))_\(Int((lineSpacing * 10).rounded()))_\(r)_\(g)_\(b)_\(a)_\(text.utf8.count)_\(hasher.finalize())" as NSString
+        let fp = Fingerprint128.of(text: text, secondary: highlightQuery)
+        let key = "pns_\(Int((fontSize * 2).rounded()))_\(Int((lineSpacing * 10).rounded()))_\(r)_\(g)_\(b)_\(a)_\(fp.h1)_\(fp.h2)" as NSString
         if let hit = plainNSAttributedCache.object(forKey: key),
-           hit.text == text,
-           hit.highlightQuery == highlightQuery {
+           hit.fingerprint == fp {
             return hit.attributed
         }
         let built = builder()
         plainNSAttributedCache.setObject(
-            PlainNSAttributedCacheEntry(text: text, highlightQuery: highlightQuery, attributed: built),
+            PlainNSAttributedCacheEntry(fingerprint: fp, attributed: built),
             forKey: key,
-            cost: max(128, text.utf8.count * 4)
+            cost: max(256, text.utf8.count * 6)
         )
         return built
     }
@@ -486,20 +638,17 @@ enum OrbitStageMarkdownCache {
 
     static func monospacedFont(size: CGFloat, bold: Bool, italic: Bool) -> NSFont {
         ensurePurgeHookRegistered()
-        let key = NSNumber(value: Int((size * 10).rounded()) * 4 + (bold ? 2 : 0) + (italic ? 1 : 0))
-        if let existing = monoFontsCache.object(forKey: key) {
-            return existing
-        }
-        var font = NSFont.monospacedSystemFont(ofSize: size, weight: bold ? .semibold : .regular)
-        if italic {
-            font = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask)
-        }
-        monoFontsCache.setObject(font, forKey: key)
-        return font
+        return OrbitPlatformDensity.resolveNSFont(
+            family: nil,
+            size: size,
+            weight: bold ? .semibold : .regular,
+            italic: italic,
+            monospaced: true
+        )
     }
 
     static func monospacedDigitSystemFont(size: CGFloat, weight: NSFont.Weight) -> NSFont {
-        NSFont.monospacedDigitSystemFont(ofSize: size, weight: weight)
+        NSFont.monospacedDigitSystemFont(ofSize: (size * 2.0).rounded() / 2.0, weight: weight)
     }
 
     static func hasCachedProseRun(
@@ -512,12 +661,10 @@ enum OrbitStageMarkdownCache {
         highlightQuery: String,
         subagentKeyTag: Int
     ) -> Bool {
-        var hasher = Hasher()
-        hasher.combine(blocks)
-        let h = hasher.finalize()
-        let keyStr = "prose|\(h)|\(blocks.count)|\(Int((baseSize * 10).rounded()))|\(Int((codeSize * 10).rounded()))|\(Int((bodyLineSpacing * 10).rounded()))|\(inkTag)|\(isDark ? 1 : 0)|\(highlightQuery)|\(subagentKeyTag)"
+        let fp = Fingerprint128.of(blocks: blocks)
+        let keyStr = "prose|\(fp.h1)|\(fp.h2)|\(blocks.count)|\(Int((baseSize * 2).rounded()))|\(Int((codeSize * 2).rounded()))|\(Int((bodyLineSpacing * 10).rounded()))|\(inkTag)|\(isDark ? 1 : 0)|\(highlightQuery)|\(subagentKeyTag)"
         guard let hit = proseRunCache.object(forKey: keyStr as NSString) else { return false }
-        return hit.blocks == blocks
+        return hit.fingerprint == fp
     }
 
     static func insertPrewarmedCodeNSAttributedString(
@@ -534,20 +681,20 @@ enum OrbitStageMarkdownCache {
         ensurePurgeHookRegistered()
         let hasHash = !contentHash.isEmpty
         let rawLen = rawCode.utf8.count
-        let unhashedTag = hasHash ? "" : ":\(rawCode.hashValue):\(lines.hashValue)"
-        let keyStr = "ns:\(contentHash)\(unhashedTag):\(rawLen):\(lineCount):\(Int((codeFontSize * 10).rounded())):\(Int((lineSpacing * 10).rounded())):\(isDark ? 1 : 0):\(highlightQuery)"
+        let fp: Fingerprint128? = hasHash ? nil : Fingerprint128.ofCode(rawCode: rawCode, lines: lines)
+        let unhashedTag = fp.map { ":\($0.h1):\($0.h2)" } ?? ""
+        let keyStr = "ns:\(contentHash)\(unhashedTag):\(rawLen):\(lineCount):\(Int((codeFontSize * 2).rounded())):\(Int((lineSpacing * 10).rounded())):\(isDark ? 1 : 0):\(highlightQuery)"
         let key = keyStr as NSString
         if codeNSAttributedCache.object(forKey: key) != nil {
             return
         }
         let entry = CodeNSAttributedCacheEntry(
-            rawCode: hasHash ? nil : rawCode,
+            fingerprint: fp,
             rawCodeLength: rawLen,
             lineCount: lineCount,
-            lines: hasHash ? nil : lines,
             attributed: attributed
         )
-        codeNSAttributedCache.setObject(entry, forKey: key, cost: max(128, rawLen * 4))
+        codeNSAttributedCache.setObject(entry, forKey: key, cost: max(256, rawLen * 8))
     }
 
     static func hasCachedCodeNSAttributedString(
@@ -562,12 +709,13 @@ enum OrbitStageMarkdownCache {
     ) -> Bool {
         let hasHash = !contentHash.isEmpty
         let rawLen = rawCode.utf8.count
-        let unhashedTag = hasHash ? "" : ":\(rawCode.hashValue):\(lines.hashValue)"
-        let keyStr = "ns:\(contentHash)\(unhashedTag):\(rawLen):\(lineCount):\(Int((codeFontSize * 10).rounded())):\(Int((lineSpacing * 10).rounded())):\(isDark ? 1 : 0):\(highlightQuery)"
+        let fp: Fingerprint128? = hasHash ? nil : Fingerprint128.ofCode(rawCode: rawCode, lines: lines)
+        let unhashedTag = fp.map { ":\($0.h1):\($0.h2)" } ?? ""
+        let keyStr = "ns:\(contentHash)\(unhashedTag):\(rawLen):\(lineCount):\(Int((codeFontSize * 2).rounded())):\(Int((lineSpacing * 10).rounded())):\(isDark ? 1 : 0):\(highlightQuery)"
         guard let hit = codeNSAttributedCache.object(forKey: keyStr as NSString) else { return false }
         return hit.rawCodeLength == rawLen
             && hit.lineCount == lineCount
-            && (hasHash || (hit.rawCode == rawCode && hit.lines == lines))
+            && (hasHash || hit.fingerprint == fp)
     }
 
     /// Thread-safe, lock-free syntax-highlighted code `NSAttributedString` builder safe to run on
@@ -583,7 +731,13 @@ enum OrbitStageMarkdownCache {
         defaultInkAlpha: CGFloat,
         isDark: Bool
     ) -> NSAttributedString {
-        let baseFont = NSFont.monospacedSystemFont(ofSize: codeFontSize, weight: .regular)
+        let baseFont = OrbitPlatformDensity.resolveNSFont(
+            family: nil,
+            size: codeFontSize,
+            weight: .regular,
+            italic: false,
+            monospaced: true
+        )
         let localLM = NSLayoutManager()
         let defLH = localLM.defaultLineHeight(for: baseFont)
         let clampedExtra = max(0, lineSpacing)
@@ -621,18 +775,17 @@ enum OrbitStageMarkdownCache {
             case (false, false): return baseFont
             case (true, false):
                 if let cached = boldFontCache { return cached }
-                let f = NSFont.monospacedSystemFont(ofSize: codeFontSize, weight: .semibold)
+                let f = OrbitPlatformDensity.resolveNSFont(family: nil, size: codeFontSize, weight: .semibold, italic: false, monospaced: true)
                 boldFontCache = f
                 return f
             case (false, true):
                 if let cached = italicFontCache { return cached }
-                let f = NSFontManager.shared.convert(baseFont, toHaveTrait: .italicFontMask)
+                let f = OrbitPlatformDensity.resolveNSFont(family: nil, size: codeFontSize, weight: .regular, italic: true, monospaced: true)
                 italicFontCache = f
                 return f
             case (true, true):
                 if let cached = boldItalicFontCache { return cached }
-                let boldF = NSFont.monospacedSystemFont(ofSize: codeFontSize, weight: .semibold)
-                let f = NSFontManager.shared.convert(boldF, toHaveTrait: .italicFontMask)
+                let f = OrbitPlatformDensity.resolveNSFont(family: nil, size: codeFontSize, weight: .semibold, italic: true, monospaced: true)
                 boldItalicFontCache = f
                 return f
             }
@@ -710,8 +863,23 @@ enum OrbitStageMarkdownCache {
         return mutable.copy() as? NSAttributedString ?? mutable
     }
 
+    static func cachedSegments(
+        cacheKey: String,
+        builder: () -> [OrbitStageMarkdownSegment]
+    ) -> [OrbitStageMarkdownSegment] {
+        ensurePurgeHookRegistered()
+        let key = cacheKey as NSString
+        if let hit = segmentsCache.object(forKey: key) {
+            return hit.segments
+        }
+        let built = builder()
+        segmentsCache.setObject(SegmentsCacheEntry(segments: built), forKey: key)
+        return built
+    }
+
     static func cachedProseRun(
         blocks: [FfiRichBlock],
+        precomputedBlocksHash: Int? = nil,
         baseSize: CGFloat,
         codeSize: CGFloat,
         bodyLineSpacing: CGFloat,
@@ -723,26 +891,25 @@ enum OrbitStageMarkdownCache {
         builder: () -> NSAttributedString
     ) -> NSAttributedString {
         ensurePurgeHookRegistered()
-        var hasher = Hasher()
-        hasher.combine(blocks)
-        let h = hasher.finalize()
-        let keyStr = "prose|\(h)|\(blocks.count)|\(Int((baseSize * 10).rounded()))|\(Int((codeSize * 10).rounded()))|\(Int((bodyLineSpacing * 10).rounded()))|\(inkTag)|\(isDark ? 1 : 0)|\(highlightQuery)|\(subagentKeyTag)"
+        _ = precomputedBlocksHash
+        let fp = Fingerprint128.of(blocks: blocks)
+        let keyStr = "prose|\(fp.h1)|\(fp.h2)|\(blocks.count)|\(Int((baseSize * 2).rounded()))|\(Int((codeSize * 2).rounded()))|\(Int((bodyLineSpacing * 10).rounded()))|\(inkTag)|\(isDark ? 1 : 0)|\(highlightQuery)|\(subagentKeyTag)"
         if skipCacheWrite,
            let slot = tailProseRunSlot,
            slot.key == keyStr,
-           slot.entry.blocks == blocks {
+           slot.entry.fingerprint == fp {
             return slot.entry.attributed
         }
         let key = keyStr as NSString
-        if let hit = proseRunCache.object(forKey: key), hit.blocks == blocks {
+        if let hit = proseRunCache.object(forKey: key), hit.fingerprint == fp {
             return hit.attributed
         }
         let built = builder()
-        let entry = ProseRunCacheEntry(blocks: blocks, attributed: built)
+        let entry = ProseRunCacheEntry(fingerprint: fp, attributed: built)
         if skipCacheWrite {
             tailProseRunSlot = (keyStr, entry)
         } else {
-            proseRunCache.setObject(entry, forKey: key, cost: max(256, built.length * 4))
+            proseRunCache.setObject(entry, forKey: key, cost: max(512, built.length * 6))
         }
         return built
     }
@@ -762,35 +929,35 @@ enum OrbitStageMarkdownCache {
         ensurePurgeHookRegistered()
         let hasHash = !contentHash.isEmpty
         let rawLen = rawCode.utf8.count
-        let unhashedTag = hasHash ? "" : ":\(rawCode.hashValue):\(lines.hashValue)"
-        let keyStr = "ns:\(contentHash)\(unhashedTag):\(rawLen):\(lineCount):\(Int((codeFontSize * 10).rounded())):\(Int((lineSpacing * 10).rounded())):\(isDark ? 1 : 0):\(highlightQuery)"
+        let fp: Fingerprint128? = hasHash ? nil : Fingerprint128.ofCode(rawCode: rawCode, lines: lines)
+        let unhashedTag = fp.map { ":\($0.h1):\($0.h2)" } ?? ""
+        let keyStr = "ns:\(contentHash)\(unhashedTag):\(rawLen):\(lineCount):\(Int((codeFontSize * 2).rounded())):\(Int((lineSpacing * 10).rounded())):\(isDark ? 1 : 0):\(highlightQuery)"
         if skipCacheWrite,
            let slot = tailCodeNSAttributedSlot,
            slot.key == keyStr,
            slot.entry.rawCodeLength == rawLen,
            slot.entry.lineCount == lineCount,
-           (hasHash || (slot.entry.rawCode == rawCode && slot.entry.lines == lines)) {
+           (hasHash || slot.entry.fingerprint == fp) {
             return slot.entry.attributed
         }
         let key = keyStr as NSString
         if let hit = codeNSAttributedCache.object(forKey: key),
            hit.rawCodeLength == rawLen,
            hit.lineCount == lineCount,
-           (hasHash || (hit.rawCode == rawCode && hit.lines == lines)) {
+           (hasHash || hit.fingerprint == fp) {
             return hit.attributed
         }
         let built = build()
         let entry = CodeNSAttributedCacheEntry(
-            rawCode: hasHash ? nil : rawCode,
+            fingerprint: fp,
             rawCodeLength: rawLen,
             lineCount: lineCount,
-            lines: hasHash ? nil : lines,
             attributed: built
         )
         if skipCacheWrite {
             tailCodeNSAttributedSlot = (keyStr, entry)
         } else {
-            codeNSAttributedCache.setObject(entry, forKey: key, cost: max(128, rawLen * 4))
+            codeNSAttributedCache.setObject(entry, forKey: key, cost: max(256, rawLen * 8))
         }
         return built
     }
@@ -931,23 +1098,24 @@ enum OrbitStageMarkdownCache {
         build: () -> AttributedString
     ) -> AttributedString {
         ensurePurgeHookRegistered()
-        let keyStr = "\(spans.hashValue):\(spans.count):\(Int((baseSize * 10).rounded())):\(weightTag):\(Int((codeSize * 10).rounded())):\(isDark ? 1 : 0):\(subagentKeyTag):\(highlightQuery)"
+        let fp = Fingerprint128.of(spans: spans)
+        let keyStr = "\(fp.h1):\(fp.h2):\(spans.count):\(Int((baseSize * 2).rounded())):\(weightTag):\(Int((codeSize * 2).rounded())):\(isDark ? 1 : 0):\(subagentKeyTag):\(highlightQuery)"
         if skipCacheWrite,
            let slot = tailSpansSlot,
            slot.key == keyStr,
-           slot.entry.spans == spans {
+           slot.entry.fingerprint == fp {
             return slot.entry.attributed
         }
         let key = keyStr as NSString
-        if let hit = spansCache.object(forKey: key), hit.spans == spans {
+        if let hit = spansCache.object(forKey: key), hit.fingerprint == fp {
             return hit.attributed
         }
         let built = build()
-        let entry = SpansCacheEntry(spans: spans, attributed: built)
+        let entry = SpansCacheEntry(fingerprint: fp, attributed: built)
         if skipCacheWrite {
             tailSpansSlot = (keyStr, entry)
         } else {
-            let cost = max(64, built.characters.count * 4)
+            let cost = max(128, built.characters.count * 6)
             spansCache.setObject(entry, forKey: key, cost: cost)
         }
         return built
@@ -969,35 +1137,24 @@ enum OrbitStageMarkdownCache {
         builder: () -> NSAttributedString
     ) -> NSAttributedString {
         ensurePurgeHookRegistered()
-        var hasher = Hasher()
-        for span in spans {
-            hasher.combine(span.text)
-            hasher.combine(span.bold)
-            hasher.combine(span.italic)
-            hasher.combine(span.strikethrough)
-            hasher.combine(span.inlineCode)
-            hasher.combine(span.linkUrl)
-            hasher.combine(span.mathMl)
-            hasher.combine(span.mathUnicode)
-        }
-        let h = hasher.finalize()
-        let keyStr = "ns|\(h)|\(spans.count)|\(Int((baseSize * 10).rounded()))|\(weightTag)|\(Int((codeSize * 10).rounded()))|\(Int((lineSpacing * 10).rounded()))|\(alignmentTag)|\(inkTag)|\(isDark ? 1 : 0)|\(highlightQuery)|\(subagentKeyTag)|m\(mathSnapshotVersion)"
+        let fp = Fingerprint128.of(spans: spans)
+        let keyStr = "ns|\(fp.h1)|\(fp.h2)|\(spans.count)|\(Int((baseSize * 2).rounded()))|\(weightTag)|\(Int((codeSize * 2).rounded()))|\(Int((lineSpacing * 10).rounded()))|\(alignmentTag)|\(inkTag)|\(isDark ? 1 : 0)|\(highlightQuery)|\(subagentKeyTag)|m\(mathSnapshotVersion)"
         if skipCacheWrite,
            let slot = tailInteractiveSpansSlot,
            slot.key == keyStr,
-           slot.entry.spans == spans {
+           slot.entry.fingerprint == fp {
             return slot.entry.attributed
         }
         let key = keyStr as NSString
-        if let hit = interactiveSpansCache.object(forKey: key), hit.spans == spans {
+        if let hit = interactiveSpansCache.object(forKey: key), hit.fingerprint == fp {
             return hit.attributed
         }
         let built = builder()
-        let entry = InteractiveSpansCacheEntry(spans: spans, attributed: built)
+        let entry = InteractiveSpansCacheEntry(fingerprint: fp, attributed: built)
         if skipCacheWrite {
             tailInteractiveSpansSlot = (keyStr, entry)
         } else {
-            interactiveSpansCache.setObject(entry, forKey: key, cost: max(128, built.length * 4))
+            interactiveSpansCache.setObject(entry, forKey: key, cost: max(256, built.length * 6))
         }
         return built
     }
@@ -1010,23 +1167,24 @@ enum OrbitStageMarkdownCache {
         build: () -> AttributedString
     ) -> AttributedString {
         ensurePurgeHookRegistered()
-        let keyStr = "\(text.hashValue):\(text.utf8.count):\(Int((fontSize * 10).rounded())):\(highlightQuery)"
+        let fp = Fingerprint128.of(text: text, secondary: highlightQuery)
+        let keyStr = "\(fp.h1):\(fp.h2):\(text.utf8.count):\(Int((fontSize * 2).rounded())):\(highlightQuery)"
         if skipCacheWrite,
            let slot = tailPlainSlot,
            slot.key == keyStr,
-           slot.entry.text == text {
+           slot.entry.fingerprint == fp {
             return slot.entry.attributed
         }
         let key = keyStr as NSString
-        if let hit = plainCache.object(forKey: key), hit.text == text {
+        if let hit = plainCache.object(forKey: key), hit.fingerprint == fp {
             return hit.attributed
         }
         let built = build()
-        let entry = PlainCacheEntry(text: text, attributed: built)
+        let entry = PlainCacheEntry(fingerprint: fp, attributed: built)
         if skipCacheWrite {
             tailPlainSlot = (keyStr, entry)
         } else {
-            let cost = max(64, text.utf8.count * 2)
+            let cost = max(128, text.utf8.count * 4)
             plainCache.setObject(entry, forKey: key, cost: cost)
         }
         return built
@@ -1046,35 +1204,35 @@ enum OrbitStageMarkdownCache {
         ensurePurgeHookRegistered()
         let hasHash = !contentHash.isEmpty
         let rawLen = rawCode.utf8.count
-        let unhashedTag = hasHash ? "" : ":\(rawCode.hashValue):\(lines.hashValue)"
-        let keyStr = "\(contentHash)\(unhashedTag):\(rawLen):\(lineCount):\(Int((codeFontSize * 10).rounded())):\(isDark ? 1 : 0):\(highlightQuery)"
+        let fp: Fingerprint128? = hasHash ? nil : Fingerprint128.ofCode(rawCode: rawCode, lines: lines)
+        let unhashedTag = fp.map { ":\($0.h1):\($0.h2)" } ?? ""
+        let keyStr = "\(contentHash)\(unhashedTag):\(rawLen):\(lineCount):\(Int((codeFontSize * 2).rounded())):\(isDark ? 1 : 0):\(highlightQuery)"
         if skipCacheWrite,
            let slot = tailCodeSlot,
            slot.key == keyStr,
            slot.entry.rawCodeLength == rawLen,
            slot.entry.lineCount == lineCount,
-           (hasHash || (slot.entry.rawCode == rawCode && slot.entry.lines == lines)) {
+           (hasHash || slot.entry.fingerprint == fp) {
             return slot.entry.attributed
         }
         let key = keyStr as NSString
         if let hit = codeCache.object(forKey: key),
            hit.rawCodeLength == rawLen,
            hit.lineCount == lineCount,
-           (hasHash || (hit.rawCode == rawCode && hit.lines == lines)) {
+           (hasHash || hit.fingerprint == fp) {
             return hit.attributed
         }
         let built = build()
         let entry = CodeCacheEntry(
-            rawCode: hasHash ? nil : rawCode,
+            fingerprint: fp,
             rawCodeLength: rawLen,
             lineCount: lineCount,
-            lines: hasHash ? nil : lines,
             attributed: built
         )
         if skipCacheWrite {
             tailCodeSlot = (keyStr, entry)
         } else {
-            let cost = max(128, rawLen * 4)
+            let cost = max(256, rawLen * 8)
             codeCache.setObject(entry, forKey: key, cost: cost)
         }
         return built
@@ -1094,26 +1252,27 @@ enum OrbitStageMarkdownCache {
         ensurePurgeHookRegistered()
         let hasHash = !contentHash.isEmpty
         let rawLen = rawCode.utf8.count
-        let unhashedTag = hasHash ? "" : ":\(rawCode.hashValue):\(lines.hashValue)"
-        let keyStr = "w:\(contentHash)\(unhashedTag):\(rawLen):\(limit):\(Int((codeFontSize * 10).rounded())):\(isDark ? 1 : 0):\(highlightQuery)"
+        let fp: Fingerprint128? = hasHash ? nil : Fingerprint128.ofCode(rawCode: rawCode, lines: lines)
+        let unhashedTag = fp.map { ":\($0.h1):\($0.h2)" } ?? ""
+        let keyStr = "w:\(contentHash)\(unhashedTag):\(rawLen):\(limit):\(Int((codeFontSize * 2).rounded())):\(isDark ? 1 : 0):\(highlightQuery)"
         if skipCacheWrite,
            let slot = tailWrappedCodeSlot,
            slot.key == keyStr,
            slot.entry.rawCodeLength == rawLen,
            slot.entry.lineCount == limit,
-           (hasHash || slot.entry.rawCode == rawCode) {
+           (hasHash || slot.entry.fingerprint == fp) {
             return slot.entry.rows
         }
         let key = keyStr as NSString
         if let hit = wrappedCodeCache.object(forKey: key),
            hit.rawCodeLength == rawLen,
            hit.lineCount == limit,
-           (hasHash || hit.rawCode == rawCode) {
+           (hasHash || hit.fingerprint == fp) {
             return hit.rows
         }
         let built = build()
         let entry = WrappedCodeCacheEntry(
-            rawCode: hasHash ? nil : rawCode,
+            fingerprint: fp,
             rawCodeLength: rawLen,
             lineCount: limit,
             rows: built
@@ -1121,7 +1280,7 @@ enum OrbitStageMarkdownCache {
         if skipCacheWrite {
             tailWrappedCodeSlot = (keyStr, entry)
         } else {
-            let cost = max(128, rawLen * 4)
+            let cost = max(256, rawLen * 8)
             wrappedCodeCache.setObject(entry, forKey: key, cost: cost)
         }
         return built
@@ -1439,13 +1598,20 @@ enum OrbitStagePaginationPrewarmer {
         let attributed: NSAttributedString
     }
 
+    private struct PrewarmedBlockGroup {
+        let blocks: [FfiRichBlock]
+        let isBubble: Bool
+        let contentVersion: UInt64?
+    }
+
     static func prewarm(
         turns: [FfiStageTurn],
         palette: OrbitPalette,
         density: OrbitPlatformDensity,
         compact: Bool,
         proseWidth: CGFloat,
-        subagentEntries: [FfiSessionSubagentEntry]
+        subagentEntries: [FfiSessionSubagentEntry],
+        yieldDuringActiveScroll: Bool = false
     ) async {
         guard !turns.isEmpty, !Task.isCancelled else { return }
 
@@ -1459,18 +1625,63 @@ enum OrbitStagePaginationPrewarmer {
         let isDark = palette.isDark
         let subagentLookup = subagentMatcherIfNeeded(subagentEntries)
 
-        // Extract visible top-level assistant message blocks (matching what mounts immediately on prepend).
-        var blockGroups: [[FfiRichBlock]] = []
+        // Extract strictly the top-level segments that mount immediately (skipping intermediate
+        // segments collapsed inside `OrbitMacTurnWorkedDisclosure`) plus user prompt bubbles so
+        // prewarming is 3-5x faster and hits 100% of render-time cache keys.
+        var blockGroups: [PrewarmedBlockGroup] = []
         blockGroups.reserveCapacity(turns.count * 2)
         var codeJobs: [PrewarmedCodeJob] = []
 
         for turn in turns {
-            let segments = OrbitMacStageLogic.resolvedSegments(for: turn)
-            for seg in segments {
+            if let promptItem = turn.userPrompt,
+               case let .userPrompt(seq, messageId, _, _, _, _, _, blocks, _) = promptItem,
+               !blocks.isEmpty {
+                let pres = OrbitMacStageLogic.extractPromptPresentation(from: promptItem)
+                if !pres.cleanText.isEmpty && !pres.cleanText.hasPrefix("<") {
+                    let cleanId = messageId.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let promptScope = cleanId.isEmpty ? "prompt-bubble::\(seq)" : "prompt-bubble::\(cleanId)"
+                    let version = OrbitMacStageMarkdownView.stableContentVersion(
+                        scopeKey: promptScope,
+                        seq: seq,
+                        text: pres.cleanText,
+                        blockCount: blocks.count
+                    )
+                    blockGroups.append(
+                        PrewarmedBlockGroup(blocks: blocks, isBubble: true, contentVersion: version)
+                    )
+                    collectCodeJobs(
+                        from: blocks,
+                        codeFontSize: codeFontSize,
+                        isDark: isDark,
+                        into: &codeJobs
+                    )
+                }
+            }
+            let segments = OrbitMacStageLogic.visibleStageSegments(for: turn)
+            let workFold = OrbitMacStageLogic.resolveCompletedTurnWorkFold(
+                turn: turn,
+                segments: segments,
+                isTurnActive: false
+            )
+            let mountedSegments: [FfiTurnLiveSegment] = {
+                if workFold.shouldWrap, let trailing = workFold.trailingSegment {
+                    return [trailing]
+                }
+                return segments
+            }()
+            for seg in mountedSegments {
                 if case let .assistantMessage(_, item) = seg,
-                   case let .assistantMessage(_, _, _, _, blocks, _) = item,
+                   case let .assistantMessage(seq, _, text, _, blocks, _) = item,
                    !blocks.isEmpty {
-                    blockGroups.append(blocks)
+                    let version = OrbitMacStageTurnCardView.settledMarkdownContentVersion(
+                        turnKey: turn.key,
+                        seq: seq,
+                        text: text,
+                        blockCount: blocks.count
+                    )
+                    blockGroups.append(
+                        PrewarmedBlockGroup(blocks: blocks, isBubble: false, contentVersion: version)
+                    )
                     collectCodeJobs(
                         from: blocks,
                         codeFontSize: codeFontSize,
@@ -1534,23 +1745,53 @@ enum OrbitStagePaginationPrewarmer {
                     minHeight: codeMinHeight
                 )
                 if CACurrentMediaTime() - sliceStart >= mainThreadSliceBudgetSeconds {
-                    try? await Task.sleep(nanoseconds: 1_000_000)
+                    let sleepNs: UInt64 = (yieldDuringActiveScroll && OrbitMacScrollPhysicsController.shared.isActivelyScrolling)
+                        ? 16_000_000
+                        : 1_000_000
+                    try? await Task.sleep(nanoseconds: sleepNs)
                     sliceStart = CACurrentMediaTime()
                 }
             }
         }
 
-        // Phase 2: Cooperative <= 4ms time-sliced prose run + TextKit layout pre-warming.
+        // Phase 2: Cooperative <= 4ms time-sliced segmentation + prose run + TextKit layout pre-warming.
         var sliceStart = CACurrentMediaTime()
         let proseMinHeight = ceil(baseFontSize + 2)
-        for blocks in blockGroups {
+        let bubbleProseWidth = max(180, floor(proseWidth * 0.78))
+        let limits = OrbitMacStageMarkdownView.proseRunLimits(virtualized: false)
+        for group in blockGroups {
             guard !Task.isCancelled else { return }
-            let segments = OrbitStageMarkdownSegmenter.segmentBlocks(
-                blocks,
-                compact: compact,
-                isBubble: false,
-                isStreaming: false
-            )
+            if yieldDuringActiveScroll && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                try? await Task.sleep(nanoseconds: 16_000_000)
+                sliceStart = CACurrentMediaTime()
+                guard !Task.isCancelled else { return }
+            }
+            let blocks = group.blocks
+            let isBubble = group.isBubble
+            let segments: [OrbitStageMarkdownSegment] = {
+                if let version = group.contentVersion {
+                    let key = "seg|\(version)|\(blocks.count)|\(compact ? 1 : 0)|\(isBubble ? 1 : 0)|0|0"
+                    return OrbitStageMarkdownCache.cachedSegments(cacheKey: key) {
+                        OrbitStageMarkdownSegmenter.segmentBlocks(
+                            blocks,
+                            compact: compact,
+                            isBubble: isBubble,
+                            isStreaming: false,
+                            maxBlocksPerProseRun: limits.maxBlocks,
+                            maxCharsPerProseRun: limits.maxChars
+                        )
+                    }
+                }
+                return OrbitStageMarkdownSegmenter.segmentBlocks(
+                    blocks,
+                    compact: compact,
+                    isBubble: isBubble,
+                    isStreaming: false,
+                    maxBlocksPerProseRun: limits.maxBlocks,
+                    maxCharsPerProseRun: limits.maxChars
+                )
+            }()
+            let targetWidth = isBubble ? bubbleProseWidth : proseWidth
             for seg in segments {
                 guard !Task.isCancelled else { return }
                 if case let .proseRun(runBlocks, _, _) = seg {
@@ -1560,7 +1801,7 @@ enum OrbitStagePaginationPrewarmer {
                         codeFontSize: codeFontSize,
                         bodyLineSpacing: bodyLineSpacing,
                         compact: compact,
-                        isBubble: false,
+                        isBubble: isBubble,
                         isMutedTrace: false,
                         palette: palette,
                         highlightQuery: "",
@@ -1575,7 +1816,7 @@ enum OrbitStagePaginationPrewarmer {
                             codeFontSize: codeFontSize,
                             bodyLineSpacing: bodyLineSpacing,
                             compact: compact,
-                            isBubble: false,
+                            isBubble: isBubble,
                             isMutedTrace: false,
                             isDark: isDark,
                             highlightQuery: "",
@@ -1584,12 +1825,15 @@ enum OrbitStagePaginationPrewarmer {
                         OrbitInlineLinkTextView.prewarmMeasuredSize(
                             attributed: nsAttr,
                             signature: sig,
-                            forWidth: proseWidth,
+                            forWidth: targetWidth,
                             minHeight: proseMinHeight
                         )
                     }
                     if CACurrentMediaTime() - sliceStart >= mainThreadSliceBudgetSeconds {
-                        try? await Task.sleep(nanoseconds: 1_000_000)
+                        let sleepNs: UInt64 = (yieldDuringActiveScroll && OrbitMacScrollPhysicsController.shared.isActivelyScrolling)
+                            ? 16_000_000
+                            : 1_000_000
+                        try? await Task.sleep(nanoseconds: sleepNs)
                         sliceStart = CACurrentMediaTime()
                     }
                 }

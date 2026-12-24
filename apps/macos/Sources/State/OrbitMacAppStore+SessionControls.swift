@@ -197,15 +197,15 @@ extension OrbitMacAppStore {
               let scope = activeScope else {
             return []
         }
-        let hostsById = Dictionary(uniqueKeysWithValues: fleet.hosts.map { ($0.hostId, $0) })
         let insightsSubagents = activeStageStore?.insights?.subagents ?? []
         let all = OrbitMacStageOverviewLogic.collectSubagents(
             hostId: scope.hostId,
             parentAgentId: scope.agentId,
             hostDetailsById: fleet.hostDetailsById,
-            hostsById: hostsById,
+            hostsById: fleet.hostsById,
             insightsSubagents: insightsSubagents,
-            archivedProviderSubagentKeys: ui.archivedProviderSubagentKeys
+            archivedProviderSubagentKeys: ui.archivedProviderSubagentKeys,
+            fleetSnapshotToken: fleet.snapshotToken
         )
         let active = all.filter(\.isActive)
         guard !active.isEmpty else { return [] }

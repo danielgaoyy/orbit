@@ -21,34 +21,135 @@ ffi_from_struct!(InlineSpanView => FfiInlineSpan {
     text, bold, italic, strikethrough, inline_code, link_url, math_ml, math_unicode, math_complex
 });
 ffi_from_struct!(HighlightedTokenView => FfiHighlightedToken |v| {
-    text, fg_hex, bold, italic,
-    light_fg_hex: (!v.light_fg_hex.is_empty()).then_some(v.light_fg_hex),
+    text,
+    fg_hex: v.fg_hex.to_string(),
+    bold,
+    italic,
+    light_fg_hex: (!v.light_fg_hex.is_empty()).then(|| v.light_fg_hex.to_string()),
 });
 ffi_from_struct!(FfiHighlightedToken => HighlightedTokenView |v| {
-    text, fg_hex, light_fg_hex: v.light_fg_hex.unwrap_or_default(), bold, italic
+    text,
+    fg_hex: v.fg_hex.into(),
+    light_fg_hex: v.light_fg_hex.map(Into::into).unwrap_or_default(),
+    bold,
+    italic
 });
 ffi_from_struct!(HighlightedLineView => FfiHighlightedLine { line_number, vec tokens });
 ffi_from_enum!(TableAlignmentView => FfiTableAlignment { None, Left, Center, Right });
 ffi_from_struct!(TableCellView => FfiTableCell { vec spans });
 ffi_from_struct!(TableRowView => FfiTableRow { vec cells });
-ffi_from_data_enum!(RichBlockView => FfiRichBlock {
-    Heading { level, vec spans, .. },
-    Paragraph { vec spans, .. },
-    CodeBlock { language, raw_code, vec lines, diagram_kind, content_hash },
-    ListItem { ordered, index, checked, depth, vec spans, .. },
-    BlockQuote { vec spans, .. },
-    Table { vec alignments, vec headers, vec rows, .. },
-    MathBlock { tex, math_ml, unicode_fallback, content_hash },
-    Media { url, alt, media_kind, content_hash },
-    HorizontalRule,
-});
+impl From<RichBlockView> for FfiRichBlock {
+    fn from(v: RichBlockView) -> Self {
+        match v {
+            RichBlockView::Heading { level, spans, .. } => Self::Heading {
+                level,
+                spans: ffi_vec(spans),
+            },
+            RichBlockView::Paragraph { spans, .. } => Self::Paragraph {
+                spans: ffi_vec(spans),
+            },
+            RichBlockView::CodeBlock {
+                language,
+                raw_code,
+                lines,
+                diagram_kind,
+                content_hash,
+            } => {
+                let ffi_lines = match std::sync::Arc::try_unwrap(lines) {
+                    Ok(owned) => ffi_vec(owned),
+                    Err(shared) => shared.iter().cloned().map(Into::into).collect(),
+                };
+                Self::CodeBlock {
+                    language,
+                    raw_code,
+                    lines: ffi_lines,
+                    diagram_kind,
+                    content_hash,
+                }
+            }
+            RichBlockView::ListItem {
+                ordered,
+                index,
+                checked,
+                depth,
+                spans,
+                ..
+            } => Self::ListItem {
+                ordered,
+                index,
+                checked,
+                depth,
+                spans: ffi_vec(spans),
+            },
+            RichBlockView::BlockQuote { spans, .. } => Self::BlockQuote {
+                spans: ffi_vec(spans),
+            },
+            RichBlockView::Table {
+                alignments,
+                headers,
+                rows,
+                ..
+            } => Self::Table {
+                alignments: ffi_vec(alignments),
+                headers: ffi_vec(headers),
+                rows: ffi_vec(rows),
+            },
+            RichBlockView::MathBlock {
+                tex,
+                math_ml,
+                unicode_fallback,
+                content_hash,
+            } => Self::MathBlock {
+                tex,
+                math_ml,
+                unicode_fallback,
+                content_hash,
+            },
+            RichBlockView::Media {
+                url,
+                alt,
+                media_kind,
+                content_hash,
+            } => Self::Media {
+                url,
+                alt,
+                media_kind,
+                content_hash,
+            },
+            RichBlockView::HorizontalRule => Self::HorizontalRule,
+        }
+    }
+}
 ffi_bi_enum!(DiffLineKind <=> FfiDiffLineKind { Meta, HunkHeader, Context, Added, Removed });
 ffi_from_struct!(InlineDiffSpan => FfiInlineDiffSpan { start as u32, end as u32 });
 ffi_from_struct!(FfiInlineDiffSpan => InlineDiffSpan { start as usize, end as usize });
 ffi_bi_struct!(DiffLineView <=> FfiDiffLine {
     kind, old_line, new_line, content, vec tokens, vec inline_changes
 });
-ffi_bi_struct!(DiffFileView <=> FfiDiffFile { path, additions, deletions, vec lines });
+impl From<DiffFileView> for FfiDiffFile {
+    fn from(v: DiffFileView) -> Self {
+        let lines = match std::sync::Arc::try_unwrap(v.lines) {
+            Ok(owned) => ffi_vec(owned),
+            Err(shared) => shared.iter().cloned().map(Into::into).collect(),
+        };
+        Self {
+            path: v.path,
+            additions: v.additions,
+            deletions: v.deletions,
+            lines,
+        }
+    }
+}
+impl From<FfiDiffFile> for DiffFileView {
+    fn from(v: FfiDiffFile) -> Self {
+        Self {
+            path: v.path,
+            additions: v.additions,
+            deletions: v.deletions,
+            lines: std::sync::Arc::new(ffi_vec(v.lines)),
+        }
+    }
+}
 ffi_bi_enum!(ToolCallStatus <=> FfiToolStatus { Running, Completed, Failed, Denied });
 impl From<ToolCallDetail> for FfiToolCallDetail {
     fn from(v: ToolCallDetail) -> Self {

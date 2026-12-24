@@ -279,21 +279,104 @@ public enum OrbitMacStageLogic {
         return !turn.compactions.isEmpty
     }
 
+    /// Returns `true` when an `.agentMessage` timeline item must NOT render as a card in the
+    /// macOS Stage conversation stream. Suppresses `.hidden` and all `.inlineCard` status / finish /
+    /// failure / permission / peer cards while preserving `.directPromptBubble` (delegated prompt
+    /// bubbles in child/worker sessions) and quiet `.heartbeat` wakeup dividers.
+    public static func isSuppressedStageAgentMessage(_ item: FfiTimelineItem) -> Bool {
+        guard case let .agentMessage(
+            _, _, kind, _, _, _, _, _, _, _, _, _, permissionContext, _, _, _, _, _, _, visibility, _, _, _
+        ) = item else {
+            return false
+        }
+        switch visibility {
+        case .directPromptBubble:
+            return false
+        case .hidden:
+            return true
+        case .inlineCard:
+            return !(kind == .heartbeat && permissionContext == nil)
+        }
+    }
+
+    /// Chronological body segments with suppressed `.agentMessage` status cards removed so
+    /// work-folding, trailing-activity, height estimation, and VStack spacing stay exact.
+    public static func visibleStageSegments(for turn: FfiStageTurn) -> [FfiTurnLiveSegment] {
+        let raw = resolvedSegments(for: turn)
+        let hasSuppressed = raw.contains { seg in
+            if case let .agentMessage(_, item) = seg {
+                return isSuppressedStageAgentMessage(item)
+            }
+            return false
+        }
+        guard hasSuppressed else { return raw }
+        return raw.filter { seg in
+            if case let .agentMessage(_, item) = seg {
+                return !isSuppressedStageAgentMessage(item)
+            }
+            return true
+        }
+    }
+
+    /// True when suppressing inline agent-message status cards leaves a turn with zero visible
+    /// opening prompt, zero body segments, zero diffs, and no compaction milestone.
+    public static func isSuppressedEmptyStageTurn(_ turn: FfiStageTurn) -> Bool {
+        if isCompactionMarkerTurn(turn) {
+            return false
+        }
+        if let prompt = turn.userPrompt, !extractPromptPresentation(from: prompt).isEmpty {
+            return false
+        }
+        if let openingMsg = turn.agentMessage, !isSuppressedStageAgentMessage(openingMsg) {
+            if case let .agentMessage(_, _, kind, _, _, _, _, _, _, _, _, _, permissionContext, _, _, _, _, _, _, visibility, _, _, _) = openingMsg {
+                if visibility == .directPromptBubble {
+                    if !extractPromptPresentation(from: openingMsg).isEmpty {
+                        return false
+                    }
+                } else if kind == .heartbeat && permissionContext == nil {
+                    return false
+                }
+            }
+        }
+        if !turn.turnDiffs.isEmpty {
+            return false
+        }
+        if !visibleStageSegments(for: turn).isEmpty {
+            return false
+        }
+        // Only suppress turns that actually had a suppressed agentMessage (never hide an
+        // actively empty optimistic/placeholder turn that hasn't populated segments yet).
+        if let openingMsg = turn.agentMessage, isSuppressedStageAgentMessage(openingMsg) {
+            return true
+        }
+        return resolvedSegments(for: turn).contains { seg in
+            if case let .agentMessage(_, item) = seg {
+                return isSuppressedStageAgentMessage(item)
+            }
+            return false
+        }
+    }
+
     /// Counts visible rendered units across turns (prompts + chronological segments + diffs)
     /// so `OrbitStageContainerViewController.renderedDocumentEntriesCount` remains accurate.
     public static func countRenderedEntries(turns: [FfiStageTurn]) -> Int {
         var total = 0
         for turn in turns {
+            if isSuppressedEmptyStageTurn(turn) {
+                continue
+            }
             if isCompactionMarkerTurn(turn) {
                 total += 1
                 continue
             }
             if let prompt = turn.userPrompt, !extractPromptPresentation(from: prompt).isEmpty {
                 total += 1
-            } else if let agentMsg = turn.agentMessage, !extractPromptPresentation(from: agentMsg).isEmpty {
+            } else if let agentMsg = turn.agentMessage,
+                      !isSuppressedStageAgentMessage(agentMsg),
+                      !extractPromptPresentation(from: agentMsg).isEmpty {
                 total += 1
             }
-            let segments = resolvedSegments(for: turn)
+            let segments = visibleStageSegments(for: turn)
             for seg in segments {
                 switch seg {
                 case let .assistantMessage(_, item):
@@ -313,8 +396,8 @@ public enum OrbitMacStageLogic {
                 case .compaction, .wakeup:
                     total += 1
                 case let .agentMessage(_, item):
-                    if case let .agentMessage(_, _, _, _, _, _, _, _, _, _, _, text, _, _, _, _, _, _, _, visibility, cleanText, _, _) = item,
-                       visibility != .hidden,
+                    if !isSuppressedStageAgentMessage(item),
+                       case let .agentMessage(_, _, _, _, _, _, _, _, _, _, _, text, _, _, _, _, _, _, _, _, cleanText, _, _) = item,
                        !((cleanText ?? text).trimmingCharacters(in: .whitespacesAndNewlines)).isEmpty {
                         total += 1
                     }
@@ -744,7 +827,7 @@ public enum OrbitMacStageLogic {
             _,
             timestampMs
         ):
-            if visibility == .hidden {
+            if visibility != .directPromptBubble {
                 return OrbitStagePromptPresentation(
                     cleanText: "",
                     slashDirective: nil,
@@ -898,19 +981,20 @@ public enum OrbitMacStageLogic {
         return highest > 0 ? highest : nil
     }
 
-    /// True when `turn` has any visible assistant/work/body content (using `turn.hasVisibleBody`
-    /// plus a live-segment fallback so prompt-only/aborted turns never render empty footers).
+    /// True when `turn` has any visible assistant/work/body content (excluding suppressed inline
+    /// agent-message status cards so inlineCard-only or aborted turns never render empty footers).
     public static func turnHasVisibleBody(_ turn: FfiStageTurn) -> Bool {
         if isCompactionMarkerTurn(turn) {
             return false
         }
-        if turn.hasVisibleBody {
-            return true
-        }
         if nonEmptyTrimmed(turn.footerReplyText) != nil || !turn.turnDiffs.isEmpty {
             return true
         }
-        for seg in resolvedSegments(for: turn) {
+        let rawSegments = resolvedSegments(for: turn)
+        if rawSegments.isEmpty {
+            return turn.hasVisibleBody
+        }
+        for seg in visibleStageSegments(for: turn) {
             switch seg {
             case let .assistantMessage(_, item):
                 if case let .assistantMessage(_, _, text, _, blocks, _) = item,
@@ -929,8 +1013,8 @@ public enum OrbitMacStageLogic {
             case .compaction, .wakeup:
                 return true
             case let .agentMessage(_, item):
-                if case let .agentMessage(_, _, _, _, _, _, _, _, _, _, _, text, _, _, _, _, _, _, _, visibility, cleanText, _, _) = item,
-                   visibility != .hidden,
+                if !isSuppressedStageAgentMessage(item),
+                   case let .agentMessage(_, _, _, _, _, _, _, _, _, _, _, text, _, _, _, _, _, _, _, visibility, cleanText, _, _) = item,
                    visibility != .directPromptBubble,
                    nonEmptyTrimmed(cleanText ?? text) != nil {
                     return true
@@ -1091,11 +1175,11 @@ public enum OrbitMacStageLogic {
                     : rawHeight
                 total += clampedHeight + (badgeCount > 0 ? 34 : 0) + 20
             }
-        } else if turn.agentMessage != nil {
+        } else if let openingMsg = turn.agentMessage, !isSuppressedStageAgentMessage(openingMsg) {
             total += 72
         }
 
-        let segments = resolvedSegments(for: turn)
+        let segments = visibleStageSegments(for: turn)
         let workFold = resolveCompletedTurnWorkFold(turn: turn, segments: segments, isTurnActive: false)
         let segmentsToMeasure: [FfiTurnLiveSegment]
         if workFold.shouldWrap, let trailing = workFold.trailingSegment {
@@ -1130,8 +1214,10 @@ public enum OrbitMacStageLogic {
                 total += 32
             case .notice:
                 total += 44
-            case .agentMessage:
-                total += 72
+            case let .agentMessage(_, item):
+                if !isSuppressedStageAgentMessage(item) {
+                    total += 32
+                }
             }
         }
 

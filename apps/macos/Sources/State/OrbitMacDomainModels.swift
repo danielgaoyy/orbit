@@ -676,9 +676,11 @@ extension OrbitMacWorkbenchDomainStore {
         inFlightArtifactHosts.formIntersection(liveHostIds)
 
         filterScopedDict(&workspaceFilesByKey)
+        workspaceFilesOrder.removeAll { !orbitScopedKeyBelongsToLiveHost($0, liveHostIds: liveHostIds) }
         filterScopedDict(&workspaceFilesRevisionByKey)
         filterScopedDict(&workspaceFilesPhaseByKey)
         filterScopedDict(&gitReviewByModeKey)
+        gitReviewOrder.removeAll { !orbitScopedKeyBelongsToLiveHost($0, liveHostIds: liveHostIds) }
         filterScopedDict(&gitReviewPhaseByKey)
         filterScopedDict(&activeGitReviewStagedByWorkspaceKey)
         filterScopedDict(&gitStashesByWorkspaceKey)
@@ -693,6 +695,7 @@ extension OrbitMacWorkbenchDomainStore {
         filterScopedDict(&isPatrolRunningByWorkspaceKey)
         filterScopedDict(&commitHistoryByWorkspaceKey)
         filterScopedDict(&workspaceBoardByKey)
+        workspaceBoardOrder.removeAll { !orbitScopedKeyBelongsToLiveHost($0, liveHostIds: liveHostIds) }
         filterScopedDict(&workspaceBoardPhaseByKey)
         filterScopedDict(&workspaceScriptsByKey)
         filterScopedDict(&filePreviewErrorByKey)
@@ -729,6 +732,7 @@ extension OrbitMacWorkbenchDomainStore {
 
         filterScopedDict(&activePreviewTunnelsByKey)
         filterScopedDict(&untrackedFileDiffsByKey)
+        untrackedDiffOrder.removeAll { !orbitScopedKeyBelongsToLiveHost($0, liveHostIds: liveHostIds) }
         filterScopedDict(&pendingUntrackedDiffPathsByWorkspaceKey)
         filterScopedDict(&isLaunchpadActiveByScopeKey)
         filterScopedDict(&pendingTerminalBeforeIdsByHostSlot)

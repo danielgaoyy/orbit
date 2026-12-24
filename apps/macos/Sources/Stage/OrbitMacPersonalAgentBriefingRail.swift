@@ -598,10 +598,10 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
                                     .foregroundStyle(OrbitMacGlassVibrancy.secondaryLabel)
                             }
                         ) {
-                            LazyVGrid(
-                                columns: [GridItem(.adaptive(minimum: 118), spacing: 6)],
-                                alignment: .leading,
-                                spacing: 6
+                            OrbitMacAdaptiveGridLayout(
+                                minItemWidth: 118,
+                                horizontalSpacing: 6,
+                                verticalSpacing: 6
                             ) {
                                 ForEach(briefingHosts, id: \.hostId) { host in
                                     Button {

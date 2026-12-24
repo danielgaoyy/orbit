@@ -60,9 +60,12 @@ final class OrbitMacAppDelegate: NSObject, NSApplicationDelegate {
         // Dismiss Settings & business modal sheets cleanly when clicking the dimmed parent backdrop.
         OrbitSheetBackdropDismissMonitor.shared.start()
 
-        // Wire store -> shell, updater SSH fallback & interactive safety-gated notifications.
+        // Wire store -> shell, updater SSH fallback, self-update termination & interactive safety-gated notifications.
         appStore.updater.desktopCoreProvider = { [weak self] in
             self?.appStore.desktopBridge
+        }
+        appStore.updater.terminateForUpdateHandler = { [weak self] in
+            self?.terminateForSelfUpdate()
         }
         appStore.onPresentMediaPreview = { [weak self] item in
             self?.presentMediaPreview(item: item)
@@ -281,8 +284,69 @@ final class OrbitMacAppDelegate: NSObject, NSApplicationDelegate {
         if !preferences.hasCompletedOnboarding {
             appStore.ui.isOnboardingPresented = true
         }
+        reconcilePreviousSelfUpdateIfNeeded()
         appStore.updater.checkForUpdatesQuietly()
         appStore.updater.startAmbientUpdatePolling()
+    }
+
+    private func reconcilePreviousSelfUpdateIfNeeded() {
+        let currentVersion = appStore.updater.currentVersion
+        let bundleId = Bundle.main.bundleIdentifier
+        Task.detached(priority: .utility) {
+            let outcome = OrbitMacSelfUpdateInstaller.reconcileStartupUpdateState(
+                currentVersion: currentVersion,
+                stateFileURL: OrbitMacSelfUpdateInstaller.defaultStateFileURL(bundleIdentifier: bundleId)
+            )
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                switch outcome {
+                case .none:
+                    break
+                case let .completed(version):
+                    OrbitMacLogger.shared.log(
+                        category: "updater",
+                        level: .info,
+                        message: "Completed self-update to Orbit v\(version)"
+                    )
+                    self.appStore.showToast(
+                        OrbitL10n.fmt("Updated Orbit to v%@", version),
+                        style: .success
+                    )
+                case let .failed(message):
+                    OrbitMacLogger.shared.log(
+                        category: "updater",
+                        level: .warning,
+                        message: "Previous self-update attempt failed: \(message)"
+                    )
+                    self.appStore.showToast(
+                        OrbitL10n.fmt("Update failed: %@", message),
+                        style: .error,
+                        durationSeconds: 6.0
+                    )
+                }
+            }
+        }
+    }
+
+    func terminateForSelfUpdate() {
+        OrbitMacLogger.shared.log(
+            category: "updater",
+            level: .info,
+            message: "Terminating Orbit to complete staged macOS app update"
+        )
+        for window in NSApp.windows {
+            for sheet in window.sheets {
+                window.endSheet(sheet)
+            }
+        }
+        NSApp.terminate(nil)
+        // Safety fallback in case AppKit defers termination (e.g. active modal runloop) so
+        // the detached atomic-swap script never times out waiting for our PID.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            OrbitMacLogger.shared.flush()
+            self?.appStore.shutdown()
+            Darwin.exit(0)
+        }
     }
 
     // MARK: - Helpers

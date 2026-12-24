@@ -136,7 +136,6 @@ struct OrbitInspectorTabAvatarView: View {
                 ?? (sameHostAsActive ? store.activeScope?.agentId : nil)
                 ?? ""
             if !parentId.isEmpty, !parentHostId.isEmpty {
-                let hostsById = Dictionary(uniqueKeysWithValues: store.fleet.hosts.map { ($0.hostId, $0) })
                 let insights = store.stagePool.existingStore(
                     for: OrbitSessionScopeKey(hostId: parentHostId, agentId: parentId)
                 )?.insights?.subagents ?? []
@@ -144,8 +143,9 @@ struct OrbitInspectorTabAvatarView: View {
                     hostId: parentHostId,
                     parentAgentId: parentId,
                     hostDetailsById: store.fleet.hostDetailsById,
-                    hostsById: hostsById,
-                    insightsSubagents: insights
+                    hostsById: store.fleet.hostsById,
+                    insightsSubagents: insights,
+                    fleetSnapshotToken: store.fleet.snapshotToken
                 )
                 let assigned = OrbitMacStageOverviewLogic.assignSubagentAvatars(collected)
                 if let match = collected.first(where: { item in

@@ -277,14 +277,29 @@ pub(super) fn agent_stage_meta_unchanged(prev: &AgentSummary, next: &AgentSummar
 }
 
 impl OrbitAppCore {
-    pub(super) fn ensure_stage_fresh_and_read<R>(
+    fn acquire_stage_build_lock(&self, host_id: &str, agent_id: &str) -> Arc<Mutex<()>> {
+        let key = (host_id.to_string(), agent_id.to_string());
+        let mut map = self
+            .stage_build_locks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(existing) = map.get(&key).and_then(std::sync::Weak::upgrade) {
+            return existing;
+        }
+        if map.len() > 64 {
+            map.retain(|_, weak| weak.strong_count() > 0);
+        }
+        let lock = Arc::new(Mutex::new(()));
+        map.insert(key, Arc::downgrade(&lock));
+        lock
+    }
+
+    fn try_read_warm_stage_fast_path(
         &self,
         host_id: &str,
         agent_id: &str,
-        reader: impl FnOnce(Option<&AgentCardView>, Option<&CachedAgentStage>) -> R,
-    ) -> R {
-        // Fast path: serve warm, clean stage cache under a shared read lock (zero cloning of turns).
-        let fast_snapshot = self.hosts.read().ok().and_then(|read_guard| {
+    ) -> Option<(Option<AgentCardView>, Arc<CachedAgentStage>)> {
+        self.hosts.read().ok().and_then(|read_guard| {
             let host_state = read_guard.get(host_id)?;
             if host_state.stage_dirty.contains_key(agent_id) {
                 return None;
@@ -315,8 +330,30 @@ impl OrbitAppCore {
                 )
             });
             Some((card, cached))
-        });
-        if let Some((card, cached)) = fast_snapshot {
+        })
+    }
+
+    pub(super) fn ensure_stage_fresh_and_read<R>(
+        &self,
+        host_id: &str,
+        agent_id: &str,
+        reader: impl FnOnce(Option<&AgentCardView>, Option<&CachedAgentStage>) -> R,
+    ) -> R {
+        // Fast path: serve warm, clean stage cache under a shared read lock (zero cloning of turns).
+        if let Some((card, cached)) = self.try_read_warm_stage_fast_path(host_id, agent_id) {
+            return reader(card.as_ref(), Some(cached.as_ref()));
+        }
+
+        // Single-flight guard per `(host_id, agent_id)`: if an overlapping hover/mouseDown
+        // prewarm and click open hit the same cold conversation, only one caller hydrates SQLite
+        // and builds the stage; the waiter immediately reuses the freshly committed cache.
+        let build_lock = self.acquire_stage_build_lock(host_id, agent_id);
+        let build_guard = build_lock.lock().unwrap_or_else(|p| p.into_inner());
+
+        // Re-check warm cache after acquiring single-flight lock so coalesced callers skip both
+        // SQLite prehydration and full turn/Markdown rebuilds.
+        if let Some((card, cached)) = self.try_read_warm_stage_fast_path(host_id, agent_id) {
+            drop(build_guard);
             return reader(card.as_ref(), Some(cached.as_ref()));
         }
 
@@ -351,9 +388,11 @@ impl OrbitAppCore {
         for attempt in 0..MAX_STAGE_BUILD_ATTEMPTS {
             let snapshot = {
                 let Ok(read_guard) = self.hosts.read() else {
+                    drop(build_guard);
                     return reader(None, None);
                 };
                 let Some(host_state) = read_guard.get(host_id) else {
+                    drop(build_guard);
                     return reader(None, None);
                 };
                 let prefs_snapshot = self.thread_prefs.read().ok();
@@ -544,6 +583,7 @@ impl OrbitAppCore {
                 latest_seq,
             } = match snapshot {
                 StageReadSnapshot::Ready(card, cached) => {
+                    drop(build_guard);
                     return reader(card.as_deref(), Some(cached.as_ref()));
                 }
                 StageReadSnapshot::Build(build) => *build,
@@ -639,53 +679,48 @@ impl OrbitAppCore {
                     })
                 };
 
-                {
-                    let mut caches = markdown_caches.lock().unwrap_or_else(|p| p.into_inner());
-                    let StageMarkdownCaches { settled, streaming } = &mut *caches;
-                    for (ev_idx, ev) in raw_events.iter().enumerate() {
-                        event_to_item_idx.push(items.len());
-                        let reuse_key = immutable_event_reuse_key(ev);
-                        event_reuse_keys.push(reuse_key);
-                        let reused = if reuse_key.0 > 0
-                            && !matches!(
-                                &ev.payload,
-                                TimelinePayload::AgentMessage { message_id, .. }
-                                | TimelinePayload::UserPrompt { message_id, .. }
-                                    if delivery_updates.contains_key(message_id)
-                            )
-                            && let Some((prefix, prev)) = suffix_reuse_prefix
-                            && ev_idx >= prefix
-                        {
-                            let prev_idx = ev_idx - prefix;
-                            if prev.event_reuse_keys.get(prev_idx) == Some(&reuse_key) {
-                                prev.rendered_by_event.get(prev_idx).cloned()
-                            } else {
-                                None
-                            }
+                for (ev_idx, ev) in raw_events.iter().enumerate() {
+                    event_to_item_idx.push(items.len());
+                    let reuse_key = immutable_event_reuse_key(ev);
+                    event_reuse_keys.push(reuse_key);
+                    let reused = if reuse_key.0 > 0
+                        && !matches!(
+                            &ev.payload,
+                            TimelinePayload::AgentMessage { message_id, .. }
+                            | TimelinePayload::UserPrompt { message_id, .. }
+                                if delivery_updates.contains_key(message_id)
+                        )
+                        && let Some((prefix, prev)) = suffix_reuse_prefix
+                        && ev_idx >= prefix
+                    {
+                        let prev_idx = ev_idx - prefix;
+                        if prev.event_reuse_keys.get(prev_idx) == Some(&reuse_key) {
+                            prev.rendered_by_event.get(prev_idx).cloned()
                         } else {
                             None
-                        };
-                        let rendered: Option<Arc<TimelineItemView>> = match reused {
-                            Some(cached_opt) => cached_opt,
-                            None => render_timeline_event_view_in_session(
-                                agent_id,
-                                cwd,
-                                ev,
-                                &all_resolved_perms,
-                                &all_resolved_questions,
-                                &delivery_updates,
-                                ev_idx >= highlight_floor,
-                                settled,
-                                streaming,
-                                &agent_message_context,
-                            )
-                            .map(Arc::new),
-                        };
-                        if let Some(ref item) = rendered {
-                            items.push(Arc::clone(item));
                         }
-                        rendered_by_event.push(rendered);
+                    } else {
+                        None
+                    };
+                    let rendered: Option<Arc<TimelineItemView>> = match reused {
+                        Some(cached_opt) => cached_opt,
+                        None => render_timeline_event_view_in_session_with_shared_caches(
+                            agent_id,
+                            cwd,
+                            ev,
+                            &all_resolved_perms,
+                            &all_resolved_questions,
+                            &delivery_updates,
+                            ev_idx >= highlight_floor,
+                            &markdown_caches,
+                            &agent_message_context,
+                        )
+                        .map(Arc::new),
+                    };
+                    if let Some(ref item) = rendered {
+                        items.push(Arc::clone(item));
                     }
+                    rendered_by_event.push(rendered);
                 }
 
                 let (next_turns, next_turn_item_starts) = turns::project_rebuilt_turns(
@@ -801,30 +836,25 @@ impl OrbitAppCore {
                     cached.event_to_item_idx.truncate(clamped_idx);
                     cached.items.truncate(base_item_idx);
 
-                    {
-                        let mut caches = markdown_caches.lock().unwrap_or_else(|p| p.into_inner());
-                        let StageMarkdownCaches { settled, streaming } = &mut *caches;
-                        for ev in raw_events.iter().skip(clamped_idx) {
-                            cached.event_to_item_idx.push(cached.items.len());
-                            cached.event_reuse_keys.push(immutable_event_reuse_key(ev));
-                            let rendered = render_timeline_event_view_in_session(
-                                agent_id,
-                                cwd,
-                                ev,
-                                &all_resolved_perms,
-                                &all_resolved_questions,
-                                &delivery_updates,
-                                true,
-                                settled,
-                                streaming,
-                                &agent_message_context,
-                            )
-                            .map(Arc::new);
-                            if let Some(ref item) = rendered {
-                                cached.items.push(Arc::clone(item));
-                            }
-                            cached.rendered_by_event.push(rendered);
+                    for ev in raw_events.iter().skip(clamped_idx) {
+                        cached.event_to_item_idx.push(cached.items.len());
+                        cached.event_reuse_keys.push(immutable_event_reuse_key(ev));
+                        let rendered = render_timeline_event_view_in_session_with_shared_caches(
+                            agent_id,
+                            cwd,
+                            ev,
+                            &all_resolved_perms,
+                            &all_resolved_questions,
+                            &delivery_updates,
+                            true,
+                            &markdown_caches,
+                            &agent_message_context,
+                        )
+                        .map(Arc::new);
+                        if let Some(ref item) = rendered {
+                            cached.items.push(Arc::clone(item));
                         }
+                        cached.rendered_by_event.push(rendered);
                     }
 
                     replace_from_turn_idx = turns::reproject_changed_turns(
@@ -981,6 +1011,7 @@ impl OrbitAppCore {
                             .unwrap_or_else(|| Arc::clone(&built_stage));
                         let has_armed_timer = agent_has_armed_timer(host_state, agent_id);
                         let has_active_goal = agent_has_active_goal(host_state, agent_id);
+                        enforce_global_memory_cache_bounds(&mut guard, host_id, agent_id);
                         let has_running_subagents =
                             agent_has_running_subagents(&guard, host_id, agent_id);
                         let prefs_guard = self.thread_prefs.read().ok();
@@ -1015,6 +1046,7 @@ impl OrbitAppCore {
             break;
         }
 
+        drop(build_guard);
         match final_committed.or(fallback_result) {
             Some((latest_card, stage)) => reader(latest_card.as_ref(), Some(stage.as_ref())),
             None => reader(None, None),
@@ -1523,5 +1555,178 @@ mod tests {
             assert_eq!(inc.turn_index, full.turn_index);
             assert_eq!(inc.live_segments.len(), full.live_segments.len());
         }
+    }
+
+    #[test]
+    fn concurrent_cold_stage_builds_for_same_agent_single_flight_and_reuse_cache() {
+        let core = OrbitAppCore::open_in_memory().expect("open core");
+        let now = Utc::now();
+        {
+            let mut guard = core.hosts.write().expect("hosts lock");
+            let mut mem = HostMemoryState::new(SavedHostProfile {
+                host_id: "h_sf".into(),
+                hostname: "h_sf".into(),
+                custom_name: None,
+                ssh_alias: None,
+                route_mode: HostRouteMode::Auto,
+                remote_daemon_port: 7474,
+                custom_direct_endpoint: None,
+                daemon_pubkey_b64: "pk".into(),
+                direct_endpoints: vec![],
+                relay_url: None,
+                pairing_secret: String::new(),
+                pairing_secret_updated_at_ms: 0,
+                mesh_participate: true,
+                state: HostConnectionState::OnlineDirect,
+            });
+            mem.agents.insert(
+                "ag_sf".into(),
+                test_agent_summary("ag_sf", None, AgentStatus::Idle, false),
+            );
+            guard.insert("h_sf".into(), mem);
+        }
+
+        // Persist events into local replica so cold prehydration + build runs on first access.
+        let mut events = Vec::new();
+        for i in 0..20u64 {
+            let base = i * 2 + 1;
+            events.push(TimelineEvent {
+                seq: base,
+                epoch: 1,
+                agent_id: "ag_sf".into(),
+                turn_id: Some(format!("t{i}")),
+                timestamp: now,
+                payload: TimelinePayload::UserPrompt {
+                    text: format!("Question {i}"),
+                    message_id: format!("m_{base}"),
+                    badges: vec![],
+                },
+            });
+            events.push(TimelineEvent {
+                seq: base + 1,
+                epoch: 1,
+                agent_id: "ag_sf".into(),
+                turn_id: Some(format!("t{i}")),
+                timestamp: now,
+                payload: TimelinePayload::AssistantMessage {
+                    item_id: format!("a_{base}"),
+                    text: format!("```rust\nfn answer_{i}() -> usize {{ {i} }}\n```\nDone {i}."),
+                    streaming: false,
+                },
+            });
+        }
+        core.store
+            .upsert_replica_timeline_events_batch_for_host("h_sf", &events)
+            .expect("seed replica");
+
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let core_c = Arc::clone(&core);
+            let bar_c = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                bar_c.wait();
+                core_c.agent_stage("h_sf", "ag_sf")
+            }));
+        }
+        let stages: Vec<stage::AgentStageView> = handles
+            .into_iter()
+            .map(|h| h.join().expect("join worker"))
+            .collect();
+        for stage in &stages {
+            assert_eq!(stage.turns.len(), 20);
+            // Single-flight guarantees only one cold build executes, leaving revision at 1.
+            assert_eq!(stage.revision, 1);
+        }
+    }
+
+    #[test]
+    fn empty_noop_timeline_catchup_skips_redundant_timeline_changed_notification() {
+        struct RecordingSub(Mutex<Vec<CoreNotification>>);
+        impl CoreEventSubscriber for RecordingSub {
+            fn on_notification(&self, event: CoreNotification) {
+                self.0.lock().expect("lock").push(event);
+            }
+        }
+
+        let core = OrbitAppCore::open_in_memory().expect("open core");
+        let now = Utc::now();
+        {
+            let mut guard = core.hosts.write().expect("hosts lock");
+            let mut mem = HostMemoryState::new(SavedHostProfile {
+                host_id: "h_noop".into(),
+                hostname: "h_noop".into(),
+                custom_name: None,
+                ssh_alias: None,
+                route_mode: HostRouteMode::Auto,
+                remote_daemon_port: 7474,
+                custom_direct_endpoint: None,
+                daemon_pubkey_b64: "pk".into(),
+                direct_endpoints: vec![],
+                relay_url: None,
+                pairing_secret: String::new(),
+                pairing_secret_updated_at_ms: 0,
+                mesh_participate: true,
+                state: HostConnectionState::OnlineDirect,
+            });
+            mem.agents.insert(
+                "ag_noop".into(),
+                test_agent_summary("ag_noop", None, AgentStatus::Idle, false),
+            );
+            guard.insert("h_noop".into(), mem);
+        }
+
+        core.handle_inbound_wire(
+            "h_noop",
+            WireMessage::TimelineCatchup {
+                request_id: Uuid::new_v4(),
+                agent_id: "ag_noop".into(),
+                has_more: false,
+                has_older_history: false,
+                outline_prompts: Vec::new(),
+                events: vec![TimelineEvent {
+                    seq: 1,
+                    epoch: 1,
+                    agent_id: "ag_noop".into(),
+                    turn_id: Some("t1".into()),
+                    timestamp: now,
+                    payload: TimelinePayload::UserPrompt {
+                        text: "hello".into(),
+                        message_id: "m1".into(),
+                        badges: vec![],
+                    },
+                }],
+            },
+        );
+        // Populate warm stage cache as happens when the user opens the conversation.
+        let stage = core.agent_stage("h_noop", "ag_noop");
+        assert_eq!(stage.turns.len(), 1);
+
+        let sub = Arc::new(RecordingSub(Mutex::new(Vec::new())));
+        core.subscribe(sub.clone());
+
+        // Incremental switch catchup with zero new events and unchanged outline / has_older.
+        core.handle_inbound_wire(
+            "h_noop",
+            WireMessage::TimelineCatchup {
+                request_id: Uuid::new_v4(),
+                agent_id: "ag_noop".into(),
+                has_more: false,
+                has_older_history: false,
+                outline_prompts: Vec::new(),
+                events: Vec::new(),
+            },
+        );
+
+        let received = sub.0.lock().expect("lock");
+        assert!(
+            !received.iter().any(|n| matches!(
+                n,
+                CoreNotification::TimelineChanged { host_id, agent_id, .. }
+                    if host_id == "h_noop" && agent_id == "ag_noop"
+            )),
+            "expected no TimelineChanged on empty no-op catchup, got: {:?}",
+            *received
+        );
     }
 }

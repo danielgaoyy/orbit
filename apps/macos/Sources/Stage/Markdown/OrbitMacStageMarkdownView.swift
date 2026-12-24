@@ -7,6 +7,51 @@ import os
 // MARK: - Native macOS Rich Markdown Renderer (Prose, Diagrams, Math, Code, Tables, Artifacts, Media)
 
 struct OrbitMacStageMarkdownView: View, Equatable {
+    static let pendingStreamingLinkURL = "orbit-pending://link"
+    static let standardMaxBlocksPerProseRun = 24
+    static let standardMaxCharsPerProseRun = 6_000
+    static let virtualizedMaxBlocksPerProseRun = 10
+    static let virtualizedMaxCharsPerProseRun = 2_400
+
+    static func proseRunLimits(virtualized: Bool) -> (maxBlocks: Int, maxChars: Int) {
+        virtualized
+            ? (virtualizedMaxBlocksPerProseRun, virtualizedMaxCharsPerProseRun)
+            : (standardMaxBlocksPerProseRun, standardMaxCharsPerProseRun)
+    }
+
+    /// Deterministic, collision-resistant FNV-1a content version shared across Stage, Trace,
+    /// Prompt, and Inspector Markdown callers so `OrbitStageMarkdownCache.cachedSegments` and
+    /// `OrbitMacStageMarkdownView.==` hit in O(1) without full array comparisons or rehashing.
+    static func stableContentVersion(
+        scopeKey: String,
+        seq: UInt64,
+        text: String,
+        blockCount: Int
+    ) -> UInt64 {
+        var h: UInt64 = 0xcbf29ce484222325
+        @inline(__always)
+        func mixByte(_ b: UInt8) {
+            h ^= UInt64(b)
+            h &*= 0x100000001b3
+        }
+        @inline(__always)
+        func mixUInt64(_ v: UInt64) {
+            var x = v
+            for _ in 0..<8 {
+                mixByte(UInt8(truncatingIfNeeded: x))
+                x >>= 8
+            }
+        }
+        for b in scopeKey.utf8 { mixByte(b) }
+        mixByte(0xff)
+        mixUInt64(seq)
+        mixUInt64(UInt64(bitPattern: Int64(blockCount)))
+        let utf8 = text.utf8
+        mixUInt64(UInt64(bitPattern: Int64(utf8.count)))
+        for b in utf8 { mixByte(b) }
+        return h == 0 ? 1 : h
+    }
+
     let blocks: [FfiRichBlock]
     let fallbackText: String
     let density: OrbitPlatformDensity
@@ -15,6 +60,18 @@ struct OrbitMacStageMarkdownView: View, Equatable {
     var isMutedTrace: Bool = false
     var highlightQuery: String = ""
     var isStreaming: Bool = false
+    /// Preserves the standalone tail-block segmentation across `isStreaming: true -> false`
+    /// completion so finishing a streamed reply never destroys/re-merges the trailing `NSTextView`.
+    var keepTrailingBlockStandalone: Bool = false
+    /// Enables `LazyVStack` virtualization + bounded prose-run chunking + lightweight table cells
+    /// for full-document Markdown previews (File Viewer, Artifacts) so 500+ block docs scroll at 120Hz.
+    var virtualized: Bool = false
+    /// Optional override for lightweight SwiftUI table cells independent of `LazyVStack`
+    /// virtualization (used inside Stage where custom `Layout` requires eager `VStack` heights).
+    var preferLightweightTables: Bool? = nil
+    /// Optional monotonic revision token enabling O(1) `Equatable` short-circuiting and cached
+    /// block segmentation without re-hashing or re-scanning large document buffers.
+    var contentVersion: UInt64? = nil
     var liveSubagents: [OrbitOverviewSubagentItem] = []
     var subagentEntries: [FfiSessionSubagentEntry] = []
     let router: OrbitMacStageActionRouter
@@ -55,11 +112,29 @@ struct OrbitMacStageMarkdownView: View, Equatable {
             && lhs.isBubble == rhs.isBubble
             && lhs.isMutedTrace == rhs.isMutedTrace
             && lhs.isStreaming == rhs.isStreaming
+            && lhs.keepTrailingBlockStandalone == rhs.keepTrailingBlockStandalone
+            && lhs.virtualized == rhs.virtualized
+            && lhs.preferLightweightTables == rhs.preferLightweightTables
             && lhs.highlightQuery == rhs.highlightQuery
-            && lhs.density == rhs.density
-            && lhs.fallbackText == rhs.fallbackText
-            && FfiRichBlock.fastArrayEquals(lhs.blocks, rhs.blocks) else {
+            && lhs.density == rhs.density else {
             return false
+        }
+        if let lv = lhs.contentVersion, let rv = rhs.contentVersion, lv == rv {
+            if lhs.blocks.count != rhs.blocks.count {
+                return false
+            }
+            if lhs.fallbackText.isEmpty && rhs.fallbackText.isEmpty {
+                return Self.subagentEntriesEqualForMarkdown(
+                    lhs.subagentEntries,
+                    rhs.subagentEntries,
+                    requiresLiveStatus: false
+                )
+            }
+        } else {
+            guard lhs.fallbackText == rhs.fallbackText
+                && FfiRichBlock.fastArrayEquals(lhs.blocks, rhs.blocks) else {
+                return false
+            }
         }
         let needsLiveStatus = Self.containsInlineDirectiveOpenTag(lhs.fallbackText)
             || Self.containsInlineDirectiveOpenTag(rhs.fallbackText)
@@ -170,7 +245,7 @@ struct OrbitMacStageMarkdownView: View, Equatable {
         return (nil, 0)
     }
 
-    fileprivate static func containsInlineDirectiveOpenTag(_ text: String) -> Bool {
+    static func containsInlineDirectiveOpenTag(_ text: String) -> Bool {
         guard text.contains("<") else { return false }
         return text.range(of: "<orbit-artifact", options: .caseInsensitive) != nil
             || text.range(of: "<agent-embed", options: .caseInsensitive) != nil
@@ -191,71 +266,157 @@ struct OrbitMacStageMarkdownView: View, Equatable {
         return deduped
     }
 
+    private func resolvedSegments() -> [OrbitStageMarkdownSegment] {
+        let limits = Self.proseRunLimits(virtualized: virtualized)
+        let isolateTailBlock = isStreaming || keepTrailingBlockStandalone
+        if let contentVersion {
+            let key = "seg|\(contentVersion)|\(blocks.count)|\(compact ? 1 : 0)|\(isBubble ? 1 : 0)|\(isolateTailBlock ? 1 : 0)|\(virtualized ? 1 : 0)"
+            return OrbitStageMarkdownCache.cachedSegments(cacheKey: key) {
+                OrbitStageMarkdownSegmenter.segmentBlocks(
+                    blocks,
+                    compact: compact,
+                    isBubble: isBubble,
+                    isStreaming: isolateTailBlock,
+                    maxBlocksPerProseRun: limits.maxBlocks,
+                    maxCharsPerProseRun: limits.maxChars
+                )
+            }
+        }
+        return OrbitStageMarkdownSegmenter.segmentBlocks(
+            blocks,
+            compact: compact,
+            isBubble: isBubble,
+            isStreaming: isolateTailBlock,
+            maxBlocksPerProseRun: limits.maxBlocks,
+            maxCharsPerProseRun: limits.maxChars
+        )
+    }
+
+    @ViewBuilder
+    private func segmentsContent(
+        segments: [OrbitStageMarkdownSegment],
+        lastBlockIndex: Int,
+        palette: OrbitPalette,
+        subagentLookup: (matcher: OrbitSubagentNameMatcher?, tag: Int)
+    ) -> some View {
+        ForEach(segments, id: \.id) { segment in
+            switch segment {
+            case let .proseRun(runBlocks, _, topGap):
+                OrbitMacRichProseBlockView(
+                    blocks: runBlocks,
+                    topGap: topGap,
+                    baseFontSize: baseFontSize,
+                    codeFontSize: codeFontSize,
+                    bodyLineSpacing: bodyLineSpacing,
+                    compact: compact,
+                    isBubble: isBubble,
+                    isMutedTrace: isMutedTrace,
+                    highlightQuery: highlightQuery,
+                    palette: palette,
+                    subagentMatcher: subagentLookup.matcher,
+                    subagentKeyTag: subagentLookup.tag,
+                    fillsColumnWidth: virtualized,
+                    router: router
+                )
+                .equatable()
+
+            case let .standalone(block, idx, topGap):
+                let isLiveTailSlot = (isStreaming || keepTrailingBlockStandalone) && idx == lastBlockIndex
+                if isLiveTailSlot {
+                    OrbitMacPacedStreamingBlockRow(
+                        block: block,
+                        blockIndex: idx,
+                        topGap: topGap,
+                        baseFontSize: baseFontSize,
+                        codeFontSize: codeFontSize,
+                        bodyLineSpacing: bodyLineSpacing,
+                        compact: compact,
+                        isBubble: isBubble,
+                        isMutedTrace: isMutedTrace,
+                        highlightQuery: highlightQuery,
+                        isStreamingTail: isStreaming && idx == lastBlockIndex,
+                        preferLightweightTables: preferLightweightTables ?? virtualized,
+                        palette: palette,
+                        subagentMatcher: subagentLookup.matcher,
+                        subagentKeyTag: subagentLookup.tag,
+                        router: router
+                    )
+                } else {
+                    OrbitMacMarkdownBlockRow(
+                        block: block,
+                        topGap: topGap,
+                        baseFontSize: baseFontSize,
+                        codeFontSize: codeFontSize,
+                        bodyLineSpacing: bodyLineSpacing,
+                        compact: compact,
+                        isBubble: isBubble,
+                        isMutedTrace: isMutedTrace,
+                        highlightQuery: highlightQuery,
+                        isStreamingTail: false,
+                        preferLightweightTables: preferLightweightTables ?? virtualized,
+                        palette: palette,
+                        subagentMatcher: subagentLookup.matcher,
+                        subagentKeyTag: subagentLookup.tag,
+                        router: router
+                    )
+                    .equatable()
+                }
+            }
+        }
+    }
+
     var body: some View {
         let palette = activePalette
         let subagentLookup = activeSubagentMatcher
         let directives = extractedInlineDirectives
 
-        VStack(alignment: .leading, spacing: 0) {
-            if blocks.isEmpty {
-                fallbackProseView(palette: palette)
+        Group {
+            if virtualized {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    if blocks.isEmpty {
+                        fallbackProseView(palette: palette)
+                    } else {
+                        let segments = resolvedSegments()
+                        segmentsContent(
+                            segments: segments,
+                            lastBlockIndex: blocks.count - 1,
+                            palette: palette,
+                            subagentLookup: subagentLookup
+                        )
+                    }
+
+                    if !directives.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(directives.indices, id: \.self) { idx in
+                                inlineDirectiveView(directives[idx], palette: palette)
+                            }
+                        }
+                        .padding(.top, blocks.isEmpty ? 0 : 10)
+                    }
+                }
             } else {
-                let segments = OrbitStageMarkdownSegmenter.segmentBlocks(
-                    blocks,
-                    compact: compact,
-                    isBubble: isBubble,
-                    isStreaming: isStreaming
-                )
-                let lastBlockIndex = blocks.count - 1
-                ForEach(segments, id: \.id) { segment in
-                    switch segment {
-                    case let .proseRun(runBlocks, _, topGap):
-                        OrbitMacRichProseBlockView(
-                            blocks: runBlocks,
-                            topGap: topGap,
-                            baseFontSize: baseFontSize,
-                            codeFontSize: codeFontSize,
-                            bodyLineSpacing: bodyLineSpacing,
-                            compact: compact,
-                            isBubble: isBubble,
-                            isMutedTrace: isMutedTrace,
-                            highlightQuery: highlightQuery,
+                VStack(alignment: .leading, spacing: 0) {
+                    if blocks.isEmpty {
+                        fallbackProseView(palette: palette)
+                    } else {
+                        let segments = resolvedSegments()
+                        segmentsContent(
+                            segments: segments,
+                            lastBlockIndex: blocks.count - 1,
                             palette: palette,
-                            subagentMatcher: subagentLookup.matcher,
-                            subagentKeyTag: subagentLookup.tag,
-                            router: router
+                            subagentLookup: subagentLookup
                         )
-                        .equatable()
+                    }
 
-                    case let .standalone(block, idx, topGap):
-                        OrbitMacMarkdownBlockRow(
-                            block: block,
-                            topGap: topGap,
-                            baseFontSize: baseFontSize,
-                            codeFontSize: codeFontSize,
-                            bodyLineSpacing: bodyLineSpacing,
-                            compact: compact,
-                            isBubble: isBubble,
-                            isMutedTrace: isMutedTrace,
-                            highlightQuery: highlightQuery,
-                            isStreamingTail: isStreaming && idx == lastBlockIndex,
-                            palette: palette,
-                            subagentMatcher: subagentLookup.matcher,
-                            subagentKeyTag: subagentLookup.tag,
-                            router: router
-                        )
-                        .equatable()
+                    if !directives.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(directives.indices, id: \.self) { idx in
+                                inlineDirectiveView(directives[idx], palette: palette)
+                            }
+                        }
+                        .padding(.top, blocks.isEmpty ? 0 : 10)
                     }
                 }
-            }
-
-            if !directives.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(directives.indices, id: \.self) { idx in
-                        inlineDirectiveView(directives[idx], palette: palette)
-                    }
-                }
-                .padding(.top, blocks.isEmpty ? 0 : 10)
             }
         }
         .environment(\.orbitPalette, palette)
@@ -743,7 +904,8 @@ struct OrbitMacStageMarkdownView: View, Equatable {
         var seen = Set<String>()
         for span in spans {
             guard let rawUrl = span.linkUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !rawUrl.isEmpty else { continue }
+                  !rawUrl.isEmpty,
+                  rawUrl != Self.pendingStreamingLinkURL else { continue }
             let modality = OrbitMacMediaModality.classify(mediaKind: "", mimeType: "", pathOrUrl: rawUrl)
             guard modality == .video || modality == .audio else { continue }
             guard seen.insert(rawUrl).inserted else { continue }

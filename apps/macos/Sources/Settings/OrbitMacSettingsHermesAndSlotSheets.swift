@@ -127,12 +127,11 @@ struct OrbitQuotasAndSpendSectionContent: View {
                 }
                 .padding(.vertical, 4)
             } else {
-                LazyVGrid(
-                    columns: [
-                        GridItem(.flexible(), spacing: 12),
-                        GridItem(.flexible(), spacing: 12),
-                    ],
-                    spacing: 12
+                OrbitMacAdaptiveGridLayout(
+                    minItemWidth: 220,
+                    maxColumns: 2,
+                    horizontalSpacing: 12,
+                    verticalSpacing: 12
                 ) {
                     ForEach(items) { item in
                         OrbitSettingsQuotaProviderCard(

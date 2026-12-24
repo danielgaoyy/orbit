@@ -328,14 +328,14 @@ extension OrbitMacAppStore {
 
     public var autocompleteAgentHandles: [(handle: String, title: String, hostName: String)] {
         guard let sidebar = fleet.sidebar else { return [] }
-        let hostNamesById = Dictionary(uniqueKeysWithValues: fleet.hosts.map { ($0.hostId, $0.displayName) })
+        let hostsById = fleet.hostsById
         var seen: Set<String> = []
         var result: [(handle: String, title: String, hostName: String)] = []
         func collect(_ items: [FfiSidebarConversation]) {
             for item in items {
                 let candidate = (item.agent.handle?.isEmpty == false ? item.agent.handle : nil) ?? item.agent.agentId
                 guard seen.insert("\(item.hostId):\(candidate)").inserted else { continue }
-                let hostName = hostNamesById[item.hostId] ?? item.hostId
+                let hostName = hostsById[item.hostId]?.displayName ?? item.hostId
                 result.append((candidate, item.agent.title, hostName))
             }
         }
@@ -662,9 +662,39 @@ extension OrbitMacAppStore {
                 self.showToast(OrbitL10n.fmt("Failed to check for updates: %@", message), style: .error)
             case let .unavailable(detail):
                 self.showToast(detail, style: .info)
-            case .idle, .checking, .upgradingRemoteFleet, .pausedWithFailures, .readyToRelaunch:
+            case .readyToRelaunch:
+                if let version = self.updater.availableUpdateVersion, !version.isEmpty {
+                    self.showToast(OrbitL10n.fmt("Orbit v%@ is available", version), style: .info)
+                } else {
+                    self.showToast(OrbitL10n.tr("Update Ready"), style: .info)
+                }
+            case .idle, .checking, .upgradingRemoteFleet, .downloadingAppUpdate, .verifyingAppUpdate, .installingAppUpdate, .pausedWithFailures:
                 break
             }
+        }
+    }
+
+    /// Unified one-click remote-first fleet + macOS desktop upgrade flow shared by both the
+    /// sidebar Update pill and Settings -> Hosts -> Upgrade Fleet.
+    public func runUnifiedFleetAndAppUpgrade(targetVersion: String? = nil) async {
+        guard let core = session?.core else {
+            showToast(OrbitL10n.tr("Orbit Core is not ready yet"), style: .warning)
+            return
+        }
+        ui.dismissedPausedUpdateSummary = nil
+        let errors = await updater.installAvailableUpdateWithRemoteGate(
+            core: core,
+            desktop: desktopBridge,
+            hosts: fleet.hosts,
+            targetVersion: targetVersion
+        )
+        await fleet.refreshOverview(core: core)
+        if errors.isEmpty {
+            if !updater.hasAvailableAppUpdate {
+                showToast(OrbitL10n.tr("Up to Date"), style: .success)
+            }
+        } else {
+            showToast(errors.joined(separator: " · "), style: .error)
         }
     }
 
@@ -678,10 +708,15 @@ extension OrbitMacAppStore {
             hosts: fleet.hosts,
             targetVersion: targetVersion
         )
+        await fleet.refreshOverview(core: core)
         if errors.isEmpty {
-            showToast(OrbitL10n.tr("Remote fleet daemons are ready for desktop update"))
+            if updater.hasAvailableAppUpdate {
+                showToast(OrbitL10n.tr("Remote fleet daemons are ready for desktop update"), style: .success)
+            } else {
+                showToast(OrbitL10n.tr("Up to Date"), style: .success)
+            }
         } else {
-            showToast(errors.joined(separator: " · "))
+            showToast(errors.joined(separator: " · "), style: .error)
         }
     }
 }

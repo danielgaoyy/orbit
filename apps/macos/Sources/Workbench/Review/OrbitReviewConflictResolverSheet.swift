@@ -55,7 +55,7 @@ struct OrbitMacGitConflictResolverSheet: View {
             } else {
                 HStack(spacing: 0) {
                     ScrollView {
-                        VStack(spacing: 4) {
+                        LazyVStack(spacing: 4) {
                             ForEach(conflicts, id: \.path) { file in
                                 let isSelected = file.path == activeFile?.path
                                 Button {
@@ -129,7 +129,7 @@ struct OrbitMacGitConflictResolverSheet: View {
                             OrbitMacHairline()
 
                             ScrollView {
-                                VStack(alignment: .leading, spacing: 12) {
+                                LazyVStack(alignment: .leading, spacing: 12) {
                                     if file.isBinary {
                                         Text(OrbitL10n.tr("Binary conflict — choose Accept All Ours or Accept All Theirs above."))
                                             .font(.system(size: 13))
@@ -465,7 +465,7 @@ struct OrbitMacPatrolReportPanelView: View {
                     .padding(.vertical, 4)
                 } else {
                     ScrollView {
-                        VStack(alignment: .leading, spacing: 6) {
+                        LazyVStack(alignment: .leading, spacing: 6) {
                             ForEach(visibleFindings) { finding in
                                 findingCard(finding)
                             }

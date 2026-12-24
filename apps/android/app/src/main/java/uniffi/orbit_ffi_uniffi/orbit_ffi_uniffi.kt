@@ -957,6 +957,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_on_app_foreground(
     ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_on_memory_pressure(
+    ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_on_network_changed(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_open_agent_timeline(
@@ -1620,6 +1622,8 @@ internal object UniffiLib {
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_on_app_background(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_on_app_foreground(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_on_memory_pressure(`ptr`: Long,`level`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_on_network_changed(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
@@ -2510,6 +2514,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_on_app_foreground() and 0xFFFF) != 34211) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_on_memory_pressure() and 0xFFFF) != 7573) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_on_network_changed() and 0xFFFF) != 31708) {
@@ -4223,6 +4230,8 @@ public interface OrbitMobileCoreInterface {
     fun `onAppBackground`()
     
     fun `onAppForeground`()
+    
+    fun `onMemoryPressure`(`level`: kotlin.UByte)
     
     fun `onNetworkChanged`()
     
@@ -6376,6 +6385,19 @@ open class OrbitMobileCore: Disposable, AutoCloseable, OrbitMobileCoreInterface
     UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_on_app_foreground(
         it,
         _status)
+}
+    }
+    
+    
+
+    override fun `onMemoryPressure`(`level`: kotlin.UByte)
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_on_memory_pressure(
+        it,
+        
+        FfiConverterUByte.lower(`level`),_status)
 }
     }
     

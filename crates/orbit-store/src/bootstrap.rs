@@ -36,6 +36,12 @@ pub struct OrbitStoreOpenOptions {
     /// SQLite's online backup API when the target file does not yet exist (or is 0 bytes).
     /// Never writes rows or triggers into `src`.
     pub backup_seed_from: Option<PathBuf>,
+    /// Optional override for the number of pooled read-only WAL connections (`None` uses the
+    /// platform default `READ_POOL_SIZE`). Clamped to `1..=8`.
+    pub read_pool_size: Option<usize>,
+    /// Optional override for per-connection SQLite page cache ceiling in KiB (`PRAGMA cache_size = -N`;
+    /// `None` uses the platform default `SQLITE_CACHE_SIZE_KIB`). Clamped to `512..=64_000`.
+    pub cache_size_kib: Option<i64>,
 }
 
 impl std::fmt::Debug for OrbitStoreOpenOptions {
@@ -45,6 +51,8 @@ impl std::fmt::Debug for OrbitStoreOpenOptions {
             .field("require_exclusive_lock", &self.require_exclusive_lock)
             .field("lock_retry_timeout", &self.lock_retry_timeout)
             .field("backup_seed_from", &self.backup_seed_from)
+            .field("read_pool_size", &self.read_pool_size)
+            .field("cache_size_kib", &self.cache_size_kib)
             .finish()
     }
 }
@@ -605,6 +613,7 @@ mod tests {
             require_exclusive_lock: true,
             lock_retry_timeout: Some(Duration::from_millis(250)),
             backup_seed_from: None,
+            ..Default::default()
         };
         let rendered = format!("{opts:?}");
         assert!(rendered.contains("has_master_key: true"));
@@ -659,6 +668,7 @@ mod tests {
                 require_exclusive_lock: true,
                 lock_retry_timeout: None,
                 backup_seed_from: Some(legacy_path.clone()),
+                ..Default::default()
             },
         )?;
 
@@ -707,6 +717,7 @@ mod tests {
                 require_exclusive_lock: true,
                 lock_retry_timeout: None,
                 backup_seed_from: Some(legacy_path),
+                ..Default::default()
             },
         )?;
         assert_eq!(macos_reopened.list_client_hosts()?.len(), 1);
@@ -744,6 +755,7 @@ mod tests {
                 require_exclusive_lock: true,
                 lock_retry_timeout: None,
                 backup_seed_from: Some(src_path),
+                ..Default::default()
             },
         )?;
         stop.store(true, Ordering::Relaxed);
@@ -782,6 +794,7 @@ mod tests {
                 require_exclusive_lock: false,
                 lock_retry_timeout: None,
                 backup_seed_from: Some(src_path.clone()),
+                ..Default::default()
             },
         )?;
         assert_eq!(seeded.list_client_hosts()?[0].host_id, "from-src");
@@ -796,6 +809,7 @@ mod tests {
                 require_exclusive_lock: true,
                 lock_retry_timeout: None,
                 backup_seed_from: Some(src_path),
+                ..Default::default()
             },
         )?;
         let ids: Vec<String> = reopened
@@ -825,6 +839,7 @@ mod tests {
                 require_exclusive_lock: true,
                 lock_retry_timeout: None,
                 backup_seed_from: Some(src_path),
+                ..Default::default()
             },
         )
         .err()
@@ -855,6 +870,7 @@ mod tests {
                 require_exclusive_lock: true,
                 lock_retry_timeout: None,
                 backup_seed_from: Some(src_path),
+                ..Default::default()
             },
         )
         .err()
@@ -1000,6 +1016,7 @@ mod tests {
                     require_exclusive_lock: true,
                     lock_retry_timeout: None,
                     backup_seed_from: Some(legacy_path.clone()),
+                    ..Default::default()
                 },
             )?;
             let roundtrip = seeded
@@ -1043,6 +1060,54 @@ mod tests {
             legacy_again
                 .get_client_kv("cloud_sync_config_v1")?
                 .is_some()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn open_with_custom_client_pool_and_cache_size_applies_pragmas_and_shrink_memory()
+    -> Result<(), StoreError> {
+        let dir = temp_dir("orbit-db-client-pool-tuning");
+        let db_path = dir.0.join("client-replica.sqlite");
+        let store = OrbitStore::open_with_options(
+            &db_path,
+            OrbitStoreOpenOptions {
+                read_pool_size: Some(2),
+                cache_size_kib: Some(4_000),
+                ..Default::default()
+            },
+        )?;
+
+        store.set_client_kv("mem_tuning_probe", r#"{"ok":true}"#, 123)?;
+        assert_eq!(
+            store.get_client_kv("mem_tuning_probe")?.as_deref(),
+            Some(r#"{"ok":true}"#)
+        );
+
+        let write_cache_size: i64 = {
+            let conn = store.conn.lock().expect("write conn");
+            conn.query_row("PRAGMA cache_size;", [], |r| r.get(0))?
+        };
+        assert_eq!(write_cache_size, -4_000);
+
+        let pool = store
+            .read_pool
+            .as_ref()
+            .expect("file-backed store has read pool");
+        let avail_len = pool.avail.lock().expect("pool avail").len();
+        assert_eq!(avail_len, 2);
+        {
+            let read_conn = pool.acquire()?;
+            let read_cache_size: i64 =
+                read_conn.query_row("PRAGMA cache_size;", [], |r| r.get(0))?;
+            assert_eq!(read_cache_size, -4_000);
+        }
+
+        store.shrink_memory();
+        store.checkpoint_passive()?;
+        assert_eq!(
+            store.get_client_kv("mem_tuning_probe")?.as_deref(),
+            Some(r#"{"ok":true}"#)
         );
         Ok(())
     }

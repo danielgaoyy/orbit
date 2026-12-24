@@ -18,17 +18,19 @@ public struct OrbitMacArchivedConversationsSheet: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var searchQuery: String = ""
     @State private var pendingDeleteTarget: OrbitMacArchivedRowItem?
+    @State private var cachedSnapshotToken: OrbitFleetSnapshotToken?
+    @State private var cachedArchivedItems: [OrbitMacArchivedRowItem] = []
 
     public init(store: OrbitMacAppStore, onDismiss: @escaping () -> Void) {
         self.store = store
         self.onDismiss = onDismiss
     }
 
-    private var allArchivedItems: [OrbitMacArchivedRowItem] {
-        let hostNameById = Dictionary(uniqueKeysWithValues: store.fleet.hosts.map { ($0.hostId, $0.displayName) })
+    private func computeAllArchivedItems() -> [OrbitMacArchivedRowItem] {
+        let hostsById = store.fleet.hostsById
         var rows: [OrbitMacArchivedRowItem] = []
         for (hostId, detail) in store.fleet.hostDetailsById {
-            let hostName = hostNameById[hostId] ?? detail.host.displayName
+            let hostName = hostsById[hostId]?.displayName ?? detail.host.displayName
             for agent in detail.archivedAgents {
                 guard OrbitMacSidebarPresentation.isVisibleArchivedCard(agent) else { continue }
                 rows.append(
@@ -67,7 +69,8 @@ public struct OrbitMacArchivedConversationsSheet: View {
 
     public var body: some View {
         let palette = OrbitMacModalFormat.resolvedPalette(store: store, colorScheme: colorScheme)
-        let archived = allArchivedItems
+        let snapshotToken = store.fleet.snapshotToken
+        let archived = (cachedSnapshotToken == snapshotToken) ? cachedArchivedItems : computeAllArchivedItems()
         let rows = filteredItems(from: archived)
 
         VStack(spacing: 0) {
@@ -145,6 +148,15 @@ public struct OrbitMacArchivedConversationsSheet: View {
         .frame(width: 580, height: 500)
         .background(palette.canvas)
         .environment(\.orbitPalette, palette)
+        .onAppear {
+            let token = store.fleet.snapshotToken
+            cachedSnapshotToken = token
+            cachedArchivedItems = computeAllArchivedItems()
+        }
+        .onChange(of: store.fleet.snapshotToken) { _, nextToken in
+            cachedSnapshotToken = nextToken
+            cachedArchivedItems = computeAllArchivedItems()
+        }
         .task {
             if let core = store.session?.core {
                 await store.fleet.refreshAllOnlineHostDetails(core: core)

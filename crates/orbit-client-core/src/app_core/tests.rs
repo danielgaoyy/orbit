@@ -5038,7 +5038,8 @@ fn stage_cache_lru_evicts_idle_agents_beyond_cap_while_keeping_running() {
             mesh_participate: true,
             state: HostConnectionState::OnlineDirect,
         });
-        for idx in 0..16 {
+        let total_agents = MAX_CACHED_STAGES_PER_HOST + 4;
+        for idx in 0..total_agents {
             let id = format!("ag_{idx}");
             mem.agents.insert(
                 id.clone(),
@@ -5093,23 +5094,26 @@ fn stage_cache_lru_evicts_idle_agents_beyond_cap_while_keeping_running() {
         hosts.insert("h_lru".into(), mem);
     }
 
-    for idx in 0..16 {
+    let total_agents = MAX_CACHED_STAGES_PER_HOST + 4;
+    for idx in 0..total_agents {
         let _ = core.agent_stage("h_lru", &format!("ag_{idx}"));
     }
 
     let hosts = core.hosts.read().expect("hosts");
     let mem = hosts.get("h_lru").expect("h_lru");
     assert!(
-        mem.stage_cache.len() <= 12,
-        "stage cache should stay bounded (got {})",
-        mem.stage_cache.len()
+        mem.stage_cache.len() <= MAX_CACHED_STAGES_PER_HOST,
+        "stage cache should stay bounded (got {}, cap {})",
+        mem.stage_cache.len(),
+        MAX_CACHED_STAGES_PER_HOST
     );
     assert!(
         mem.stage_cache.contains_key("ag_0"),
         "active running agent must never be evicted"
     );
     assert!(
-        mem.stage_cache.contains_key("ag_15"),
+        mem.stage_cache
+            .contains_key(&format!("ag_{}", total_agents - 1)),
         "most recently accessed agent must remain cached"
     );
 }
@@ -24930,4 +24934,250 @@ fn removing_local_host_persists_opt_out_until_cleared() {
     core.set_local_host_opted_out(false);
     assert!(!core.is_local_host_opted_out());
     assert!(!core.fleet_overview().local_bootstrap.opted_out);
+}
+
+#[test]
+fn memory_pressure_soft_and_hard_trim_and_global_cache_caps_prune_subscriptions() {
+    let core = OrbitAppCore::open_in_memory_with_discovery(false).expect("core");
+    let now = Utc::now();
+
+    let pair_test_host = |name: &str| -> String {
+        let kp = orbit_crypto::HostIdentityKeypair::generate().expect("kp");
+        let host_id = kp.host_id().expect("host_id");
+        let offer = orbit_crypto::PairingOffer {
+            host_id: host_id.clone(),
+            hostname: name.into(),
+            label: None,
+            daemon_pubkey_b64: kp.public_key_b64,
+            direct_endpoints: vec!["ws://127.0.0.1:6868/ws".into()],
+            relay_url: None,
+            pairing_secret: format!("secret_{name}_0123456789abcdef012345"),
+        };
+        core.pair_host(&offer.to_qr_uri().expect("uri"))
+            .expect("pair");
+        host_id
+    };
+
+    let h1 = pair_test_host("mem-host-1");
+    let h2 = pair_test_host("mem-host-2");
+
+    let seed_host = |host_id: &str, prefix: &str, count: usize| {
+        let mut guard = core.hosts.write().expect("hosts");
+        let st = guard.get_mut(host_id).expect("host");
+        for i in 0..count {
+            let aid = format!("{prefix}_{i}");
+            st.agents.insert(
+                aid.clone(),
+                AgentSummary {
+                    agent_id: aid.clone(),
+                    workspace_id: format!("ws_{prefix}"),
+                    cwd: format!("/repo/{prefix}"),
+                    title: format!("Agent {aid}"),
+                    provider: ProviderKind::ClaudeCode,
+                    model: None,
+                    effort: None,
+                    fast_mode: false,
+                    mode: SessionMode::Default,
+                    status: if i == 1 {
+                        AgentStatus::Running {
+                            turn_id: "t1".into(),
+                        }
+                    } else {
+                        AgentStatus::Idle
+                    },
+                    parent_agent_id: None,
+                    parent_host_id: None,
+                    latest_seq: 2,
+                    timeline_epoch: 1,
+                    created_at: now,
+                    updated_at: now,
+                    archived_at: None,
+                    background: false,
+                    auto_archive: false,
+                    profile_id: None,
+                    labels: HashMap::new(),
+                    attention: AttentionState::None,
+                    last_activity_at: Some(now),
+                    last_human_prompt_at: Some(now),
+                    queued_prompts: Vec::new(),
+                    read_seq: 2,
+                    is_pinned: false,
+                    pinned_order: 0,
+                    handle: None,
+                    cluster_suggestion: None,
+                    task_summary: None,
+                    forked_from_agent_id: None,
+                    forked_at_seq: None,
+                    acp_agent_id: None,
+                    has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
+                    foreground_phase: None,
+                },
+            );
+            let mut tl = CachedTimeline::default();
+            tl.push(TimelineEvent {
+                seq: 1,
+                epoch: 1,
+                agent_id: aid.clone(),
+                turn_id: Some("t1".into()),
+                timestamp: now,
+                payload: TimelinePayload::AssistantMessage {
+                    item_id: format!("m_{aid}"),
+                    text: format!("Reply from {aid} with ```rust\nfn f_{i}() {{}}\n```"),
+                    streaming: false,
+                },
+            });
+            st.timelines.insert(aid.clone(), tl);
+            st.subscribed_timelines.insert(aid.clone());
+            st.touch_stage_lru(&aid);
+        }
+        st.active_timeline_agent_id = Some(format!("{prefix}_0"));
+    };
+
+    seed_host(&h1, "ag1", 14);
+    seed_host(&h2, "ag2", 14);
+
+    // Populate stage caches + markdown caches across both hosts.
+    for i in 0..14 {
+        let _ = core.agent_stage(&h1, &format!("ag1_{i}"));
+        let _ = core.agent_stage(&h2, &format!("ag2_{i}"));
+    }
+
+    // 1. Global cap bounds total stages & timelines across multiple hosts and prunes subscriptions.
+    {
+        let mut guard = core.hosts.write().expect("hosts");
+        super::state::enforce_global_memory_cache_bounds(&mut guard, &h1, "ag1_0");
+        let total_stages: usize = guard.values().map(|h| h.stage_cache.len()).sum();
+        let total_timelines: usize = guard.values().map(|h| h.timelines.len()).sum();
+        assert!(
+            total_stages <= super::state::MAX_GLOBAL_CACHED_STAGES,
+            "global stages {total_stages} exceeded cap"
+        );
+        assert!(
+            total_timelines <= super::state::MAX_GLOBAL_CACHED_TIMELINES,
+            "global timelines {total_timelines} exceeded cap"
+        );
+        assert!(
+            guard
+                .get(&h1)
+                .expect("h1")
+                .stage_cache
+                .contains_key("ag1_0")
+        );
+        for h in guard.values() {
+            for sub in &h.subscribed_timelines {
+                assert!(
+                    h.timelines.contains_key(sub)
+                        || h.active_timeline_agent_id.as_deref() == Some(sub.as_str()),
+                    "evicted timeline {sub} must be pruned from subscribed_timelines"
+                );
+            }
+        }
+    }
+
+    // 2. Soft memory trim (level 0) preserves markdown caches & trims stages to active + running + <=6 warm.
+    core.on_memory_pressure(0);
+    {
+        let guard = core.hosts.read().expect("hosts");
+        let s1 = guard.get(&h1).expect("h1");
+        assert!(
+            !s1.markdown_caches.lock().expect("md").is_empty(),
+            "soft trim must preserve bounded markdown_caches so next switch stays instant"
+        );
+        assert!(
+            s1.stage_cache.contains_key("ag1_0"),
+            "active stage preserved"
+        );
+        assert!(
+            s1.stage_cache.contains_key("ag1_1"),
+            "running stage preserved"
+        );
+        assert!(
+            s1.stage_cache.len() <= 8,
+            "soft trim keeps active + running + <=6 warm, got {}",
+            s1.stage_cache.len()
+        );
+        for sub in &s1.subscribed_timelines {
+            assert!(
+                s1.timelines.contains_key(sub)
+                    || s1.active_timeline_agent_id.as_deref() == Some(sub.as_str()),
+                "soft trim must prune evicted timeline {sub} from subscribed_timelines"
+            );
+        }
+    }
+
+    // 3. Moderate memory pressure (level 1) keeps active + running stages/timelines.
+    core.on_memory_pressure(1);
+    {
+        let guard = core.hosts.read().expect("hosts");
+        let s1 = guard.get(&h1).expect("h1");
+        assert!(s1.markdown_caches.lock().expect("md").is_empty());
+        assert_eq!(
+            s1.stage_cache.len(),
+            2,
+            "moderate pressure keeps active + running"
+        );
+        assert!(s1.stage_cache.contains_key("ag1_0"));
+        assert!(s1.stage_cache.contains_key("ag1_1"));
+        assert_eq!(s1.subscribed_timelines.len(), 2);
+    }
+
+    // 4. Critical memory pressure (level 2) keeps only the active stage/timeline & clears auxiliary caches.
+    core.on_memory_pressure(2);
+    {
+        let guard = core.hosts.read().expect("hosts");
+        let s1 = guard.get(&h1).expect("h1");
+        assert!(s1.markdown_caches.lock().expect("md").is_empty());
+        assert_eq!(
+            s1.stage_cache.len(),
+            1,
+            "critical pressure keeps only active stage"
+        );
+        assert!(s1.stage_cache.contains_key("ag1_0"));
+        assert!(s1.git_diffs.is_empty());
+        assert!(s1.workspace_files.is_empty());
+        assert_eq!(s1.subscribed_timelines.len(), 1);
+        assert!(
+            !s1.caught_up_agents.contains("ag1_13"),
+            "evicted timeline must also be cleared from caught_up_agents"
+        );
+        assert!(
+            s1.evicted_timelines.contains("ag1_13"),
+            "evicted timeline must be tracked in evicted_timelines"
+        );
+    }
+
+    // 5. A live event arriving for an evicted idle timeline must NOT recreate a 1-event stub in RAM
+    //    (which would bypass SQLite prehydration and hide prior history on revisit).
+    core.handle_inbound_wire(
+        &h1,
+        WireMessage::TimelineLive {
+            event: Box::new(TimelineEvent {
+                seq: 99,
+                epoch: 1,
+                agent_id: "ag1_9".into(),
+                turn_id: Some("t99".into()),
+                timestamp: now,
+                payload: TimelinePayload::AssistantMessage {
+                    item_id: "m_live_99".into(),
+                    text: "Background wakeup".into(),
+                    streaming: false,
+                },
+            }),
+        },
+    );
+    {
+        let guard = core.hosts.read().expect("hosts");
+        let s1 = guard.get(&h1).expect("h1");
+        assert!(
+            !s1.timelines.contains_key("ag1_9"),
+            "TimelineLive for evicted agent must not insert a 1-event RAM stub"
+        );
+        assert_eq!(
+            s1.agents.get("ag1_9").expect("ag1_9").latest_seq,
+            99,
+            "agent summary latest_seq still updates for sidebar badges"
+        );
+    }
 }

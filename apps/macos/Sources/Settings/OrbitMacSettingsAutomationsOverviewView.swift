@@ -95,9 +95,10 @@ public struct OrbitMacSettingsAutomationsOverviewView: View {
                             }
                             .padding(.vertical, 4)
 
-                            LazyVGrid(
-                                columns: [GridItem(.adaptive(minimum: 96, maximum: 140), spacing: 8)],
-                                spacing: 8
+                            OrbitMacAdaptiveGridLayout(
+                                minItemWidth: 96,
+                                horizontalSpacing: 8,
+                                verticalSpacing: 8
                             ) {
                                 overviewStatTile(label: OrbitL10n.tr("Schedules"), active: activeSchedules, total: schedules.count)
                                 overviewStatTile(label: OrbitL10n.tr("Triggers"), active: enabledTriggers, total: eventTriggers.count)

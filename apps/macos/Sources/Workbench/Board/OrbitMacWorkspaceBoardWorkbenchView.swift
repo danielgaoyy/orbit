@@ -324,7 +324,7 @@ struct OrbitMacWorkspaceBoardWorkbenchView: View {
                 }
             } else {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
+                    LazyVStack(alignment: .leading, spacing: 12) {
                         missionGoalCard(
                             palette: palette,
                             hostId: hostId,
@@ -379,7 +379,8 @@ struct OrbitMacWorkspaceBoardWorkbenchView: View {
                                             compact: true,
                                             store: store,
                                             cacheKey: "board::\(workspaceId)::r\(board?.revision ?? 0)::\(section.id)",
-                                            scope: scopeContext
+                                            scope: scopeContext,
+                                            preferLightweightTables: true
                                         )
                                     }
                                     .padding(12)
@@ -405,6 +406,7 @@ struct OrbitMacWorkspaceBoardWorkbenchView: View {
                         )
                     }
                     .padding(12)
+                    .background(OrbitMacMarkdownScrollViewBridge().allowsHitTesting(false))
                 }
                 .background(palette.drawer)
             }
@@ -650,7 +652,7 @@ struct OrbitMacWorkspaceBoardWorkbenchView: View {
                     )
                 )
             }
-            store.workbench.workspaceBoardByKey[boardKey] = outcome.board
+            store.workbench.setWorkspaceBoard(outcome.board, forKey: boardKey)
             store.workbench.workspaceBoardPhaseByKey[boardKey] = .loaded
             let activeHost = store.activeScope?.hostId ?? store.activeComposerHostId
             if hostId == activeHost && store.activeWorkspaceId == workspaceId {

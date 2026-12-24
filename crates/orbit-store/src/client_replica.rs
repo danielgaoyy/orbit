@@ -1003,7 +1003,11 @@ impl OrbitStore {
             Self::resolve_replica_outline_session(&conn, None, agent_id)?;
         let mut stmt = conn.prepare_cached(
             "SELECT seq, payload_json FROM client_replica_events
-             WHERE agent_id = ?1 AND event_type IN ('user_prompt', 'agent_message') ORDER BY seq ASC",
+             WHERE agent_id = ?1 AND event_type = 'user_prompt'
+             UNION ALL
+             SELECT seq, payload_json FROM client_replica_events
+             WHERE agent_id = ?1 AND event_type = 'agent_message'
+             ORDER BY seq ASC",
         )?;
         Self::collect_outline_prompts(
             &mut stmt,
@@ -1024,7 +1028,11 @@ impl OrbitStore {
             Self::resolve_replica_outline_session(&conn, Some(host_id), agent_id)?;
         let mut stmt = conn.prepare_cached(
             "SELECT seq, payload_json FROM client_replica_events
-             WHERE host_id = ?1 AND agent_id = ?2 AND event_type IN ('user_prompt', 'agent_message') ORDER BY seq ASC",
+             WHERE host_id = ?1 AND agent_id = ?2 AND event_type = 'user_prompt'
+             UNION ALL
+             SELECT seq, payload_json FROM client_replica_events
+             WHERE host_id = ?1 AND agent_id = ?2 AND event_type = 'agent_message'
+             ORDER BY seq ASC",
         )?;
         Self::collect_outline_prompts(
             &mut stmt,

@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import SwiftUI
 
 // MARK: - Stage-Wide Native AppKit Cross-Block & Cross-Turn Text Selection Coordinator (Layer 2)
 
@@ -848,5 +849,79 @@ final class OrbitStageCrossBlockSelectionCoordinator {
         pb.clearContents()
         pb.setString(copied, forType: .string)
         return true
+    }
+}
+
+/// Zero-overhead AppKit bridge mounted inside standalone Markdown preview `ScrollView`s (File Viewer,
+/// Markdown Artifacts) to calibrate `40pt` line-scroll physics on mount and attach
+/// `OrbitStageCrossBlockSelectionCoordinator` across chunked `LazyVStack` prose/code views.
+struct OrbitMacMarkdownScrollViewBridge: NSViewRepresentable {
+    final class Coordinator {
+        weak var attachedScrollView: NSScrollView?
+
+        @MainActor
+        func attachIfNeeded(from view: NSView) {
+            if let sv = view.enclosingScrollView {
+                attach(to: sv)
+                return
+            }
+            DispatchQueue.main.async { [weak self, weak view] in
+                guard let self, let view, let sv = view.enclosingScrollView else { return }
+                self.attach(to: sv)
+            }
+        }
+
+        @MainActor
+        private func attach(to scrollView: NSScrollView) {
+            guard attachedScrollView !== scrollView else { return }
+            if let old = attachedScrollView {
+                OrbitStageCrossBlockSelectionCoordinator.detach(from: old)
+            }
+            attachedScrollView = scrollView
+            OrbitMacScrollPhysicsController.calibrateScrollView(scrollView)
+            OrbitStageCrossBlockSelectionCoordinator.attach(to: scrollView)
+        }
+
+        @MainActor
+        func detach() {
+            if let old = attachedScrollView {
+                OrbitStageCrossBlockSelectionCoordinator.detach(from: old)
+                attachedScrollView = nil
+            }
+        }
+    }
+
+    final class ProbeView: NSView {
+        weak var coordinator: Coordinator?
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window != nil {
+                coordinator?.attachIfNeeded(from: self)
+            } else {
+                coordinator?.detach()
+            }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeNSView(context: Context) -> ProbeView {
+        let view = ProbeView(frame: .zero)
+        view.coordinator = context.coordinator
+        return view
+    }
+
+    func updateNSView(_ nsView: ProbeView, context: Context) {
+        nsView.coordinator = context.coordinator
+        context.coordinator.attachIfNeeded(from: nsView)
+    }
+
+    static func dismantleNSView(_ nsView: ProbeView, coordinator: Coordinator) {
+        coordinator.detach()
     }
 }

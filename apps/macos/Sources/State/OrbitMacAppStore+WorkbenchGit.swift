@@ -59,9 +59,7 @@ extension OrbitMacAppStore {
         }
         guard !Task.isCancelled, session != nil, sessionGeneration == startGen else { return }
 
-        if workbench.gitReviewByModeKey[modeKey] != review {
-            workbench.gitReviewByModeKey[modeKey] = review
-        }
+        workbench.setGitReview(review, forModeKey: modeKey)
         workbench.gitReviewPhaseByKey[modeKey] = .loaded
 
         let stagedCount = review.changedFiles.filter(\.staged).count
@@ -110,9 +108,7 @@ extension OrbitMacAppStore {
         }
         if let matched = review.diffFiles.first(where: { $0.path == trimmed }) ?? review.diffFiles.first,
            !matched.lines.isEmpty {
-            if workbench.untrackedFileDiffsByKey[cacheKey] != matched {
-                workbench.untrackedFileDiffsByKey[cacheKey] = matched
-            }
+            workbench.setUntrackedFileDiff(matched, forKey: cacheKey)
             return matched
         }
         return workbench.untrackedFileDiffsByKey[cacheKey]
@@ -156,9 +152,7 @@ extension OrbitMacAppStore {
         guard session != nil, sessionGeneration == startGen else { return }
         for (relPath, file) in fetched {
             let cacheKey = "\(wsKey)::\(relPath)"
-            if workbench.untrackedFileDiffsByKey[cacheKey] != file {
-                workbench.untrackedFileDiffsByKey[cacheKey] = file
-            }
+            workbench.setUntrackedFileDiff(file, forKey: cacheKey)
         }
     }
 

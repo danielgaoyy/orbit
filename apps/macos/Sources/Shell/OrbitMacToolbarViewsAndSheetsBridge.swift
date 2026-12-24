@@ -38,9 +38,15 @@ struct OrbitToolbarTitleAndBranchLayout: Layout {
 
         // Always protect a readable title floor so the title never disappears,
         // then give the branch priority to render in full (never wider than its text),
-        // and hand any remaining budget back to the title.
+        // and hand any remaining budget back to the title. On ultra-narrow panes where
+        // showing both would reduce the branch to an unreadable stub (< 56pt), yield the
+        // entire budget cleanly to the conversation title.
         let guaranteedTitleFloor = min(titleNatural, min(minTitleFloor, contentBudget * 0.42))
         let branchBudget = max(0, contentBudget - guaranteedTitleFloor)
+        if branchBudget < 56 {
+            let titleWidth = min(titleNatural, clampedAvailable)
+            return (titleWidth, 0, titleWidth)
+        }
         let branchWidth = min(branchIdeal, branchBudget)
         let titleWidth = min(titleNatural, max(0, contentBudget - branchWidth))
         let totalWidth = titleWidth + (branchWidth > 0 ? spacing + branchWidth : 0)
@@ -130,15 +136,23 @@ struct OrbitToolbarTitleAndBranchLayout: Layout {
         )
 
         if subviews.count > 1, let branchNatural {
-            let branchX = bounds.minX + allocation.titleWidth + (allocation.branchWidth > 0 ? spacing : 0)
-            let branchProposalWidth: CGFloat? = allocation.branchWidth >= ceil(branchNatural.width)
-                ? nil
-                : allocation.branchWidth
-            subviews[1].place(
-                at: CGPoint(x: branchX, y: bounds.midY),
-                anchor: .leading,
-                proposal: ProposedViewSize(width: branchProposalWidth, height: bounds.height)
-            )
+            if allocation.branchWidth <= 0 {
+                subviews[1].place(
+                    at: CGPoint(x: bounds.maxX, y: bounds.midY),
+                    anchor: .leading,
+                    proposal: ProposedViewSize(width: 0, height: 0)
+                )
+            } else {
+                let branchX = bounds.minX + allocation.titleWidth + spacing
+                let branchProposalWidth: CGFloat? = allocation.branchWidth >= ceil(branchNatural.width)
+                    ? nil
+                    : allocation.branchWidth
+                subviews[1].place(
+                    at: CGPoint(x: branchX, y: bounds.midY),
+                    anchor: .leading,
+                    proposal: ProposedViewSize(width: branchProposalWidth, height: bounds.height)
+                )
+            }
         }
     }
 }
@@ -248,6 +262,7 @@ struct OrbitMacToolbarBreadcrumbView: View {
                     }
                 }
             }
+            .clipped()
             .layoutPriority(2)
 
             if store.workspacePanel == .conversation && !store.isDraftNewSession {

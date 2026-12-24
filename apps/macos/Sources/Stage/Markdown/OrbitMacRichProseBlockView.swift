@@ -78,13 +78,35 @@ enum OrbitStageMarkdownSegmenter {
         return false
     }
 
+    private static func estimatedProseCharCount(of block: FfiRichBlock) -> Int {
+        switch block {
+        case let .heading(_, spans),
+             let .paragraph(spans),
+             let .listItem(_, _, _, _, spans),
+             let .blockQuote(spans):
+            var total = 0
+            for span in spans {
+                total += span.text.utf8.count
+            }
+            return total
+        default:
+            return 0
+        }
+    }
+
     /// Coalesces contiguous mergeable prose blocks into `.proseRun` segments while keeping
     /// heavy blocks (and the actively streaming tail block during 30Hz generation) standalone.
+    /// When `maxBlocksPerProseRun` / `maxCharsPerProseRun` are supplied (document-scale Markdown
+    /// previews), long prose runs are split cleanly at heading boundaries or chunk limits so
+    /// `LazyVStack` can virtualize each chunk without allocating multi-thousand-point `NSTextView`
+    /// backing textures.
     static func segmentBlocks(
         _ blocks: [FfiRichBlock],
         compact: Bool,
         isBubble: Bool,
-        isStreaming: Bool
+        isStreaming: Bool,
+        maxBlocksPerProseRun: Int? = nil,
+        maxCharsPerProseRun: Int? = nil
     ) -> [OrbitStageMarkdownSegment] {
         guard !blocks.isEmpty else { return [] }
         let lastIndex = blocks.count - 1
@@ -92,6 +114,7 @@ enum OrbitStageMarkdownSegmenter {
         var currentRun: [FfiRichBlock] = []
         var currentRunStartIndex = 0
         var currentRunTopGap: CGFloat = 0
+        var currentRunChars = 0
 
         func flushRun() {
             guard !currentRun.isEmpty else { return }
@@ -103,6 +126,7 @@ enum OrbitStageMarkdownSegmenter {
                 )
             )
             currentRun.removeAll(keepingCapacity: true)
+            currentRunChars = 0
         }
 
         for idx in blocks.indices {
@@ -117,11 +141,28 @@ enum OrbitStageMarkdownSegmenter {
                 )
             let isStreamingTail = isStreaming && idx == lastIndex
             if !isStreamingTail && isMergeableProseBlock(block) {
+                let blockChars = (maxCharsPerProseRun != nil) ? estimatedProseCharCount(of: block) : 0
+                if !currentRun.isEmpty {
+                    let hitBlockLimit = maxBlocksPerProseRun.map { currentRun.count >= $0 } ?? false
+                    let hitCharLimit = maxCharsPerProseRun.map { currentRunChars + blockChars > $0 } ?? false
+                    let shouldBreakBeforeHeading: Bool = {
+                        guard case .heading = block else { return false }
+                        let softBlocks = maxBlocksPerProseRun.map { max(4, $0 / 2) }
+                        let softChars = maxCharsPerProseRun.map { max(800, $0 / 2) }
+                        let overSoftBlocks = softBlocks.map { currentRun.count >= $0 } ?? false
+                        let overSoftChars = softChars.map { currentRunChars >= $0 } ?? false
+                        return overSoftBlocks || overSoftChars
+                    }()
+                    if hitBlockLimit || hitCharLimit || shouldBreakBeforeHeading {
+                        flushRun()
+                    }
+                }
                 if currentRun.isEmpty {
                     currentRunStartIndex = idx
                     currentRunTopGap = topGap
                 }
                 currentRun.append(block)
+                currentRunChars += blockChars
             } else {
                 flushRun()
                 segments.append(.standalone(block: block, index: idx, topGap: topGap))
@@ -149,6 +190,7 @@ enum OrbitStageProseDocumentBuilder {
         highlightQuery: String,
         subagentMatcher: OrbitSubagentNameMatcher?,
         subagentKeyTag: Int,
+        precomputedBlocksHash: Int? = nil,
         skipCacheWrite: Bool = false
     ) -> NSAttributedString {
         let proseInkColor = NSColor(
@@ -169,6 +211,7 @@ enum OrbitStageProseDocumentBuilder {
 
         return OrbitStageMarkdownCache.cachedProseRun(
             blocks: blocks,
+            precomputedBlocksHash: precomputedBlocksHash,
             baseSize: baseFontSize,
             codeSize: codeFontSize,
             bodyLineSpacing: bodyLineSpacing,
@@ -445,6 +488,7 @@ struct OrbitMacRichProseBlockView: View, Equatable {
     let palette: OrbitPalette
     let subagentMatcher: OrbitSubagentNameMatcher?
     let subagentKeyTag: Int
+    var fillsColumnWidth: Bool = false
     let router: OrbitMacStageActionRouter
 
     @Environment(\.openURL) private var openURL
@@ -455,6 +499,7 @@ struct OrbitMacRichProseBlockView: View, Equatable {
             && lhs.compact == rhs.compact
             && lhs.isBubble == rhs.isBubble
             && lhs.isMutedTrace == rhs.isMutedTrace
+            && lhs.fillsColumnWidth == rhs.fillsColumnWidth
             && lhs.baseFontSize == rhs.baseFontSize
             && lhs.codeFontSize == rhs.codeFontSize
             && lhs.bodyLineSpacing == rhs.bodyLineSpacing
@@ -477,9 +522,39 @@ struct OrbitMacRichProseBlockView: View, Equatable {
         highlightQuery: String,
         subagentKeyTag: Int
     ) -> Int {
+        var blocksHasher = Hasher()
+        blocksHasher.combine(blocks)
+        return proseSignature(
+            length: length,
+            blocksHash: blocksHasher.finalize(),
+            baseFontSize: baseFontSize,
+            codeFontSize: codeFontSize,
+            bodyLineSpacing: bodyLineSpacing,
+            compact: compact,
+            isBubble: isBubble,
+            isMutedTrace: isMutedTrace,
+            isDark: isDark,
+            highlightQuery: highlightQuery,
+            subagentKeyTag: subagentKeyTag
+        )
+    }
+
+    static func proseSignature(
+        length: Int,
+        blocksHash: Int,
+        baseFontSize: CGFloat,
+        codeFontSize: CGFloat,
+        bodyLineSpacing: CGFloat,
+        compact: Bool,
+        isBubble: Bool,
+        isMutedTrace: Bool,
+        isDark: Bool,
+        highlightQuery: String,
+        subagentKeyTag: Int
+    ) -> Int {
         var h = Hasher()
         h.combine(length)
-        h.combine(blocks)
+        h.combine(blocksHash)
         h.combine(baseFontSize)
         h.combine(codeFontSize)
         h.combine(bodyLineSpacing)
@@ -493,6 +568,11 @@ struct OrbitMacRichProseBlockView: View, Equatable {
     }
 
     var body: some View {
+        let blocksHash: Int = {
+            var h = Hasher()
+            h.combine(blocks)
+            return h.finalize()
+        }()
         let nsAttr = OrbitStageProseDocumentBuilder.buildAttributedString(
             blocks: blocks,
             baseFontSize: baseFontSize,
@@ -504,12 +584,13 @@ struct OrbitMacRichProseBlockView: View, Equatable {
             palette: palette,
             highlightQuery: highlightQuery,
             subagentMatcher: subagentMatcher,
-            subagentKeyTag: subagentKeyTag
+            subagentKeyTag: subagentKeyTag,
+            precomputedBlocksHash: blocksHash
         )
         if nsAttr.length > 0 {
             let sig = Self.proseSignature(
                 length: nsAttr.length,
-                blocks: blocks,
+                blocksHash: blocksHash,
                 baseFontSize: baseFontSize,
                 codeFontSize: codeFontSize,
                 bodyLineSpacing: bodyLineSpacing,
@@ -527,6 +608,7 @@ struct OrbitMacRichProseBlockView: View, Equatable {
                 textAlignment: .leading,
                 minLineHeight: ceil(baseFontSize + 2),
                 selectionRole: .prose,
+                fillsProposedWidth: fillsColumnWidth && !isBubble,
                 onOpenURL: { url in
                     openURL(url)
                 }

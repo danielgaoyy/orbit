@@ -96,7 +96,10 @@ struct OrbitMacSideQuestionWorkbenchView: View {
             stageActionRouter = OrbitInspectorAsyncMarkdownView.makeRouter(store: store, scope: nextScope)
         }
         .onChange(of: key) { _, _ in
+            turnAnchorRegistry.removeAll()
             conversationController.isNearBottom = true
+            conversationController.visibleTurnWindow = nil
+            conversationController.activeVisibleTurnKey = nil
             composerFocusNonce &+= 1
         }
         .onChange(of: tab?.id) { _, _ in

@@ -71,7 +71,7 @@ public final class OrbitMacUIState {
     // Raw editor buffers live in `@ObservationIgnored rawDirtyFileDraftsByKey` while `dirtyFileKeys`
     // mutates strictly on clean <-> dirty transitions so keystrokes on an already-dirty file trigger
     // ZERO `@Observable` invalidations across Inspector tab pills and FilesExplorer!
-    public static let maxCachedFilePreviews: Int = 24
+    public static let maxCachedFilePreviews: Int = 8
     @ObservationIgnored
     var rawDirtyFileDraftsByKey: [String: String] = [:]
     @ObservationIgnored
@@ -324,6 +324,14 @@ public final class OrbitMacUIState {
         filePreviewOrder.removeAll()
     }
 
+    public func trimFilePreviews(maxKeep: Int) {
+        let keep = max(0, maxKeep)
+        while filePreviewOrder.count > keep {
+            let oldest = filePreviewOrder.removeFirst()
+            filePreviewsByKey.removeValue(forKey: oldest)
+        }
+    }
+
     public func requestJump(hostId: String, agentId: String, seq: UInt64, highlight: Bool = true) {
         jumpNonce &+= 1
         pendingJumpTarget = OrbitMacPendingJumpTarget(
@@ -484,6 +492,10 @@ public struct OrbitSideQuestionModelOverride: Equatable, Hashable, Sendable {
 @Observable
 public final class OrbitMacWorkbenchDomainStore {
     public static let maxCachedScopeEntries = 64
+    public static let maxCachedWorkspaceFilesEntries = 6
+    public static let maxCachedGitReviewEntries = 6
+    public static let maxCachedWorkspaceBoardEntries = 6
+    public static let maxCachedUntrackedDiffEntries = 16
 
     @ObservationIgnored
     weak var ownerStore: OrbitMacAppStore?
@@ -601,6 +613,14 @@ public final class OrbitMacWorkbenchDomainStore {
     var reviewViewStateOrder: [String] = []
     @ObservationIgnored
     var artifactDetailOrder: [String] = []
+    @ObservationIgnored
+    var workspaceFilesOrder: [String] = []
+    @ObservationIgnored
+    var gitReviewOrder: [String] = []
+    @ObservationIgnored
+    var workspaceBoardOrder: [String] = []
+    @ObservationIgnored
+    var untrackedDiffOrder: [String] = []
     @ObservationIgnored
     var pendingUntrackedDiffPathsByWorkspaceKey: [String: Set<String>] = [:]
     @ObservationIgnored
@@ -751,6 +771,138 @@ public final class OrbitMacWorkbenchDomainStore {
             workspaceFilesByKey[key] = files
             workspaceFilesRevisionByKey[key, default: 0] &+= 1
         }
+        touchOrder(key, in: &workspaceFilesOrder)
+        let activeWsKey = effectiveActiveWorkspaceKey
+        while workspaceFilesOrder.count > Self.maxCachedWorkspaceFilesEntries {
+            guard let victimIdx = workspaceFilesOrder.firstIndex(where: { $0 != key && $0 != activeWsKey }) else {
+                break
+            }
+            let evicted = workspaceFilesOrder.remove(at: victimIdx)
+            workspaceFilesByKey.removeValue(forKey: evicted)
+            workspaceFilesRevisionByKey.removeValue(forKey: evicted)
+            workspaceFilesPhaseByKey.removeValue(forKey: evicted)
+        }
+    }
+
+    public func setGitReview(_ review: FfiGitReviewSnapshot, forModeKey key: String) {
+        if gitReviewByModeKey[key] != review {
+            gitReviewByModeKey[key] = review
+        }
+        touchOrder(key, in: &gitReviewOrder)
+        let activePrefix = "\(effectiveActiveWorkspaceKey)::"
+        while gitReviewOrder.count > Self.maxCachedGitReviewEntries {
+            guard let victimIdx = gitReviewOrder.firstIndex(where: { $0 != key && !$0.hasPrefix(activePrefix) }) else {
+                break
+            }
+            let evicted = gitReviewOrder.remove(at: victimIdx)
+            gitReviewByModeKey.removeValue(forKey: evicted)
+            gitReviewPhaseByKey.removeValue(forKey: evicted)
+        }
+    }
+
+    public func setWorkspaceBoard(_ board: FfiWorkspaceBoard, forKey key: String) {
+        if workspaceBoardByKey[key] != board {
+            workspaceBoardByKey[key] = board
+        }
+        touchOrder(key, in: &workspaceBoardOrder)
+        let activeBoardKey: String? = {
+            guard let owner = ownerStore,
+                  let hid = owner.resolvedWorkbenchHostId(),
+                  let wsId = owner.activeWorkspaceId,
+                  !hid.isEmpty, !wsId.isEmpty else {
+                return nil
+            }
+            return Self.boardCacheKey(hostId: hid, workspaceId: wsId)
+        }()
+        while workspaceBoardOrder.count > Self.maxCachedWorkspaceBoardEntries {
+            guard let victimIdx = workspaceBoardOrder.firstIndex(where: { $0 != key && $0 != activeBoardKey }) else {
+                break
+            }
+            let evicted = workspaceBoardOrder.remove(at: victimIdx)
+            workspaceBoardByKey.removeValue(forKey: evicted)
+            workspaceBoardPhaseByKey.removeValue(forKey: evicted)
+        }
+    }
+
+    public func setUntrackedFileDiff(_ diff: FfiDiffFile, forKey key: String) {
+        if untrackedFileDiffsByKey[key] != diff {
+            untrackedFileDiffsByKey[key] = diff
+        }
+        touchOrder(key, in: &untrackedDiffOrder)
+        while untrackedDiffOrder.count > Self.maxCachedUntrackedDiffEntries {
+            let evicted = untrackedDiffOrder.removeFirst()
+            if evicted != key {
+                untrackedFileDiffsByKey.removeValue(forKey: evicted)
+            }
+        }
+    }
+
+    public func removeUntrackedFileDiff(forKey key: String) {
+        untrackedFileDiffsByKey.removeValue(forKey: key)
+        untrackedDiffOrder.removeAll { $0 == key }
+    }
+
+    private func touchOrder(_ key: String, in order: inout [String]) {
+        if let idx = order.firstIndex(of: key) {
+            order.remove(at: idx)
+        }
+        order.append(key)
+    }
+
+    /// Gentle idle/background trim capping multi-workspace caches while keeping the active workspace intact.
+    public func trimToBudget(
+        keepingHostId activeHostId: String?,
+        keepingCwd activeCwd: String?,
+        keepingWorkspaceId activeWorkspaceId: String?
+    ) {
+        let keepWsKey: String? = {
+            guard let hid = activeHostId, !hid.isEmpty, let cwd = activeCwd else { return nil }
+            let norm = Self.normalizeCwd(cwd)
+            guard !norm.isEmpty, norm != "~" else { return nil }
+            return Self.workspaceCacheKey(hostId: hid, cwd: norm)
+        }()
+        if workspaceFilesByKey.count > 3 {
+            workspaceFilesByKey = workspaceFilesByKey.filter { $0.key == keepWsKey }
+            workspaceFilesRevisionByKey = workspaceFilesRevisionByKey.filter { $0.key == keepWsKey }
+            workspaceFilesPhaseByKey = workspaceFilesPhaseByKey.filter { $0.key == keepWsKey }
+            workspaceFilesOrder.removeAll { $0 != keepWsKey }
+        }
+        if gitReviewByModeKey.count > 3 {
+            let keepPrefix = keepWsKey.map { "\($0)::" }
+            gitReviewByModeKey = gitReviewByModeKey.filter { key, _ in
+                guard let keepPrefix else { return false }
+                return key.hasPrefix(keepPrefix)
+            }
+            gitReviewPhaseByKey = gitReviewPhaseByKey.filter { key, _ in
+                guard let keepPrefix else { return false }
+                return key.hasPrefix(keepPrefix)
+            }
+            gitReviewOrder.removeAll { key in
+                guard let keepPrefix else { return true }
+                return !key.hasPrefix(keepPrefix)
+            }
+        }
+        if workspaceBoardByKey.count > 3 {
+            let keepBoardKey: String? = {
+                guard let hid = activeHostId, let wsId = activeWorkspaceId, !hid.isEmpty, !wsId.isEmpty else {
+                    return nil
+                }
+                return Self.boardCacheKey(hostId: hid, workspaceId: wsId)
+            }()
+            workspaceBoardByKey = workspaceBoardByKey.filter { $0.key == keepBoardKey }
+            workspaceBoardPhaseByKey = workspaceBoardPhaseByKey.filter { $0.key == keepBoardKey }
+            workspaceBoardOrder.removeAll { $0 != keepBoardKey }
+        }
+        if untrackedFileDiffsByKey.count > 8 {
+            untrackedFileDiffsByKey.removeAll()
+            untrackedDiffOrder.removeAll()
+        }
+        if artifactDetailByCacheKey.count > 6 {
+            while artifactDetailOrder.count > 6 {
+                let evicted = artifactDetailOrder.removeFirst()
+                artifactDetailByCacheKey.removeValue(forKey: evicted)
+            }
+        }
     }
 
     public func cleanupScopeState(scopeKey: String) {
@@ -797,56 +949,66 @@ public final class OrbitMacWorkbenchDomainStore {
             guard !norm.isEmpty, norm != "~" else { return nil }
             return Self.workspaceCacheKey(hostId: hid, cwd: norm)
         }()
-        if workspaceFilesByKey.count > 8 {
+        if workspaceFilesByKey.keys.contains(where: { $0 != keepWsKey }) {
             workspaceFilesByKey = workspaceFilesByKey.filter { $0.key == keepWsKey }
             workspaceFilesRevisionByKey = workspaceFilesRevisionByKey.filter { $0.key == keepWsKey }
             workspaceFilesPhaseByKey = workspaceFilesPhaseByKey.filter { $0.key == keepWsKey }
+            workspaceFilesOrder.removeAll { $0 != keepWsKey }
         }
-        if gitReviewByModeKey.count > 8 {
-            let keepPrefix = keepWsKey.map { "\($0)::" }
+        let keepGitPrefix = keepWsKey.map { "\($0)::" }
+        if gitReviewByModeKey.keys.contains(where: { key in
+            guard let keepGitPrefix else { return true }
+            return !key.hasPrefix(keepGitPrefix)
+        }) {
             gitReviewByModeKey = gitReviewByModeKey.filter { key, _ in
-                guard let keepPrefix else { return false }
-                return key.hasPrefix(keepPrefix)
+                guard let keepGitPrefix else { return false }
+                return key.hasPrefix(keepGitPrefix)
             }
             gitReviewPhaseByKey = gitReviewPhaseByKey.filter { key, _ in
-                guard let keepPrefix else { return false }
-                return key.hasPrefix(keepPrefix)
+                guard let keepGitPrefix else { return false }
+                return key.hasPrefix(keepGitPrefix)
+            }
+            gitReviewOrder.removeAll { key in
+                guard let keepGitPrefix else { return true }
+                return !key.hasPrefix(keepGitPrefix)
             }
         }
-        if gitStashesByWorkspaceKey.count > 8 {
+        if gitStashesByWorkspaceKey.count > 4 {
             gitStashesByWorkspaceKey = gitStashesByWorkspaceKey.filter { $0.key == keepWsKey }
         }
-        if gitConflictsByWorkspaceKey.count > 8 {
+        if gitConflictsByWorkspaceKey.count > 4 {
             gitConflictsByWorkspaceKey = gitConflictsByWorkspaceKey.filter { $0.key == keepWsKey }
         }
-        if gitRebaseStatusByWorkspaceKey.count > 8 {
+        if gitRebaseStatusByWorkspaceKey.count > 4 {
             gitRebaseStatusByWorkspaceKey = gitRebaseStatusByWorkspaceKey.filter { $0.key == keepWsKey }
         }
-        if gitBranchesByWorkspaceKey.count > 8 {
+        if gitBranchesByWorkspaceKey.count > 4 {
             gitBranchesByWorkspaceKey = gitBranchesByWorkspaceKey.filter { $0.key == keepWsKey }
         }
-        if gitPrStatusByWorkspaceKey.count > 8 {
+        if gitPrStatusByWorkspaceKey.count > 4 {
             gitPrStatusByWorkspaceKey = gitPrStatusByWorkspaceKey.filter { $0.key == keepWsKey }
             isGitPrStatusLoadingByWorkspaceKey = isGitPrStatusLoadingByWorkspaceKey.filter { $0.key == keepWsKey }
         }
-        if workspaceBoardByKey.count > 8 {
-            let keepBoardKey: String? = {
-                guard let hid = activeHostId, let wsId = activeWorkspaceId, !hid.isEmpty, !wsId.isEmpty else {
-                    return nil
-                }
-                return Self.boardCacheKey(hostId: hid, workspaceId: wsId)
-            }()
+        let keepBoardKey: String? = {
+            guard let hid = activeHostId, let wsId = activeWorkspaceId, !hid.isEmpty, !wsId.isEmpty else {
+                return nil
+            }
+            return Self.boardCacheKey(hostId: hid, workspaceId: wsId)
+        }()
+        if workspaceBoardByKey.keys.contains(where: { $0 != keepBoardKey }) {
             workspaceBoardByKey = workspaceBoardByKey.filter { $0.key == keepBoardKey }
             workspaceBoardPhaseByKey = workspaceBoardPhaseByKey.filter { $0.key == keepBoardKey }
+            workspaceBoardOrder.removeAll { $0 != keepBoardKey }
         }
-        if untrackedFileDiffsByKey.count > 16 {
+        if !untrackedFileDiffsByKey.isEmpty {
             untrackedFileDiffsByKey.removeAll()
+            untrackedDiffOrder.removeAll()
         }
-        if artifactDetailByCacheKey.count > 8 {
+        if !artifactDetailByCacheKey.isEmpty {
             artifactDetailByCacheKey.removeAll()
             artifactDetailOrder.removeAll()
         }
-        if filePreviewErrorByKey.count > 16 {
+        if !filePreviewErrorByKey.isEmpty {
             filePreviewErrorByKey.removeAll()
         }
     }
@@ -899,6 +1061,10 @@ public final class OrbitMacWorkbenchDomainStore {
         expandedDirsByWorkspaceKey.removeAll()
         artifactDetailByCacheKey.removeAll()
         artifactDetailOrder.removeAll()
+        workspaceFilesOrder.removeAll()
+        gitReviewOrder.removeAll()
+        workspaceBoardOrder.removeAll()
+        untrackedDiffOrder.removeAll()
         sideQuestionMetaByThreadKey.removeAll()
         pendingSideQuestionContextByThreadKey.removeAll()
         sideQuestionPendingQuotesByThreadKey.removeAll()

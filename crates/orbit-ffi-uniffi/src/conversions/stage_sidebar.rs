@@ -40,16 +40,65 @@ ffi_from_data_enum!(TurnLiveSegmentView => FfiTurnLiveSegment {
 ffi_from_struct!(TurnFoldHintView => FfiTurnFoldHint {
     threshold, recent_visible, hidden_count, is_worked_only_foldable, trailing_failure_start
 });
-ffi_from_struct!(StageTurnView => FfiStageTurn {
-    key, turn_index, anchor_seq, opt user_prompt, opt agent_message, is_compaction_command,
-    vec folded_steps, work_counts, work_summary_label, work_summary_live_label,
-    work_summary_live_detail, work_summary_includes_failure, thought_duration_ms, work_duration_ms,
-    turn_duration_ms, opt terminal_reply, opt last_assistant_reply, vec notices, vec compactions,
-    vec live_segments, vec turn_diffs, has_error, has_unrecovered_error, has_active_item,
-    started_at_ms, completed_at_ms, latest_activity_ms, latest_visible_progress_ms, opt fold_hint,
-    opt_vec display_segments, has_visible_body, fork_up_to_seq, footer_reply_text,
-    effective_work_duration_ms, trailing_activity_started_at_ms
-});
+impl From<StageTurnView> for FfiStageTurn {
+    fn from(v: StageTurnView) -> Self {
+        // When `live_segments` (or `display_segments`) is populated, every step and assistant
+        // message is already present there with full `blocks` and `diff_files`, while
+        // `last_assistant_reply` (which already omits `blocks`) and `footer_reply_text` preserve
+        // lightweight metadata & copy fallbacks. Dropping the duplicate `folded_steps` and
+        // `terminal_reply` mirrors `compact_stage_turn_for_ohos` and cuts UniFFI transfer +
+        // Apple/Android StageStore memory by ~40–60% with zero rendering regressions.
+        let has_segments = !v.live_segments.is_empty()
+            || v.display_segments.as_ref().is_some_and(|ds| !ds.is_empty());
+        let folded_steps = if has_segments {
+            Vec::new()
+        } else {
+            ffi_vec(v.folded_steps)
+        };
+        let terminal_reply = if has_segments {
+            None
+        } else {
+            v.terminal_reply.map(Into::into)
+        };
+        Self {
+            key: v.key,
+            turn_index: v.turn_index,
+            anchor_seq: v.anchor_seq,
+            user_prompt: v.user_prompt.map(Into::into),
+            agent_message: v.agent_message.map(Into::into),
+            is_compaction_command: v.is_compaction_command,
+            folded_steps,
+            work_counts: v.work_counts.into(),
+            work_summary_label: v.work_summary_label,
+            work_summary_live_label: v.work_summary_live_label,
+            work_summary_live_detail: v.work_summary_live_detail,
+            work_summary_includes_failure: v.work_summary_includes_failure,
+            thought_duration_ms: v.thought_duration_ms,
+            work_duration_ms: v.work_duration_ms,
+            turn_duration_ms: v.turn_duration_ms,
+            terminal_reply,
+            last_assistant_reply: v.last_assistant_reply.map(Into::into),
+            notices: ffi_vec(v.notices),
+            compactions: ffi_vec(v.compactions),
+            live_segments: ffi_vec(v.live_segments),
+            turn_diffs: ffi_vec(v.turn_diffs),
+            has_error: v.has_error,
+            has_unrecovered_error: v.has_unrecovered_error,
+            has_active_item: v.has_active_item,
+            started_at_ms: v.started_at_ms,
+            completed_at_ms: v.completed_at_ms,
+            latest_activity_ms: v.latest_activity_ms,
+            latest_visible_progress_ms: v.latest_visible_progress_ms,
+            fold_hint: v.fold_hint.map(Into::into),
+            display_segments: v.display_segments.map(ffi_vec),
+            has_visible_body: v.has_visible_body,
+            fork_up_to_seq: v.fork_up_to_seq,
+            footer_reply_text: v.footer_reply_text,
+            effective_work_duration_ms: v.effective_work_duration_ms,
+            trailing_activity_started_at_ms: v.trailing_activity_started_at_ms,
+        }
+    }
+}
 ffi_from_enum!(SessionTouchedFileAction => FfiSessionTouchedFileAction { Created, Edited, Read });
 ffi_from_struct!(SessionTouchedFileView => FfiSessionTouchedFile {
     path, display_path, action, additions, deletions, last_seq

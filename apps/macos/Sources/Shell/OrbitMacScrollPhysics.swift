@@ -139,6 +139,7 @@ final class OrbitMacScrollPhysicsController {
     private struct CachedScrollGestureTarget {
         weak var window: NSWindow?
         var locationInWindow: NSPoint
+        var mediaTime: CFTimeInterval
         var isWebView: Bool
         weak var innerScrollView: NSScrollView?
         weak var outerVerticalScrollView: NSScrollView?
@@ -271,19 +272,27 @@ final class OrbitMacScrollPhysicsController {
         let phase = event.phase
         let momentumPhase = event.momentumPhase
         let isContinuation = phase == .changed || momentumPhase == .began || momentumPhase == .changed
+        let isDiscreteWheel = !event.hasPreciseScrollingDeltas && phase.isEmpty && momentumPhase.isEmpty
         let isTerminalEnd = phase == .cancelled || momentumPhase == .ended || momentumPhase == .cancelled
         let loc = event.locationInWindow
+        let now = CACurrentMediaTime()
 
-        if isContinuation,
-           let cached = cachedGestureTarget,
-           cached.window === window,
-           hypot(loc.x - cached.locationInWindow.x, loc.y - cached.locationInWindow.y) <= 14.0 {
-            if cached.isWebView {
-                return (true, nil, nil, true)
-            }
-            if let inner = cached.innerScrollView, inner.window === window {
-                let outer = (cached.outerVerticalScrollView?.window === window) ? cached.outerVerticalScrollView : nil
-                return (false, inner, outer, true)
+        if let cached = cachedGestureTarget,
+           cached.window === window {
+            let canReuseTrackpad = isContinuation
+                && hypot(loc.x - cached.locationInWindow.x, loc.y - cached.locationInWindow.y) <= 14.0
+            let canReuseDiscreteWheel = isDiscreteWheel
+                && (now - cached.mediaTime) < 0.16
+                && hypot(loc.x - cached.locationInWindow.x, loc.y - cached.locationInWindow.y) <= 8.0
+            if canReuseTrackpad || canReuseDiscreteWheel {
+                cachedGestureTarget?.mediaTime = now
+                if cached.isWebView {
+                    return (true, nil, nil, true)
+                }
+                if let inner = cached.innerScrollView, inner.window === window {
+                    let outer = (cached.outerVerticalScrollView?.window === window) ? cached.outerVerticalScrollView : nil
+                    return (false, inner, outer, true)
+                }
             }
         }
 
@@ -297,6 +306,7 @@ final class OrbitMacScrollPhysicsController {
             cachedGestureTarget = isTerminalEnd ? nil : CachedScrollGestureTarget(
                 window: window,
                 locationInWindow: loc,
+                mediaTime: now,
                 isWebView: true,
                 innerScrollView: nil,
                 outerVerticalScrollView: nil
@@ -309,6 +319,7 @@ final class OrbitMacScrollPhysicsController {
         cachedGestureTarget = (isTerminalEnd || innerSV == nil) ? nil : CachedScrollGestureTarget(
             window: window,
             locationInWindow: loc,
+            mediaTime: now,
             isWebView: false,
             innerScrollView: innerSV,
             outerVerticalScrollView: outerVertical

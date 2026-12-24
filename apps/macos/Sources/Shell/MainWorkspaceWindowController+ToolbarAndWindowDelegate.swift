@@ -39,12 +39,14 @@ extension MainWorkspaceWindowController {
             hosting.translatesAutoresizingMaskIntoConstraints = false
             hosting.setContentHuggingPriority(.defaultHigh, for: .horizontal)
             hosting.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            let maxWidthConstraint = hosting.widthAnchor.constraint(
+                lessThanOrEqualToConstant: resolvedTitleBreadcrumbMaxWidth()
+            )
             NSLayoutConstraint.activate([
                 hosting.heightAnchor.constraint(equalToConstant: 28),
-                hosting.widthAnchor.constraint(
-                    lessThanOrEqualToConstant: OrbitMacToolbarBreadcrumbView.maxPreferredWidth
-                ),
+                maxWidthConstraint,
             ])
+            titleBreadcrumbMaxWidthConstraint = maxWidthConstraint
             item.visibilityPriority = .high
             item.view = hosting
             return item
@@ -338,16 +340,20 @@ extension MainWorkspaceWindowController {
 
     func windowDidResize(_ notification: Notification) {
         updateResponsiveSidebarCollapseIfNeeded()
+        updateTitleBreadcrumbMaxWidth()
         updateInspectorTabStripMaxWidth()
     }
 
     func windowDidEndLiveResize(_ notification: Notification) {
         flushBufferedInspectorWidthIfNeeded(persistImmediately: true)
         updateResponsiveSidebarCollapseIfNeeded()
+        updateTitleBreadcrumbMaxWidth()
         updateInspectorTabStripMaxWidth()
+        stageController.finishLiveSplitDividerDrag()
     }
 
     func windowWillClose(_ notification: Notification) {
+        cancelInspectorSlideDriverIfNeeded()
         pendingInspectorRefreshTask?.cancel()
         pendingInspectorRefreshTask = nil
         pendingInspectorTeardownTask?.cancel()

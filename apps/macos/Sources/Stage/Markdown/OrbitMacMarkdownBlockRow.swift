@@ -46,6 +46,7 @@ struct OrbitMacMarkdownBlockRow: View, Equatable {
     var isMutedTrace: Bool = false
     let highlightQuery: String
     let isStreamingTail: Bool
+    var preferLightweightTables: Bool = false
     let palette: OrbitPalette
     let subagentMatcher: OrbitSubagentNameMatcher?
     let subagentKeyTag: Int
@@ -54,6 +55,7 @@ struct OrbitMacMarkdownBlockRow: View, Equatable {
     static func == (lhs: OrbitMacMarkdownBlockRow, rhs: OrbitMacMarkdownBlockRow) -> Bool {
         lhs.router === rhs.router
             && lhs.isStreamingTail == rhs.isStreamingTail
+            && lhs.preferLightweightTables == rhs.preferLightweightTables
             && lhs.topGap == rhs.topGap
             && lhs.compact == rhs.compact
             && lhs.isBubble == rhs.isBubble
@@ -270,7 +272,8 @@ struct OrbitMacMarkdownBlockRow: View, Equatable {
                 palette: palette,
                 highlightQuery: highlightQuery,
                 subagentMatcher: subagentMatcher,
-                subagentKeyTag: subagentKeyTag
+                subagentKeyTag: subagentKeyTag,
+                preferLightweightCells: preferLightweightTables
             )
             .equatable()
 

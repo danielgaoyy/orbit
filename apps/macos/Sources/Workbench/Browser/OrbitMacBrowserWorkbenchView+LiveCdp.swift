@@ -202,7 +202,7 @@ extension OrbitMacBrowserWorkbenchView {
 
                 if consoleDrawerOpen {
                     ScrollView {
-                        VStack(alignment: .leading, spacing: 4) {
+                        LazyVStack(alignment: .leading, spacing: 4) {
                             if session.consoleErrors.isEmpty {
                                 Text(OrbitL10n.tr("No console errors captured."))
                                     .font(.system(size: 11, design: .monospaced))
@@ -294,7 +294,7 @@ extension OrbitMacBrowserWorkbenchView {
                 if auditDrawerOpen {
                     OrbitMacHairline()
                     ScrollView {
-                        VStack(alignment: .leading, spacing: 4) {
+                        LazyVStack(alignment: .leading, spacing: 4) {
                             ForEach(session.recentActions.reversed()) { audit in
                                 HStack(spacing: 6) {
                                     Image(systemName: audit.ok ? "checkmark.circle.fill" : "xmark.circle.fill")

@@ -219,12 +219,12 @@ struct OrbitMacSettingsHostsView: View {
                 .disabled(!store.updater.canCheckForUpdates)
 
                 Button {
-                    Task { @MainActor in await store.runRemoteFirstFleetUpgradePreflight() }
+                    Task { @MainActor in await store.runUnifiedFleetAndAppUpgrade() }
                 } label: {
                     Label(OrbitL10n.tr("Upgrade Fleet"), systemImage: "arrow.up.circle")
                 }
                 .controlSize(.small)
-                .disabled(!store.updater.canCheckForUpdates || store.fleet.hosts.isEmpty)
+                .disabled(!store.updater.canCheckForUpdates || (store.fleet.hosts.isEmpty && !store.updater.hasAvailableAppUpdate))
             }
             .orbitSettingsScrollAnchor("settings.checkForUpdates", highlightedId: highlightedSettingId)
         }
@@ -418,6 +418,11 @@ struct OrbitMacSettingsHostsView: View {
         case .idle: return OrbitL10n.tr("Ready")
         case .checking: return OrbitL10n.tr("Checking…")
         case let .upgradingRemoteFleet(_, done, total): return "\(done)/\(total)"
+        case let .downloadingAppUpdate(_, progress, _):
+            let pct = min(max(Int((progress * 100.0).rounded()), 0), 100)
+            return OrbitL10n.fmt("Downloading %d%%…", pct)
+        case .verifyingAppUpdate: return OrbitL10n.tr("Verifying…")
+        case .installingAppUpdate: return OrbitL10n.tr("Installing…")
         case let .pausedWithFailures(ids, _): return "\(ids.count) \(OrbitL10n.tr("Failed"))"
         case .readyToRelaunch: return OrbitL10n.tr("Update Ready")
         case let .updateAvailable(version): return "v\(version)"
@@ -430,7 +435,8 @@ struct OrbitMacSettingsHostsView: View {
     private var updaterStatusBadgeTone: OrbitSettingsBadgeTone {
         switch store.updater.status {
         case .upToDate, .readyToRelaunch: return .success
-        case .checking, .updateAvailable, .upgradingRemoteFleet: return .info
+        case .checking, .updateAvailable, .upgradingRemoteFleet, .downloadingAppUpdate, .verifyingAppUpdate, .installingAppUpdate:
+            return .info
         case .pausedWithFailures: return .warning
         case .failed: return .danger
         case .idle, .unavailable: return .neutral
@@ -566,7 +572,7 @@ struct OrbitMacSettingsHostsView: View {
         }
         guard let core = store.session?.core else { return }
         let targetHostId = host.hostId
-        let targetVersion = store.updater.availableUpdateVersion
+        let targetVersion = store.updater.hasAvailableAppUpdate ? store.updater.availableUpdateVersion : nil
         let explicitPort: UInt16? = host.remoteDaemonPort > 0 ? host.remoteDaemonPort : nil
         upgradingSingleHostId = targetHostId
         hostsError = nil

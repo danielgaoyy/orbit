@@ -122,7 +122,7 @@ final class OrbitMacSidebarActionRouter {
     }
 
     func prewarmSessionNow(hostId: String, agentId: String) {
-        store?.prewarmSession(hostId: hostId, agentId: agentId)
+        store?.prewarmSession(hostId: hostId, agentId: agentId, lane: .userInitiated)
     }
 
     func selectSession(hostId: String, agentId: String) {

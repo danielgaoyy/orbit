@@ -483,14 +483,14 @@ fn stage_turn_auto_folding_thought_duration_and_active_running_guard() {
         path: "src/lib.rs".into(),
         additions: 5,
         deletions: 2,
-        lines: vec![DiffLineView {
+        lines: std::sync::Arc::new(vec![DiffLineView {
             kind: DiffLineKind::Added,
             old_line: None,
             new_line: Some(1),
             content: "pub mod stage;".into(),
             tokens: Vec::new(),
             inline_changes: Vec::new(),
-        }],
+        }]),
     };
 
     // Settled turn with 6s thinking -> tool call -> terminal reply, plus a pending permission!

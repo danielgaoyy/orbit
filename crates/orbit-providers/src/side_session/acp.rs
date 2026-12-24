@@ -7,13 +7,14 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use base64::Engine as _;
 use orbit_protocol::{
-    ProviderKind, SideQuestionContextStrategy, SideQuestionStepStatus, SideQuestionWriteBlockNotice,
+    ProviderKind, ReasoningEffort, SideQuestionContextStrategy, SideQuestionStepStatus,
+    SideQuestionWriteBlockNotice,
 };
 use serde_json::{Value, json};
 use tokio::io::BufReader;
 use tokio::process::ChildStdin;
 use tokio::sync::{Mutex, Notify, mpsc};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use super::clock::SideTurnClock;
 use super::process::{
@@ -28,6 +29,11 @@ use super::{
 };
 use crate::acp_callbacks::{AcpCallbackHost, AcpCallbackOutcome, JSONRPC_PERMISSION_DENIED};
 use crate::acp_providers::acp_spawn_args;
+use crate::antigravity::{
+    build_agy_model_config_requests, normalize_agy_base_model_id, parse_agy_config_option_value,
+    parse_agy_fast_mode_config_value, resolve_agy_wire_model_id_with_default,
+    strip_trailing_effort_suffix,
+};
 
 static AGY_SIDE_STARTUP_LOCK: std::sync::LazyLock<Mutex<()>> =
     std::sync::LazyLock::new(|| Mutex::new(()));
@@ -234,6 +240,193 @@ pub(super) async fn spawn_acp_warm_side_session(
         }
     };
 
+    let effective_model = if cfg.provider == ProviderKind::Antigravity {
+        match configure_antigravity_side_session(
+            &mut proc.stdin,
+            &mut proc.stdout_lines,
+            &mut next_rpc_id,
+            &session_id,
+            &sess_val,
+            cfg.model.as_deref(),
+            cfg.effort,
+            cfg.fast_mode,
+        )
+        .await
+        {
+            Ok(model) => model,
+            Err(err) => {
+                let _ =
+                    orbit_shim::process::terminate_child_process_group(&mut proc.child, None).await;
+                proc.stderr_task.abort();
+                return Err(err);
+            }
+        }
+    } else {
+        let mut config_options = crate::acp::protocol::parse_config_options(&sess_val);
+        let has_native_models = sess_val.get("models").is_some_and(Value::is_object);
+        let server_current_model =
+            crate::acp::protocol::extract_current_model_from_session(&sess_val);
+        let mut model_applied = false;
+
+        if let Some(model) = cfg
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !crate::acp::protocol::model_config_matches_current(
+                &config_options,
+                server_current_model.as_deref(),
+                model,
+            )
+            && !(model.eq_ignore_ascii_case("default") || model.eq_ignore_ascii_case("auto"))
+        {
+            let use_cfg = (!has_native_models
+                && crate::acp::protocol::has_model_config_option(&config_options))
+                || cfg.provider == ProviderKind::Dsh;
+            if use_cfg {
+                if let Some((cfg_id, cfg_val)) =
+                    crate::acp::protocol::find_model_config_option(&config_options, model)
+                {
+                    let mid = next_rpc_id;
+                    next_rpc_id += 1;
+                    let set_cfg = json!({
+                        "jsonrpc": "2.0",
+                        "id": mid,
+                        "method": "session/set_config_option",
+                        "params": {
+                            "sessionId": session_id,
+                            "configId": cfg_id,
+                            "value": cfg_val
+                        }
+                    })
+                    .to_string();
+                    match send_acp_rpc_expect_result(
+                        &mut proc.stdin,
+                        &mut proc.stdout_lines,
+                        &set_cfg,
+                        mid,
+                    )
+                    .await
+                    {
+                        Ok(resp) => {
+                            model_applied = true;
+                            let updated = crate::acp::protocol::parse_config_options(&resp);
+                            if !updated.is_empty() {
+                                config_options = updated;
+                            }
+                        }
+                        Err(AcpRpcError::Rejected(err)) => {
+                            warn!(
+                                provider = %cfg.provider.slug(),
+                                model,
+                                error = %err,
+                                "ACP side session/set_config_option(model) rejected"
+                            );
+                        }
+                        Err(AcpRpcError::Fatal(err)) => {
+                            let _ = orbit_shim::process::terminate_child_process_group(
+                                &mut proc.child,
+                                None,
+                            )
+                            .await;
+                            proc.stderr_task.abort();
+                            return Err(err);
+                        }
+                    }
+                }
+            } else {
+                let mid = next_rpc_id;
+                next_rpc_id += 1;
+                let set_model = json!({
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "method": "session/set_model",
+                    "params": { "sessionId": session_id, "modelId": model }
+                })
+                .to_string();
+                match send_acp_rpc_expect_result(
+                    &mut proc.stdin,
+                    &mut proc.stdout_lines,
+                    &set_model,
+                    mid,
+                )
+                .await
+                {
+                    Ok(_) => {
+                        model_applied = true;
+                    }
+                    Err(AcpRpcError::Rejected(err)) => {
+                        warn!(
+                            provider = %cfg.provider.slug(),
+                            model,
+                            error = %err,
+                            "ACP side session/set_model rejected"
+                        );
+                    }
+                    Err(AcpRpcError::Fatal(err)) => {
+                        let _ = orbit_shim::process::terminate_child_process_group(
+                            &mut proc.child,
+                            None,
+                        )
+                        .await;
+                        proc.stderr_task.abort();
+                        return Err(err);
+                    }
+                }
+            }
+        }
+
+        if let Some(eff) = cfg.effort
+            && let Some((opt_id, opt_val)) =
+                crate::acp::protocol::find_effort_config_option(&config_options, eff)
+        {
+            let eid = next_rpc_id;
+            next_rpc_id += 1;
+            let set_effort = json!({
+                "jsonrpc": "2.0",
+                "id": eid,
+                "method": "session/set_config_option",
+                "params": {
+                    "sessionId": session_id,
+                    "configId": opt_id,
+                    "value": opt_val
+                }
+            })
+            .to_string();
+            match send_acp_rpc_expect_result(
+                &mut proc.stdin,
+                &mut proc.stdout_lines,
+                &set_effort,
+                eid,
+            )
+            .await
+            {
+                Ok(_) => {}
+                Err(AcpRpcError::Rejected(err)) => {
+                    warn!(
+                        provider = %cfg.provider.slug(),
+                        effort = ?eff,
+                        error = %err,
+                        "ACP side session/set_config_option(effort) rejected"
+                    );
+                }
+                Err(AcpRpcError::Fatal(err)) => {
+                    let _ =
+                        orbit_shim::process::terminate_child_process_group(&mut proc.child, None)
+                            .await;
+                    proc.stderr_task.abort();
+                    return Err(err);
+                }
+            }
+        }
+
+        if model_applied {
+            cfg.model.clone().or(server_current_model)
+        } else {
+            server_current_model.or_else(|| cfg.model.clone())
+        }
+    };
+
     if let Some(modes) = sess_val
         .pointer("/modes/availableModes")
         .and_then(Value::as_array)
@@ -250,89 +443,27 @@ pub(super) async fn spawn_acp_warm_side_session(
             "params": { "sessionId": session_id, "modeId": "plan" }
         })
         .to_string();
-        let _ = write_ndjson_line(&mut proc.stdin, &set_mode).await;
-        let _ = wait_acp_rpc_response(&mut proc.stdout_lines, mid).await;
-    }
-
-    let mut config_options = crate::acp::protocol::parse_config_options(&sess_val);
-    let has_native_models = sess_val.get("models").is_some_and(Value::is_object);
-    let server_current_model = crate::acp::protocol::extract_current_model_from_session(&sess_val);
-
-    if let Some(ref model) = cfg.model
-        && !model.trim().is_empty()
-        && !crate::acp::protocol::model_config_matches_current(
-            &config_options,
-            server_current_model.as_deref(),
-            model,
-        )
-        && !(model.trim().eq_ignore_ascii_case("default")
-            || model.trim().eq_ignore_ascii_case("auto"))
-    {
-        let mid = next_rpc_id;
-        next_rpc_id += 1;
-        let use_cfg = (!has_native_models
-            && crate::acp::protocol::has_model_config_option(&config_options))
-            || cfg.provider == ProviderKind::Dsh;
-        if use_cfg {
-            if let Some((cfg_id, cfg_val)) =
-                crate::acp::protocol::find_model_config_option(&config_options, model)
-            {
-                let set_cfg = json!({
-                    "jsonrpc": "2.0",
-                    "id": mid,
-                    "method": "session/set_config_option",
-                    "params": {
-                        "sessionId": session_id,
-                        "configId": cfg_id,
-                        "value": cfg_val
-                    }
-                })
-                .to_string();
-                let _ = write_ndjson_line(&mut proc.stdin, &set_cfg).await;
-                if let Ok(resp) = wait_acp_rpc_response(&mut proc.stdout_lines, mid).await {
-                    let updated = crate::acp::protocol::parse_config_options(&resp);
-                    if !updated.is_empty() {
-                        config_options = updated;
-                    }
-                }
+        match send_acp_rpc_expect_result(&mut proc.stdin, &mut proc.stdout_lines, &set_mode, mid)
+            .await
+        {
+            Ok(_) => {}
+            Err(AcpRpcError::Rejected(err)) => {
+                warn!(
+                    provider = %cfg.provider.slug(),
+                    error = %err,
+                    "ACP side session/set_mode(plan) rejected"
+                );
             }
-        } else {
-            let set_model = json!({
-                "jsonrpc": "2.0",
-                "id": mid,
-                "method": "session/set_model",
-                "params": { "sessionId": session_id, "modelId": model }
-            })
-            .to_string();
-            let _ = write_ndjson_line(&mut proc.stdin, &set_model).await;
-            let _ = wait_acp_rpc_response(&mut proc.stdout_lines, mid).await;
+            Err(AcpRpcError::Fatal(err)) => {
+                let _ =
+                    orbit_shim::process::terminate_child_process_group(&mut proc.child, None).await;
+                proc.stderr_task.abort();
+                return Err(err);
+            }
         }
     }
 
-    if let Some(eff) = cfg.effort
-        && let Some((opt_id, opt_val)) =
-            crate::acp::protocol::find_effort_config_option(&config_options, eff)
-    {
-        let eid = next_rpc_id;
-        next_rpc_id += 1;
-        let set_effort = json!({
-            "jsonrpc": "2.0",
-            "id": eid,
-            "method": "session/set_config_option",
-            "params": {
-                "sessionId": session_id,
-                "configId": opt_id,
-                "value": opt_val
-            }
-        })
-        .to_string();
-        let _ = write_ndjson_line(&mut proc.stdin, &set_effort).await;
-        let _ = wait_acp_rpc_response(&mut proc.stdout_lines, eid).await;
-    }
-
     drop(_agy_guard);
-
-    let effective_model = cfg.model.clone().or(server_current_model);
 
     let meta = WarmSideMetadata {
         strategy,
@@ -451,7 +582,9 @@ async fn open_fresh_acp_side_session(
     })
     .to_string();
     write_ndjson_line(stdin, &new_req).await?;
-    let val = wait_acp_rpc_response(stdout_lines, new_id).await?;
+    let val = wait_acp_rpc_response(stdout_lines, new_id)
+        .await
+        .map_err(|e| e.to_string())?;
     let sid = val
         .get("sessionId")
         .and_then(Value::as_str)
@@ -461,15 +594,255 @@ async fn open_fresh_acp_side_session(
     Ok((sid, val))
 }
 
+/// Apply Antigravity model, thinking effort, and fast-mode configuration on a newly opened
+/// `/btw` ACP session, mirroring `antigravity::open_agy_session` so normalized base IDs like
+/// `gemini-4-neon` + `xhigh` resolve to the wire ID (`gemini-4-neon-xhigh`) expected by `agy acp`.
+#[allow(clippy::too_many_arguments)]
+async fn configure_antigravity_side_session(
+    stdin: &mut ChildStdin,
+    stdout_lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    next_rpc_id: &mut i64,
+    session_id: &str,
+    sess_val: &Value,
+    requested_model: Option<&str>,
+    requested_effort: Option<ReasoningEffort>,
+    fast_mode: bool,
+) -> Result<Option<String>, String> {
+    let available_model_ids: HashSet<String> = sess_val
+        .pointer("/models/availableModels")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.get("modelId").and_then(Value::as_str))
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let canonical_base_ids: HashSet<String> = sess_val
+        .get("configOptions")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .find(|opt| opt.get("id").and_then(Value::as_str) == Some("model"))
+        })
+        .and_then(|opt| opt.get("options"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.get("value").and_then(Value::as_str))
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let raw_initial_model = sess_val
+        .pointer("/models/currentModelId")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+
+    let initial_server_base = raw_initial_model
+        .as_deref()
+        .map(|m| normalize_agy_base_model_id(m, &canonical_base_ids))
+        .or_else(|| parse_agy_config_option_value(sess_val, "model"));
+
+    let session_default_effort = parse_agy_config_option_value(sess_val, "thought_level")
+        .and_then(|s| ReasoningEffort::from_slug(&s))
+        .or_else(|| {
+            raw_initial_model
+                .as_deref()
+                .and_then(|m| strip_trailing_effort_suffix(m).1)
+        });
+
+    let requested_model = requested_model.map(str::trim).filter(|s| !s.is_empty());
+    let requested_suffix_effort = requested_model
+        .filter(|m| !canonical_base_ids.contains(*m))
+        .and_then(|m| strip_trailing_effort_suffix(m).1);
+    let effective_requested_effort = requested_effort.or(requested_suffix_effort);
+    let requested_base =
+        requested_model.map(|m| normalize_agy_base_model_id(m, &canonical_base_ids));
+
+    let skip_set_model = effective_requested_effort.is_none()
+        && requested_base.is_some()
+        && initial_server_base.as_deref() == requested_base.as_deref();
+
+    let mut model_applied = skip_set_model;
+    if !skip_set_model
+        && (requested_model.is_some() || effective_requested_effort.is_some())
+        && let Some(base_m) = requested_model
+            .map(ToOwned::to_owned)
+            .or_else(|| initial_server_base.clone())
+    {
+        let has_model_config_option = sess_val
+            .get("configOptions")
+            .and_then(Value::as_array)
+            .is_some_and(|opts| {
+                opts.iter()
+                    .any(|o| o.get("id").and_then(Value::as_str) == Some("model"))
+            });
+
+        if !available_model_ids.is_empty() {
+            let wire_model_id = resolve_agy_wire_model_id_with_default(
+                &base_m,
+                effective_requested_effort,
+                session_default_effort,
+                &available_model_ids,
+                &canonical_base_ids,
+            );
+            let mid = *next_rpc_id;
+            *next_rpc_id += 1;
+            let set_model = json!({
+                "jsonrpc": "2.0",
+                "id": mid,
+                "method": "session/set_model",
+                "params": { "sessionId": session_id, "modelId": wire_model_id }
+            })
+            .to_string();
+            match send_acp_rpc_expect_result(stdin, stdout_lines, &set_model, mid).await {
+                Ok(_) => {
+                    model_applied = true;
+                }
+                Err(AcpRpcError::Rejected(err)) => {
+                    warn!(
+                        model = %wire_model_id,
+                        error = %err,
+                        "Antigravity side session/set_model rejected"
+                    );
+                }
+                Err(AcpRpcError::Fatal(err)) => return Err(err),
+            }
+        } else if has_model_config_option {
+            let normalized_target = requested_base.as_deref().unwrap_or(&base_m);
+            let reqs = build_agy_model_config_requests(
+                session_id,
+                normalized_target,
+                effective_requested_effort,
+                &available_model_ids,
+                &canonical_base_ids,
+                next_rpc_id,
+            );
+            for (rid, req) in reqs {
+                let is_model_req =
+                    req.pointer("/params/configId").and_then(Value::as_str) == Some("model");
+                match send_acp_rpc_expect_result(stdin, stdout_lines, &req.to_string(), rid).await {
+                    Ok(_) => {
+                        if is_model_req {
+                            model_applied = true;
+                        }
+                    }
+                    Err(AcpRpcError::Rejected(err)) => {
+                        warn!(
+                            model = %normalized_target,
+                            error = %err,
+                            "Antigravity side session/set_config_option rejected"
+                        );
+                        if is_model_req {
+                            // Do not leak the rejected model's effort onto the fallback model.
+                            break;
+                        }
+                    }
+                    Err(AcpRpcError::Fatal(err)) => return Err(err),
+                }
+            }
+        } else if let Some(raw_model) = requested_model {
+            let mid = *next_rpc_id;
+            *next_rpc_id += 1;
+            let set_model = json!({
+                "jsonrpc": "2.0",
+                "id": mid,
+                "method": "session/set_model",
+                "params": { "sessionId": session_id, "modelId": raw_model }
+            })
+            .to_string();
+            match send_acp_rpc_expect_result(stdin, stdout_lines, &set_model, mid).await {
+                Ok(_) => {
+                    model_applied = true;
+                }
+                Err(AcpRpcError::Rejected(err)) => {
+                    warn!(
+                        model = raw_model,
+                        error = %err,
+                        "Antigravity side session/set_model rejected (empty model catalog)"
+                    );
+                }
+                Err(AcpRpcError::Fatal(err)) => return Err(err),
+            }
+        }
+    }
+
+    if let Some(advertised_fast) = parse_agy_fast_mode_config_value(sess_val)
+        && advertised_fast != fast_mode
+    {
+        let mid = *next_rpc_id;
+        *next_rpc_id += 1;
+        let set_fast = json!({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "method": "session/set_config_option",
+            "params": {
+                "sessionId": session_id,
+                "configId": "fast_mode",
+                "value": if fast_mode { "on" } else { "off" }
+            }
+        })
+        .to_string();
+        match send_acp_rpc_expect_result(stdin, stdout_lines, &set_fast, mid).await {
+            Ok(_) => {}
+            Err(AcpRpcError::Rejected(err)) => {
+                warn!(
+                    fast_mode,
+                    error = %err,
+                    "Antigravity side session/set_config_option(fast_mode) rejected"
+                );
+            }
+            Err(AcpRpcError::Fatal(err)) => return Err(err),
+        }
+    }
+
+    if model_applied {
+        Ok(requested_base
+            .or(initial_server_base)
+            .or_else(|| requested_model.map(ToOwned::to_owned)))
+    } else {
+        Ok(initial_server_base)
+    }
+}
+
+#[derive(Debug)]
+enum AcpRpcError {
+    Rejected(String),
+    Fatal(String),
+}
+
+impl std::fmt::Display for AcpRpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rejected(msg) | Self::Fatal(msg) => f.write_str(msg),
+        }
+    }
+}
+
+async fn send_acp_rpc_expect_result(
+    stdin: &mut ChildStdin,
+    stdout_lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    payload: &str,
+    expected_id: i64,
+) -> Result<Value, AcpRpcError> {
+    write_ndjson_line(stdin, payload)
+        .await
+        .map_err(AcpRpcError::Fatal)?;
+    wait_acp_rpc_response(stdout_lines, expected_id).await
+}
+
 async fn wait_acp_rpc_response(
     stdout_lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
     expected_id: i64,
-) -> Result<Value, String> {
+) -> Result<Value, AcpRpcError> {
     tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
         while let Some(line) = stdout_lines
             .next_line()
             .await
-            .map_err(|e| format!("ACP stdout read failed: {e}"))?
+            .map_err(|e| AcpRpcError::Fatal(format!("ACP stdout read failed: {e}")))?
         {
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -485,15 +858,17 @@ async fn wait_acp_rpc_response(
                         .get("message")
                         .and_then(Value::as_str)
                         .unwrap_or("ACP RPC error");
-                    return Err(msg.to_string());
+                    return Err(AcpRpcError::Rejected(msg.to_string()));
                 }
                 return Ok(v.get("result").cloned().unwrap_or(Value::Null));
             }
         }
-        Err("ACP side worker exited during handshake".to_string())
+        Err(AcpRpcError::Fatal(
+            "ACP side worker exited during handshake".to_string(),
+        ))
     })
     .await
-    .map_err(|_| "ACP side handshake timed out".to_string())?
+    .map_err(|_| AcpRpcError::Fatal("ACP side handshake timed out".to_string()))?
 }
 
 async fn send_acp_side_permission_denied(
@@ -1267,6 +1642,100 @@ done
             .await
             .expect("finish Antigravity isolated-slot side turn");
         assert_eq!(outcome.full_text, "ok from slot_2");
+
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn antigravity_side_worker_resolves_wire_model_with_effort_before_plan_mode() {
+        let dir =
+            std::env::temp_dir().join(format!("orbit_side_agy_model_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create fixture directory");
+        let log_file = dir.join("rpc.log");
+        let executable = dir.join("mock-agy-model");
+        std::fs::write(
+            &executable,
+            format!(
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "{log_file}"
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"agentCapabilities":{{}}}}}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"s-agy","models":{{"currentModelId":"gemini-4-neon-high","availableModels":[{{"modelId":"gemini-4-neon-high"}},{{"modelId":"gemini-4-neon-xhigh"}}]}},"modes":{{"currentModeId":"default","availableModes":[{{"id":"default"}},{{"id":"plan"}}]}},"configOptions":[{{"id":"model","currentValue":"gemini-4-neon","options":[{{"value":"gemini-4-neon"}}]}},{{"id":"thought_level","currentValue":"high","options":[{{"value":"high"}},{{"value":"xhigh"}}]}}]}}}}'
+      ;;
+    *'"method":"session/set_model"'*'"modelId":"gemini-4-neon-xhigh"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{}}}}'
+      ;;
+    *'"method":"session/set_model"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":3,"error":{{"code":-32602,"message":"Unknown model ID"}}}}'
+      ;;
+    *'"method":"session/set_mode"'*'"modeId":"plan"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":4,"result":{{}}}}'
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s-agy","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"wired xhigh ok"}}}}}}}}' '{{"jsonrpc":"2.0","id":5,"result":{{"stopReason":"end_turn"}}}}'
+      ;;
+  esac
+done
+"#,
+                log_file = log_file.display()
+            ),
+        )
+        .expect("write mock agy model fixture");
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fixture");
+
+        let mut cfg = sample_cfg(None);
+        cfg.provider = ProviderKind::Antigravity;
+        cfg.executable = executable;
+        cfg.cwd = dir.clone();
+        cfg.model = Some("gemini-4-neon".into());
+        cfg.effort = Some(ReasoningEffort::Xhigh);
+
+        let handle =
+            tokio::time::timeout(Duration::from_secs(5), spawn_warm_side_session(cfg, None))
+                .await
+                .expect("complete Antigravity side handshake")
+                .expect("spawn Antigravity side worker");
+        assert_eq!(
+            handle.meta.effective_model.as_deref(),
+            Some("gemini-4-neon")
+        );
+
+        let (event_tx, _events) = mpsc::unbounded_channel();
+        let outcome = handle
+            .run_turn(
+                WarmSideTurnRequest {
+                    prompt: "check wire model".into(),
+                    attachment_paths: Vec::new(),
+                    model: None,
+                    effort: None,
+                    timeouts: SideTurnTimeouts::new(
+                        Duration::from_secs(5),
+                        Duration::from_secs(10),
+                    ),
+                },
+                event_tx,
+            )
+            .await
+            .expect("finish Antigravity side turn");
+        assert_eq!(outcome.full_text, "wired xhigh ok");
+
+        let log = std::fs::read_to_string(&log_file).expect("read rpc log");
+        let set_model_pos = log
+            .find(r#""modelId":"gemini-4-neon-xhigh""#)
+            .expect("expected resolved wire modelId gemini-4-neon-xhigh");
+        let set_mode_pos = log
+            .find(r#""modeId":"plan""#)
+            .expect("expected session/set_mode plan");
+        assert!(
+            set_model_pos < set_mode_pos,
+            "session/set_model must be sent before session/set_mode(plan)"
+        );
 
         handle.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);

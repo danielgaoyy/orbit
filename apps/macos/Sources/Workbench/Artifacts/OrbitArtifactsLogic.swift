@@ -302,21 +302,136 @@ indirect enum OrbitJsonTreeValue: Sendable {
     }
 }
 
+struct OrbitJsonFlatRow: Identifiable, Equatable {
+    enum Kind: Equatable {
+        case objectHeader(count: Int, isExpanded: Bool)
+        case arrayHeader(count: Int, isExpanded: Bool)
+        case stringLeaf(String)
+        case numberLeaf(String)
+        case boolLeaf(Bool)
+        case nullLeaf
+    }
+
+    let id: String
+    let depth: Int
+    let key: String?
+    let kind: Kind
+}
+
+enum OrbitJsonTreeFlattener {
+    /// Auto-expands shallow top-level nodes up to a bounded visible row budget so large JSON
+    /// payloads open instantaneously without eagerly expanding thousands of nested nodes.
+    static func defaultExpandedPaths(for root: OrbitJsonTreeValue, maxInitialNodes: Int = 80) -> Set<String> {
+        var expanded = Set<String>()
+        var budget = max(1, maxInitialNodes)
+        var queue: [(path: String, value: OrbitJsonTreeValue, depth: Int)] = [("root", root, 0)]
+        var cursor = 0
+        while cursor < queue.count, budget > 0 {
+            let item = queue[cursor]
+            cursor += 1
+            guard item.depth <= 2 else { continue }
+            switch item.value {
+            case let .object(pairs):
+                guard item.depth == 0 || pairs.count <= budget else { continue }
+                expanded.insert(item.path)
+                budget = max(0, budget - pairs.count)
+                for (idx, pair) in pairs.enumerated() where item.depth < 2 {
+                    queue.append(("\(item.path).o\(idx)", pair.1, item.depth + 1))
+                }
+            case let .array(items):
+                guard item.depth == 0 || items.count <= budget else { continue }
+                expanded.insert(item.path)
+                budget = max(0, budget - items.count)
+                for (idx, child) in items.enumerated() where item.depth < 2 {
+                    queue.append(("\(item.path).a\(idx)", child, item.depth + 1))
+                }
+            default:
+                break
+            }
+        }
+        return expanded
+    }
+
+    static func flatten(
+        root: OrbitJsonTreeValue,
+        expandedPaths: Set<String>
+    ) -> [OrbitJsonFlatRow] {
+        var rows: [OrbitJsonFlatRow] = []
+        rows.reserveCapacity(64)
+
+        func visit(path: String, key: String?, value: OrbitJsonTreeValue, depth: Int) {
+            switch value {
+            case let .object(pairs):
+                let isExpanded = expandedPaths.contains(path)
+                rows.append(OrbitJsonFlatRow(
+                    id: path,
+                    depth: depth,
+                    key: key,
+                    kind: .objectHeader(count: pairs.count, isExpanded: isExpanded)
+                ))
+                if isExpanded {
+                    for (idx, pair) in pairs.enumerated() {
+                        visit(path: "\(path).o\(idx)", key: pair.0, value: pair.1, depth: depth + 1)
+                    }
+                }
+            case let .array(items):
+                let isExpanded = expandedPaths.contains(path)
+                rows.append(OrbitJsonFlatRow(
+                    id: path,
+                    depth: depth,
+                    key: key,
+                    kind: .arrayHeader(count: items.count, isExpanded: isExpanded)
+                ))
+                if isExpanded {
+                    for (idx, item) in items.enumerated() {
+                        visit(path: "\(path).a\(idx)", key: "[\(idx)]", value: item, depth: depth + 1)
+                    }
+                }
+            case let .string(str):
+                rows.append(OrbitJsonFlatRow(id: path, depth: depth, key: key, kind: .stringLeaf(str)))
+            case let .number(num):
+                rows.append(OrbitJsonFlatRow(id: path, depth: depth, key: key, kind: .numberLeaf(num)))
+            case let .bool(flag):
+                rows.append(OrbitJsonFlatRow(id: path, depth: depth, key: key, kind: .boolLeaf(flag)))
+            case .null:
+                rows.append(OrbitJsonFlatRow(id: path, depth: depth, key: key, kind: .nullLeaf))
+            }
+        }
+
+        visit(path: "root", key: nil, value: root, depth: 0)
+        return rows
+    }
+}
+
 struct OrbitArtifactJsonTreeView: View {
     let rawJson: String
     let cacheKey: String
     let palette: OrbitPalette
 
     @State private var parsedRoot: OrbitJsonTreeValue? = nil
+    @State private var expandedPaths: Set<String> = []
+    @State private var flatRows: [OrbitJsonFlatRow] = []
+    @State private var didFinishParse: Bool = false
     @State private var lastParsedKey: String = ""
 
     var body: some View {
         ScrollView {
-            if let root = parsedRoot {
-                OrbitJsonTreeNodeRow(key: nil, value: root, palette: palette, depth: 0)
-                    .padding(12)
+            if parsedRoot != nil {
+                LazyVStack(alignment: .leading, spacing: 3) {
+                    ForEach(flatRows) { row in
+                        jsonFlatRowView(row)
+                    }
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } else if !didFinishParse {
+                OrbitInspectorStateView(
+                    kind: .loading,
+                    title: OrbitL10n.tr("Loading…"),
+                    palette: palette
+                )
             } else {
-                Text(rawJson)
+                Text(rawJson.count > 65_536 ? String(rawJson.prefix(65_536)) + "\n…" : rawJson)
                     .font(.system(size: 13, design: .monospaced))
                     .foregroundStyle(palette.fgPrimary)
                     .textSelection(.enabled)
@@ -326,92 +441,104 @@ struct OrbitArtifactJsonTreeView: View {
         }
         .background(palette.code)
         .task(id: cacheKey) {
-            guard cacheKey != lastParsedKey else { return }
-            let raw = rawJson
-            let parsed = await Task.detached(priority: .userInitiated) {
-                OrbitJsonTreeValue.parse(raw)
-            }.value
-            guard !Task.isCancelled else { return }
-            parsedRoot = parsed
-            lastParsedKey = cacheKey
-        }
-    }
-}
-
-private struct OrbitJsonTreeNodeRow: View {
-    let key: String?
-    let value: OrbitJsonTreeValue
-    let palette: OrbitPalette
-    let depth: Int
-    @State private var isExpanded: Bool = true
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            switch value {
-            case let .object(pairs):
-                Button { isExpanded.toggle() } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(palette.fgMuted)
-                        if let key {
-                            Text("\"\(key)\":")
-                                .foregroundStyle(palette.fgPrimary)
-                        }
-                        Text(isExpanded ? "{" : "{ \(pairs.count) keys }")
-                            .foregroundStyle(palette.fgMuted)
-                    }
-                    .font(.system(size: 13, design: .monospaced))
+            if cacheKey == lastParsedKey {
+                if !didFinishParse {
+                    didFinishParse = true
                 }
-                .buttonStyle(.plain)
-                if isExpanded {
-                    VStack(alignment: .leading, spacing: 3) {
-                        ForEach(Array(pairs.enumerated()), id: \.offset) { _, pair in
-                            OrbitJsonTreeNodeRow(key: pair.0, value: pair.1, palette: palette, depth: depth + 1)
-                        }
-                    }
-                    .padding(.leading, 14)
-                }
-
-            case let .array(items):
-                Button { isExpanded.toggle() } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(palette.fgMuted)
-                        if let key {
-                            Text("\"\(key)\":")
-                                .foregroundStyle(palette.fgPrimary)
-                        }
-                        Text(isExpanded ? "[" : "[ \(items.count) items ]")
-                            .foregroundStyle(palette.fgMuted)
-                    }
-                    .font(.system(size: 13, design: .monospaced))
-                }
-                .buttonStyle(.plain)
-                if isExpanded {
-                    VStack(alignment: .leading, spacing: 3) {
-                        ForEach(Array(items.enumerated()), id: \.offset) { idx, item in
-                            OrbitJsonTreeNodeRow(key: "[\(idx)]", value: item, palette: palette, depth: depth + 1)
-                        }
-                    }
-                    .padding(.leading, 14)
-                }
-
-            case let .string(str):
-                leafRow(valueText: "\"\(str)\"", color: palette.fgSecondary)
-            case let .number(num):
-                leafRow(valueText: num, color: palette.fgPrimary)
-            case let .bool(flag):
-                leafRow(valueText: flag ? "true" : "false", color: palette.fgPrimary)
-            case .null:
-                leafRow(valueText: "null", color: palette.fgFaint)
+                return
             }
+            didFinishParse = false
+            lastParsedKey = ""
+            parsedRoot = nil
+            expandedPaths = []
+            flatRows = []
+            let raw = rawJson
+            let worker = Task.detached(priority: .userInitiated) { () -> (OrbitJsonTreeValue?, Set<String>, [OrbitJsonFlatRow]) in
+                guard !Task.isCancelled, let parsed = OrbitJsonTreeValue.parse(raw) else {
+                    return (nil, [], [])
+                }
+                let expanded = OrbitJsonTreeFlattener.defaultExpandedPaths(for: parsed)
+                let rows = OrbitJsonTreeFlattener.flatten(root: parsed, expandedPaths: expanded)
+                return (parsed, expanded, rows)
+            }
+            let result = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
+            guard !Task.isCancelled else { return }
+            parsedRoot = result.0
+            expandedPaths = result.1
+            flatRows = result.2
+            didFinishParse = true
+            lastParsedKey = cacheKey
         }
     }
 
     @ViewBuilder
-    private func leafRow(valueText: String, color: Color) -> some View {
+    private func jsonFlatRowView(_ row: OrbitJsonFlatRow) -> some View {
+        let indent = CGFloat(row.depth) * 14.0
+        Group {
+            switch row.kind {
+            case let .objectHeader(count, isExpanded):
+                Button { togglePath(row.id) } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(palette.fgMuted)
+                        if let key = row.key {
+                            Text("\"\(key)\":")
+                                .foregroundStyle(palette.fgPrimary)
+                        }
+                        Text(isExpanded ? "{" : "{ \(count) keys }")
+                            .foregroundStyle(palette.fgMuted)
+                    }
+                    .font(.system(size: 13, design: .monospaced))
+                }
+                .buttonStyle(.plain)
+
+            case let .arrayHeader(count, isExpanded):
+                Button { togglePath(row.id) } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(palette.fgMuted)
+                        if let key = row.key {
+                            Text("\"\(key)\":")
+                                .foregroundStyle(palette.fgPrimary)
+                        }
+                        Text(isExpanded ? "[" : "[ \(count) items ]")
+                            .foregroundStyle(palette.fgMuted)
+                    }
+                    .font(.system(size: 13, design: .monospaced))
+                }
+                .buttonStyle(.plain)
+
+            case let .stringLeaf(str):
+                leafRow(key: row.key, valueText: "\"\(str)\"", color: palette.fgSecondary)
+            case let .numberLeaf(num):
+                leafRow(key: row.key, valueText: num, color: palette.fgPrimary)
+            case let .boolLeaf(flag):
+                leafRow(key: row.key, valueText: flag ? "true" : "false", color: palette.fgPrimary)
+            case .nullLeaf:
+                leafRow(key: row.key, valueText: "null", color: palette.fgFaint)
+            }
+        }
+        .padding(.leading, indent)
+    }
+
+    private func togglePath(_ path: String) {
+        guard let parsedRoot else { return }
+        if expandedPaths.contains(path) {
+            expandedPaths.remove(path)
+        } else {
+            expandedPaths.insert(path)
+        }
+        flatRows = OrbitJsonTreeFlattener.flatten(root: parsedRoot, expandedPaths: expandedPaths)
+    }
+
+    @ViewBuilder
+    private func leafRow(key: String?, valueText: String, color: Color) -> some View {
         HStack(alignment: .top, spacing: 5) {
             if let key {
                 Text("\"\(key)\":")
@@ -431,40 +558,70 @@ struct OrbitArtifactCsvTableView: View {
     let delimiter: Character
     let palette: OrbitPalette
 
-    @State private var cachedRows: [[String]] = []
+    @State private var headerRow: [String] = []
+    @State private var bodyRows: [[String]] = []
+    @State private var columnWidths: [CGFloat] = []
     @State private var lastParsedKey: String = ""
 
-    var body: some View {
-        let rows = cachedRows
-        ScrollView([.vertical, .horizontal]) {
-            if let header = rows.first {
-                VStack(alignment: .leading, spacing: 0) {
-                    HStack(spacing: 0) {
-                        ForEach(Array(header.enumerated()), id: \.offset) { _, col in
-                            Text(col)
-                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(palette.fgPrimary)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .frame(minWidth: 110, alignment: .leading)
-                        }
-                    }
-                    .background(palette.drawer)
-                    OrbitMacHairline()
+    nonisolated static func computeColumnWidths(rows: [[String]]) -> [CGFloat] {
+        let colCount = rows.map(\.count).max() ?? 0
+        guard colCount > 0 else { return [] }
+        var maxChars = Array(repeating: 0, count: colCount)
+        for row in rows.prefix(500) {
+            for col in 0..<min(colCount, row.count) {
+                let len = min(40, row[col].count)
+                if len > maxChars[col] {
+                    maxChars[col] = len
+                }
+            }
+        }
+        return maxChars.map { chars in
+            min(280, max(110, CGFloat(chars) * 7.2 + 24))
+        }
+    }
 
-                    ForEach(Array(rows.dropFirst().enumerated()), id: \.offset) { rIdx, row in
-                        HStack(spacing: 0) {
-                            ForEach(Array(row.enumerated()), id: \.offset) { _, cell in
-                                Text(cell)
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundStyle(palette.fgSecondary)
-                                    .textSelection(.enabled)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .frame(minWidth: 110, alignment: .leading)
+    var body: some View {
+        ScrollView([.vertical, .horizontal]) {
+            if !headerRow.isEmpty {
+                let widths = columnWidths
+                LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
+                    Section {
+                        ForEach(bodyRows.indices, id: \.self) { rIdx in
+                            let row = bodyRows[rIdx]
+                            HStack(spacing: 0) {
+                                ForEach(widths.indices, id: \.self) { cIdx in
+                                    let cell = cIdx < row.count ? row[cIdx] : ""
+                                    Text(cell)
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundStyle(palette.fgSecondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                        .textSelection(.enabled)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .frame(width: widths[cIdx], alignment: .leading)
+                                }
                             }
+                            .background(rIdx.isMultiple(of: 2) ? palette.canvas : palette.elevated.opacity(0.6))
                         }
-                        .background(rIdx.isMultiple(of: 2) ? palette.canvas : palette.elevated.opacity(0.6))
+                    } header: {
+                        VStack(alignment: .leading, spacing: 0) {
+                            HStack(spacing: 0) {
+                                ForEach(widths.indices, id: \.self) { cIdx in
+                                    let col = cIdx < headerRow.count ? headerRow[cIdx] : ""
+                                    Text(col)
+                                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(palette.fgPrimary)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .frame(width: widths[cIdx], alignment: .leading)
+                                }
+                            }
+                            .background(palette.drawer)
+                            OrbitMacHairline()
+                        }
                     }
                 }
                 .overlay(
@@ -481,11 +638,17 @@ struct OrbitArtifactCsvTableView: View {
             guard fullKey != lastParsedKey else { return }
             let raw = rawCsv
             let sep = delimiter
-            let parsed: [[String]] = await Task.detached(priority: .userInitiated) {
-                OrbitArtifactCsvParserLogic.parseRows(rawCsv: raw, delimiter: sep)
+            let result: ([String], [[String]], [CGFloat]) = await Task.detached(priority: .userInitiated) {
+                let parsed = OrbitArtifactCsvParserLogic.parseRows(rawCsv: raw, delimiter: sep)
+                let widths = Self.computeColumnWidths(rows: parsed)
+                let header = parsed.first ?? []
+                let body = parsed.count > 1 ? Array(parsed.dropFirst()) : []
+                return (header, body, widths)
             }.value
             guard !Task.isCancelled else { return }
-            cachedRows = parsed
+            headerRow = result.0
+            bodyRows = result.1
+            columnWidths = result.2
             lastParsedKey = fullKey
         }
     }

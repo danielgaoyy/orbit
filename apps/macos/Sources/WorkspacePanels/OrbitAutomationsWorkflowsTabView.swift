@@ -140,19 +140,31 @@ extension OrbitMacAutomationsView {
                 if !isCollapsed && !wf.steps.isEmpty {
                     OrbitMacHairline()
 
-                    LazyVGrid(
-                        columns: wf.kind == .bestOfN
-                            ? [GridItem(.adaptive(minimum: 260), spacing: 10)]
-                            : [GridItem(.flexible())],
-                        spacing: 8
-                    ) {
-                        ForEach(visibleSteps, id: \.stepId) { step in
-                            workflowStepCard(
-                                hostId: entry.hostId,
-                                workflow: wf,
-                                step: step,
-                                palette: palette
-                            )
+                    if wf.kind == .bestOfN {
+                        OrbitMacAdaptiveGridLayout(
+                            minItemWidth: 260,
+                            horizontalSpacing: 10,
+                            verticalSpacing: 8
+                        ) {
+                            ForEach(visibleSteps, id: \.stepId) { step in
+                                workflowStepCard(
+                                    hostId: entry.hostId,
+                                    workflow: wf,
+                                    step: step,
+                                    palette: palette
+                                )
+                            }
+                        }
+                    } else {
+                        VStack(alignment: .leading, spacing: 8) {
+                            ForEach(visibleSteps, id: \.stepId) { step in
+                                workflowStepCard(
+                                    hostId: entry.hostId,
+                                    workflow: wf,
+                                    step: step,
+                                    palette: palette
+                                )
+                            }
                         }
                     }
 

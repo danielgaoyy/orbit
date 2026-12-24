@@ -363,12 +363,17 @@ extension RichMarkdownView {
             if span.strikethrough {
                 attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
             }
-            if let rawUrl = span.linkUrl,
-               let safeUrl = OrbitStageLinkLogic.encodeLinkAttributeURL(rawUrl: rawUrl) {
-                attrs[.link] = safeUrl
-                attrs[.foregroundColor] = uiLink
-                attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
-                attrs[.underlineColor] = uiLink.withAlphaComponent(0.55)
+            if let rawUrl = span.linkUrl {
+                if rawUrl == "orbit-pending://link" {
+                    attrs[.foregroundColor] = uiLink.withAlphaComponent(0.82)
+                    attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
+                    attrs[.underlineColor] = uiLink.withAlphaComponent(0.35)
+                } else if let safeUrl = OrbitStageLinkLogic.encodeLinkAttributeURL(rawUrl: rawUrl) {
+                    attrs[.link] = safeUrl
+                    attrs[.foregroundColor] = uiLink
+                    attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
+                    attrs[.underlineColor] = uiLink.withAlphaComponent(0.55)
+                }
             }
 
             let renderedText: String
@@ -722,11 +727,15 @@ extension RichMarkdownView {
                 if span.strikethrough {
                     part.strikethroughStyle = .single
                 }
-                if let rawUrl = span.linkUrl,
-                   let safeUrl = OrbitStageLinkLogic.encodeLinkAttributeURL(rawUrl: rawUrl) {
-                    part.link = safeUrl
-                    part.foregroundColor = palette.primary
-                    part.underlineStyle = .single
+                if let rawUrl = span.linkUrl {
+                    if rawUrl == "orbit-pending://link" {
+                        part.foregroundColor = palette.primary.opacity(0.82)
+                        part.underlineStyle = .single
+                    } else if let safeUrl = OrbitStageLinkLogic.encodeLinkAttributeURL(rawUrl: rawUrl) {
+                        part.link = safeUrl
+                        part.foregroundColor = palette.primary
+                        part.underlineStyle = .single
+                    }
                 }
                 result.append(part)
             }

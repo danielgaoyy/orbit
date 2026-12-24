@@ -451,10 +451,42 @@ pub(super) struct CachedAgentStage {
     pub(super) agent_message_context: crate::stage::AgentMessageRenderContext,
 }
 
+#[cfg(any(target_os = "ios", target_os = "android", target_env = "ohos"))]
+pub(super) const MAX_CACHED_STAGES_PER_HOST: usize = 8;
+#[cfg(not(any(target_os = "ios", target_os = "android", target_env = "ohos")))]
+pub(super) const MAX_CACHED_STAGES_PER_HOST: usize = 12;
+#[cfg(any(target_os = "ios", target_os = "android", target_env = "ohos"))]
+pub(super) const MAX_CACHED_TIMELINES_PER_HOST: usize = 10;
+#[cfg(not(any(target_os = "ios", target_os = "android", target_env = "ohos")))]
+pub(super) const MAX_CACHED_TIMELINES_PER_HOST: usize = 16;
+
+/// Global cross-host ceilings so pairing multiple daemons never multiplies cached stage or
+/// timeline RAM linearly by host count while keeping desktop switching warm.
+#[cfg(any(target_os = "ios", target_os = "android", target_env = "ohos"))]
+pub(super) const MAX_GLOBAL_CACHED_STAGES: usize = 10;
+#[cfg(not(any(target_os = "ios", target_os = "android", target_env = "ohos")))]
+pub(super) const MAX_GLOBAL_CACHED_STAGES: usize = 16;
+#[cfg(any(target_os = "ios", target_os = "android", target_env = "ohos"))]
+pub(super) const MAX_GLOBAL_CACHED_TIMELINES: usize = 16;
+#[cfg(not(any(target_os = "ios", target_os = "android", target_env = "ohos")))]
+pub(super) const MAX_GLOBAL_CACHED_TIMELINES: usize = 24;
+
 #[derive(Default)]
-pub(super) struct StageMarkdownCaches {
-    pub(super) settled: crate::viewmodel::SettledMarkdownCache,
-    pub(super) streaming: crate::viewmodel::StreamingMarkdownCache,
+pub(crate) struct StageMarkdownCaches {
+    pub(crate) settled: crate::viewmodel::SettledMarkdownCache,
+    pub(crate) streaming: crate::viewmodel::StreamingMarkdownCache,
+}
+
+impl StageMarkdownCaches {
+    pub(crate) fn clear(&mut self) {
+        self.settled.clear();
+        self.streaming.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.settled.is_empty() && self.streaming.is_empty()
+    }
 }
 
 pub(super) type PendingArtifactListEntry = (
@@ -902,6 +934,7 @@ pub(super) struct HostMemoryState {
         HashMap<String, super::login_loopback::ActiveLoginLoopbackRelay>,
     pub(super) rewound_agents: std::collections::HashSet<String>,
     pub(super) caught_up_agents: std::collections::HashSet<String>,
+    pub(super) evicted_timelines: HashSet<String>,
     pub(super) timeline_has_older: HashMap<String, bool>,
     pub(super) timeline_reached_origin: HashSet<String>,
     pub(super) timeline_loading_older: HashSet<String>,
@@ -1271,6 +1304,7 @@ impl HostMemoryState {
             active_login_loopback_relays: HashMap::new(),
             rewound_agents: std::collections::HashSet::new(),
             caught_up_agents: std::collections::HashSet::new(),
+            evicted_timelines: HashSet::new(),
             timeline_has_older: HashMap::new(),
             timeline_reached_origin: HashSet::new(),
             timeline_loading_older: HashSet::new(),
@@ -1859,8 +1893,36 @@ impl HostMemoryState {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn trim_for_memory_pressure(&mut self, critical: bool) {
+        self.trim_for_memory_pressure_level(if critical { 2 } else { 1 });
+    }
+
+    /// Reclaim per-host caches according to severity:
+    /// - `level == 0` (soft background / idle): keep active + running + up to 6 most-recent warm
+    ///   sessions, preserve bounded markdown caches for instant switches on return, tighten
+    ///   diffs/files, and prune `subscribed_timelines` for evicted idle agents.
+    /// - `level == 1` (moderate pressure): keep active + running agents only, clear markdown caches.
+    /// - `level >= 2` (critical pressure): keep active agent only, clear markdown/diff/file/board/
+    ///   provider-subagent caches.
+    pub(super) fn trim_for_memory_pressure_level(&mut self, level: u8) {
+        let critical = level >= 2;
+        let soft = level == 0;
         let keep_agent = self.active_timeline_agent_id.clone().unwrap_or_default();
+        if !soft && let Ok(mut caches) = self.markdown_caches.lock() {
+            caches.clear();
+        }
+        let warm_keep: HashSet<String> = if soft {
+            self.stage_access_order
+                .iter()
+                .rev()
+                .filter(|id| id.as_str() != keep_agent.as_str())
+                .take(6)
+                .cloned()
+                .collect()
+        } else {
+            HashSet::new()
+        };
         let agents = &self.agents;
         let is_active = |agent_id: &str| -> bool {
             agents.get(agent_id).is_some_and(|a| {
@@ -1874,15 +1936,41 @@ impl HostMemoryState {
                 )
             })
         };
-        self.stage_cache
-            .retain(|id, _| id.as_str() == keep_agent.as_str() || (!critical && is_active(id)));
+        self.stage_cache.retain(|id, _| {
+            id.as_str() == keep_agent.as_str()
+                || warm_keep.contains(id.as_str())
+                || (!critical && is_active(id))
+        });
         self.stage_access_order
             .retain(|id| self.stage_cache.contains_key(id.as_str()));
         self.stage_dirty
             .retain(|id, _| self.stage_cache.contains_key(id.as_str()));
+        let mut evicted_timeline_ids = Vec::new();
         self.timelines.retain(|id, _| {
-            id.as_str() == keep_agent.as_str()
+            let keep = id.as_str() == keep_agent.as_str()
                 || id.starts_with("opt_")
+                || warm_keep.contains(id.as_str())
+                || (!critical && is_active(id));
+            if !keep {
+                evicted_timeline_ids.push(id.clone());
+            }
+            keep
+        });
+        for id in evicted_timeline_ids {
+            self.caught_up_agents.remove(&id);
+            self.evicted_timelines.insert(id);
+        }
+        self.timeline_has_older
+            .retain(|id, _| self.timelines.contains_key(id.as_str()));
+        self.timeline_reached_origin
+            .retain(|id| self.timelines.contains_key(id.as_str()));
+        self.timeline_loading_older
+            .retain(|id| self.timelines.contains_key(id.as_str()));
+        // Prune evicted idle agents from `subscribed_timelines` so reconnects never resurrect
+        // stale conversations back into RAM.
+        self.subscribed_timelines.retain(|id| {
+            id.as_str() == keep_agent.as_str()
+                || self.timelines.contains_key(id.as_str())
                 || (!critical && is_active(id))
         });
         if critical {
@@ -1895,22 +1983,43 @@ impl HostMemoryState {
             }
             self.provider_subagent_access_order.clear();
         } else {
+            if soft {
+                if self.git_diffs.len() > 8 {
+                    type GitDiffKey = (String, Option<String>, bool);
+                    let excess = self.git_diffs.len() - 8;
+                    let mut by_rev: Vec<(GitDiffKey, u64)> = self
+                        .git_diffs
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.diff_revision))
+                        .collect();
+                    by_rev.sort_by_key(|(_, rev)| *rev);
+                    for (k, _) in by_rev.into_iter().take(excess) {
+                        self.git_diffs.remove(&k);
+                    }
+                }
+                if self.workspace_files.len() > 4 {
+                    let excess = self.workspace_files.len() - 4;
+                    let keys: Vec<String> =
+                        self.workspace_files.keys().take(excess).cloned().collect();
+                    for k in keys {
+                        self.workspace_files.remove(&k);
+                    }
+                }
+            }
             self.enforce_memory_cache_bounds(&keep_agent);
         }
     }
 
     pub(super) fn enforce_memory_cache_bounds(&mut self, keep_agent_id: &str) {
-        const MAX_CACHED_STAGES_PER_HOST: usize = 12;
-        const MAX_CACHED_TIMELINES_PER_HOST: usize = 16;
-        const MAX_GIT_DIFFS_PER_HOST: usize = 64;
-        const MAX_GIT_STATUSES_PER_HOST: usize = 64;
-        const MAX_WORKSPACE_FILES_PER_HOST: usize = 32;
-        const MAX_FULL_OUTLINE_PROMPTS_PER_HOST: usize = 128;
-        const MAX_WORKSPACE_BOARDS_PER_HOST: usize = 64;
-        const MAX_WORKSPACE_EVENTS_WORKSPACES: usize = 64;
+        const MAX_GIT_DIFFS_PER_HOST: usize = 24;
+        const MAX_GIT_STATUSES_PER_HOST: usize = 32;
+        const MAX_WORKSPACE_FILES_PER_HOST: usize = 12;
+        const MAX_FULL_OUTLINE_PROMPTS_PER_HOST: usize = 64;
+        const MAX_WORKSPACE_BOARDS_PER_HOST: usize = 24;
+        const MAX_WORKSPACE_EVENTS_WORKSPACES: usize = 32;
         const MAX_WORKSPACE_EVENTS_PER_WORKSPACE: usize = 200;
-        const MAX_WORKSPACE_SCRIPTS_PER_HOST: usize = 64;
-        const MAX_SCHEDULE_RUNS_PER_HOST: usize = 64;
+        const MAX_WORKSPACE_SCRIPTS_PER_HOST: usize = 32;
+        const MAX_SCHEDULE_RUNS_PER_HOST: usize = 32;
         const MAX_SCHEDULE_RUNS_PER_SCHEDULE: usize = 100;
         const MAX_REPLACED_OPTIMISTIC_AGENTS: usize = 256;
         const MAX_CANCELLED_OPTIMISTIC_REQS: usize = 256;
@@ -1960,6 +2069,9 @@ impl HostMemoryState {
                 self.timeline_has_older.remove(&id);
                 self.timeline_reached_origin.remove(&id);
                 self.timeline_loading_older.remove(&id);
+                self.subscribed_timelines.remove(&id);
+                self.caught_up_agents.remove(&id);
+                self.evicted_timelines.insert(id);
                 to_remove -= 1;
             }
         }
@@ -2193,7 +2305,89 @@ impl HostMemoryState {
         // internally on insert (no full `.clear()` cache-cliff).
         self.enforce_provider_subagent_timeline_bounds(None);
     }
+}
 
+/// Enforces cross-host global ceilings (`MAX_GLOBAL_CACHED_STAGES` / `MAX_GLOBAL_CACHED_TIMELINES`)
+/// so pairing multiple hosts never multiplies cached stage/timeline memory linearly.
+pub(super) fn enforce_global_memory_cache_bounds(
+    hosts: &mut HashMap<String, HostMemoryState>,
+    keep_host_id: &str,
+    keep_agent_id: &str,
+) {
+    let mut total_stages: usize = hosts.values().map(|h| h.stage_cache.len()).sum();
+    if total_stages > MAX_GLOBAL_CACHED_STAGES {
+        let mut excess = total_stages - MAX_GLOBAL_CACHED_STAGES;
+        let mut host_ids: Vec<String> = hosts.keys().cloned().collect();
+        host_ids.sort_by_key(|hid| hid == keep_host_id);
+        for hid in host_ids {
+            if excess == 0 {
+                break;
+            }
+            let Some(h) = hosts.get_mut(&hid) else {
+                continue;
+            };
+            let mut idx = 0;
+            while excess > 0 && idx < h.stage_access_order.len() {
+                let candidate = h.stage_access_order[idx].clone();
+                let is_kept = hid == keep_host_id && candidate == keep_agent_id;
+                if is_kept
+                    || h.active_timeline_agent_id.as_deref() == Some(candidate.as_str())
+                    || h.is_agent_active_for_cache(&candidate)
+                {
+                    idx += 1;
+                    continue;
+                }
+                h.stage_access_order.remove(idx);
+                if h.stage_cache.remove(&candidate).is_some() {
+                    h.stage_dirty.remove(&candidate);
+                    excess -= 1;
+                    total_stages = total_stages.saturating_sub(1);
+                }
+            }
+        }
+    }
+    let _ = total_stages;
+
+    let total_timelines: usize = hosts.values().map(|h| h.timelines.len()).sum();
+    if total_timelines > MAX_GLOBAL_CACHED_TIMELINES {
+        let mut excess = total_timelines - MAX_GLOBAL_CACHED_TIMELINES;
+        let mut host_ids: Vec<String> = hosts.keys().cloned().collect();
+        host_ids.sort_by_key(|hid| hid == keep_host_id);
+        for hid in host_ids {
+            if excess == 0 {
+                break;
+            }
+            let Some(h) = hosts.get_mut(&hid) else {
+                continue;
+            };
+            let victims: Vec<String> = h
+                .timelines
+                .keys()
+                .filter(|id| {
+                    !(hid == keep_host_id && id.as_str() == keep_agent_id)
+                        && h.active_timeline_agent_id.as_deref() != Some(id.as_str())
+                        && !id.starts_with("opt_")
+                        && !h.stage_cache.contains_key(id.as_str())
+                        && !h.is_agent_active_for_cache(id.as_str())
+                })
+                .take(excess)
+                .cloned()
+                .collect();
+            for id in victims {
+                h.timelines.remove(&id);
+                h.timeline_has_older.remove(&id);
+                h.timeline_reached_origin.remove(&id);
+                h.timeline_loading_older.remove(&id);
+                h.subscribed_timelines.remove(&id);
+                h.caught_up_agents.remove(&id);
+                h.evicted_timelines.insert(id);
+                excess -= 1;
+            }
+        }
+    }
+}
+
+impl HostMemoryState {
     pub(super) fn is_timeline_subscribed(&self, agent_id: &str) -> bool {
         !agent_id.starts_with("opt_")
             && (self.active_timeline_agent_id.as_deref() == Some(agent_id)

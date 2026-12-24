@@ -193,13 +193,13 @@ public struct OrbitMacStagePendingDecisionsDeck: View {
             return []
         }
 
-        let hostsById = Dictionary(uniqueKeysWithValues: store.fleet.hosts.map { ($0.hostId, $0) })
         let allSubagents = OrbitMacStageOverviewLogic.collectSubagents(
             hostId: hostId,
             parentAgentId: agentId,
             hostDetailsById: store.fleet.hostDetailsById,
-            hostsById: hostsById,
-            insightsSubagents: stageStore.insights?.subagents ?? []
+            hostsById: store.fleet.hostsById,
+            insightsSubagents: stageStore.insights?.subagents ?? [],
+            fleetSnapshotToken: store.fleet.snapshotToken
         )
         let avatarsById = OrbitMacStageOverviewLogic.assignSubagentAvatars(allSubagents)
         var avatarsByCompositeKey: [String: OrbitSubagentAvatarAsset] = [:]

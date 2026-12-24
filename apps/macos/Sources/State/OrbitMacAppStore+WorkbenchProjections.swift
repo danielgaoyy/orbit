@@ -441,9 +441,7 @@ extension OrbitMacAppStore {
                 cwd: out.req.normCwd,
                 staged: false
             )
-            if workbench.gitReviewByModeKey[unstagedKey] != out.unstaged {
-                workbench.gitReviewByModeKey[unstagedKey] = out.unstaged
-            }
+            workbench.setGitReview(out.unstaged, forModeKey: unstagedKey)
             if workbench.gitReviewPhaseByKey[unstagedKey] != .loaded {
                 workbench.gitReviewPhaseByKey[unstagedKey] = .loaded
             }
@@ -454,9 +452,7 @@ extension OrbitMacAppStore {
                     cwd: out.req.normCwd,
                     staged: true
                 )
-                if workbench.gitReviewByModeKey[stagedKey] != stagedReview {
-                    workbench.gitReviewByModeKey[stagedKey] = stagedReview
-                }
+                workbench.setGitReview(stagedReview, forModeKey: stagedKey)
                 if workbench.gitReviewPhaseByKey[stagedKey] != .loaded {
                     workbench.gitReviewPhaseByKey[stagedKey] = .loaded
                 }
@@ -517,9 +513,7 @@ extension OrbitMacAppStore {
         if let detailBoards = hostDetail?.workspaceBoards {
             for (wsId, snap) in detailBoards where !wsId.isEmpty {
                 let bKey = OrbitMacWorkbenchDomainStore.boardCacheKey(hostId: hostId, workspaceId: wsId)
-                if workbench.workspaceBoardByKey[bKey] != snap {
-                    workbench.workspaceBoardByKey[bKey] = snap
-                }
+                workbench.setWorkspaceBoard(snap, forKey: bKey)
                 if workbench.workspaceBoardPhaseByKey[bKey] != .loaded {
                     workbench.workspaceBoardPhaseByKey[bKey] = .loaded
                 }
@@ -572,9 +566,7 @@ extension OrbitMacAppStore {
 
         for (wsId, snap) in fetched.boards {
             let bKey = OrbitMacWorkbenchDomainStore.boardCacheKey(hostId: hostId, workspaceId: wsId)
-            if workbench.workspaceBoardByKey[bKey] != snap {
-                workbench.workspaceBoardByKey[bKey] = snap
-            }
+            workbench.setWorkspaceBoard(snap, forKey: bKey)
             if workbench.workspaceBoardPhaseByKey[bKey] != .loaded {
                 workbench.workspaceBoardPhaseByKey[bKey] = .loaded
             }
@@ -709,7 +701,7 @@ extension OrbitMacAppStore {
             return !liveUntrackedPaths.contains(relPath)
         }
         for key in staleCacheKeys {
-            workbench.untrackedFileDiffsByKey.removeValue(forKey: key)
+            workbench.removeUntrackedFileDiff(forKey: key)
         }
     }
 

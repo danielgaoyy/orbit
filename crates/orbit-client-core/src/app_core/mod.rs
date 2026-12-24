@@ -165,6 +165,7 @@ pub use notifications::{
     CoreEventSubscriber, CoreNotification, SubscribeOptions, TerminalBinaryChunk,
     TerminalBinaryReceiver,
 };
+pub(crate) use state::StageMarkdownCaches;
 #[cfg(test)]
 pub(crate) use transcript_export::merge_persisted_and_memory_timeline;
 
@@ -592,6 +593,8 @@ impl Drop for OwnedRuntime {
 type UsageInsightsCache =
     Arc<Mutex<HashMap<(String, u32), (std::time::Instant, UsageInsightsSnapshot)>>>;
 
+type StageBuildLockMap = Mutex<HashMap<(String, String), std::sync::Weak<Mutex<()>>>>;
+
 /// Thread-safe, self-contained Rust Application Core with its own background Tokio runtime.
 pub struct OrbitAppCore {
     store: Arc<OrbitStore>,
@@ -613,6 +616,10 @@ pub struct OrbitAppCore {
     sidebar_mutation_epoch: Arc<AtomicU64>,
     sidebar_cache: Mutex<SidebarViewCache>,
     git_review_cache: Mutex<GitReviewViewCache>,
+    /// Per-`(host_id, agent_id)` single-flight locks serializing cold stage rebuilds for the
+    /// same conversation (e.g. overlapping hover/mouseDown prewarm and click open) while keeping
+    /// distinct conversations 100% parallel.
+    stage_build_locks: StageBuildLockMap,
     cloud_sync_client: Arc<RwLock<OrbitCloudClient>>,
     cloud_sync_in_flight: Arc<AtomicBool>,
     cloud_sync_auto_scheduled: Arc<AtomicBool>,
@@ -870,6 +877,12 @@ impl OrbitAppCore {
             require_exclusive_lock: opts.require_exclusive_lock,
             lock_retry_timeout: opts.lock_retry_timeout,
             backup_seed_from: opts.backup_seed_from,
+            // Client replica DBs sit on top of OS page cache; 4 read-pool connections × 2 MiB
+            // (+ 1 write connection × 2 MiB = 10 MiB ceiling vs 80 MiB) preserves full concurrent
+            // WAL read throughput during sidebar switches (stage hydration + composer draft +
+            // read watermark + prewarm) while keeping user-space SQLite cache lean.
+            read_pool_size: Some(4),
+            cache_size_kib: Some(2_000),
         };
         let auto_discover_local_daemon = opts.auto_discover_local_daemon;
         let worker_threads = opts.worker_threads.unwrap_or(2).clamp(1, 8);
@@ -1226,6 +1239,7 @@ impl OrbitAppCore {
             sidebar_mutation_epoch: Arc::new(AtomicU64::new(0)),
             sidebar_cache: Mutex::new(SidebarViewCache::default()),
             git_review_cache: Mutex::new(GitReviewViewCache::default()),
+            stage_build_locks: Mutex::new(HashMap::new()),
             cloud_sync_client: Arc::new(RwLock::new(OrbitCloudClient::new())),
             cloud_sync_in_flight: Arc::new(AtomicBool::new(false)),
             cloud_sync_auto_scheduled: Arc::new(AtomicBool::new(false)),
@@ -1479,26 +1493,37 @@ impl OrbitAppCore {
         }
     }
 
-    /// Reclaim Rust-side in-memory caches in response to OS memory pressure (`0` = moderate,
-    /// `1` = low, `2+` = critical). Preserves active sessions and persisted SQLite state.
+    /// Reclaim Rust-side in-memory caches in response to OS memory pressure or idle/background
+    /// maintenance:
+    /// - `0` (soft background/idle trim): preserves `SyntaxSet`, bounded highlight/diagram caches,
+    ///   `sidebar_cache`, and per-host markdown caches while keeping up to 6 warm sessions so
+    ///   returning to the app never suffers cold syntax-set deserialization or re-highlight stalls.
+    /// - `1` (moderate OS pressure): also clears `sidebar_cache`, diagram, highlight, and markdown
+    ///   caches while keeping active + running sessions.
+    /// - `2+` (critical OS pressure): additionally drops `SyntaxSet` and keeps only the active session.
     pub fn on_memory_pressure(&self, level: u8) {
-        let critical = level >= 2;
         if let Ok(mut cache) = self.usage_insights_cache.lock() {
             cache.clear();
-        }
-        if let Ok(mut sb) = self.sidebar_cache.lock() {
-            *sb = SidebarViewCache::default();
         }
         if let Ok(mut gr) = self.git_review_cache.lock() {
             *gr = GitReviewViewCache::default();
         }
-        crate::diagram::clear_diagram_render_cache();
-        crate::render::clear_code_highlight_cache();
+        if level >= 1 {
+            if let Ok(mut sb) = self.sidebar_cache.lock() {
+                *sb = SidebarViewCache::default();
+            }
+            crate::diagram::clear_diagram_render_cache();
+            crate::render::clear_code_highlight_cache();
+        }
+        if level >= 2 {
+            crate::render::clear_syntax_set_cache();
+        }
         if let Ok(mut guard) = self.hosts.write() {
             for h in guard.values_mut() {
-                h.trim_for_memory_pressure(critical);
+                h.trim_for_memory_pressure_level(level);
             }
         }
+        self.store.shrink_memory();
     }
 
     pub(super) fn refresh_cloud_sync_poll_eligible(

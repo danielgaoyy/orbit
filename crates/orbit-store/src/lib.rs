@@ -136,14 +136,20 @@ pub(crate) struct ReadPool {
 }
 
 impl ReadPool {
-    pub(crate) fn open(path: &Path) -> Result<Self, StoreError> {
-        let mut conns = Vec::with_capacity(READ_POOL_SIZE);
+    pub(crate) fn open_with_config(
+        path: &Path,
+        pool_size: usize,
+        cache_size_kib: i64,
+    ) -> Result<Self, StoreError> {
+        let pool_size = pool_size.clamp(1, 8);
+        let cache_size_kib = cache_size_kib.clamp(512, 64_000);
+        let mut conns = Vec::with_capacity(pool_size);
         let pragma_sql = format!(
             "PRAGMA query_only = ON;
              PRAGMA temp_store = MEMORY;
-             PRAGMA cache_size = -{SQLITE_CACHE_SIZE_KIB};"
+             PRAGMA cache_size = -{cache_size_kib};"
         );
-        for _ in 0..READ_POOL_SIZE {
+        for _ in 0..pool_size {
             let conn = Connection::open_with_flags(
                 path,
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -156,6 +162,14 @@ impl ReadPool {
             avail: Mutex::new(conns),
             ready: Condvar::new(),
         })
+    }
+
+    pub(crate) fn shrink_memory(&self) {
+        if let Ok(mut guard) = self.avail.lock() {
+            for conn in guard.iter_mut() {
+                let _ = conn.execute_batch("PRAGMA shrink_memory;");
+            }
+        }
     }
 
     pub(crate) fn acquire(&self) -> Result<ReadConnGuard<'_>, StoreError> {
@@ -389,7 +403,19 @@ impl OrbitStore {
         harden_sqlite_parent_and_precreate_batched(path, created_parent)?;
         let conn = Connection::open(path)?;
         let raw_key = opts.master_key.as_ref().map(|k| **k);
-        let store = Self::init_connection(conn, raw_key, Some(path.to_path_buf()), exclusive_lock)?;
+        let read_pool_size = opts.read_pool_size.unwrap_or(READ_POOL_SIZE).clamp(1, 8);
+        let cache_size_kib = opts
+            .cache_size_kib
+            .unwrap_or(SQLITE_CACHE_SIZE_KIB)
+            .clamp(512, 64_000);
+        let store = Self::init_connection(
+            conn,
+            raw_key,
+            Some(path.to_path_buf()),
+            exclusive_lock,
+            read_pool_size,
+            cache_size_kib,
+        )?;
         #[cfg(unix)]
         harden_sqlite_db_and_sidecars(path)?;
         #[cfg(windows)]
@@ -404,7 +430,14 @@ impl OrbitStore {
 
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory()?;
-        Self::init_connection(conn, None, None, None)
+        Self::init_connection(
+            conn,
+            None,
+            None,
+            None,
+            READ_POOL_SIZE,
+            SQLITE_CACHE_SIZE_KIB,
+        )
     }
 
     /// Returns the filesystem path of the backing SQLite database, or `None` for in-memory stores.
@@ -435,11 +468,28 @@ impl OrbitStore {
         Ok(())
     }
 
-    /// Passive non-blocking WAL checkpoint safe to invoke when a mobile app enters background.
+    /// Passive non-blocking WAL checkpoint safe to invoke when a client enters background.
+    /// Also releases unused SQLite page-cache memory across the primary and pooled read connections.
     pub fn checkpoint_passive(&self) -> Result<(), StoreError> {
-        let conn = self.write_conn()?;
-        conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);")?;
+        {
+            let conn = self.write_conn()?;
+            conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE); PRAGMA shrink_memory;")?;
+        }
+        if let Some(pool) = &self.read_pool {
+            pool.shrink_memory();
+        }
         Ok(())
+    }
+
+    /// Reclaim unused SQLite page-cache memory across the write connection and all idle pooled
+    /// read connections via `PRAGMA shrink_memory`.
+    pub fn shrink_memory(&self) {
+        if let Ok(conn) = self.write_conn() {
+            let _ = conn.execute_batch("PRAGMA shrink_memory;");
+        }
+        if let Some(pool) = &self.read_pool {
+            pool.shrink_memory();
+        }
     }
 }
 

@@ -749,3 +749,121 @@ fn typed_account_slots_and_telemetry_records_roundtrip_without_json() {
     );
     assert_eq!(ffi_tel.session_stats.cost_usd, 0.024);
 }
+
+#[test]
+fn stage_turn_ffi_compaction_and_on_memory_pressure_contract() {
+    use orbit_client_core::render::parse_markdown_blocks;
+    use orbit_client_core::stage::{
+        StageTurnView, TurnLiveSegmentView, TurnWorkCountsView, WorkSummaryResultView,
+    };
+    use orbit_client_core::viewmodel::TimelineItemView;
+
+    let step = TimelineItemView::AssistantThinking {
+        seq: 10,
+        turn_id: Some("t1".into()),
+        item_id: "th_10".into(),
+        text: "Reasoning step".into(),
+        timestamp_ms: Some(1_000),
+    };
+    let reply_with_blocks = TimelineItemView::AssistantMessage {
+        seq: 11,
+        turn_id: Some("t1".into()),
+        item_id: "msg_11".into(),
+        text: "Hello **world**".into(),
+        streaming: false,
+        blocks: parse_markdown_blocks("Hello **world**", false),
+        timestamp_ms: Some(2_000),
+    };
+    let reply_without_blocks = TimelineItemView::AssistantMessage {
+        seq: 11,
+        turn_id: Some("t1".into()),
+        item_id: "msg_11".into(),
+        text: "Hello **world**".into(),
+        streaming: false,
+        blocks: Vec::new(),
+        timestamp_ms: Some(2_000),
+    };
+
+    let mut turn = StageTurnView {
+        key: "turn_1".into(),
+        turn_index: 0,
+        anchor_seq: 10,
+        user_prompt: None,
+        agent_message: None,
+        is_compaction_command: false,
+        folded_steps: vec![step.clone()],
+        work_counts: TurnWorkCountsView::default(),
+        work_summary_label: "Thought for 1s".into(),
+        work_summary_live_label: String::new(),
+        work_summary_live_detail: None,
+        work_summary_includes_failure: false,
+        thought_duration_ms: Some(1_000),
+        work_duration_ms: Some(1_000),
+        turn_duration_ms: Some(1_000),
+        terminal_reply: Some(reply_with_blocks.clone()),
+        last_assistant_reply: Some(reply_without_blocks),
+        notices: Vec::new(),
+        compactions: Vec::new(),
+        live_segments: vec![
+            TurnLiveSegmentView::StepGroup {
+                key: "grp_10".into(),
+                first_seq: 10,
+                items: vec![step],
+                summary: WorkSummaryResultView {
+                    counts: TurnWorkCountsView::default(),
+                    label: "Thought for 1s".into(),
+                    live_label: String::new(),
+                    live_detail: None,
+                    label_includes_failure: false,
+                },
+                thought_duration_ms: Some(1_000),
+                work_duration_ms: Some(1_000),
+                started_at_ms: Some(1_000),
+                latest_activity_ms: Some(1_000),
+                has_following_content: true,
+                has_running_step: false,
+                work_ordinal: 1,
+                fold_hint: None,
+            },
+            TurnLiveSegmentView::AssistantMessage {
+                key: "msg_11".into(),
+                item: reply_with_blocks,
+            },
+        ],
+        turn_diffs: Vec::new(),
+        has_error: false,
+        has_unrecovered_error: false,
+        has_active_item: false,
+        started_at_ms: Some(1_000),
+        completed_at_ms: Some(2_000),
+        latest_activity_ms: Some(2_000),
+        latest_visible_progress_ms: Some(2_000),
+        fold_hint: None,
+        display_segments: None,
+        has_visible_body: true,
+        fork_up_to_seq: Some(11),
+        footer_reply_text: Some("Hello **world**".into()),
+        effective_work_duration_ms: Some(1_000),
+        trailing_activity_started_at_ms: None,
+    };
+
+    // 1. Segmented turn drops duplicate folded_steps & terminal_reply across FFI while keeping
+    //    live_segments (full blocks) and lightweight last_assistant_reply metadata.
+    let compacted: FfiStageTurn = turn.clone().into();
+    assert!(compacted.folded_steps.is_empty());
+    assert!(compacted.terminal_reply.is_none());
+    assert_eq!(compacted.live_segments.len(), 2);
+    assert!(compacted.last_assistant_reply.is_some());
+
+    // 2. Legacy turn without segments preserves folded_steps & terminal_reply intact.
+    turn.live_segments.clear();
+    turn.display_segments = None;
+    let legacy: FfiStageTurn = turn.into();
+    assert_eq!(legacy.folded_steps.len(), 1);
+    assert!(legacy.terminal_reply.is_some());
+
+    // 3. UniFFI exposes on_memory_pressure for soft (0) and critical (2) trim levels.
+    let core = OrbitMobileCore::open_in_memory().expect("open");
+    core.on_memory_pressure(0);
+    core.on_memory_pressure(2);
+}

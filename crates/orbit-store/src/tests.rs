@@ -10153,6 +10153,43 @@ fn explain_query_plan_verifies_wave2_indexes() {
     let op_seq_plan =
         explain("SELECT EXISTS(SELECT 1 FROM shim_control_operations WHERE op_seq <= 0)");
     let joined_op_seq = op_seq_plan.join(" | ");
+
+    // 9. Outline prompt queries use MERGE (UNION ALL) over event_type+seq indexes without temp B-tree
+    let replica_host_outline_plan = explain(
+        "SELECT seq, payload_json FROM client_replica_events
+         WHERE host_id = 'h1' AND agent_id = 'ag_1' AND event_type = 'user_prompt'
+         UNION ALL
+         SELECT seq, payload_json FROM client_replica_events
+         WHERE host_id = 'h1' AND agent_id = 'ag_1' AND event_type = 'agent_message'
+         ORDER BY seq ASC",
+    );
+    let joined_replica_outline = replica_host_outline_plan.join(" | ");
+    assert!(
+        joined_replica_outline.contains("idx_replica_host_agent_type_seq"),
+        "expected idx_replica_host_agent_type_seq, got: {joined_replica_outline}"
+    );
+    assert!(
+        !joined_replica_outline.contains("USE TEMP B-TREE"),
+        "unexpected temp B-tree in replica host outline query: {joined_replica_outline}"
+    );
+
+    let daemon_outline_plan = explain(
+        "SELECT seq, payload_json FROM timeline_events
+         WHERE agent_id = 'ag_1' AND event_type = 'user_prompt'
+         UNION ALL
+         SELECT seq, payload_json FROM timeline_events
+         WHERE agent_id = 'ag_1' AND event_type = 'agent_message'
+         ORDER BY seq ASC",
+    );
+    let joined_daemon_outline = daemon_outline_plan.join(" | ");
+    assert!(
+        joined_daemon_outline.contains("idx_timeline_agent_type_seq"),
+        "expected idx_timeline_agent_type_seq, got: {joined_daemon_outline}"
+    );
+    assert!(
+        !joined_daemon_outline.contains("USE TEMP B-TREE"),
+        "unexpected temp B-tree in daemon outline query: {joined_daemon_outline}"
+    );
     assert!(
         joined_op_seq.contains("idx_shim_control_ops_legacy_op_seq"),
         "expected idx_shim_control_ops_legacy_op_seq, got: {joined_op_seq}"

@@ -1167,6 +1167,7 @@ impl OrbitAppCore {
                     state
                         .timelines
                         .insert(ag_id.clone(), ordered.clone().into());
+                    state.evicted_timelines.remove(&ag_id);
                     if is_complete {
                         state.caught_up_agents.insert(ag_id.clone());
                     } else {
@@ -1228,6 +1229,12 @@ impl OrbitAppCore {
                     mut outline_prompts,
                     ..
                 } => {
+                    let prev_oldest = state.timelines.get(&agent_id).map_or(0, |tl| tl.min_seq);
+                    let prev_effective_has_older =
+                        state.effective_timeline_has_older(&agent_id, prev_oldest);
+                    let had_stage_cache = state.stage_cache.contains_key(&agent_id);
+                    let events_non_empty = !events.is_empty();
+                    let mut outline_changed = false;
                     let epoch_fallback = state.pending_epoch_outline_fallback.remove(&agent_id);
                     let min_incoming_pos_seq =
                         events.iter().filter(|e| e.seq > 0).map(|e| e.seq).min();
@@ -1257,9 +1264,9 @@ impl OrbitAppCore {
                                 .full_outline_prompts
                                 .insert(agent_id.clone(), outline_prompts);
                             state.mark_stage_meta_dirty(&agent_id);
+                            outline_changed = true;
                         }
                     } else {
-                        let mut outline_changed = false;
                         for event in &events {
                             outline_changed |= state.observe_outline_prompt(event);
                         }
@@ -1377,7 +1384,9 @@ impl OrbitAppCore {
                     } else if let Some(d) = min_dirty {
                         state.mark_stage_dirty_with_aux(&agent_id, d, false, min_aux_dirty);
                     }
+                    state.evicted_timelines.remove(&agent_id);
 
+                    let mut pruned_optimistic_timeline = false;
                     let advance_contiguous_to = if has_more && let Some(next_since) = max_seq {
                         state.caught_up_agents.remove(&agent_id);
                         continue_catchup = Some((agent_id.clone(), next_since));
@@ -1387,6 +1396,7 @@ impl OrbitAppCore {
                         let (pruned_timeline, pruned_host) = state
                             .prune_unacked_optimistic_prompts_after_catchup(&agent_id, Utc::now());
                         if pruned_timeline {
+                            pruned_optimistic_timeline = true;
                             notify_host |= pruned_host;
                         }
                         max_seq.filter(|&s| s > 0)
@@ -1406,7 +1416,23 @@ impl OrbitAppCore {
                             hosts: Arc::clone(&self.hosts),
                         });
                     }
-                    push_notify_timeline(agent_id);
+                    let next_oldest = state.timelines.get(&agent_id).map_or(0, |tl| tl.min_seq);
+                    let next_effective_has_older =
+                        state.effective_timeline_has_older(&agent_id, next_oldest);
+                    let has_older_changed = prev_effective_has_older != next_effective_has_older;
+                    // Avoid redundant `TimelineChanged` fan-out (and a second `refreshDelta`) when
+                    // an already-cached conversation receives a no-op empty catchup on switch.
+                    if outline_changed
+                        || has_older_changed
+                        || events_non_empty
+                        || is_backfill
+                        || min_dirty.is_some()
+                        || pruned_catchup_err
+                        || pruned_optimistic_timeline
+                        || !had_stage_cache
+                    {
+                        push_notify_timeline(agent_id);
+                    }
                 }
                 WireMessage::TimelineHistoryPage {
                     agent_id,
@@ -1469,85 +1495,102 @@ impl OrbitAppCore {
                     {
                         ag.latest_seq = live_seq;
                     }
-                    let is_committed_prompt = live_seq > 0
-                        && matches!(&event.payload, TimelinePayload::UserPrompt { .. });
-                    let list = state.timelines.entry(agent_id.clone()).or_default();
-                    // Whenever an authoritative UserPrompt commits (seq > 0), prune all stale
-                    // client-local `seq == 0` `[send_prompt_failed]` error notices so prior failed
-                    // attempts or daemon-spawn errors (which omit `mid`) never linger after recovery.
-                    let pruned_error_idx = if is_committed_prompt {
-                        prune_stale_send_prompt_failed_notices(list)
+                    if state.evicted_timelines.contains(&agent_id)
+                        && !state.timelines.contains_key(&agent_id)
+                    {
+                        // Timeline was intentionally evicted under memory pressure / LRU cap:
+                        // do NOT allocate a 1-event stub in `state.timelines` or advance
+                        // `contiguous_seq` (which would mask SQLite history on next visit).
+                        if live_seq > 0 {
+                            replica_ops.push(ReplicaWriteOp::UpsertTimelineLive {
+                                host_id: host_id.to_string(),
+                                event: *event,
+                                advance_contiguous: false,
+                                hosts: Arc::clone(&self.hosts),
+                            });
+                        }
+                        notify_host = true;
                     } else {
-                        None
-                    };
-                    let prev_streaming_text_len = match &event.payload {
-                        TimelinePayload::AssistantMessage {
-                            item_id,
-                            streaming: true,
-                            ..
-                        } => list.iter().rev().find_map(|existing| {
-                            if let TimelinePayload::AssistantMessage {
-                                item_id: existing_id,
-                                text,
+                        let is_committed_prompt = live_seq > 0
+                            && matches!(&event.payload, TimelinePayload::UserPrompt { .. });
+                        let list = state.timelines.entry(agent_id.clone()).or_default();
+                        // Whenever an authoritative UserPrompt commits (seq > 0), prune all stale
+                        // client-local `seq == 0` `[send_prompt_failed]` error notices so prior failed
+                        // attempts or daemon-spawn errors (which omit `mid`) never linger after recovery.
+                        let pruned_error_idx = if is_committed_prompt {
+                            prune_stale_send_prompt_failed_notices(list)
+                        } else {
+                            None
+                        };
+                        let prev_streaming_text_len = match &event.payload {
+                            TimelinePayload::AssistantMessage {
+                                item_id,
                                 streaming: true,
                                 ..
-                            } = &existing.payload
-                                && existing_id == item_id
-                            {
-                                Some(text.len())
-                            } else {
-                                None
-                            }
-                        }),
-                        _ => None,
-                    };
-                    let live_event_to_persist = (live_seq > 0).then(|| event.clone());
-                    let idx = list.coalesce(*event);
-                    let mut dirty_idx = dirty_index_for_event(list, idx, &list[idx].payload);
-                    let mut force_full_dirty = false;
-                    if let Some(p_idx) = pruned_error_idx {
-                        dirty_idx = dirty_idx.min(p_idx);
-                        force_full_dirty = true;
-                        state.rewound_agents.insert(agent_id.clone());
-                    }
-                    let aux_dirty = payload_delta_affects_auxiliary_state(
-                        prev_streaming_text_len,
-                        &list[idx].payload,
-                    );
-                    let pruned_orphaned_opt = if is_committed_prompt {
-                        state.prune_orphaned_optimistic_prompts_on_committed_prompt(
+                            } => list.iter().rev().find_map(|existing| {
+                                if let TimelinePayload::AssistantMessage {
+                                    item_id: existing_id,
+                                    text,
+                                    streaming: true,
+                                    ..
+                                } = &existing.payload
+                                    && existing_id == item_id
+                                {
+                                    Some(text.len())
+                                } else {
+                                    None
+                                }
+                            }),
+                            _ => None,
+                        };
+                        let live_event_to_persist = (live_seq > 0).then(|| event.clone());
+                        let idx = list.coalesce(*event);
+                        let mut dirty_idx = dirty_index_for_event(list, idx, &list[idx].payload);
+                        let mut force_full_dirty = false;
+                        if let Some(p_idx) = pruned_error_idx {
+                            dirty_idx = dirty_idx.min(p_idx);
+                            force_full_dirty = true;
+                            state.rewound_agents.insert(agent_id.clone());
+                        }
+                        let aux_dirty = payload_delta_affects_auxiliary_state(
+                            prev_streaming_text_len,
+                            &list[idx].payload,
+                        );
+                        let pruned_orphaned_opt = if is_committed_prompt {
+                            state.prune_orphaned_optimistic_prompts_on_committed_prompt(
+                                &agent_id,
+                                Utc::now(),
+                            )
+                        } else {
+                            false
+                        };
+                        if pruned_orphaned_opt {
+                            dirty_idx = 0;
+                            force_full_dirty = true;
+                        }
+                        state.mark_stage_dirty_with_aux(
                             &agent_id,
-                            Utc::now(),
-                        )
-                    } else {
-                        false
-                    };
-                    if pruned_orphaned_opt {
-                        dirty_idx = 0;
-                        force_full_dirty = true;
+                            dirty_idx,
+                            force_full_dirty,
+                            aux_dirty,
+                        );
+                        if is_status_changed {
+                            state.mark_stage_meta_dirty(&agent_id);
+                        }
+                        // Persist post-`session_gen`-validated live event via batched `ReplicaWriter`;
+                        // only advance the persistent contiguous cursor once this connection has
+                        // completed `TimelineCatchup` for `agent_id` so we never jump over a gap.
+                        if let Some(ev_persist) = live_event_to_persist {
+                            let advance_contiguous = state.caught_up_agents.contains(&agent_id);
+                            replica_ops.push(ReplicaWriteOp::UpsertTimelineLive {
+                                host_id: host_id.to_string(),
+                                event: *ev_persist,
+                                advance_contiguous,
+                                hosts: Arc::clone(&self.hosts),
+                            });
+                        }
+                        push_notify_timeline(agent_id);
                     }
-                    state.mark_stage_dirty_with_aux(
-                        &agent_id,
-                        dirty_idx,
-                        force_full_dirty,
-                        aux_dirty,
-                    );
-                    if is_status_changed {
-                        state.mark_stage_meta_dirty(&agent_id);
-                    }
-                    // Persist post-`session_gen`-validated live event via batched `ReplicaWriter`;
-                    // only advance the persistent contiguous cursor once this connection has
-                    // completed `TimelineCatchup` for `agent_id` so we never jump over a gap.
-                    if let Some(ev_persist) = live_event_to_persist {
-                        let advance_contiguous = state.caught_up_agents.contains(&agent_id);
-                        replica_ops.push(ReplicaWriteOp::UpsertTimelineLive {
-                            host_id: host_id.to_string(),
-                            event: *ev_persist,
-                            advance_contiguous,
-                            hosts: Arc::clone(&self.hosts),
-                        });
-                    }
-                    push_notify_timeline(agent_id);
                 }
                 WireMessage::GitStatusResponse { request_id, status } => {
                     git_effects.apply_status(state, request_id, *status);
@@ -2779,6 +2822,13 @@ impl OrbitAppCore {
                     }
                 }
                 _ => {}
+            }
+            if state.timelines.len() > MAX_CACHED_TIMELINES_PER_HOST
+                || state.git_diffs.len() > 24
+                || state.workspace_files.len() > 12
+            {
+                let keep = state.active_timeline_agent_id.clone().unwrap_or_default();
+                state.enforce_memory_cache_bounds(&keep);
             }
         }
 

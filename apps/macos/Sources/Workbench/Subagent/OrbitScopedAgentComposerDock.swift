@@ -165,6 +165,19 @@ struct OrbitScopedAgentComposerDock: View {
                         .id("goal::\(scope.storageKey)")
                     }
 
+                    if let stageStore = scopedStageStore, !scope.hostId.isEmpty, !scope.agentId.isEmpty {
+                        OrbitMacComposerLiveWorkBarView(
+                            store: store,
+                            preferences: preferences,
+                            stageStore: stageStore,
+                            hostId: scope.hostId,
+                            agentId: scope.agentId,
+                            bottomSpacing: 8,
+                            supportsStageOverview: false
+                        )
+                        .id("live-work::\(scope.storageKey)")
+                    }
+
                     if !queuedPrompts.isEmpty {
                         OrbitMacComposerQueueStripView(
                             store: store,

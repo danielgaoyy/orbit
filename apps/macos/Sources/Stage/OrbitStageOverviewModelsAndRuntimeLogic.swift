@@ -1,5 +1,6 @@
 import Foundation
 import os
+import OrbitAppleCore
 import OrbitAppleLogic
 import OrbitCoreFFI
 
@@ -51,21 +52,63 @@ public struct OrbitOverviewDockLayout: Equatable, Sendable {
     }
 }
 
-/// Motion strategy for animated split-pane open/close transitions (matching Tauri `workspace-motion.tsx`):
-/// - `.lockedGlide`: reading column width is unchanged (`colFrom == colTo`, e.g. wide displays),
-///   so Stage locks width and glides horizontally at 120fps with zero TextKit / SwiftUI reflow.
-/// - `.fluidWidth`: reading column width genuinely narrows or widens (`colFrom != colTo`),
-///   so Stage smoothly compresses/expands in real time with monotonic `D_from → D_to` Overview
-///   reserve interpolation — zero initial jump, zero mid-flight whiplash, and zero settle jump.
-public enum OrbitStageSplitTransitionMode: Equatable, Sendable {
-    case lockedGlide
-    case fluidWidth
+/// Single source of truth for Stage reading-lane horizontal insets, Outline Rail clearance,
+/// and effective reading-column width — shared across `OrbitStageLaneReserveLayout`,
+/// `OrbitStageBottomDockView`, `OrbitStageContainerViewController`, and split transitions
+/// so prose and Composer always align to the exact same `0.0pt` edge from `360pt` to `2560pt`.
+public enum OrbitStageLaneMetrics {
+    public static let regularHorizontalInset: CGFloat = 34
+    public static let compactHorizontalInset: CGFloat = 14
+    /// Lane widths at or above this threshold preserve the full `34pt` desktop horizontal margin.
+    public static let regularInsetMinLaneWidth: CGFloat = 520
+    /// Lane widths at or below this threshold narrow smoothly to `14pt`, reclaiming `+40pt` for
+    /// narrow Stage splits (`360–400pt`) without abrupt breakpoint snaps.
+    public static let compactInsetMaxLaneWidth: CGFloat = 400
+    /// Leading-edge Outline Rail (`x = 8..24pt`) stays visible whenever horizontal margin leaves
+    /// clean separation from Stage prose and Composer (`laneWidth >= 460pt`).
+    public static let outlineRailMinLaneWidth: CGFloat = 460
+
+    public static func horizontalInset(forLaneWidth laneWidth: CGFloat, compactMode: Bool = false) -> CGFloat {
+        if compactMode {
+            return compactHorizontalInset
+        }
+        guard laneWidth.isFinite, laneWidth > 0 else {
+            return regularHorizontalInset
+        }
+        if laneWidth >= regularInsetMinLaneWidth {
+            return regularHorizontalInset
+        }
+        if laneWidth <= compactInsetMaxLaneWidth {
+            return compactHorizontalInset
+        }
+        let t = (laneWidth - compactInsetMaxLaneWidth) / (regularInsetMinLaneWidth - compactInsetMaxLaneWidth)
+        return (compactHorizontalInset + (regularHorizontalInset - compactHorizontalInset) * t).rounded()
+    }
+
+    public static func showsOutlineRail(forLaneWidth laneWidth: CGFloat) -> Bool {
+        guard laneWidth.isFinite, laneWidth > 0 else { return true }
+        return laneWidth >= outlineRailMinLaneWidth
+    }
+
+    public static func readingColumnWidth(
+        forLaneWidth laneWidth: CGFloat,
+        maxReadingWidth: CGFloat,
+        compactMode: Bool = false,
+        scrollerAllowance: CGFloat = 0
+    ) -> CGFloat {
+        let inset = horizontalInset(forLaneWidth: laneWidth, compactMode: compactMode)
+        let clampedScroller = max(0, scrollerAllowance)
+        return min(maxReadingWidth, max(1, laneWidth - inset * 2 - clampedScroller))
+    }
 }
 
-/// Deterministic Stage lane geometry plan for animated split-pane open/close transitions
-/// (Right Inspector & Left Sidebar).
+/// Deterministic zero-intermediate-reflow Stage reading-lane geometry plan for animated
+/// split-pane open/close transitions (Right Inspector & Left Sidebar):
+/// - `conversationHostingView` & its `NSScrollView` stay permanently pinned to 100% full Stage width.
+/// - Only the inner reading lane & Composer lock to `lockedLaneWidth = min(laneTo, capWidth)` at
+///   Tick 0 and glide horizontally `startMinX → targetMinX` at 120Hz with 0 intermediate TextKit /
+///   SwiftUI reflows and 0.0pt settle delta on completion.
 public struct OrbitStageSplitTransitionPlan: Equatable, Sendable {
-    public let mode: OrbitStageSplitTransitionMode
     public let startStageWidth: CGFloat
     public let targetStageWidth: CGFloat
     public let startOverviewReserve: CGFloat
@@ -80,7 +123,6 @@ public struct OrbitStageSplitTransitionPlan: Equatable, Sendable {
     public let overviewRevealStageWidth: CGFloat
 
     public init(
-        mode: OrbitStageSplitTransitionMode,
         startStageWidth: CGFloat,
         targetStageWidth: CGFloat,
         startOverviewReserve: CGFloat,
@@ -92,7 +134,6 @@ public struct OrbitStageSplitTransitionPlan: Equatable, Sendable {
         targetOverviewLayout: OrbitOverviewDockLayout,
         overviewRevealStageWidth: CGFloat
     ) {
-        self.mode = mode
         self.startStageWidth = startStageWidth
         self.targetStageWidth = targetStageWidth
         self.startOverviewReserve = startOverviewReserve
@@ -111,19 +152,11 @@ public struct OrbitStageSplitTransitionPlan: Equatable, Sendable {
         return min(1.0, max(0.0, (stageWidth - startStageWidth) / delta))
     }
 
-    /// Interpolates the horizontal origin (`minX`) of the width-locked Stage lane in `.lockedGlide`
-    /// mode strictly as a function of live `stageWidth` (zero phase drift).
+    /// Interpolates the horizontal origin (`minX`) of the width-locked reading lane strictly as a
+    /// function of live `stageWidth` (zero phase drift).
     public func interpolatedMinX(forStageWidth stageWidth: CGFloat) -> CGFloat {
         let p = progress(forStageWidth: stageWidth)
         return startMinX + (targetMinX - startMinX) * p
-    }
-
-    /// Interpolates the trailing Overview reserve strictly monotonically (`D_from → D_to`) in
-    /// `.fluidWidth` mode so effective lane width (`stageWidth - reserve`) narrows or widens
-    /// smoothly with zero initial snap and zero mid-flight whiplash.
-    public func interpolatedOverviewReserve(forStageWidth stageWidth: CGFloat) -> CGFloat {
-        let p = progress(forStageWidth: stageWidth)
-        return max(0, startOverviewReserve + (targetOverviewReserve - startOverviewReserve) * p)
     }
 }
 
@@ -437,7 +470,7 @@ public enum OrbitMacStageOverviewLogic {
         isPopoverOpen: Bool,
         hasActiveConversation: Bool,
         maxReadingWidth: CGFloat,
-        horizontalInset: CGFloat = 34,
+        horizontalInset: CGFloat? = nil,
         scrollerAllowance: CGFloat = 0,
         overrideStartCenterX: CGFloat? = nil
     ) -> OrbitStageSplitTransitionPlan {
@@ -456,13 +489,20 @@ public enum OrbitMacStageOverviewLogic {
         let targetReserve = max(0, targetOverview.reserveWidth)
         let laneFrom = max(1, currentStageWidth - startReserve)
         let laneTo = max(1, targetStageWidth - targetReserve)
-        let capWidth = maxReadingWidth + horizontalInset * 2 + clampedScroller
+        let insetFrom = horizontalInset ?? OrbitStageLaneMetrics.horizontalInset(forLaneWidth: laneFrom)
+        let insetTo = horizontalInset ?? OrbitStageLaneMetrics.horizontalInset(forLaneWidth: laneTo)
+        let capWidth = maxReadingWidth + insetTo * 2 + clampedScroller
 
-        let colFrom = min(maxReadingWidth, max(1, laneFrom - horizontalInset * 2 - clampedScroller))
-        let colTo = min(maxReadingWidth, max(1, laneTo - horizontalInset * 2 - clampedScroller))
+        let colFrom = min(maxReadingWidth, max(1, laneFrom - insetFrom * 2 - clampedScroller))
+        let colTo = min(maxReadingWidth, max(1, laneTo - insetTo * 2 - clampedScroller))
         let readingColumnWidthChanges = abs(colTo - colFrom) > 0.5
-        let mode: OrbitStageSplitTransitionMode = readingColumnWidthChanges ? .fluidWidth : .lockedGlide
-
+        // Always glide width-locked at the exact target reading lane width `min(laneTo, capWidth)`
+        // during animated split transitions so:
+        // 1) All 120Hz animation frames perform 0 intermediate TextKit / SwiftUI / Composer reflows;
+        // 2) BOTH opening AND closing land with 0.0pt reading-column width delta and 0.0pt X-offset
+        //    delta at animation completion (zero secondary post-animation jump or re-wrap!).
+        // On CLOSE (widening), starting at `startMinX = 0` keeps the leading text margin locked and
+        // smoothly reveals the full target width behind the retreating divider within the first ~30ms.
         let lockedLaneWidth = max(1, min(laneTo, capWidth))
         let targetMinX = max(0, (laneTo - lockedLaneWidth) * 0.5)
         let startCenterX = overrideStartCenterX ?? (laneFrom * 0.5)
@@ -479,7 +519,6 @@ public enum OrbitMacStageOverviewLogic {
         )
 
         return OrbitStageSplitTransitionPlan(
-            mode: mode,
             startStageWidth: currentStageWidth,
             targetStageWidth: targetStageWidth,
             startOverviewReserve: startReserve,
@@ -737,43 +776,74 @@ public enum OrbitMacStageOverviewLogic {
         return !running.isEmpty && running.allSatisfy(isTimerBackgroundTask)
     }
 
-    public static func collectSubagents(
-        hostId: String,
-        parentAgentId: String,
+    private struct FleetSubagentIndex {
+        let token: OrbitFleetSnapshotToken
+        let hostNamesById: [String: String]
+        let childrenByParent: [String: [(hostId: String, agent: FfiAgentCard)]]
+        var allLinks: [OrbitSubagentAgentLink]?
+    }
+
+    private struct SubagentCollectResultCacheKey: Equatable, Hashable {
+        let token: OrbitFleetSnapshotToken
+        let hostId: String
+        let parentAgentId: String
+        let insightsSubagents: [FfiSessionSubagentEntry]
+        let archivedProviderSubagentKeys: Set<String>
+        let backgroundTasks: [FfiSessionBackgroundTask]
+    }
+
+    private struct SubagentCollectCacheState {
+        var fleetIndex: FleetSubagentIndex?
+        var results: [SubagentCollectResultCacheKey: [OrbitOverviewSubagentItem]] = [:]
+        var resultOrder: [SubagentCollectResultCacheKey] = []
+    }
+
+    private static let subagentCollectCache = OSAllocatedUnfairLock(
+        initialState: SubagentCollectCacheState()
+    )
+    private static let maxSubagentResultCacheEntries = 24
+
+    public static func clearSubagentCollectCache() {
+        subagentCollectCache.withLock { state in
+            state.fleetIndex = nil
+            state.results.removeAll()
+            state.resultOrder.removeAll()
+        }
+    }
+
+    private static func buildHostNamesById(
         hostDetailsById: [String: FfiHostDetail],
-        hostsById: [String: FfiHostCard],
-        insightsSubagents: [FfiSessionSubagentEntry],
-        archivedProviderSubagentKeys: Set<String> = [],
-        backgroundTasks: [FfiSessionBackgroundTask] = []
-    ) -> [OrbitOverviewSubagentItem] {
-        var itemsByKey: [String: OrbitOverviewSubagentItem] = [:]
-        var seenAgentIds: Set<String> = []
-        let maxDepth = OrbitSubagentTreeLogic.maxLineageDepth
+        hostsById: [String: FfiHostCard]
+    ) -> [String: String] {
+        var map: [String: String] = [:]
+        map.reserveCapacity(max(hostDetailsById.count, hostsById.count))
+        for (hid, detail) in hostDetailsById {
+            map[hid] = hostsById[hid]?.displayName ?? detail.host.displayName
+        }
+        for (hid, card) in hostsById where map[hid] == nil {
+            map[hid] = card.displayName
+        }
+        return map
+    }
 
-        let hostNamesById: [String: String] = {
-            var map: [String: String] = [:]
-            for (hid, detail) in hostDetailsById {
-                map[hid] = hostsById[hid]?.displayName ?? detail.host.displayName
-            }
-            for (hid, card) in hostsById where map[hid] == nil {
-                map[hid] = card.displayName
-            }
-            return map
-        }()
-
-        let logPathByTaskId: [String: String] = {
-            var map: [String: String] = [:]
-            for task in backgroundTasks {
-                if let log = task.logPath?.trimmingCharacters(in: .whitespacesAndNewlines), !log.isEmpty {
-                    map[task.id] = log
+    private static func buildChildrenByParent(
+        hostDetailsById: [String: FfiHostDetail]
+    ) -> [String: [(hostId: String, agent: FfiAgentCard)]] {
+        var childrenByParent: [String: [(hostId: String, agent: FfiAgentCard)]] = [:]
+        for (hid, detail) in hostDetailsById {
+            for agent in detail.agents where agent.archivedAtRfc3339 == nil {
+                if let pId = agent.parentAgentId, !pId.isEmpty {
+                    childrenByParent[pId, default: []].append((hid, agent))
                 }
             }
-            return map
-        }()
+        }
+        return childrenByParent
+    }
 
-        // Build full non-archived agent link table for recursive depth-8 lineage resolution.
+    private static func buildAllLinks(
+        hostDetailsById: [String: FfiHostDetail]
+    ) -> [OrbitSubagentAgentLink] {
         var allLinks: [OrbitSubagentAgentLink] = []
-        var childrenByParent: [String: [(hostId: String, agent: FfiAgentCard)]] = [:]
         for (hid, detail) in hostDetailsById {
             for agent in detail.agents where agent.archivedAtRfc3339 == nil {
                 allLinks.append(
@@ -785,74 +855,188 @@ public enum OrbitMacStageOverviewLogic {
                         parentAgentId: agent.parentAgentId
                     )
                 )
-                if let pId = agent.parentAgentId, !pId.isEmpty {
-                    childrenByParent[pId, default: []].append((hid, agent))
-                }
             }
         }
+        return allLinks
+    }
+
+    public static func collectSubagents(
+        hostId: String,
+        parentAgentId: String,
+        hostDetailsById: [String: FfiHostDetail],
+        hostsById: [String: FfiHostCard],
+        insightsSubagents: [FfiSessionSubagentEntry],
+        archivedProviderSubagentKeys: Set<String> = [],
+        backgroundTasks: [FfiSessionBackgroundTask] = [],
+        fleetSnapshotToken: OrbitFleetSnapshotToken? = nil
+    ) -> [OrbitOverviewSubagentItem] {
+        let resultCacheKey: SubagentCollectResultCacheKey? = fleetSnapshotToken.map {
+            SubagentCollectResultCacheKey(
+                token: $0,
+                hostId: hostId,
+                parentAgentId: parentAgentId,
+                insightsSubagents: insightsSubagents,
+                archivedProviderSubagentKeys: archivedProviderSubagentKeys,
+                backgroundTasks: backgroundTasks
+            )
+        }
+        if let resultCacheKey,
+           let cached = subagentCollectCache.withLock({ $0.results[resultCacheKey] }) {
+            return cached
+        }
+
+        let hostNamesById: [String: String]
+        let childrenByParent: [String: [(hostId: String, agent: FfiAgentCard)]]
+        var cachedAllLinks: [OrbitSubagentAgentLink]? = nil
+
+        if let token = fleetSnapshotToken {
+            let existingIndex = subagentCollectCache.withLock { state -> FleetSubagentIndex? in
+                guard let idx = state.fleetIndex, idx.token == token else { return nil }
+                return idx
+            }
+            if let existingIndex {
+                hostNamesById = existingIndex.hostNamesById
+                childrenByParent = existingIndex.childrenByParent
+                cachedAllLinks = existingIndex.allLinks
+            } else {
+                let builtHostNames = buildHostNamesById(hostDetailsById: hostDetailsById, hostsById: hostsById)
+                let builtChildren = buildChildrenByParent(hostDetailsById: hostDetailsById)
+                let nextIndex = FleetSubagentIndex(
+                    token: token,
+                    hostNamesById: builtHostNames,
+                    childrenByParent: builtChildren,
+                    allLinks: nil
+                )
+                subagentCollectCache.withLock { state in
+                    if state.fleetIndex?.token != token {
+                        state.fleetIndex = nextIndex
+                        state.results.removeAll(keepingCapacity: true)
+                        state.resultOrder.removeAll(keepingCapacity: true)
+                    }
+                }
+                hostNamesById = builtHostNames
+                childrenByParent = builtChildren
+            }
+        } else {
+            hostNamesById = buildHostNamesById(hostDetailsById: hostDetailsById, hostsById: hostsById)
+            childrenByParent = buildChildrenByParent(hostDetailsById: hostDetailsById)
+        }
+
+        let liveProviderDescriptors = hostDetailsById[hostId]?.providerSubagents[parentAgentId]
+        let hasDirectManagedChildren = childrenByParent[parentAgentId]?.isEmpty == false
+        let hasLiveProviderDescriptors = liveProviderDescriptors?.isEmpty == false
+        if !hasDirectManagedChildren && insightsSubagents.isEmpty && !hasLiveProviderDescriptors {
+            if let resultCacheKey {
+                subagentCollectCache.withLock { state in
+                    if state.results[resultCacheKey] == nil {
+                        state.resultOrder.append(resultCacheKey)
+                        if state.resultOrder.count > maxSubagentResultCacheEntries {
+                            let oldest = state.resultOrder.removeFirst()
+                            state.results.removeValue(forKey: oldest)
+                        }
+                    }
+                    state.results[resultCacheKey] = []
+                }
+            }
+            return []
+        }
+
+        var itemsByKey: [String: OrbitOverviewSubagentItem] = [:]
+        var seenAgentIds: Set<String> = []
+        let maxDepth = OrbitSubagentTreeLogic.maxLineageDepth
+
+        let logPathByTaskId: [String: String] = {
+            guard !backgroundTasks.isEmpty else { return [:] }
+            var map: [String: String] = [:]
+            for task in backgroundTasks {
+                if let log = task.logPath?.trimmingCharacters(in: .whitespacesAndNewlines), !log.isEmpty {
+                    map[task.id] = log
+                }
+            }
+            return map
+        }()
 
         // 1. Recursively walk live managed child subagents across all connected hosts up to depth 8.
-        var visitedManaged: Set<String> = ["\(hostId)::\(parentAgentId)"]
-        var queue: [(hostId: String, agentId: String, depth: Int)] = [(hostId, parentAgentId, 0)]
-        var cursor = 0
-        while cursor < queue.count {
-            let current = queue[cursor]
-            cursor += 1
-            guard current.depth < maxDepth else { continue }
-            let directChildren = childrenByParent[current.agentId] ?? []
-            for (childHostId, agent) in directChildren {
-                let resolvedParentHost = (agent.parentHostId?.isEmpty == false ? agent.parentHostId! : childHostId)
-                guard resolvedParentHost == current.hostId else {
-                    continue
+        // Build `allLinks` lazily ONLY when at least one managed child actually exists.
+        if hasDirectManagedChildren {
+            var visitedManaged: Set<String> = ["\(hostId)::\(parentAgentId)"]
+            var queue: [(hostId: String, agentId: String, depth: Int)] = [(hostId, parentAgentId, 0)]
+            var cursor = 0
+            while cursor < queue.count {
+                let current = queue[cursor]
+                cursor += 1
+                guard current.depth < maxDepth else { continue }
+                let directChildren = childrenByParent[current.agentId] ?? []
+                for (childHostId, agent) in directChildren {
+                    let resolvedParentHost = (agent.parentHostId?.isEmpty == false ? agent.parentHostId! : childHostId)
+                    guard resolvedParentHost == current.hostId else {
+                        continue
+                    }
+                    let compositeKey = "\(childHostId)::\(agent.agentId)"
+                    guard visitedManaged.insert(compositeKey).inserted else { continue }
+                    seenAgentIds.insert(agent.agentId)
+                    let childDepth = current.depth + 1
+                    let status: OrbitOverviewSubagentItem.Status = {
+                        if agent.isAwaitingPermission { return .awaitingPermission }
+                        if agent.isForegroundRunning || agent.isRunning { return .running }
+                        if agent.statusLabel.localizedCaseInsensitiveContains("error")
+                            || agent.statusLabel.localizedCaseInsensitiveContains("fail") {
+                            return .failed
+                        }
+                        if agent.statusLabel.localizedCaseInsensitiveContains("cancel")
+                            || agent.statusLabel.localizedCaseInsensitiveContains("stop") {
+                            return .denied
+                        }
+                        return .completed
+                    }()
+                    let updatedMs = parseRfc3339Ms(agent.updatedAtRfc3339)
+                    let links: [OrbitSubagentAgentLink] = {
+                        if let existing = cachedAllLinks {
+                            return existing
+                        }
+                        let built = buildAllLinks(hostDetailsById: hostDetailsById)
+                        cachedAllLinks = built
+                        if let token = fleetSnapshotToken {
+                            subagentCollectCache.withLock { state in
+                                if var idx = state.fleetIndex, idx.token == token, idx.allLinks == nil {
+                                    idx.allLinks = built
+                                    state.fleetIndex = idx
+                                }
+                            }
+                        }
+                        return built
+                    }()
+                    let lineage = OrbitSubagentTreeLogic.resolveAncestorLineage(
+                        hostId: childHostId,
+                        agentId: agent.agentId,
+                        agents: links,
+                        hostNames: hostNamesById
+                    )
+                    let resolvedHostName = childHostId == hostId ? nil : hostNamesById[childHostId]
+                    itemsByKey[compositeKey] = OrbitOverviewSubagentItem(
+                        id: compositeKey,
+                        hostId: childHostId,
+                        hostName: resolvedHostName,
+                        childAgentId: agent.agentId,
+                        title: agent.title.isEmpty ? (agent.handle ?? agent.agentId) : agent.title,
+                        role: agent.taskSummary ?? agent.handle ?? "",
+                        provider: agent.provider,
+                        model: agent.model,
+                        status: status,
+                        isManaged: true,
+                        updatedAtMs: updatedMs,
+                        parentAgentId: agent.parentAgentId,
+                        parentHostId: agent.parentHostId ?? current.hostId,
+                        depth: childDepth,
+                        lineage: lineage,
+                        avatarSlug: nil,
+                        providerSubagentId: nil,
+                        rawEntryId: agent.agentId,
+                        logPath: logPathByTaskId[agent.agentId],
+                        accountSlotId: agent.labels["orbit.account_slot_id"]
+                    )
+                    queue.append((childHostId, agent.agentId, childDepth))
                 }
-                let compositeKey = "\(childHostId)::\(agent.agentId)"
-                guard visitedManaged.insert(compositeKey).inserted else { continue }
-                seenAgentIds.insert(agent.agentId)
-                let childDepth = current.depth + 1
-                let status: OrbitOverviewSubagentItem.Status = {
-                    if agent.isAwaitingPermission { return .awaitingPermission }
-                    if agent.isForegroundRunning || agent.isRunning { return .running }
-                    if agent.statusLabel.localizedCaseInsensitiveContains("error")
-                        || agent.statusLabel.localizedCaseInsensitiveContains("fail") {
-                        return .failed
-                    }
-                    if agent.statusLabel.localizedCaseInsensitiveContains("cancel")
-                        || agent.statusLabel.localizedCaseInsensitiveContains("stop") {
-                        return .denied
-                    }
-                    return .completed
-                }()
-                let updatedMs = parseRfc3339Ms(agent.updatedAtRfc3339)
-                let lineage = OrbitSubagentTreeLogic.resolveAncestorLineage(
-                    hostId: childHostId,
-                    agentId: agent.agentId,
-                    agents: allLinks,
-                    hostNames: hostNamesById
-                )
-                let resolvedHostName = childHostId == hostId ? nil : hostNamesById[childHostId]
-                itemsByKey[compositeKey] = OrbitOverviewSubagentItem(
-                    id: compositeKey,
-                    hostId: childHostId,
-                    hostName: resolvedHostName,
-                    childAgentId: agent.agentId,
-                    title: agent.title.isEmpty ? (agent.handle ?? agent.agentId) : agent.title,
-                    role: agent.taskSummary ?? agent.handle ?? "",
-                    provider: agent.provider,
-                    model: agent.model,
-                    status: status,
-                    isManaged: true,
-                    updatedAtMs: updatedMs,
-                    parentAgentId: agent.parentAgentId,
-                    parentHostId: agent.parentHostId ?? current.hostId,
-                    depth: childDepth,
-                    lineage: lineage,
-                    avatarSlug: nil,
-                    providerSubagentId: nil,
-                    rawEntryId: agent.agentId,
-                    logPath: logPathByTaskId[agent.agentId],
-                    accountSlotId: agent.labels["orbit.account_slot_id"]
-                )
-                queue.append((childHostId, agent.agentId, childDepth))
             }
         }
 
@@ -1099,7 +1283,20 @@ public enum OrbitMacStageOverviewLogic {
             )
         }
         let orderedKeys = OrbitSubagentTreeLogic.orderSubagentTree(treeNodes).map(\.key)
-        return orderedKeys.compactMap { itemsByKey[$0] }
+        let result = orderedKeys.compactMap { itemsByKey[$0] }
+        if let resultCacheKey {
+            subagentCollectCache.withLock { state in
+                if state.results[resultCacheKey] == nil {
+                    state.resultOrder.append(resultCacheKey)
+                    if state.resultOrder.count > maxSubagentResultCacheEntries {
+                        let oldest = state.resultOrder.removeFirst()
+                        state.results.removeValue(forKey: oldest)
+                    }
+                }
+                state.results[resultCacheKey] = result
+            }
+        }
+        return result
     }
 
     public static func resolveIndicatorTone(

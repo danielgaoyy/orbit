@@ -81,11 +81,15 @@ final class OrbitInspectorSlideContainerViewController: NSViewController {
     func unlockWidthAfterSlide() {
         guard isWidthLockedForSlide else { return }
         isWidthLockedForSlide = false
+        let lockedWidth = lockedWidthConstraint?.constant ?? 0
+        let skipLayout = view.isHidden || abs(view.bounds.width - lockedWidth) <= 0.5
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         lockedWidthConstraint?.isActive = false
         trailingConstraint?.isActive = true
-        view.layoutSubtreeIfNeeded()
+        if !skipLayout {
+            view.layoutSubtreeIfNeeded()
+        }
         CATransaction.commit()
     }
 }
@@ -208,6 +212,15 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
 
     static weak var activeSheetHost: MainWorkspaceWindowController?
     static let liveControllers = NSHashTable<MainWorkspaceWindowController>.weakObjects()
+    private static let parkedInspectorPurgeRegistration: Void = {
+        OrbitDesignCacheManager.registerPurgeHook("MainWorkspaceWindowController.parkedInspectors") {
+            Task { @MainActor in
+                for controller in MainWorkspaceWindowController.liveControllers.allObjects {
+                    controller.teardownParkedInspectorIfHidden()
+                }
+            }
+        }
+    }()
 
     let store: OrbitMacAppStore
     let preferences: OrbitMacWindowPreferences
@@ -243,9 +256,13 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
     var isInspectorCollapseAnimating = false
     var isInspectorTransitionAnimating = false
     var inspectorTransitionGeneration: UInt64 = 0
+    var isSidebarTransitionAnimating = false
+    var sidebarTransitionGeneration: UInt64 = 0
+    var inspectorSlideDriver: OrbitSplitSlideDisplayLinkDriver?
     var isApplyingStoredInspectorWidth = false
     var inspectorCollapsedObservation: NSKeyValueObservation?
     let splitResizeObserver = OrbitNotificationObserverHolder()
+    let stageContextObserver = OrbitNotificationObserverHolder()
     var hasAppliedInitialSidebarWidth = false
     var lastNonCollapsedSidebarWidth: CGFloat = MainWorkspaceWindowController.defaultSidebarWidth
     var sidebarAutoCollapsedForNarrowWidth = false
@@ -255,6 +272,7 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
     var suppressNextTitlebarDoubleClickUp = false
     var isZoomHudVisible = false
     weak var commandPaletteToolbarItem: NSToolbarItem?
+    weak var titleBreadcrumbMaxWidthConstraint: NSLayoutConstraint?
     weak var overviewToolbarItem: NSToolbarItem?
     weak var overviewDotBadgeView: OrbitToolbarToggleDotView?
     weak var inspectorTabStripToolbarItem: NSToolbarItem?
@@ -423,7 +441,7 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
 
         // Construct all 3 panes ONCE via `actionBox` (zero duplicate `.rootView =` SwiftUI graph rebuilds!).
         let box = self.actionBox
-        let initialInspectorOpen = store.sidePanel.isActiveScopeOpen
+        let initialInspectorOpen = (store.workspacePanel == .conversation) && store.sidePanel.isActiveScopeOpen
         self.inspectorHostState.isVisible = initialInspectorOpen
 
         self.sidebarHostController = NSHostingController(
@@ -482,6 +500,7 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
         inspectorItem.canCollapse = true
         inspectorItem.titlebarSeparatorStyle = .none
         inspectorItem.isCollapsed = !initialInspectorOpen
+        self.inspectorContainerController.view.isHidden = !initialInspectorOpen
         self.inspectorSplitItem = inspectorItem
 
         let window = OrbitMainWorkspaceWindow(
@@ -505,6 +524,7 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
             self?.restoreResponderAfterLightboxIfNeeded()
         }
         window.delegate = self
+        _ = Self.parkedInspectorPurgeRegistration
         Self.liveControllers.add(self)
 
         if Self.activeSheetHost == nil || isPrimaryWindow {
@@ -527,6 +547,20 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
         splitViewController.addSplitViewItem(sidebarSplitItem)
         splitViewController.addSplitViewItem(stageSplitItem)
         splitViewController.addSplitViewItem(inspectorSplitItem)
+
+        // Register synchronous scope-switch Inspector sync BEFORE `installShellOverlaysAndSheets()`
+        // loads `stageController`'s view so `MainWorkspaceWindowController.handleStageContextDidChange()`
+        // ALWAYS snaps Inspector collapse/expand & lays out `splitView` BEFORE `stageController.syncStageState()`
+        // computes Overview docking on Frame 0 (zero 1-frame Inspector flash or Overview width crush!).
+        stageContextObserver.observe(
+            name: OrbitMacAppStore.stageContextDidChangeNotification,
+            object: store,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleStageContextDidChange()
+            }
+        }
 
         // Install contentViewController & toolbar BEFORE restoring or applying initial window size
         // so AppKit's split-view fitting pass never overwrites our first-launch widescreen frame,
@@ -658,7 +692,9 @@ final class MainWorkspaceWindowController: NSWindowController, NSWindowDelegate,
     }
 
     deinit {
+        inspectorSlideDriver = nil
         splitResizeObserver.invalidate()
+        stageContextObserver.invalidate()
         windowDoubleClickMonitor.invalidate()
     }
 

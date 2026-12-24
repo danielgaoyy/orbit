@@ -42,6 +42,7 @@ extension OrbitMacAppStore {
 
             bootState = .ready
             installMemoryPressureMonitorIfNeeded()
+            startIdleMemoryMaintenanceLoopIfNeeded()
             let bootGeneration = sessionGeneration
 
             let slashCommandsTask = Task { @MainActor () -> [FfiSlashCommand] in
@@ -148,6 +149,57 @@ extension OrbitMacAppStore {
         memoryPressureSource = source
     }
 
+    private func startIdleMemoryMaintenanceLoopIfNeeded() {
+        guard idleMaintenanceTask == nil else { return }
+        let capturedGen = sessionGeneration
+        idleMaintenanceTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(nanoseconds: 600_000_000_000) // 10 minutes
+                } catch {
+                    return
+                }
+                guard let self,
+                      !Task.isCancelled,
+                      self.session != nil,
+                      self.sessionGeneration == capturedGen else {
+                    return
+                }
+                if !self.activeAgentBusy {
+                    self.performSoftMemoryTrim(keepRecentUnpinned: 6)
+                }
+            }
+        }
+    }
+
+    /// Proactive, non-disruptive cache reclamation invoked after sustained background/idle periods
+    /// so long-running macOS sessions stay lean without hurting conversation-switch latency.
+    /// Keeps `OrbitStageMarkdownCache` intact (its bounded `NSCache` cost limits self-evict under
+    /// real OS pressure; full purge remains in `handleMemoryPressure()`).
+    public func performSoftMemoryTrim(keepRecentUnpinned: Int = 6) {
+        hoverPrewarmTask?.cancel()
+        hoverPrewarmTask = nil
+        hoverPrewarmScope = nil
+        var extraProtected = Set<OrbitSessionScopeKey>()
+        if let activeScope {
+            extraProtected.insert(activeScope)
+        }
+        stagePool.trimToRecent(maxUnpinned: keepRecentUnpinned, keeping: extraProtected)
+        ui.trimFilePreviews(maxKeep: 3)
+        workbench.trimToBudget(
+            keepingHostId: activeComposerHostId,
+            keepingCwd: activeCwd,
+            keepingWorkspaceId: activeWorkspaceId
+        )
+        if let core = session?.core {
+            Task.detached(priority: .utility) {
+                await OrbitCoreExecutor.shared.run(lane: .utility) {
+                    core.onMemoryPressure(level: 0)
+                }
+            }
+        }
+    }
+
     public func handleMemoryPressure() {
         hoverPrewarmTask?.cancel()
         hoverPrewarmTask = nil
@@ -155,10 +207,13 @@ extension OrbitMacAppStore {
         bootPrewarmTask?.cancel()
         bootPrewarmTask = nil
         inFlightPrewarmScopes.removeAll()
+        inFlightPrewarmLanes.removeAll()
         stagePool.trimForMemoryPressure()
         OrbitStageMarkdownCache.clearAll()
         OrbitMacStageLogic.clearCaches()
+        OrbitMacStageOverviewLogic.clearSubagentCollectCache()
         OrbitOverviewLinkMetadataService.shared.purgeMemoryCaches()
+        ui.trimFilePreviews(maxKeep: 1)
         onClearThumbnailCaches?()
         NotificationCenter.default.post(
             name: Self.didRequestClearComposerThumbnailCacheNotification,
@@ -171,6 +226,13 @@ extension OrbitMacAppStore {
             keepingCwd: activeCwd,
             keepingWorkspaceId: activeWorkspaceId
         )
+        if let core = session?.core {
+            Task.detached(priority: .utility) {
+                await OrbitCoreExecutor.shared.run(lane: .utility) {
+                    core.onMemoryPressure(level: 2)
+                }
+            }
+        }
         if attachmentsByDraftKey.count > 16 {
             attachmentsByDraftKey = attachmentsByDraftKey.filter { $0.key == activeDraft }
         }
@@ -207,6 +269,10 @@ extension OrbitMacAppStore {
         hasCompletedInitialBootstrap = false
         memoryPressureSource?.cancel()
         memoryPressureSource = nil
+        backgroundSoftTrimTask?.cancel()
+        backgroundSoftTrimTask = nil
+        idleMaintenanceTask?.cancel()
+        idleMaintenanceTask = nil
         invalidationDrainToken &+= 1
         invalidationDrainTask?.cancel()
         invalidationDrainTask = nil
@@ -231,6 +297,7 @@ extension OrbitMacAppStore {
         bootPrewarmTask?.cancel()
         bootPrewarmTask = nil
         inFlightPrewarmScopes.removeAll()
+        inFlightPrewarmLanes.removeAll()
         sidebarSearchTask?.cancel()
         sidebarSearchTask = nil
         approvalNotificationGeneration &+= 1

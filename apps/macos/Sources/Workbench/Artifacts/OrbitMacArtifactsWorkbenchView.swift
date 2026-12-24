@@ -245,6 +245,14 @@ struct OrbitMacArtifactsWorkbenchView: View {
                 }
             }
         }
+        .task(id: "ensure-detail::\(sc.hostId)::\(targetId ?? "")::\(latestDetail == nil ? 0 : 1)::\(artifacts.isEmpty ? 0 : 1)") {
+            guard latestDetail == nil,
+                  let targetId,
+                  !targetId.isEmpty,
+                  !sc.hostId.isEmpty,
+                  !artifacts.isEmpty else { return }
+            _ = await store.loadArtifactDetailForTab(artifactId: targetId, version: nil, hostId: sc.hostId)
+        }
         .task(id: mcpBridgeState.pendingConfirmation) {
             guard mcpBridgeState.pendingConfirmation != nil else {
                 isMcpConfirmLocked = false
@@ -732,9 +740,12 @@ struct OrbitMacArtifactsWorkbenchView: View {
                     compact: false,
                     store: store,
                     cacheKey: "art-md::\(contentKey)",
-                    scope: scope
+                    scope: scope,
+                    virtualized: true
                 )
                 .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(OrbitMacMarkdownScrollViewBridge().allowsHitTesting(false))
             }
             .background(palette.canvas)
 

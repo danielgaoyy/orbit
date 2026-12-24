@@ -69,6 +69,10 @@ public struct OrbitMacCodeEditorView: View {
 
     // Markdown preview cache + Debounced Find bar
     @State var markdownBlocks: [FfiRichBlock] = []
+    @State var markdownBlocksRevision: UInt64 = 0
+    @State var markdownFallbackDirectivesText: String = ""
+    @State var isParsingMarkdownPreview: Bool = false
+    @State var hasStartedMarkdownCodeHighlighting: Bool = false
     @State var markdownRouter = OrbitMacStageActionRouter()
     @State var isMarkdownFindBarOpen: Bool = false
     @State var markdownFindQuery: String = ""
@@ -136,6 +140,7 @@ public struct OrbitMacCodeEditorView: View {
     @State var inlineAiEndLine: Int = 1
     @State var inlineAiOriginalCode: String = ""
     @State var inlineAiProposedCode: String? = nil
+    @State var inlineAiDiffRows: [OrbitInlineEditDiffRow] = []
     @State var isInlineAiRunning: Bool = false
     @FocusState var inlineAiInputFocused: Bool
 
@@ -161,6 +166,7 @@ public struct OrbitMacCodeEditorView: View {
     @State var symbolOutlineTask: Task<Void, Never>? = nil
     @State var lspServersTask: Task<Void, Never>? = nil
     @State var markdownPreviewRefreshTask: Task<Void, Never>? = nil
+    @State var markdownPreviewParseTask: Task<Void, Never>? = nil
 
     public init(
         store: OrbitMacAppStore,

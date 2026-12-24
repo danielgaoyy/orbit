@@ -6,12 +6,31 @@ import SwiftUI
 
 extension OrbitMacReviewWorkbenchView {
 
+    func scheduleDiffArtifactsPrewarm(for lines: [FfiDiffLine], cacheKey: String, includeSideBySide: Bool) {
+        let needsHunks = renderCache.cachedHunks(forKey: cacheKey) == nil
+        let needsIntraline = renderCache.cachedIntralineSpans(forKey: cacheKey) == nil
+        let needsSbs = includeSideBySide && renderCache.cachedSideBySideRows(forKey: cacheKey) == nil
+        let needsMaxChars = renderCache.cachedMaxLineChars(forKey: cacheKey) == nil
+        guard needsHunks || needsIntraline || needsSbs || needsMaxChars else { return }
+        Task { @MainActor in
+            await ensureDiffArtifactsCached(
+                for: lines,
+                cacheKey: cacheKey,
+                includeSideBySide: includeSideBySide
+            )
+        }
+    }
+
     func ensureDiffArtifactsCached(for lines: [FfiDiffLine], cacheKey: String, includeSideBySide: Bool) async {
         let needsHunks = renderCache.cachedHunks(forKey: cacheKey) == nil
         let needsIntraline = renderCache.cachedIntralineSpans(forKey: cacheKey) == nil
         let needsSbs = includeSideBySide && renderCache.cachedSideBySideRows(forKey: cacheKey) == nil
         let needsMaxChars = renderCache.cachedMaxLineChars(forKey: cacheKey) == nil
         guard needsHunks || needsIntraline || needsSbs || needsMaxChars else { return }
+
+        let inFlightKey = "\(cacheKey)|\(includeSideBySide ? 1 : 0)"
+        guard renderCache.beginArtifactBuild(forKey: inFlightKey) else { return }
+        defer { renderCache.endArtifactBuild(forKey: inFlightKey) }
 
         // Keep synchronous main-thread work strictly bounded (`<= 120` lines); offload larger diffs via `Task.detached`.
         if lines.count <= 120 {
@@ -421,7 +440,8 @@ extension OrbitMacReviewWorkbenchView {
         patrolFindings: [OrbitPatrolFinding],
         findMatchesByFileLine: [String: [OrbitDiffFindMatch]],
         activeFindMatchId: String?,
-        palette: OrbitPalette
+        palette: OrbitPalette,
+        embedDirectlyInParentLazyStack: Bool = false
     ) -> some View {
         let _ = renderCacheRevision
         let hunksByHeaderIndex = renderCache.cachedHunks(forKey: cacheKey) ?? [:]
@@ -434,8 +454,7 @@ extension OrbitMacReviewWorkbenchView {
         let fullFileLines = renderCache.cachedWorkspaceFileLines(forKey: textKey) ?? []
         let codeSize = diffCodeFontSize
 
-        LazyVStack(alignment: .leading, spacing: 0) {
-            ForEach(file.lines.indices, id: \.self) { idx in
+        let rows = ForEach(file.lines.indices, id: \.self) { idx in
                 if file.lines.indices.contains(idx) {
                     let line = file.lines[idx]
                     if OrbitDiffMetaFilter.shouldHidePlumbingMetaLine(line) {
@@ -531,6 +550,9 @@ extension OrbitMacReviewWorkbenchView {
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .background(palette.subtleFill.opacity(0.55))
                                 .id(OrbitDiffFindLogic.unifiedRowAnchorId(filePath: file.path, lineIndex: idx))
+                                .onAppear {
+                                    scheduleDiffArtifactsPrewarm(for: file.lines, cacheKey: cacheKey, includeSideBySide: false)
+                                }
                         }
                     } else {
                         let lineSide: OrbitDiffSide = line.kind == .removed ? .old : .new
@@ -605,11 +627,20 @@ extension OrbitMacReviewWorkbenchView {
                     }
                 }
             }
-        }
-        .id(identityKey)
-        .padding(.vertical, 6)
-        .task(id: "uni::\(cacheKey)") {
-            await ensureDiffArtifactsCached(for: file.lines, cacheKey: cacheKey, includeSideBySide: false)
+
+        if embedDirectlyInParentLazyStack {
+            // Emit diff lines directly into the enclosing `stackedAllFilesDiffView` `LazyVStack`
+            // so SwiftUI never nests `LazyVStack` inside `LazyVStack` (prevents height truncation).
+            rows
+        } else {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                rows
+            }
+            .id(identityKey)
+            .padding(.vertical, 6)
+            .task(id: "uni::\(cacheKey)") {
+                await ensureDiffArtifactsCached(for: file.lines, cacheKey: cacheKey, includeSideBySide: false)
+            }
         }
     }
 
@@ -628,7 +659,8 @@ extension OrbitMacReviewWorkbenchView {
         activeFindMatchId: String?,
         columnWidth: CGFloat,
         horizontalOffset: CGFloat,
-        palette: OrbitPalette
+        palette: OrbitPalette,
+        embedDirectlyInParentLazyStack: Bool = false
     ) -> some View {
         let _ = renderCacheRevision
         let hunksByHeaderIndex = renderCache.cachedHunks(forKey: key) ?? [:]
@@ -643,19 +675,27 @@ extension OrbitMacReviewWorkbenchView {
         let codeSize = diffCodeFontSize
         let totalRowWidth = columnWidth * 2 + 1
 
-        Group {
-            if cachedRows == nil && !file.lines.isEmpty {
-                HStack(spacing: 8) {
-                    OrbitMacActivitySpinner(.compact)
-                    Text(OrbitL10n.tr("Formatting side-by-side diff…"))
-                        .font(.system(size: 13))
-                        .foregroundStyle(palette.fgMuted)
+        if cachedRows == nil && !file.lines.isEmpty {
+            let spinner = HStack(spacing: 8) {
+                OrbitMacActivitySpinner(.compact)
+                Text(OrbitL10n.tr("Formatting side-by-side diff…"))
+                    .font(.system(size: 13))
+                    .foregroundStyle(palette.fgMuted)
+            }
+            .padding(16)
+            .frame(width: totalRowWidth, alignment: .leading)
+
+            if embedDirectlyInParentLazyStack {
+                spinner.onAppear {
+                    scheduleDiffArtifactsPrewarm(for: file.lines, cacheKey: key, includeSideBySide: true)
                 }
-                .padding(16)
-                .frame(width: totalRowWidth, alignment: .leading)
             } else {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(cachedRows ?? []) { row in
+                spinner.task(id: "sbs::\(key)") {
+                    await ensureDiffArtifactsCached(for: file.lines, cacheKey: key, includeSideBySide: true)
+                }
+            }
+        } else {
+            let rows = ForEach(cachedRows ?? []) { row in
                         if row.isHunkHeader,
                            let header = row.headerText,
                            OrbitDiffMetaFilter.shouldHidePlumbingHeaderText(header)
@@ -766,6 +806,9 @@ extension OrbitMacReviewWorkbenchView {
                                     .frame(width: totalRowWidth, alignment: .leading)
                                     .background(palette.subtleFill.opacity(0.55))
                                     .id(OrbitDiffFindLogic.sideBySideRowAnchorId(filePath: file.path, rowId: row.id))
+                                    .onAppear {
+                                        scheduleDiffArtifactsPrewarm(for: file.lines, cacheKey: key, includeSideBySide: true)
+                                    }
                             }
                         } else {
                             let leftIdx = row.leftSourceIndex
@@ -873,13 +916,19 @@ extension OrbitMacReviewWorkbenchView {
                             }
                         }
                     }
+
+            if embedDirectlyInParentLazyStack {
+                rows
+            } else {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    rows
                 }
                 .id(identityKey)
                 .padding(.vertical, 6)
+                .task(id: "sbs::\(key)") {
+                    await ensureDiffArtifactsCached(for: file.lines, cacheKey: key, includeSideBySide: true)
+                }
             }
-        }
-        .task(id: "sbs::\(key)") {
-            await ensureDiffArtifactsCached(for: file.lines, cacheKey: key, includeSideBySide: true)
         }
     }
 

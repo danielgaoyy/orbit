@@ -171,6 +171,9 @@ struct OrbitMacFileExplorerRowView: View, Equatable {
         .contentShape(Rectangle())
         .onTapGesture(perform: onTap)
         .onHover { hovering in
+            if hovering && OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
+                return
+            }
             if isHovered != hovering {
                 isHovered = hovering
             }

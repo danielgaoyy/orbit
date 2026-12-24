@@ -210,9 +210,30 @@ struct OrbitMacStageConversationView: View {
         let palette = preferences.resolvedPalette(for: colorScheme)
         let density = preferences.density
         let maxColumnWidth = compactMode ? 680.0 : density.stageMaxReadingWidth
-        let horizontalInset: CGFloat = compactMode ? 14 : 34
+        let effectiveColumnWidth = compactMode
+            ? maxColumnWidth
+            : min(maxColumnWidth, controller.effectiveReadingColumnWidth ?? maxColumnWidth)
+        let horizontalInset: CGFloat = compactMode
+            ? OrbitStageLaneMetrics.compactHorizontalInset
+            : OrbitStageLaneMetrics.regularHorizontalInset
         let scopeKey = effectiveScope?.storageKey ?? "__none__"
-        let currentTurns = turns
+        let rawTurns = turns
+        let currentTurns: [FfiStageTurn] = {
+            let hasSuppressedTurn = rawTurns.contains { OrbitMacStageLogic.isSuppressedEmptyStageTurn($0) }
+            guard hasSuppressedTurn else { return rawTurns }
+            return rawTurns.filter { !OrbitMacStageLogic.isSuppressedEmptyStageTurn($0) }
+        }()
+        let didFilterSuppressedTurns = currentTurns.count != rawTurns.count
+        let filteredTurnIndexByKey: [String: Int]? = didFilterSuppressedTurns
+            ? Dictionary(uniqueKeysWithValues: currentTurns.enumerated().map { ($0.element.key, $0.offset) })
+            : nil
+        let indexOfVisibleTurnKey: (String) -> Int? = { key in
+            if let filteredTurnIndexByKey {
+                return filteredTurnIndexByKey[key]
+            }
+            return stageStore?.turnIndex(forKey: key)
+                ?? currentTurns.firstIndex(where: { $0.key == key })
+        }
         let lastTurnKey = currentTurns.last?.key
         let activeHighlightQuery = controller.effectiveHighlightQuery
         let matchingFindKeys = controller.matchingFindTurnKeys
@@ -259,10 +280,24 @@ struct OrbitMacStageConversationView: View {
         let foregroundPhase = effectiveAgent?.foregroundPhase
         let allowForkWorktree = canForkWorktree
         let resolvedCwd = effectiveCwd
-        let widthBucket = OrbitStageTurnHeightCache.widthBucket(for: maxColumnWidth)
+        let widthBucket = OrbitStageTurnHeightCache.widthBucket(for: effectiveColumnWidth)
         let fontBucket = OrbitStageTurnHeightCache.fontBucket(for: density)
-        let shouldWindowLongTranscript = !compactMode && currentTurns.count > Self.longTranscriptWindowThreshold
-        let needsProgressiveTailMount = !compactMode && currentTurns.count > Self.windowingTurnThreshold
+        let totalTopLevelSegments = compactMode ? 0 : Self.totalTopLevelSegmentCount(for: currentTurns)
+        let hasHeavyMultiSegmentTranscript = !compactMode
+            && currentTurns.count >= 4
+            && totalTopLevelSegments > Self.heavyTranscriptSegmentThreshold
+        // Decouple Frame-0 progressive tail mounting from destructive sliding-window unmounting:
+        // - Normal loaded conversations (`<= 32` turns, strictly above `defaultTurnLimit = 24`)
+        //   mount only the bottom tail on Frame 0 for instant switching, then prewarm & backfill
+        //   remaining turns into memory so scrolling NEVER collapses turns into `Color.clear` voids.
+        // - Only very long paginated transcripts (`> 32` turns) activate sliding-window unmounting,
+        //   driven by `OrbitStageViewportWindowPlanner` with multi-viewport pixel + velocity lookahead.
+        let shouldWindowLongTranscript = !compactMode
+            && currentTurns.count > Self.longTranscriptWindowThreshold
+        let needsProgressiveTailMount = !compactMode && (
+            currentTurns.count > Self.windowingTurnThreshold
+                || hasHeavyMultiSegmentTranscript
+        )
         let activeProgressiveStart: Int? = {
             guard needsProgressiveTailMount, !shouldWindowLongTranscript else { return nil }
             if let state = progressiveMountState, state.scopeKey == scopeKey {
@@ -270,13 +305,6 @@ struct OrbitMacStageConversationView: View {
             }
             return nil
         }()
-        // CRITICAL 120Hz SCROLL ISOLATION:
-        // Never observe `controller.isNearBottom` when `shouldWindowLongTranscript` is active so
-        // crossing the 96pt Jump-to-Bottom threshold triggers 0 body evals and 0 turn-mount bursts!
-        let needsNearBottomObservation = needsProgressiveTailMount
-            && !shouldWindowLongTranscript
-            && (activeProgressiveStart ?? 1) > 0
-        let isRestingAtBottom = needsNearBottomObservation ? controller.isNearBottom : true
         let shouldComputePlaceholders = shouldWindowLongTranscript
             || (needsProgressiveTailMount && (activeProgressiveStart ?? 1) > 0)
         let placeholderHeights: [CGFloat] = {
@@ -298,7 +326,7 @@ struct OrbitMacStageConversationView: View {
                     heights.append(
                         OrbitMacStageLogic.estimateTurnHeight(
                             turn: turn,
-                            columnWidth: maxColumnWidth,
+                            columnWidth: effectiveColumnWidth,
                             density: density
                         )
                     )
@@ -307,16 +335,21 @@ struct OrbitMacStageConversationView: View {
             return heights
         }()
         let initialTailStartIndex: Int = shouldComputePlaceholders
-            ? Self.resolveInitialTailStartIndex(turnHeights: placeholderHeights)
+            ? Self.resolveInitialTailStartIndex(
+                turnHeights: placeholderHeights,
+                minTurns: hasHeavyMultiSegmentTranscript
+                    ? Self.heavyTranscriptInitialTailMinTurns
+                    : Self.initialTailMinimumTurns
+            )
             : 0
         let effectiveTailStartIndex: Int = {
             if shouldWindowLongTranscript {
                 return initialTailStartIndex
             }
             guard needsProgressiveTailMount else { return 0 }
-            // Once the user scrolls up or prepends older history, keep all turns in the <=20 range
-            // mounted so prepending never collapses visible top turns back into tail placeholders.
-            if !isRestingAtBottom || (stageStore?.prependCommitVersion ?? 0) > 0 {
+            // After prepending older history in the `<= 32` range, keep all loaded turns mounted
+            // so prepending never collapses visible top turns back into tail placeholders.
+            if (stageStore?.prependCommitVersion ?? 0) > 0 {
                 return 0
             }
             if let explicitStart = activeProgressiveStart {
@@ -329,8 +362,7 @@ struct OrbitMacStageConversationView: View {
             guard shouldWindowTurns,
                   let jumpKey = controller.scrollToTurnKey,
                   !jumpKey.isEmpty,
-                  let jumpIdx = stageStore?.turnIndex(forKey: jumpKey)
-                      ?? currentTurns.firstIndex(where: { $0.key == jumpKey }) else {
+                  let jumpIdx = indexOfVisibleTurnKey(jumpKey) else {
                 return nil
             }
             let lower = max(0, jumpIdx - Self.scrollingOverscanAbove)
@@ -338,31 +370,32 @@ struct OrbitMacStageConversationView: View {
             return lower <= upper ? (lower...upper) : nil
         }()
         // CRITICAL 120Hz SCROLL ISOLATION:
-        // Never read `controller.activeVisibleTurnKey` (which updates at 10Hz during scroll) unless
-        // `shouldWindowLongTranscript` is active AND `controller.visibleTurnWindow` is still nil.
-        // Otherwise every turn crossing triggers a full `OrbitMacStageConversationView.body` diff!
+        // Only read `controller.visibleTurnWindow` while `shouldWindowTurns == true` (never once
+        // progressive backfill finishes on `<= 32`-turn conversations!). Never read
+        // `controller.isNearBottom` here so crossing 96pt triggers 0 body evaluations.
         let mountedWindowRange: ClosedRange<Int>? = {
-            guard shouldWindowLongTranscript else { return nil }
+            guard shouldWindowTurns else { return nil }
             let effectiveWindow: OrbitVisibleTurnWindow? = {
                 if let explicit = controller.visibleTurnWindow {
                     return explicit
                 }
-                if let activeKey = controller.activeVisibleTurnKey, !activeKey.isEmpty {
+                if shouldWindowLongTranscript,
+                   let activeKey = controller.activeVisibleTurnKey,
+                   !activeKey.isEmpty {
                     return OrbitVisibleTurnWindow(firstKey: activeKey, lastKey: activeKey)
                 }
                 return nil
             }()
-            // Keep steady overscan decoupled from `isNearBottom` so crossing 96pt (Jump-to-Bottom
-            // appearing) never bursts extra historical turns mid-flick.
             return Self.resolveMountedWindowRange(
                 visibleTurnWindow: effectiveWindow,
                 turnCount: currentTurns.count,
-                overscanAbove: Self.restingBottomOverscanAbove,
-                overscanBelow: Self.restingBottomOverscanBelow,
-                indexOfKey: { key in
-                    stageStore?.turnIndex(forKey: key)
-                        ?? currentTurns.firstIndex(where: { $0.key == key })
-                }
+                overscanAbove: hasHeavyMultiSegmentTranscript
+                    ? Self.heavyTranscriptOverscanAbove
+                    : Self.restingBottomOverscanAbove,
+                overscanBelow: hasHeavyMultiSegmentTranscript
+                    ? Self.heavyTranscriptOverscanBelow
+                    : Self.restingBottomOverscanBelow,
+                indexOfKey: indexOfVisibleTurnKey
             ) ?? jumpTargetWindowRange
         }()
 
@@ -380,7 +413,7 @@ struct OrbitMacStageConversationView: View {
                     index: idx,
                     totalCount: currentTurns.count,
                     shouldWindowTurns: shouldWindowTurns,
-                    isNearBottom: isRestingAtBottom,
+                    isNearBottom: true,
                     initialTailStartIndex: effectiveTailStartIndex,
                     mountedWindowRange: mountedWindowRange,
                     isHighlighted: isHighlighted,
@@ -401,15 +434,15 @@ struct OrbitMacStageConversationView: View {
                   let scope = effectiveScope else {
                 return []
             }
-            let hostsById = Dictionary(uniqueKeysWithValues: store.fleet.hosts.map { ($0.hostId, $0) })
             return OrbitMacStageOverviewLogic.collectSubagents(
                 hostId: scope.hostId,
                 parentAgentId: scope.agentId,
                 hostDetailsById: store.fleet.hostDetailsById,
-                hostsById: hostsById,
+                hostsById: store.fleet.hostsById,
                 insightsSubagents: stageSubagents,
                 archivedProviderSubagentKeys: store.ui.archivedProviderSubagentKeys,
-                backgroundTasks: stageInsights?.backgroundTasks ?? []
+                backgroundTasks: stageInsights?.backgroundTasks ?? [],
+                fleetSnapshotToken: store.fleet.snapshotToken
             )
         }()
 
@@ -472,6 +505,9 @@ struct OrbitMacStageConversationView: View {
                                 controller: controller,
                                 scopeKey: scopeKey,
                                 compactMode: compactMode,
+                                isTurnWindowingActive: shouldWindowTurns,
+                                shouldPreExpandWindowAtBottom: shouldWindowLongTranscript,
+                                visibleTurnsOverride: didFilterSuppressedTurns ? currentTurns : nil,
                                 anchorRegistry: turnAnchorRegistry,
                                 onFallbackScrollToTurn: { key in
                                     withAnimation(.easeOut(duration: 0.2)) {
@@ -517,7 +553,7 @@ struct OrbitMacStageConversationView: View {
                                         index: idx,
                                         totalCount: currentTurns.count,
                                         shouldWindowTurns: shouldWindowTurns,
-                                        isNearBottom: isRestingAtBottom,
+                                        isNearBottom: true,
                                         initialTailStartIndex: effectiveTailStartIndex,
                                         mountedWindowRange: mountedWindowRange,
                                         isHighlighted: isHighlighted,
@@ -573,12 +609,10 @@ struct OrbitMacStageConversationView: View {
                             }
                             .id(scopeKey)
                             .frame(maxWidth: maxColumnWidth, alignment: .leading)
-                            .frame(maxWidth: .infinity)
+                            .frame(maxWidth: .infinity, alignment: .top)
                             .modifier(
                                 OrbitMacStageTrailingReservePadding(
                                     controller: controller,
-                                    baseLeading: horizontalInset,
-                                    baseTrailing: horizontalInset,
                                     compactMode: compactMode
                                 )
                             )
@@ -771,6 +805,34 @@ struct OrbitMacStageConversationView: View {
                 progressiveMountState = (scopeKey: scopeKey, startIndex: 0)
             }
         }
+        .onChange(of: controller.visibleTurnWindow) { _, nextWindow in
+            // If the user flicks upward immediately after switching before progressive backfill
+            // reaches index 0 on a `<= 32`-turn conversation, monotonically keep every turn mounted
+            // by the directional lookahead window so none of them collapse back to `Color.clear`.
+            guard !compactMode,
+                  !shouldWindowLongTranscript,
+                  needsProgressiveTailMount,
+                  let nextWindow else {
+                return
+            }
+            let currentStart = (progressiveMountState?.scopeKey == scopeKey)
+                ? (progressiveMountState?.startIndex ?? effectiveTailStartIndex)
+                : effectiveTailStartIndex
+            guard currentStart > 0 else { return }
+            if let expandedRange = Self.resolveMountedWindowRange(
+                visibleTurnWindow: nextWindow,
+                turnCount: currentTurns.count,
+                overscanAbove: hasHeavyMultiSegmentTranscript
+                    ? Self.heavyTranscriptOverscanAbove
+                    : Self.restingBottomOverscanAbove,
+                overscanBelow: hasHeavyMultiSegmentTranscript
+                    ? Self.heavyTranscriptOverscanBelow
+                    : Self.restingBottomOverscanBelow,
+                indexOfKey: indexOfVisibleTurnKey
+            ), expandedRange.lowerBound < currentStart {
+                progressiveMountState = (scopeKey: scopeKey, startIndex: expandedRange.lowerBound)
+            }
+        }
         .task(id: "\(scopeKey)::\(needsProgressiveTailMount && !shouldWindowLongTranscript)") {
             guard !compactMode,
                   !shouldWindowLongTranscript,
@@ -779,6 +841,10 @@ struct OrbitMacStageConversationView: View {
                 return
             }
             let targetScope = scopeKey
+            let batchSize = hasHeavyMultiSegmentTranscript
+                ? Self.heavyProgressiveBackfillBatchSize
+                : Self.progressiveBackfillBatchSize
+            let proseWidth = max(200, floor(effectiveColumnWidth - 16))
             var nextStart = effectiveTailStartIndex
             do {
                 try await Task.sleep(nanoseconds: Self.progressiveBackfillInitialDelayNs)
@@ -787,8 +853,9 @@ struct OrbitMacStageConversationView: View {
             }
             while nextStart > 0 && !Task.isCancelled {
                 guard effectiveScope?.storageKey ?? "__none__" == targetScope else { return }
-                if let current = progressiveMountState, current.scopeKey == targetScope, current.startIndex <= 0 {
-                    return
+                if let current = progressiveMountState, current.scopeKey == targetScope {
+                    if current.startIndex <= 0 { return }
+                    nextStart = min(nextStart, current.startIndex)
                 }
                 if OrbitMacScrollPhysicsController.shared.isActivelyScrolling {
                     do {
@@ -798,9 +865,52 @@ struct OrbitMacStageConversationView: View {
                     }
                     continue
                 }
-                nextStart = max(0, nextStart - Self.progressiveBackfillBatchSize)
-                progressiveMountState = (scopeKey: targetScope, startIndex: nextStart)
-                guard nextStart > 0 else { break }
+                let batchStart = max(0, nextStart - batchSize)
+                let liveTurns: [FfiStageTurn] = {
+                    let raw = stageStore?.turns ?? []
+                    let hasSuppressed = raw.contains { OrbitMacStageLogic.isSuppressedEmptyStageTurn($0) }
+                    return hasSuppressed ? raw.filter { !OrbitMacStageLogic.isSuppressedEmptyStageTurn($0) } : raw
+                }()
+                if batchStart < min(nextStart, liveTurns.count) {
+                    let slice = Array(liveTurns[batchStart..<min(nextStart, liveTurns.count)])
+                    let activePalette = preferences.resolvedPalette(for: colorScheme)
+                    let activeDensity = preferences.density
+                    let activeSubagents = stageStore?.insights?.subagents ?? []
+                    await OrbitStagePaginationPrewarmer.prewarm(
+                        turns: slice,
+                        palette: activePalette,
+                        density: activeDensity,
+                        compact: compactMode,
+                        proseWidth: proseWidth,
+                        subagentEntries: activeSubagents,
+                        yieldDuringActiveScroll: true
+                    )
+                    guard !Task.isCancelled,
+                          effectiveScope?.storageKey ?? "__none__" == targetScope else {
+                        return
+                    }
+                }
+                while OrbitMacScrollPhysicsController.shared.isActivelyScrolling && !Task.isCancelled {
+                    do {
+                        try await Task.sleep(nanoseconds: 24_000_000)
+                    } catch {
+                        return
+                    }
+                }
+                guard !Task.isCancelled,
+                      effectiveScope?.storageKey ?? "__none__" == targetScope else {
+                    return
+                }
+                let latestStart = (progressiveMountState?.scopeKey == targetScope)
+                    ? min(nextStart, progressiveMountState?.startIndex ?? nextStart)
+                    : nextStart
+                let committedStart = min(latestStart, batchStart)
+                if !controller.isNearBottom && committedStart < latestStart {
+                    controller.onPrepareForWindowMaterialize?()
+                }
+                nextStart = committedStart
+                progressiveMountState = (scopeKey: targetScope, startIndex: committedStart)
+                guard committedStart > 0 else { break }
                 do {
                     try await Task.sleep(nanoseconds: Self.progressiveBackfillStepDelayNs)
                 } catch {
@@ -808,12 +918,83 @@ struct OrbitMacStageConversationView: View {
                 }
             }
         }
+        .task(id: longTranscriptLookaheadPrewarmTaskId(
+            scopeKey: scopeKey,
+            shouldWindowLongTranscript: shouldWindowLongTranscript,
+            turnCount: currentTurns.count,
+            mountedLower: mountedWindowRange?.lowerBound ?? initialTailStartIndex,
+            isDark: colorScheme == .dark
+        )) {
+            guard !compactMode, shouldWindowLongTranscript else { return }
+            let targetScope = scopeKey
+            let mountedLower = mountedWindowRange?.lowerBound ?? initialTailStartIndex
+            let mountedUpper = mountedWindowRange?.upperBound ?? (currentTurns.count - 1)
+            let proseWidth = max(200, floor(effectiveColumnWidth - 16))
+            do {
+                try await Task.sleep(nanoseconds: 55_000_000)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled,
+                  effectiveScope?.storageKey ?? "__none__" == targetScope else {
+                return
+            }
+            let liveTurns: [FfiStageTurn] = {
+                let raw = stageStore?.turns ?? []
+                let hasSuppressed = raw.contains { OrbitMacStageLogic.isSuppressedEmptyStageTurn($0) }
+                return hasSuppressed ? raw.filter { !OrbitMacStageLogic.isSuppressedEmptyStageTurn($0) } : raw
+            }()
+            guard !liveTurns.isEmpty else { return }
+            var upcoming: [FfiStageTurn] = []
+            upcoming.reserveCapacity(14)
+            // Warm closest unmounted turns ABOVE the mounted window first (in reverse order so
+            // turns immediately adjacent to the top edge hit cache first during upward flicks).
+            let safeLower = min(mountedLower, liveTurns.count)
+            if safeLower > 0 {
+                let aboveStart = max(0, safeLower - 10)
+                for idx in stride(from: safeLower - 1, through: aboveStart, by: -1) {
+                    upcoming.append(liveTurns[idx])
+                }
+            }
+            // Also warm up to 4 unmounted turns immediately BELOW the mounted window for downward flicks.
+            let belowStart = max(0, mountedUpper + 1)
+            if belowStart < liveTurns.count {
+                let belowEnd = min(liveTurns.count, belowStart + 4)
+                for idx in belowStart..<belowEnd {
+                    upcoming.append(liveTurns[idx])
+                }
+            }
+            guard !upcoming.isEmpty else { return }
+            let activePalette = preferences.resolvedPalette(for: colorScheme)
+            let activeDensity = preferences.density
+            let activeSubagents = stageStore?.insights?.subagents ?? []
+            await OrbitStagePaginationPrewarmer.prewarm(
+                turns: upcoming,
+                palette: activePalette,
+                density: activeDensity,
+                compact: compactMode,
+                proseWidth: proseWidth,
+                subagentEntries: activeSubagents,
+                yieldDuringActiveScroll: true
+            )
+        }
         .onDisappear {
             clearHighlightTask?.cancel()
             if !compactMode && store.ui.isStageFileDropTargeted {
                 store.ui.isStageFileDropTargeted = false
             }
         }
+    }
+
+    private func longTranscriptLookaheadPrewarmTaskId(
+        scopeKey: String,
+        shouldWindowLongTranscript: Bool,
+        turnCount: Int,
+        mountedLower: Int,
+        isDark: Bool
+    ) -> String {
+        guard !compactMode, shouldWindowLongTranscript else { return "" }
+        return "\(scopeKey)::\(turnCount)::\(mountedLower / 4)::\(isDark ? 1 : 0)"
     }
 
     private var deepLinkJumpTaskId: String {
@@ -909,20 +1090,48 @@ struct OrbitMacStageConversationView: View {
     }
 
     static let windowingTurnThreshold: Int = 8
-    /// Collapse far-off-screen turns to exact-height `Color.clear` placeholders above 20 turns so
-    /// Liquid Glass user prompt bubbles stay bounded to the visible + overscan window instead of
-    /// allocating dozens of simultaneous off-screen `CABackdropLayer`s.
-    static let longTranscriptWindowThreshold: Int = 20
+    /// Collapse far-off-screen turns to exact-height `Color.clear` placeholders only above 32 turns
+    /// (strictly above `OrbitStageStorePool.defaultTurnLimit = 24`) so normal conversations finish
+    /// progressive backfill and scroll at pure 120Hz with zero unmount churn or white-screen flashes,
+    /// while deeply paginated (`> 32`-turn) transcripts keep simultaneous off-screen Liquid Glass
+    /// `CABackdropLayer`s bounded via `OrbitStageViewportWindowPlanner`.
+    static let longTranscriptWindowThreshold: Int = 32
+    /// Segment-aware Frame-0 tail threshold: multi-turn transcripts with interleaved agent work and
+    /// > 16 top-level segments activate progressive Frame-0 tail mounting (and gentle 2-turn
+    /// prewarmed backfill batches) so switching conversations mounts only ~1.5 viewports on Frame 0
+    /// without trapping normal conversations in destructive unmount-to-blank sliding windows.
+    static let heavyTranscriptSegmentThreshold: Int = 16
+    static let heavyTranscriptInitialTailMinTurns: Int = 1
+    static let heavyTranscriptOverscanAbove: Int = 6
+    static let heavyTranscriptOverscanBelow: Int = 6
     static let initialTailMinimumTurns: Int = 4
     static let initialTailMaximumTurns: Int = 12
     static let initialTailTargetHeightPt: CGFloat = 1_600
     static let progressiveBackfillInitialDelayNs: UInt64 = 45_000_000
     static let progressiveBackfillStepDelayNs: UInt64 = 16_000_000
-    static let progressiveBackfillBatchSize: Int = 6
-    static let restingBottomOverscanAbove: Int = 6
-    static let restingBottomOverscanBelow: Int = 6
+    static let progressiveBackfillBatchSize: Int = 4
+    static let heavyProgressiveBackfillBatchSize: Int = 2
+    static let restingBottomOverscanAbove: Int = 8
+    static let restingBottomOverscanBelow: Int = 8
     static let scrollingOverscanAbove: Int = 10
     static let scrollingOverscanBelow: Int = 10
+
+    /// Zero-allocation O(turns) sum of top-level renderable segments across a conversation.
+    static func totalTopLevelSegmentCount(for turns: [FfiStageTurn]) -> Int {
+        var total = 0
+        for turn in turns {
+            if let display = turn.displaySegments, !display.isEmpty {
+                total += display.count
+            } else if !turn.liveSegments.isEmpty {
+                total += turn.liveSegments.count
+            } else {
+                if !turn.foldedSteps.isEmpty { total += 1 }
+                total += turn.compactions.count + turn.notices.count
+                if turn.terminalReply != nil || turn.lastAssistantReply != nil { total += 1 }
+            }
+        }
+        return total
+    }
 
     /// Computes the earliest turn index to mount on Frame 0 of a conversation switch by accumulating
     /// cached/estimated heights from the bottom until covering at least `targetHeight` (~2 viewports),
@@ -964,8 +1173,16 @@ struct OrbitMacStageConversationView: View {
               let hiAnchor = lastIdx ?? firstIdx else {
             return nil
         }
-        let lower = max(0, min(loAnchor, hiAnchor) - max(0, overscanAbove))
-        let upper = min(turnCount - 1, max(loAnchor, hiAnchor) + max(0, overscanBelow))
+        var lower = max(0, min(loAnchor, hiAnchor) - max(0, overscanAbove))
+        var upper = min(turnCount - 1, max(loAnchor, hiAnchor) + max(0, overscanBelow))
+        if let mountedFirstKey = window.mountedFirstKey,
+           let mountedLo = indexOfKey(mountedFirstKey) {
+            lower = max(0, min(lower, mountedLo))
+        }
+        if let mountedLastKey = window.mountedLastKey,
+           let mountedHi = indexOfKey(mountedLastKey) {
+            upper = min(turnCount - 1, max(upper, mountedHi))
+        }
         return lower <= upper ? (lower...upper) : nil
     }
 
@@ -1197,17 +1414,17 @@ struct OrbitMacStageConversationView: View {
     }
 }
 
-/// Synchronous lane-reserve `Layout` that reads `syncReserveBox.trailingReserve` directly at
-/// layout time so simultaneous AppKit width-constraint updates and Overview reserve switches
-/// never suffer a 1-frame `(newWidth, staleReserve)` crush or vertical jump.
+/// Synchronous lane-reserve `Layout` that reads `syncReserveBox.geometry` directly at layout time
+/// so simultaneous AppKit split updates and Overview reserve switches always apply exact geometry
+/// in one pass while keeping `NSScrollView` permanently pinned to 100% full Stage width.
 private struct OrbitStageLaneReserveLayout: Layout {
-    let baseLeading: CGFloat
-    let baseTrailing: CGFloat
+    let compactMode: Bool
     let observedReserve: CGFloat
+    let layoutRevision: UInt64
     let syncReserveBox: OrbitStageSyncReserveBox?
 
-    private var effectiveTrailingReserve: CGFloat {
-        syncReserveBox?.trailingReserve ?? observedReserve
+    private var effectiveGeometry: OrbitStageSyncLaneGeometry {
+        syncReserveBox?.geometry ?? OrbitStageSyncLaneGeometry(trailingReserve: observedReserve)
     }
 
     func sizeThatFits(
@@ -1216,10 +1433,28 @@ private struct OrbitStageLaneReserveLayout: Layout {
         cache: inout ()
     ) -> CGSize {
         guard let child = subviews.first else { return .zero }
-        let reserve = effectiveTrailingReserve
-        let availableWidth = proposal.width.map { max(1, $0 - baseLeading - baseTrailing - reserve) }
+        let geo = effectiveGeometry
+        let resolvedLaneWidth: CGFloat? = {
+            if let lockedWidth = geo.lockedLaneWidth {
+                return max(1, lockedWidth)
+            }
+            return proposal.width.map { max(1, $0 - geo.trailingReserve) }
+        }()
+        let inset = OrbitStageLaneMetrics.horizontalInset(
+            forLaneWidth: resolvedLaneWidth ?? OrbitStageLaneMetrics.regularInsetMinLaneWidth,
+            compactMode: compactMode
+        )
+        let availableWidth = resolvedLaneWidth.map { max(1, $0 - inset * 2) }
         let childSize = child.sizeThatFits(ProposedViewSize(width: availableWidth, height: proposal.height))
-        let totalWidth = proposal.width ?? (childSize.width + baseLeading + baseTrailing + reserve)
+        let totalWidth: CGFloat = {
+            if let proposedWidth = proposal.width {
+                return proposedWidth
+            }
+            if let lockedWidth = geo.lockedLaneWidth {
+                return lockedWidth + geo.lockedMinX
+            }
+            return childSize.width + inset * 2 + geo.trailingReserve
+        }()
         return CGSize(width: totalWidth, height: childSize.height)
     }
 
@@ -1230,31 +1465,42 @@ private struct OrbitStageLaneReserveLayout: Layout {
         cache: inout ()
     ) {
         guard let child = subviews.first else { return }
-        let reserve = effectiveTrailingReserve
-        let laneWidth = max(1, bounds.width - baseLeading - baseTrailing - reserve)
-        child.place(
-            at: CGPoint(x: bounds.minX + baseLeading, y: bounds.minY),
-            anchor: .topLeading,
-            proposal: ProposedViewSize(width: laneWidth, height: bounds.height)
-        )
+        let geo = effectiveGeometry
+        if let lockedWidth = geo.lockedLaneWidth {
+            let inset = OrbitStageLaneMetrics.horizontalInset(forLaneWidth: lockedWidth, compactMode: compactMode)
+            let laneWidth = max(1, lockedWidth - inset * 2)
+            child.place(
+                at: CGPoint(x: bounds.minX + geo.lockedMinX + inset + laneWidth * 0.5, y: bounds.minY),
+                anchor: .top,
+                proposal: ProposedViewSize(width: laneWidth, height: bounds.height)
+            )
+        } else {
+            let effectiveLaneWidth = max(1, bounds.width - geo.trailingReserve)
+            let inset = OrbitStageLaneMetrics.horizontalInset(forLaneWidth: effectiveLaneWidth, compactMode: compactMode)
+            let laneWidth = max(1, effectiveLaneWidth - inset * 2)
+            child.place(
+                at: CGPoint(x: bounds.minX + inset + laneWidth * 0.5, y: bounds.minY),
+                anchor: .top,
+                proposal: ProposedViewSize(width: laneWidth, height: bounds.height)
+            )
+        }
     }
 }
 
-/// Isolates `controller.overviewReserveWidth` reads off `OrbitMacStageConversationView.body` so
-/// docking/undocking or animating the Overview panel never re-evaluates `placeholderHeights`,
-/// `turnTopGaps`, `stableSubagentIdentities`, or the mounted turn list.
+/// Isolates `controller.overviewReserveWidth` and `controller.laneLayoutRevision` reads off
+/// `OrbitMacStageConversationView.body` so docking/undocking or animating split transitions never
+/// re-evaluates `placeholderHeights`, `turnTopGaps`, `stableSubagentIdentities`, or the turn list.
 private struct OrbitMacStageTrailingReservePadding: ViewModifier {
     @Bindable var controller: OrbitMacStageConversationController
-    let baseLeading: CGFloat
-    let baseTrailing: CGFloat
     let compactMode: Bool
 
     func body(content: Content) -> some View {
         let reserve = compactMode ? 0.0 : controller.overviewReserveWidth
+        let revision = compactMode ? 0 : controller.laneLayoutRevision
         OrbitStageLaneReserveLayout(
-            baseLeading: baseLeading,
-            baseTrailing: baseTrailing,
+            compactMode: compactMode,
             observedReserve: reserve,
+            layoutRevision: revision,
             syncReserveBox: compactMode ? nil : controller.syncReserveBox
         ) {
             content

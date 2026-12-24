@@ -41,9 +41,7 @@ extension OrbitMacAppStore {
         }
         guard !Task.isCancelled, session != nil, sessionGeneration == startGen else { return }
         if let snapshot {
-            if workbench.workspaceBoardByKey[key] != snapshot {
-                workbench.workspaceBoardByKey[key] = snapshot
-            }
+            workbench.setWorkspaceBoard(snapshot, forKey: key)
         }
         workbench.workspaceBoardPhaseByKey[key] = .loaded
         if resolvedWorkbenchHostId() == hostId,
@@ -79,7 +77,7 @@ extension OrbitMacAppStore {
                     )
                 )
             }
-            workbench.workspaceBoardByKey[boardKey] = outcome.board
+            workbench.setWorkspaceBoard(outcome.board, forKey: boardKey)
             workbench.workspaceBoardPhaseByKey[boardKey] = .loaded
             if resolvedWorkbenchHostId() == targetHostId,
                activeWorkspaceId == targetWsId,
@@ -126,7 +124,7 @@ extension OrbitMacAppStore {
         }
         let boardKey = OrbitMacWorkbenchDomainStore.boardCacheKey(hostId: hostId, workspaceId: workspaceId)
         if let snapshot {
-            workbench.workspaceBoardByKey[boardKey] = snapshot
+            workbench.setWorkspaceBoard(snapshot, forKey: boardKey)
         }
         workbench.workspaceBoardPhaseByKey[boardKey] = .loaded
         if resolvedWorkbenchHostId() == hostId, activeWorkspaceId == workspaceId, activeWorkspaceBoard != snapshot {

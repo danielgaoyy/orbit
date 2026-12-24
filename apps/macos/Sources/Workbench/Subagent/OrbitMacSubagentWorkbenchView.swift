@@ -36,26 +36,31 @@ struct OrbitMacSubagentWorkbenchView: View {
         self.parentAgentId = parentAgentId ?? tab?.parentAgentId
         self.tab = tab
         self.paneSlot = paneSlot
-        let initialHost = tab?.hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let initialHost = tab?.parentHostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+            ?? tab?.hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let initialParent = (parentAgentId ?? tab?.parentAgentId)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let initialCwd = tab?.cwd?.trimmingCharacters(in: .whitespacesAndNewlines)
         self._providerRouter = State(
             initialValue: Self.makeProviderRouter(
                 store: store,
                 hostId: initialHost,
+                parentAgentId: initialParent,
                 cwd: initialCwd
             )
         )
     }
 
     @MainActor
-    private static func makeProviderRouter(
+    static func makeProviderRouter(
         store: OrbitMacAppStore,
         hostId: String?,
+        parentAgentId: String? = nil,
         cwd: String?
     ) -> OrbitMacStageActionRouter {
         let cleanHost = (hostId?.isEmpty == false) ? hostId : nil
+        let cleanParent = (parentAgentId?.isEmpty == false) ? parentAgentId : nil
         let cleanCwd = (cwd?.isEmpty == false) ? cwd : nil
-        return OrbitMacStageActionRouter(
+        let router = OrbitMacStageActionRouter(
             onOpenFile: { [weak store] path in
                 store?.openInspectorTab(
                     .fileViewer,
@@ -91,6 +96,16 @@ struct OrbitMacSubagentWorkbenchView: View {
                 )
             }
         )
+        // Always pin `explicitScope` to the provider subagent's host so host-sensitive actions
+        // (e.g. `OrbitMacTurnChangesBar` Reveal in Finder) never fall back to Main Stage's host.
+        if let cleanHost {
+            router.explicitScope = OrbitSessionScopeKey(
+                hostId: cleanHost,
+                agentId: cleanParent ?? "__provider_subagent__"
+            )
+        }
+        router.explicitCwd = cleanCwd
+        return router
     }
 
     private func resolveTargetScope(rawTarget: String?) -> (hostId: String, agentId: String) {
@@ -313,10 +328,11 @@ struct OrbitMacSubagentWorkbenchView: View {
         .onChange(of: desiredPinnedScope) { _, nextScope in
             syncPinnedStageScope(nextScope)
         }
-        .onChange(of: "\(hostId)::\(scopeCtx.effectiveCwd)", initial: true) { _, _ in
+        .onChange(of: "\(parentHostId)::\(selection.parentAgentId ?? "")::\(scopeCtx.effectiveCwd)", initial: true) { _, _ in
             providerRouter = Self.makeProviderRouter(
                 store: store,
-                hostId: hostId,
+                hostId: parentHostId.isEmpty ? hostId : parentHostId,
+                parentAgentId: selection.parentAgentId,
                 cwd: scopeCtx.validCwd ?? scopeCtx.effectiveCwd
             )
         }
@@ -360,6 +376,7 @@ private struct OrbitProviderNativeSubagentTranscriptView: View {
     let palette: OrbitPalette
 
     @State private var providerTurns: [FfiStageTurn] = []
+    @State private var providerTurnsRevision: UInt64 = 0
     @State private var isLoadingProviderTurns: Bool = false
     @State private var loadedKey: String = ""
     @State private var stageController = OrbitMacStageConversationController()
@@ -381,21 +398,9 @@ private struct OrbitProviderNativeSubagentTranscriptView: View {
         let livePollingTaskId = "prov-live::\(subagentKey)::\(isSubagentRunning)"
 
         let orderedTurnKeys = providerTurns.map(\.key)
-        let contentRevision: UInt64 = {
-            var hasher = Hasher()
-            hasher.combine(providerTurns.count)
-            hasher.combine(isSubagentRunning)
-            if let last = providerTurns.last {
-                hasher.combine(last.key)
-                hasher.combine(last.anchorSeq)
-                hasher.combine(last.foldedSteps.count)
-                hasher.combine(last.liveSegments.count)
-                hasher.combine(last.workSummaryLiveLabel)
-                hasher.combine(last.terminalReply)
-                hasher.combine(last.lastAssistantReply)
-            }
-            return UInt64(bitPattern: Int64(hasher.finalize()))
-        }()
+        // O(1) monotonic revision updated strictly on turn mutation instead of rehashing full reply
+        // strings inside SwiftUI `body`.
+        let contentRevision: UInt64 = (providerTurnsRevision &* 2) &+ (isSubagentRunning ? 1 : 0)
 
         let turnTopGaps: [CGFloat] = {
             guard !providerTurns.isEmpty else { return [] }
@@ -484,7 +489,12 @@ private struct OrbitProviderNativeSubagentTranscriptView: View {
         }
         .onChange(of: subagentKey) { _, nextKey in
             if nextKey != loadedKey {
+                turnAnchorRegistry.removeAll()
+                stageController.isNearBottom = true
+                stageController.visibleTurnWindow = nil
+                stageController.activeVisibleTurnKey = nil
                 providerTurns = []
+                providerTurnsRevision &+= 1
                 isLoadingProviderTurns = true
                 loadedKey = nextKey
             }
@@ -545,6 +555,7 @@ private struct OrbitProviderNativeSubagentTranscriptView: View {
         guard !Task.isCancelled, subagentKey == currentKey else { return }
         if providerTurns != turns {
             providerTurns = turns
+            providerTurnsRevision &+= 1
         }
         isLoadingProviderTurns = false
     }

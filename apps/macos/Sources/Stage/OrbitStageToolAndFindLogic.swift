@@ -1019,11 +1019,11 @@ extension OrbitMacStageLogic {
             if let prompt = turn.userPrompt {
                 scan(extractPromptPresentation(from: prompt).cleanText)
             }
-            if count < cap, let agentMsg = turn.agentMessage {
+            if count < cap, let agentMsg = turn.agentMessage, !isSuppressedStageAgentMessage(agentMsg) {
                 scan(extractPromptPresentation(from: agentMsg).cleanText)
             }
             if count < cap {
-                for seg in resolvedSegments(for: turn) {
+                for seg in visibleStageSegments(for: turn) {
                     guard count < cap else { break }
                     switch seg {
                     case let .assistantMessage(_, item):
@@ -1072,7 +1072,8 @@ extension OrbitMacStageLogic {
                             scan(retry?.detail)
                         }
                     case let .agentMessage(_, item):
-                        if case let .agentMessage(_, _, _, _, _, _, _, _, _, _, _, text, _, _, _, _, _, _, _, _, cleanText, _, _) = item {
+                        if !isSuppressedStageAgentMessage(item),
+                           case let .agentMessage(_, _, _, _, _, _, _, _, _, _, _, text, _, _, _, _, _, _, _, _, cleanText, _, _) = item {
                             scan(cleanText ?? text)
                         }
                     case let .compaction(_, label):

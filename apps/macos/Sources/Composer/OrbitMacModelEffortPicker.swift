@@ -606,12 +606,14 @@ struct OrbitMacUnifiedModelEffortButton: View {
                     .foregroundStyle(palette.fgPrimary)
                     .lineLimit(1)
                     .truncationMode(.tail)
+                    .layoutPriority(1)
 
                 if let activeEffort = presentation.effort {
                     Text(OrbitMacComposerLogic.effortLabel(activeEffort, compact: true))
                         .font(.system(size: 12, weight: .regular))
                         .foregroundStyle(palette.fgSecondary)
                         .lineLimit(1)
+                        .fixedSize()
                 }
 
                 if presentation.isFastActive {

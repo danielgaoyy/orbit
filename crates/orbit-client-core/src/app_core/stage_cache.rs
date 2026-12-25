@@ -458,9 +458,9 @@ impl OrbitAppCore {
                                 active_goal_agents.contains(&ag.agent_id),
                             )
                         };
-                        let current_card = host_state.agents.get(agent_id).map(&card_for);
+                        let current_card = host_state.agents.get(agent_id).map(card_for);
                         let host_cards: Vec<AgentCardView> =
-                            host_state.agents.values().map(&card_for).collect();
+                            host_state.agents.values().map(card_for).collect();
                         let fleet: Vec<crate::subagents::FleetAgentNodeRef> = read_guard
                             .iter()
                             .flat_map(|(hid, hs)| {

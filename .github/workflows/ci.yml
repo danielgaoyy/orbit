@@ -107,6 +107,7 @@ jobs:
         with:
           shared-key: "orbit-rust-unit"
           save-if: true
+          cache-on-failure: true
       - name: Rust formatting checks (workspace & Tauri desktop crate)
         if: needs.detect-changes.outputs.rust_core == 'true' || needs.detect-changes.outputs.version_bump_only == 'true'
         run: |
@@ -126,7 +127,7 @@ jobs:
         if: needs.detect-changes.outputs.rust_core == 'true'
         run: |
           start_ts=$(date +%s)
-          TMPDIR=/tmp cargo nextest run --workspace --lib --bins --features orbit-ffi-uniffi/desktop-ffi --test pr6_real_daemon_paths --test-threads=4
+          TMPDIR=/tmp cargo nextest run --workspace --lib --bins --features orbit-ffi-uniffi/desktop-ffi --test pr6_real_daemon_paths --test-threads=8
           end_ts=$(date +%s)
           echo "Rust unit + pr6_real_daemon_paths finished in $((end_ts - start_ts))s" >> "$GITHUB_STEP_SUMMARY"
       - name: Verify UniFFI Swift & Kotlin bindings stay synchronized
@@ -176,6 +177,7 @@ jobs:
         with:
           shared-key: "orbit-rust-e2e"
           save-if: true
+          cache-on-failure: true
       - name: Run ${{ matrix.label }}
         if: needs.detect-changes.outputs.rust_core == 'true'
         shell: bash
@@ -235,15 +237,13 @@ jobs:
           npm ci --prefer-offline
           npm run build
 
-  apple-ci-checks:
-    name: Apple CI (Tauri, macOS Native & iOS)
+  apple-macos-ci:
+    name: Apple macOS CI (Native & Tauri)
     needs: detect-changes
-    if: (needs.detect-changes.outputs.tauri_rust == 'true' || needs.detect-changes.outputs.ios == 'true' || needs.detect-changes.outputs.macos_native == 'true') && needs.detect-changes.outputs.release_bump_push != 'true'
+    if: (needs.detect-changes.outputs.tauri_rust == 'true' || needs.detect-changes.outputs.macos_native == 'true') && needs.detect-changes.outputs.release_bump_push != 'true'
     runs-on: macos-latest
-    timeout-minutes: 75
+    timeout-minutes: 45
     env:
-      # Single sequential macOS runner avoids parallel Mac queue starvation/cancellations and shares
-      # one Cargo target dir + rust-cache across Tauri, macOS Native, and iOS checks.
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
@@ -254,14 +254,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-          targets: aarch64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim
+          targets: aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "orbit-ci-apple"
+          shared-key: "orbit-ci-apple-macos"
           workspaces: |
             . -> target
             apps/desktop/src-tauri -> ../../../target
           save-if: true
+          cache-on-failure: true
       - name: Format, Clippy & Test Tauri Desktop Rust crate
         id: tauri-rust-check
         if: needs.detect-changes.outputs.tauri_rust == 'true'
@@ -275,13 +276,13 @@ jobs:
           cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --lib --bins
       - name: Run OrbitAppleKit SwiftPM Unit Tests & Typecheck OrbitAppleCore (Fresh-Clone Safe, Zero Rust Needed)
         id: apple-kit-tests
-        if: needs.detect-changes.outputs.ios == 'true' || needs.detect-changes.outputs.macos_native == 'true'
+        if: needs.detect-changes.outputs.macos_native == 'true'
         continue-on-error: true
         run: |
           swift test --package-path apps/apple/Packages/OrbitAppleKit
           swift build --package-path apps/apple/Packages/OrbitAppleKit --target OrbitAppleCore
       - name: Ensure XcodeGen installed
-        if: needs.detect-changes.outputs.ios == 'true' || needs.detect-changes.outputs.macos_native == 'true'
+        if: needs.detect-changes.outputs.macos_native == 'true'
         run: brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
       - name: Build & Test Native macOS App (OrbitMacTests + 1,000-Turn Stage Benchmark)
         id: macos-native-tests
@@ -301,16 +302,66 @@ jobs:
             ARCHS=arm64 \
             ONLY_ACTIVE_ARCH=YES \
             COMPILER_INDEX_STORE_ENABLE=NO \
+            SWIFT_ENABLE_EXPLICIT_MODULES=NO \
             CODE_SIGN_IDENTITY='-' \
             DEVELOPMENT_TEAM='' \
             test
-      - name: iOS Simulator Logic Tests & Multi-Mode Launch Smoke
+      - name: Verify all executed Apple macOS CI checks passed
+        if: always()
+        env:
+          TAURI_OUTCOME: ${{ steps.tauri-rust-check.outcome }}
+          APPKIT_OUTCOME: ${{ steps.apple-kit-tests.outcome }}
+          MACOS_OUTCOME: ${{ steps.macos-native-tests.outcome }}
+        run: |
+          set -euo pipefail
+          failed=0
+          for pair in \
+            "tauri-rust-check:${TAURI_OUTCOME}" \
+            "apple-kit-tests:${APPKIT_OUTCOME}" \
+            "macos-native-tests:${MACOS_OUTCOME}"; do
+            label="${pair%%:*}"
+            outcome="${pair#*:}"
+            echo "${label}: ${outcome}"
+            if [ "$outcome" != "success" ] && [ "$outcome" != "skipped" ]; then
+              echo "::error::Apple macOS CI suite '${label}' ended with outcome '${outcome}'"
+              failed=1
+            fi
+          done
+          exit "$failed"
+
+  apple-ios-ci:
+    name: Apple iOS CI (Simulator & Release Guard)
+    needs: detect-changes
+    if: needs.detect-changes.outputs.ios == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "orbit-ci-apple-ios"
+          save-if: true
+          cache-on-failure: true
+      - name: Ensure XcodeGen installed
+        run: brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
+      - name: Build iOS Simulator XCFramework, Run Logic Tests, Launch Smoke & Release Mach-O Guard
         id: ios-sim-tests
-        if: needs.detect-changes.outputs.ios == 'true'
-        continue-on-error: true
         run: |
           set -euo pipefail
           trap 'rm -rf apps/ios/build/SimDerivedData' EXIT
+          # 1. Compile Rust XCFramework BEFORE booting Simulator so rustc gets 100% of runner vCPUs.
+          ./apps/ios/scripts/build-rust-xcframework.sh --sim-only --profile ci-sim --skip-bindgen
+          (cd apps/ios && xcodegen generate)
+
           SIM_UDID="$(xcrun simctl list devices available -j | python3 -c '
           import json, sys
           data = json.load(sys.stdin)
@@ -324,10 +375,8 @@ jobs:
           sys.exit(1)
           ')"
           echo "Selected Simulator UDID: $SIM_UDID"
-          # Kick off Simulator boot in background BEFORE Rust & Xcode compile so cold boot overlaps 100%.
+          trap 'xcrun simctl shutdown "$SIM_UDID" >/dev/null 2>&1 || true; rm -rf apps/ios/build/SimDerivedData' EXIT
           xcrun simctl boot "$SIM_UDID" || true
-          ./apps/ios/scripts/build-rust-xcframework.sh --sim-only --profile ci-sim --skip-bindgen
-          (cd apps/ios && xcodegen generate)
           xcrun simctl bootstatus "$SIM_UDID" -b
 
           xcodebuild \
@@ -340,6 +389,7 @@ jobs:
             ARCHS=arm64 \
             ONLY_ACTIVE_ARCH=YES \
             COMPILER_INDEX_STORE_ENABLE=NO \
+            SWIFT_ENABLE_EXPLICIT_MODULES=NO \
             CODE_SIGNING_ALLOWED=NO \
             test
 
@@ -363,7 +413,6 @@ jobs:
             fi
           }
 
-          # Exercise all primary sheets against populated demo workspace/stage (no 14m daemon rebuild).
           for mode in stage drawer settings automations sidequestion files; do
             xcrun simctl terminate "$SIM_UDID" "$BUNDLE_ID" >/dev/null 2>&1 || true
             if [ "$mode" = "stage" ]; then
@@ -378,7 +427,6 @@ jobs:
             xcrun simctl io "$SIM_UDID" screenshot "/tmp/ios-sim-screenshots/${mode}.png"
           done
 
-          # Exercise light theme demo + cold unpaired dark startup
           for label_args in "demo-chat-light:-orbitTheme light -orbitDemoChat" "cold-unpaired:-orbitTheme dark -orbitResetData"; do
             label="${label_args%%:*}"
             extra="${label_args#*:}"
@@ -391,6 +439,9 @@ jobs:
             assert_ios_app_alive "$label" "$APP_PID"
             xcrun simctl io "$SIM_UDID" screenshot "/tmp/ios-sim-screenshots/${label}.png"
           done
+
+          # Shut down Simulator immediately so Release Swift compilation gets 100% of CPU & RAM.
+          xcrun simctl shutdown "$SIM_UDID" >/dev/null 2>&1 || true
 
           if [ -d "$HOME/Library/Logs/DiagnosticReports" ]; then
             NEW_CRASHES="$(find "$HOME/Library/Logs/DiagnosticReports" -maxdepth 2 -type f -name 'OrbitMobile*.ips' -newer "$SMOKE_START_MARKER" 2>/dev/null || true)"
@@ -406,62 +457,29 @@ jobs:
             fi
           fi
           ls -la /tmp/ios-sim-screenshots
+
+          # 2. Zero-Rust-rebuild Release arm64 Swift Mach-O Weak-Capture Guard (reuses ios-sim XCFramework & SimDerivedData).
+          if [ "${{ needs.detect-changes.outputs.ios_swift }}" = "true" ]; then
+            xcodebuild \
+              -project apps/ios/OrbitMobile.xcodeproj \
+              -scheme OrbitMobile \
+              -configuration Release \
+              -destination 'generic/platform=iOS Simulator' \
+              -derivedDataPath apps/ios/build/SimDerivedData \
+              ARCHS=arm64 \
+              ONLY_ACTIVE_ARCH=YES \
+              COMPILER_INDEX_STORE_ENABLE=NO \
+              SWIFT_ENABLE_EXPLICIT_MODULES=NO \
+              CODE_SIGNING_ALLOWED=NO \
+              build
+            python3 apps/ios/scripts/check-ios-release-binary.py \
+              apps/ios/build/SimDerivedData/Build/Products/Release-iphonesimulator/OrbitMobile.app/OrbitMobile
+          fi
       - uses: actions/upload-artifact@v4
         if: always() && steps.ios-sim-tests.outcome != 'skipped'
         with:
           name: ios-simulator-screenshots
           path: /tmp/ios-sim-screenshots
-      - name: iOS Device Release Build & Mach-O Weak-Capture Guard
-        id: ios-device-guard
-        if: needs.detect-changes.outputs.ios_swift == 'true'
-        continue-on-error: true
-        run: |
-          set -euo pipefail
-          trap 'rm -rf apps/ios/build/ReleaseDerivedData' EXIT
-          ./apps/ios/scripts/build-rust-xcframework.sh --device-only --profile ci-sim --skip-bindgen
-          (
-            cd apps/ios
-            xcodegen generate
-            xcodebuild \
-              -project OrbitMobile.xcodeproj \
-              -scheme OrbitMobile \
-              -configuration Release \
-              -destination 'generic/platform=iOS' \
-              -derivedDataPath build/ReleaseDerivedData \
-              ARCHS=arm64 \
-              ONLY_ACTIVE_ARCH=YES \
-              COMPILER_INDEX_STORE_ENABLE=NO \
-              CODE_SIGNING_ALLOWED=NO \
-              build
-            python3 scripts/check-ios-release-binary.py \
-              build/ReleaseDerivedData/Build/Products/Release-iphoneos/OrbitMobile.app/OrbitMobile
-          )
-      - name: Verify all executed Apple CI checks passed
-        if: always()
-        env:
-          TAURI_OUTCOME: ${{ steps.tauri-rust-check.outcome }}
-          APPKIT_OUTCOME: ${{ steps.apple-kit-tests.outcome }}
-          MACOS_OUTCOME: ${{ steps.macos-native-tests.outcome }}
-          IOS_SIM_OUTCOME: ${{ steps.ios-sim-tests.outcome }}
-          IOS_DEV_OUTCOME: ${{ steps.ios-device-guard.outcome }}
-        run: |
-          set -euo pipefail
-          failed=0
-          for pair in \
-            "tauri-rust-check:${TAURI_OUTCOME}" \
-            "apple-kit-tests:${APPKIT_OUTCOME}" \
-            "macos-native-tests:${MACOS_OUTCOME}" \
-            "ios-sim-tests:${IOS_SIM_OUTCOME}" \
-            "ios-device-guard:${IOS_DEV_OUTCOME}"; do
-            label="${pair%%:*}"
-            outcome="${pair#*:}"
-            echo "${label}: ${outcome}"
-            if [ "$outcome" != "success" ] && [ "$outcome" != "skipped" ]; then
-              echo "::error::Apple CI suite '${label}' ended with outcome '${outcome}'"
-              failed=1
-            fi
-          done
-          exit "$failed"
 
   windows-rust-and-desktop-check:
     name: Windows Rust Check, Tests & Tauri Desktop Build
@@ -487,25 +505,17 @@ jobs:
       - uses: actions/checkout@v4
         if: (needs.detect-changes.outputs.windows_rust == 'true' || needs.detect-changes.outputs.windows_frontend == 'true') && needs.detect-changes.outputs.release_bump_push != 'true'
       - name: Windows release smoke self-test (powershell.exe)
-        if: needs.detect-changes.outputs.windows_rust == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
+        if: needs.detect-changes.outputs.windows_packaging == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
         run: powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/windows-release-smoke.ps1 -SelfTest
       - name: Windows release smoke self-test (pwsh)
-        if: needs.detect-changes.outputs.windows_rust == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
+        if: needs.detect-changes.outputs.windows_packaging == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
         run: pwsh -NoProfile -NonInteractive -File scripts/windows-release-smoke.ps1 -SelfTest
       - uses: actions/setup-node@v4
-        if: (needs.detect-changes.outputs.windows_rust == 'true' || needs.detect-changes.outputs.windows_frontend == 'true') && needs.detect-changes.outputs.release_bump_push != 'true'
+        if: needs.detect-changes.outputs.windows_frontend == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
         with:
           node-version: "22"
-      - name: Restore npm cache (Windows, read-only on PRs)
-        if: (needs.detect-changes.outputs.windows_rust == 'true' || needs.detect-changes.outputs.windows_frontend == 'true') && needs.detect-changes.outputs.release_bump_push != 'true' && github.ref != 'refs/heads/main'
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/AppData/Local/npm-cache
-          key: npm-Windows-${{ hashFiles('apps/desktop/package-lock.json') }}
-          restore-keys: |
-            npm-Windows-
-      - name: Restore & save npm cache (Windows, main only)
-        if: (needs.detect-changes.outputs.windows_rust == 'true' || needs.detect-changes.outputs.windows_frontend == 'true') && needs.detect-changes.outputs.release_bump_push != 'true' && github.ref == 'refs/heads/main'
+      - name: Restore & save npm cache (Windows)
+        if: needs.detect-changes.outputs.windows_frontend == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
         uses: actions/cache@v4
         with:
           path: ~/AppData/Local/npm-cache
@@ -534,6 +544,7 @@ jobs:
             . -> target
             apps/desktop/src-tauri -> ../../../target
           save-if: true
+          cache-on-failure: true
       - name: Cargo clippy & targeted Windows checks (fast PR path)
         if: needs.detect-changes.outputs.windows_rust == 'true' && needs.detect-changes.outputs.windows_packaging != 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
         shell: bash
@@ -615,7 +626,7 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.13"
-          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+          cache-read-only: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,x86_64-linux-android
@@ -623,6 +634,7 @@ jobs:
         with:
           shared-key: "orbit-rust-android"
           save-if: true
+          cache-on-failure: true
       - name: Build Rust UniFFI JNI Libraries (API 29+) & Verify 16KB ELF Alignment
         run: |
           if [ "${{ github.event_name }}" = "pull_request" ]; then
@@ -637,7 +649,7 @@ jobs:
         working-directory: apps/android
         run: |
           if [ "${{ needs.detect-changes.outputs.android_app }}" = "true" ]; then
-            gradle testDebugUnitTest lintDebug assembleDebug --no-daemon
+            gradle testDebugUnitTest lintDebug assembleDebug --no-daemon --build-cache --parallel
           else
-            gradle testDebugUnitTest assembleDebug --no-daemon
+            gradle testDebugUnitTest assembleDebug --no-daemon --build-cache --parallel
           fi

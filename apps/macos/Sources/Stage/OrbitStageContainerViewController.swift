@@ -113,6 +113,13 @@ final class OrbitStageContainerViewController: NSViewController {
         resolvedConversationScrollView()
     }
 
+    private var activeStageScrollerAllowance: CGFloat {
+        let style = resolvedConversationScrollView()?.scrollerStyle ?? .overlay
+        return style == .legacy
+            ? NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy)
+            : 0
+    }
+
     var bottomDockHostingViewForTest: NSView? {
         bottomDockHostingView
     }
@@ -558,9 +565,7 @@ final class OrbitStageContainerViewController: NSViewController {
             return currentMinX + prev.lockedLaneWidth * 0.5
         }()
         let liveCurrentReserve = currentOverviewReserveWidth
-        let scrollerAllowance: CGFloat = NSScroller.preferredScrollerStyle == .legacy
-            ? NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy)
-            : 0
+        let scrollerAllowance = activeStageScrollerAllowance
         let plan = OrbitMacStageOverviewLogic.planSplitTransition(
             currentStageWidth: currentStageWidth,
             targetStageWidth: targetStageWidth,
@@ -770,9 +775,7 @@ final class OrbitStageContainerViewController: NSViewController {
             )
             let liveGeo = conversationController.syncReserveBox.geometry
             let finalLaneWidth = max(1, view.bounds.width - finalLayout.reserveWidth)
-            let scrollerAllowance: CGFloat = NSScroller.preferredScrollerStyle == .legacy
-                ? NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy)
-                : 0
+            let scrollerAllowance = activeStageScrollerAllowance
             let finalInset = OrbitStageLaneMetrics.horizontalInset(forLaneWidth: finalLaneWidth)
             let expectedCap = preferences.density.stageMaxReadingWidth + finalInset * 2 + scrollerAllowance
             let expectedFinalLockedWidth = max(1, min(finalLaneWidth, expectedCap))
@@ -824,9 +827,7 @@ final class OrbitStageContainerViewController: NSViewController {
         let stageWidth = view.bounds.width
         guard stageWidth > 1 else { return }
         let laneWidth = max(1, stageWidth - currentOverviewReserveWidth)
-        let scrollerAllowance: CGFloat = NSScroller.preferredScrollerStyle == .legacy
-            ? NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy)
-            : 0
+        let scrollerAllowance = activeStageScrollerAllowance
         let colWidth = OrbitStageLaneMetrics.readingColumnWidth(
             forLaneWidth: laneWidth,
             maxReadingWidth: preferences.density.stageMaxReadingWidth,

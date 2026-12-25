@@ -116,6 +116,7 @@ jobs:
         with:
           shared-key: "orbit-rust-ohos-ci"
           save-if: true
+          cache-on-failure: true
       - name: Host DTO fixture check & stage replay tests
         if: steps.classify.outputs.version_bump_only != 'true' && steps.classify.outputs.release_bump_push != 'true'
         run: |

@@ -341,8 +341,8 @@ jobs:
 
   apple-ios-ci:
     name: Apple iOS CI (Simulator & Release Guard)
-    needs: detect-changes
-    if: needs.detect-changes.outputs.ios == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
+    needs: [detect-changes, apple-macos-ci]
+    if: always() && needs.detect-changes.outputs.ios == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
     runs-on: macos-15
     timeout-minutes: 45
     env:

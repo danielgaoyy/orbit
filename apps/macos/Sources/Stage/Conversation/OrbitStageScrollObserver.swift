@@ -68,10 +68,10 @@ struct OrbitMacStageScrollObserverBridge: View {
                 }
             },
             onRegisterWidthTransitionPrep: { handler in
-                controller.onPrepareForWidthTransition = handler
+                controller.scrollObserverOnPrepareForWidthTransition = handler
             },
             onRegisterWidthTransitionEnd: { handler in
-                controller.onDidEndWidthTransition = handler
+                controller.scrollObserverOnDidEndWidthTransition = handler
             },
             onRegisterWindowMaterializePrep: { handler in
                 controller.onPrepareForWindowMaterialize = handler

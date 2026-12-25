@@ -586,7 +586,7 @@ final class OrbitStageContainerViewController: NSViewController {
         }
         let willReflowAtStart = plan.readingColumnWidthChanges
         if willReflowAtStart {
-            conversationController.onPrepareForWidthTransition?()
+            conversationController.notifyPrepareForWidthTransition()
         }
 
         // Pre-apply the predicted final Overview layout at Frame 0 (zero mid-flight whiplash).
@@ -751,7 +751,7 @@ final class OrbitStageContainerViewController: NSViewController {
                 OrbitMacResizePerformanceState.shared.endSplitTransition(token: perfTokenToRelease)
             }
             if hadTransition {
-                conversationController.onDidEndWidthTransition?()
+                conversationController.notifyDidEndWidthTransition()
             }
         }
         guard hadTransition else { return }
@@ -820,7 +820,7 @@ final class OrbitStageContainerViewController: NSViewController {
             stageContentClipView.layoutSubtreeIfNeeded()
         }
         syncBottomDockHeightIfNeeded(immediate: true)
-        conversationController.onDidEndWidthTransition?()
+        conversationController.notifyDidEndWidthTransition()
     }
 
     private func syncRestingLaneMetrics() {

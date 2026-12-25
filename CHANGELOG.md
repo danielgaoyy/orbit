@@ -10,6 +10,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.16.14] - 2026-12-25
+
+### Changed
+- **Native macOS Memory Footprint, Streaming Markdown & Stage UX Parity (`orbit-client-core`, `orbit-ffi-uniffi`, `orbit-store`, `apps/macos`, `apps/apple`, `apps/android`, `apps/harmony`)**: ([#376](https://github.com/danielgaoyy/orbit/pull/376))
+  - **Cross-Layer Memory Reduction**: packed `HighlightedTokenView` colors into `u32` RGB values with `Arc`-shared code highlight cache entries, compacted `FfiStageTurn` payloads, tightened Rust/Swift cache budgets with `on_memory_pressure` eviction hooks, and fixed idle/memory-pressure timeline eviction so returning to evicted sessions preserves full history.
+  - **Smooth Streaming Markdown & Unified Native Selection**: added incremental streaming markdown pacing (`OrbitMacStreamingTextPacer`) to prevent raw-markdown link/syntax flash during token streaming, unified native system text selection highlight across prose, code blocks, and large tables, and aligned `/btw` and Subagent surfaces with Main Stage rendering and Composer shelves (`OrbitMacComposerLiveWorkBarView`).
+  - **Instant Session Switching, Zero-Flash Fast Scroll & Zero-Reflow Split Transitions**: decoupled Frame-0 progressive tail mounting from long-transcript windowing with directional lookahead (`OrbitStageViewportWindowPlanner`), pinned `NSScrollView` permanently to 100% Stage width while gliding the inner reading lane and Composer in lockstep across sidebar/inspector transitions, removed noisy inline subagent status cards, and fixed table/scroll-bottom clipping.
+  - **Responsive Narrow/Wide Stage & Toolbar Ergonomics**: unified `OrbitStageLaneMetrics` responsive horizontal insets (`34pt` → `14pt`), auto-tucked the Outline Rail below `460pt`, added compact Composer footer controls below `360pt`, centered wide/narrow Composer & prose columns symmetrically, constrained the toolbar title breadcrumb dynamically to prevent divider overlap, and removed the redundant single-host update entry.
+
+### Fixed
+- **Antigravity `/btw` macOS Seatbelt TLS & Wire Model Resolution (`orbit-shim`, `orbit-providers`)**: allowed macOS TLS trust services (`com.apple.trustd.agent` / `com.apple.trustd`) and ancestor metadata reads inside `side_sbpl`, and resolved Antigravity wire model IDs and thinking effort before `session/set_mode("plan")` so `/btw` no longer fails with `plan model not specified` ([#376](https://github.com/danielgaoyy/orbit/pull/376)).
+- **Native macOS Sidebar Update Pill State & Self-Updater Races (`apps/macos`)**: prevented `"Ready to relaunch"` from lingering after fleet-only daemon upgrades without a newer desktop release and guarded self-updater stage callbacks against stale async status overwrites ([#376](https://github.com/danielgaoyy/orbit/pull/376)).
+
+---
+
 ## [0.16.13] - 2026-12-24
 
 ### Fixed

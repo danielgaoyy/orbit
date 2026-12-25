@@ -3470,7 +3470,8 @@ impl OrbitAppCore {
             }
         }
 
-        // Apply remote project changes locally
+        // Apply remote project changes locally and converge host daemons
+        let mut cloud_projects_mutated = false;
         for proj in &outcome.projects_to_upsert {
             let stored = StoredClientProject {
                 project_id: proj.project_id.clone(),
@@ -3493,8 +3494,30 @@ impl OrbitAppCore {
                     },
                 );
             }
+            if !outcome.hosts_to_remove.contains(&proj.host_id) {
+                self.dispatch_wire_or_queue(
+                    &proj.host_id,
+                    WireMessage::UpsertHostProject {
+                        request_id: Uuid::new_v4(),
+                        project: HostProjectEntry {
+                            project_id: proj.project_id.clone(),
+                            name: proj.name.clone(),
+                            directories: proj.directories.clone(),
+                            sort_order: 0,
+                            hidden: false,
+                            updated_at_ms: proj.updated_at_ms,
+                        },
+                    },
+                );
+            }
+            cloud_projects_mutated = true;
         }
         for removed_pid in &outcome.projects_to_remove {
+            let existing_host_id = self
+                .projects
+                .read()
+                .ok()
+                .and_then(|g| g.get(removed_pid).map(|p| p.host_id.clone()));
             let _ = self.store.delete_client_project(removed_pid);
             let del_ts = outcome
                 .merged
@@ -3506,6 +3529,47 @@ impl OrbitAppCore {
             if let Ok(mut guard) = self.projects.write() {
                 guard.remove(removed_pid);
             }
+            if outcome.project_order_changed.is_none()
+                && let Ok(mut order) = self.project_order.write()
+            {
+                let before = order.len();
+                order.retain(|k| k != removed_pid);
+                if order.len() != before
+                    && let Ok(json) = serde_json::to_string(&*order)
+                {
+                    let _ = self.store.set_client_kv("project_order", &json, del_ts);
+                }
+            }
+            let target_host_id = existing_host_id
+                .or_else(|| {
+                    outcome
+                        .merged
+                        .projects
+                        .get(removed_pid)
+                        .map(|p| p.host_id.clone())
+                        .filter(|h| !h.is_empty())
+                })
+                .or_else(|| {
+                    let (candidate_hid, _) = removed_pid.split_once("::")?;
+                    let exists = self
+                        .hosts
+                        .read()
+                        .ok()
+                        .is_some_and(|g| g.contains_key(candidate_hid));
+                    exists.then(|| candidate_hid.to_string())
+                });
+            if let Some(hid) = target_host_id
+                && !outcome.hosts_to_remove.contains(&hid)
+            {
+                self.dispatch_wire_or_queue(
+                    &hid,
+                    WireMessage::DeleteHostProject {
+                        request_id: Uuid::new_v4(),
+                        project_id: removed_pid.clone(),
+                    },
+                );
+            }
+            cloud_projects_mutated = true;
         }
 
         // Apply merged project order if remote won
@@ -3517,6 +3581,10 @@ impl OrbitAppCore {
                 *guard = new_order.clone();
             }
             local_meta.record_project_order_mutated(order_ts);
+            cloud_projects_mutated = true;
+        }
+        if cloud_projects_mutated {
+            self.emit(|revision| CoreNotification::FleetChanged { revision });
         }
 
         // Apply merged preferences if remote won

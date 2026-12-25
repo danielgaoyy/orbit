@@ -25181,3 +25181,322 @@ fn memory_pressure_soft_and_hard_trim_and_global_cache_caps_prune_subscriptions(
         );
     }
 }
+
+#[test]
+fn deleted_project_never_resurrects_from_pre_outbox_snapshot_or_stale_peer_seed() {
+    let core_a = OrbitAppCore::open_in_memory().expect("open core_a");
+    let core_b = OrbitAppCore::open_in_memory().expect("open core_b");
+    let kp = orbit_crypto::HostIdentityKeypair::generate().expect("keypair");
+    let offer = PairingOffer {
+        host_id: "host_proj_sync".into(),
+        hostname: "mac-studio".into(),
+        label: None,
+        daemon_pubkey_b64: kp.public_key_b64,
+        direct_endpoints: Vec::new(),
+        relay_url: None,
+        pairing_secret: "test_secret".into(),
+    };
+    let uri = offer.to_qr_uri().expect("qr uri");
+    core_a.pair_host(&uri).expect("pair a");
+    core_b.pair_host(&uri).expect("pair b");
+
+    let created_a = core_a
+        .upsert_project(
+            None,
+            "host_proj_sync",
+            "ghost-app",
+            vec!["/Users/jess/Code/ghost-app".into()],
+        )
+        .expect("upsert a");
+    let created_ts = created_a.updated_at_ms;
+
+    // Simulate Client B already having synced this project before Client A deletes it.
+    core_b.reconcile_host_sync_state(
+        "host_proj_sync",
+        orbit_protocol::HostSyncState {
+            projects: vec![orbit_protocol::HostProjectEntry {
+                project_id: created_a.project_id.clone(),
+                name: created_a.name.clone(),
+                directories: created_a.directories.clone(),
+                sort_order: 0,
+                hidden: false,
+                updated_at_ms: created_ts,
+            }],
+            updated_at_ms: created_ts,
+            ..Default::default()
+        },
+        false,
+    );
+    assert_eq!(core_b.fleet_overview().projects.len(), 1);
+
+    // 1. Client A deletes the project while offline (`DeleteHostProject` sits in `client_pending_outbox`).
+    core_a
+        .remove_project(&created_a.project_id)
+        .expect("remove_project");
+    assert!(core_a.fleet_overview().projects.is_empty());
+
+    // Simulate a pre-outbox `HostSyncStateSnapshot` arriving on reconnect BEFORE `flush_host_outbox`
+    // sends `DeleteHostProject` to the daemon -> must NOT resurrect the deleted project!
+    core_a.reconcile_host_sync_state(
+        "host_proj_sync",
+        orbit_protocol::HostSyncState {
+            projects: vec![orbit_protocol::HostProjectEntry {
+                project_id: created_a.project_id.clone(),
+                name: created_a.name.clone(),
+                directories: created_a.directories.clone(),
+                sort_order: 0,
+                hidden: false,
+                updated_at_ms: created_ts,
+            }],
+            updated_at_ms: created_ts,
+            ..Default::default()
+        },
+        false,
+    );
+    assert!(
+        core_a.fleet_overview().projects.is_empty(),
+        "pre-outbox HostSyncStateSnapshot must never resurrect a project with pending DeleteHostProject"
+    );
+
+    // Even after the outbox drains, a stale snapshot lacking the tombstone must be rejected by
+    // Client A's local deletion tombstone (`project_deleted_at_ms`) instead of re-inserting locally.
+    for row in core_a
+        .store
+        .list_pending_outbox("host_proj_sync")
+        .expect("list outbox")
+    {
+        core_a
+            .store
+            .remove_pending_outbox(row.id)
+            .expect("clear outbox");
+    }
+    core_a.reconcile_host_sync_state(
+        "host_proj_sync",
+        orbit_protocol::HostSyncState {
+            projects: vec![orbit_protocol::HostProjectEntry {
+                project_id: created_a.project_id.clone(),
+                name: created_a.name.clone(),
+                directories: created_a.directories.clone(),
+                sort_order: 0,
+                hidden: false,
+                updated_at_ms: created_ts,
+            }],
+            updated_at_ms: created_ts,
+            ..Default::default()
+        },
+        false,
+    );
+    assert!(
+        core_a.fleet_overview().projects.is_empty(),
+        "stale daemon snapshot older than local project_deleted_at_ms must not resurrect deleted project"
+    );
+
+    // 2. Client B reconnects to the daemon after deletion (`projects` empty, `deleted_projects` carries tombstone).
+    //    Client B must purge its stale local copy and NEVER seed `UpsertHostProject` back upward!
+    for row in core_b
+        .store
+        .list_pending_outbox("host_proj_sync")
+        .expect("list b outbox")
+    {
+        core_b
+            .store
+            .remove_pending_outbox(row.id)
+            .expect("clear b outbox");
+    }
+    let del_ts = created_ts + 500;
+    let mut deleted_projects = std::collections::BTreeMap::new();
+    deleted_projects.insert(created_a.project_id.clone(), del_ts);
+    core_b.reconcile_host_sync_state(
+        "host_proj_sync",
+        orbit_protocol::HostSyncState {
+            projects: Vec::new(),
+            deleted_projects,
+            updated_at_ms: del_ts,
+            ..Default::default()
+        },
+        false,
+    );
+    assert!(
+        core_b.fleet_overview().projects.is_empty(),
+        "Client B must purge tombstoned project on connect"
+    );
+    let b_outbox = core_b
+        .store
+        .list_pending_outbox("host_proj_sync")
+        .expect("b outbox after reconcile");
+    assert!(
+        b_outbox.is_empty(),
+        "Client B must never seed a tombstoned project back upward via UpsertHostProject: {b_outbox:?}"
+    );
+
+    // 3. Explicit user re-add on Client A advances updated_at_ms past all tombstones and restores cleanly.
+    let readded = core_a
+        .upsert_project(
+            None,
+            "host_proj_sync",
+            "ghost-app",
+            vec!["/Users/jess/Code/ghost-app".into()],
+        )
+        .expect("re-add");
+    assert!(readded.updated_at_ms > created_ts);
+    assert_eq!(core_a.fleet_overview().projects.len(), 1);
+}
+
+#[test]
+fn pending_delete_and_archive_guards_block_stale_agent_and_workspace_snapshots() {
+    let core = OrbitAppCore::open_in_memory().expect("open core");
+    let kp = orbit_crypto::HostIdentityKeypair::generate().expect("keypair");
+    let offer = PairingOffer {
+        host_id: "host_guard".into(),
+        hostname: "devbox".into(),
+        label: None,
+        daemon_pubkey_b64: kp.public_key_b64,
+        direct_endpoints: Vec::new(),
+        relay_url: None,
+        pairing_secret: "test_secret".into(),
+    };
+    core.pair_host(&offer.to_qr_uri().expect("uri"))
+        .expect("pair");
+
+    let now = Utc::now();
+    let curated_ws = WorkspaceSummary {
+        workspace_id: "ws_curated_1".into(),
+        title: "Feature Group".into(),
+        cwd: "/repo/removed-proj".into(),
+        git_branch: Some("main".into()),
+        is_worktree: false,
+        updated_at: now,
+        source_cwd: None,
+        base_ref: None,
+        parent_workspace_id: None,
+        archived_at: None,
+        background: false,
+        setup_status: orbit_protocol::WorkspaceSetupStatus::Idle,
+        mission_goal: None,
+        project_root: Some("/repo/removed-proj".into()),
+        board_revision: 0,
+        title_locked: false,
+        auto_clustered: false,
+        is_curated: true,
+    };
+    let make_agent = |id: &str| AgentSummary {
+        agent_id: id.into(),
+        workspace_id: "ws_curated_1".into(),
+        cwd: "/repo/removed-proj".into(),
+        title: format!("Session {id}"),
+        provider: ProviderKind::ClaudeCode,
+        model: None,
+        effort: None,
+        fast_mode: false,
+        mode: SessionMode::AcceptEdits,
+        status: AgentStatus::Idle,
+        parent_agent_id: None,
+        parent_host_id: None,
+        latest_seq: 3,
+        timeline_epoch: 0,
+        created_at: now,
+        updated_at: now,
+        archived_at: None,
+        background: false,
+        auto_archive: false,
+        profile_id: None,
+        labels: HashMap::new(),
+        attention: AttentionState::None,
+        last_activity_at: Some(now),
+        last_human_prompt_at: Some(now),
+        queued_prompts: Vec::new(),
+        read_seq: 3,
+        is_pinned: false,
+        pinned_order: 0,
+        handle: None,
+        cluster_suggestion: None,
+        task_summary: None,
+        forked_from_agent_id: None,
+        forked_at_seq: None,
+        acp_agent_id: None,
+        has_pending_async_work: false,
+        waiting_on: None,
+        foreground_started_at_ms: None,
+        foreground_phase: None,
+    };
+    let ag_del = make_agent("ag_to_delete");
+    let ag_arch = make_agent("ag_to_archive");
+
+    core.handle_inbound_wire(
+        "host_guard",
+        WireMessage::WorkspacesSnapshot {
+            request_id: Uuid::new_v4(),
+            workspaces: vec![curated_ws.clone()],
+        },
+    );
+    core.handle_inbound_wire(
+        "host_guard",
+        WireMessage::AgentsSnapshot {
+            request_id: Uuid::new_v4(),
+            agents: vec![ag_del.clone(), ag_arch.clone()],
+        },
+    );
+    assert_eq!(
+        core.fleet_sidebar(
+            crate::sidebar::SidebarProjectSort::Recent,
+            crate::sidebar::SidebarThreadFilter::All,
+            "",
+            None,
+            None,
+            None,
+        )
+        .projects
+        .len(),
+        1
+    );
+
+    // User deletes `ag_to_delete`, archives `ag_to_archive`, archives `ws_curated_1`, and hides the project.
+    core.delete_agent("host_guard", "ag_to_delete");
+    core.archive_agent("host_guard", "ag_to_archive");
+    core.archive_workspace_v2("host_guard", "ws_curated_1", false);
+    core.update_ui_preferences(orbit_protocol::ClientUiPreferencesPatch {
+        hidden_project_keys: Some(std::collections::BTreeMap::from([(
+            "host_guard::/repo/removed-proj".to_string(),
+            true,
+        )])),
+        ..Default::default()
+    })
+    .expect("hide project");
+
+    // In-flight pre-mutation `WorkspacesSnapshot`, `AgentsSnapshot`, and `AgentUpdated` arrive before
+    // the async outbox drains on the wire -> deleted project MUST NOT resurrect!
+    core.handle_inbound_wire(
+        "host_guard",
+        WireMessage::WorkspacesSnapshot {
+            request_id: Uuid::new_v4(),
+            workspaces: vec![curated_ws],
+        },
+    );
+    core.handle_inbound_wire(
+        "host_guard",
+        WireMessage::AgentsSnapshot {
+            request_id: Uuid::new_v4(),
+            agents: vec![ag_del.clone(), ag_arch.clone()],
+        },
+    );
+    core.handle_inbound_wire(
+        "host_guard",
+        WireMessage::AgentUpdated {
+            agent: Box::new(ag_del),
+        },
+    );
+
+    let sidebar_after = core.fleet_sidebar(
+        crate::sidebar::SidebarProjectSort::Recent,
+        crate::sidebar::SidebarThreadFilter::All,
+        "",
+        None,
+        None,
+        None,
+    );
+    assert!(
+        sidebar_after.projects.is_empty(),
+        "deleted project must stay hidden even when pre-outbox snapshots arrive: {:?}",
+        sidebar_after.projects
+    );
+}

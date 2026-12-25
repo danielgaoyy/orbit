@@ -2633,7 +2633,33 @@ impl OrbitAppCore {
         } else {
             name.trim().to_string()
         };
-        let now_ms = unix_ms_now() as i64;
+        let prev_local_del_ts = load_sync_meta_from_store(&self.store)
+            .project_deleted_at_ms
+            .get(&id)
+            .copied()
+            .unwrap_or(0);
+        let prev_daemon_del_ts = self
+            .hosts
+            .read()
+            .ok()
+            .and_then(|g| {
+                g.get(host_id)?
+                    .host_sync_state
+                    .deleted_projects
+                    .get(&id)
+                    .copied()
+            })
+            .unwrap_or(0);
+        let prev_proj_ts = self
+            .projects
+            .read()
+            .ok()
+            .and_then(|g| g.get(&id).map(|p| p.updated_at_ms))
+            .unwrap_or(0);
+        let now_ms = (unix_ms_now() as i64)
+            .max(prev_local_del_ts.saturating_add(1))
+            .max(prev_daemon_del_ts.saturating_add(1))
+            .max(prev_proj_ts.saturating_add(1));
 
         let stored = StoredClientProject {
             project_id: id.clone(),
@@ -2678,13 +2704,26 @@ impl OrbitAppCore {
     }
 
     pub fn remove_project(&self, project_id: &str) -> Result<(), ClientCoreError> {
-        let removed_host_id = self
+        let (removed_host_id, prev_proj_ts) = self
             .projects
             .read()
             .ok()
-            .and_then(|g| g.get(project_id).map(|p| p.host_id.clone()));
+            .and_then(|g| {
+                g.get(project_id)
+                    .map(|p| (Some(p.host_id.clone()), p.updated_at_ms))
+            })
+            .unwrap_or((None, 0));
+        let resolved_host_id = removed_host_id.or_else(|| {
+            let (candidate_hid, _) = project_id.split_once("::")?;
+            let exists = self
+                .hosts
+                .read()
+                .ok()
+                .is_some_and(|g| g.contains_key(candidate_hid));
+            exists.then(|| candidate_hid.to_string())
+        });
         self.store.delete_client_project(project_id)?;
-        let now_ms = unix_ms_now() as i64;
+        let now_ms = (unix_ms_now() as i64).max(prev_proj_ts.saturating_add(1));
         self.record_cloud_meta_mutation(|meta| meta.record_project_deleted(project_id, now_ms));
         if let Ok(mut guard) = self.projects.write() {
             guard.remove(project_id);
@@ -2701,12 +2740,10 @@ impl OrbitAppCore {
             None
         };
         if let Some(json) = order_json_to_persist {
-            let _ = self
-                .store
-                .set_client_kv("project_order", &json, unix_ms_now() as i64);
+            let _ = self.store.set_client_kv("project_order", &json, now_ms);
             self.record_cloud_meta_mutation(|meta| meta.record_project_order_mutated(now_ms));
         }
-        if let Some(hid) = removed_host_id {
+        if let Some(hid) = resolved_host_id {
             self.dispatch_wire_or_queue(
                 &hid,
                 WireMessage::DeleteHostProject {

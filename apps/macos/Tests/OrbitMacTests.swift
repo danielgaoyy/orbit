@@ -7179,6 +7179,28 @@ final class OrbitMacTests: XCTestCase {
     }
 
     @MainActor
+    func testStartNewSessionDraftEvictsHiddenEmptyProjectCwdAndPreventsSidebarResurrection() {
+        let store = OrbitMacAppStore()
+        store.fleet.selectSession(hostId: "h_local", agentId: nil, cwd: "/Users/jess/Code/deleted-repo")
+        store.draftCwd = "/Users/jess/Code/deleted-repo"
+        store.sidebarPrefs.hiddenProjectKeys = ["h_local::/Users/jess/Code/deleted-repo"]
+
+        XCTAssertTrue(
+            OrbitMacSidebarPresentation.matchesProjectDirectories(
+                ["/Users/jess/Code/deleted-repo"],
+                cwd: "/Users/jess/Code/deleted-repo/packages/api"
+            ),
+            "Nested subdirectories inside a deleted project must match project directories"
+        )
+
+        // Pressing `⌘N` / New Conversation without an explicit cwd must NOT retain a deleted empty
+        // project's `draftCwd` (which would satisfy `isActiveTarget` and resurrect it in the sidebar).
+        store.startNewSessionDraft(hostId: "h_local", cwd: nil)
+        XCTAssertEqual(store.draftCwd, "~")
+        XCTAssertEqual(store.fleet.activeCwd, "~")
+    }
+
+    @MainActor
     func testPrimaryWindowDefaultSidebarWidthMatchesTauriAndMigratesLegacyAutosave() throws {
         // 1. Pure migration decision tests matching Tauri's 280px default and legacy width migration.
         XCTAssertEqual(MainWorkspaceWindowController.defaultSidebarWidth, 280)

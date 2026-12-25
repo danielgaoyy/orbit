@@ -112,6 +112,26 @@ pub(super) struct PendingAgentReadGuard {
     pub(super) set_at: std::time::Instant,
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct PendingAgentDeleteGuard {
+    pub(super) req_id: Uuid,
+    pub(super) set_at: std::time::Instant,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PendingAgentArchiveGuard {
+    pub(super) req_id: Uuid,
+    pub(super) archived_at: chrono::DateTime<chrono::Utc>,
+    pub(super) set_at: std::time::Instant,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PendingWorkspaceArchiveGuard {
+    pub(super) req_id: Uuid,
+    pub(super) archived_at: chrono::DateTime<chrono::Utc>,
+    pub(super) set_at: std::time::Instant,
+}
+
 impl PendingAgentReadGuard {
     /// Applies optimistic read/attention protection against stale in-flight `AgentUpdated` or
     /// `ListAgentsResult` snapshots. Returns `true` if the guard should be retired.
@@ -883,6 +903,9 @@ pub(super) struct HostMemoryState {
         HashMap<String, (String, Option<orbit_protocol::ComposerDraftConfig>)>,
     pub(super) pending_config_guards: HashMap<String, PendingAgentConfigGuard>,
     pub(super) pending_read_guards: HashMap<String, PendingAgentReadGuard>,
+    pub(super) pending_delete_guards: HashMap<String, PendingAgentDeleteGuard>,
+    pub(super) pending_archive_guards: HashMap<String, PendingAgentArchiveGuard>,
+    pub(super) pending_workspace_archive_guards: HashMap<String, PendingWorkspaceArchiveGuard>,
     pub(super) os_arch: Option<String>,
     pub(super) reconnect_attempt: u32,
     pub(super) ssh_heal_attempted: bool,
@@ -1265,6 +1288,9 @@ impl HostMemoryState {
             last_sent_composer_draft: HashMap::new(),
             pending_config_guards: HashMap::new(),
             pending_read_guards: HashMap::new(),
+            pending_delete_guards: HashMap::new(),
+            pending_archive_guards: HashMap::new(),
+            pending_workspace_archive_guards: HashMap::new(),
             os_arch: None,
             reconnect_attempt: 0,
             ssh_heal_attempted: false,

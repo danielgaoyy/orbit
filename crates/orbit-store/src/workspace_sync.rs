@@ -1021,43 +1021,158 @@ impl OrbitStore {
 
     // --- Host-Authoritative Projects & Ordering Sync ---
 
+    const KV_DELETED_HOST_PROJECTS: &'static str = "deleted_host_projects";
+    const MAX_DELETED_HOST_PROJECTS: usize = 512;
+
+    fn load_deleted_host_projects_conn(
+        conn: &rusqlite::Connection,
+    ) -> Result<(std::collections::BTreeMap<String, i64>, i64), StoreError> {
+        let row: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT value_json, updated_at_ms FROM host_kv WHERE key = ?1",
+                params![Self::KV_DELETED_HOST_PROJECTS],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        match row {
+            Some((raw, ts)) => Ok((serde_json::from_str(&raw).unwrap_or_default(), ts)),
+            None => Ok((std::collections::BTreeMap::new(), 0)),
+        }
+    }
+
+    fn save_deleted_host_projects_conn(
+        conn: &rusqlite::Connection,
+        deleted: &mut std::collections::BTreeMap<String, i64>,
+        updated_at_ms: i64,
+    ) -> Result<(), StoreError> {
+        if deleted.len() > Self::MAX_DELETED_HOST_PROJECTS {
+            let mut by_ts: Vec<(String, i64)> =
+                deleted.iter().map(|(k, &v)| (k.clone(), v)).collect();
+            by_ts.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            let excess = by_ts.len().saturating_sub(Self::MAX_DELETED_HOST_PROJECTS);
+            for (old_key, _) in by_ts.into_iter().take(excess) {
+                deleted.remove(&old_key);
+            }
+        }
+        let raw_json = serde_json::to_string(deleted)?;
+        let max_ts = deleted
+            .values()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .max(updated_at_ms);
+        conn.execute(
+            "INSERT INTO host_kv (key, value_json, updated_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET
+                value_json = excluded.value_json,
+                updated_at_ms = MAX(host_kv.updated_at_ms, excluded.updated_at_ms)",
+            params![Self::KV_DELETED_HOST_PROJECTS, raw_json, max_ts],
+        )?;
+        Ok(())
+    }
+
     pub fn upsert_host_project(
         &self,
         entry: &HostProjectEntry,
     ) -> Result<HostSyncState, StoreError> {
         {
-            let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-            let dirs_json = serde_json::to_string(&entry.directories)?;
-            conn.execute(
-                "INSERT INTO host_projects (
-                    project_id, name, directories_json, sort_order, hidden, updated_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(project_id) DO UPDATE SET
-                    name = excluded.name,
-                    directories_json = excluded.directories_json,
-                    sort_order = excluded.sort_order,
-                    hidden = excluded.hidden,
-                    updated_at_ms = MAX(host_projects.updated_at_ms, excluded.updated_at_ms)",
-                params![
-                    entry.project_id,
-                    entry.name,
-                    dirs_json,
-                    entry.sort_order,
-                    i32::from(entry.hidden),
-                    entry.updated_at_ms,
-                ],
-            )?;
+            let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let (mut deleted, _) = Self::load_deleted_host_projects_conn(&tx)?;
+            let rejected_by_tombstone = if let Some(&del_ts) = deleted.get(&entry.project_id) {
+                // Reject stale pre-deletion project seeds/upserts so reconnecting offline devices
+                // or secondary local databases never resurrect a deleted project on the daemon.
+                if entry.updated_at_ms > 0 && del_ts >= entry.updated_at_ms {
+                    true
+                } else {
+                    deleted.remove(&entry.project_id);
+                    let clear_ts = entry.updated_at_ms.max(Utc::now().timestamp_millis());
+                    Self::save_deleted_host_projects_conn(&tx, &mut deleted, clear_ts)?;
+                    false
+                }
+            } else {
+                false
+            };
+            if !rejected_by_tombstone {
+                let dirs_json = serde_json::to_string(&entry.directories)?;
+                tx.execute(
+                    "INSERT INTO host_projects (
+                        project_id, name, directories_json, sort_order, hidden, updated_at_ms
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(project_id) DO UPDATE SET
+                        name = excluded.name,
+                        directories_json = excluded.directories_json,
+                        sort_order = excluded.sort_order,
+                        hidden = excluded.hidden,
+                        updated_at_ms = MAX(host_projects.updated_at_ms, excluded.updated_at_ms)
+                     WHERE excluded.updated_at_ms >= host_projects.updated_at_ms
+                        OR excluded.updated_at_ms = 0",
+                    params![
+                        entry.project_id,
+                        entry.name,
+                        dirs_json,
+                        entry.sort_order,
+                        i32::from(entry.hidden),
+                        entry.updated_at_ms,
+                    ],
+                )?;
+                tx.commit()?;
+            }
         }
         self.get_host_sync_state()
     }
 
     pub fn delete_host_project(&self, project_id: &str) -> Result<HostSyncState, StoreError> {
         {
-            let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-            conn.execute(
+            let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let existing_proj_ts: Option<i64> = tx
+                .query_row(
+                    "SELECT updated_at_ms FROM host_projects WHERE project_id = ?1",
+                    params![project_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let (mut deleted, deleted_kv_ts) = Self::load_deleted_host_projects_conn(&tx)?;
+            let prev_del_ts = deleted.get(project_id).copied().unwrap_or(0);
+            let del_ts = Utc::now()
+                .timestamp_millis()
+                .max(existing_proj_ts.unwrap_or(0).saturating_add(1))
+                .max(prev_del_ts.saturating_add(1))
+                .max(deleted_kv_ts);
+            tx.execute(
                 "DELETE FROM host_projects WHERE project_id = ?1",
                 params![project_id],
             )?;
+            if !project_id.trim().is_empty() {
+                deleted.insert(project_id.to_string(), del_ts);
+                Self::save_deleted_host_projects_conn(&tx, &mut deleted, del_ts)?;
+            }
+            if let Some(raw_order) = tx
+                .query_row(
+                    "SELECT value_json FROM host_kv WHERE key = 'project_order'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                && let Ok(mut order) = serde_json::from_str::<Vec<String>>(&raw_order)
+            {
+                let before = order.len();
+                order.retain(|k| k != project_id);
+                if order.len() != before {
+                    let next_json = serde_json::to_string(&order)?;
+                    tx.execute(
+                        "INSERT INTO host_kv (key, value_json, updated_at_ms)
+                         VALUES ('project_order', ?1, ?2)
+                         ON CONFLICT(key) DO UPDATE SET
+                            value_json = excluded.value_json,
+                            updated_at_ms = MAX(host_kv.updated_at_ms, excluded.updated_at_ms)",
+                        params![next_json, del_ts],
+                    )?;
+                }
+            }
+            tx.commit()?;
         }
         self.get_host_sync_state()
     }
@@ -1298,8 +1413,15 @@ impl OrbitStore {
             None => None,
         };
 
+        let (deleted_projects, deleted_kv_ts) = Self::load_deleted_host_projects_conn(&conn)?;
+        max_updated = max_updated.max(deleted_kv_ts);
+        for &del_ts in deleted_projects.values() {
+            max_updated = max_updated.max(del_ts);
+        }
+
         Ok(HostSyncState {
             projects,
+            deleted_projects,
             project_order,
             project_sort_mode,
             client_ui_prefs,
@@ -2878,5 +3000,88 @@ mod tests {
             .expect("editors after new edit");
         assert_eq!(after_new_edit.len(), 1);
         assert_eq!(after_new_edit[0].0, "ag_1");
+    }
+
+    #[test]
+    fn delete_host_project_records_tombstone_blocks_stale_seed_and_allows_newer_readd() {
+        let store = OrbitStore::open_in_memory().expect("open");
+        let created_ts = 1_796_000_100_000i64;
+        let state_after_add = store
+            .upsert_host_project(&HostProjectEntry {
+                project_id: "h1::/repo/deleted".into(),
+                name: "deleted-repo".into(),
+                directories: vec!["/repo/deleted".into()],
+                sort_order: 0,
+                hidden: false,
+                updated_at_ms: created_ts,
+            })
+            .expect("upsert");
+        assert_eq!(state_after_add.projects.len(), 1);
+        assert_eq!(state_after_add.updated_at_ms, created_ts);
+
+        store
+            .set_host_project_order(&["h1::/repo/deleted".into(), "h1::/repo/keep".into()], None)
+            .expect("set order");
+
+        // Deleting the last project on a host must advance updated_at_ms, record a tombstone,
+        // and prune the deleted ID from project_order.
+        let after_delete = store
+            .delete_host_project("h1::/repo/deleted")
+            .expect("delete");
+        assert!(after_delete.projects.is_empty());
+        let del_ts = *after_delete
+            .deleted_projects
+            .get("h1::/repo/deleted")
+            .expect("deletion tombstone must be persisted");
+        assert!(
+            del_ts > created_ts,
+            "tombstone timestamp ({del_ts}) must strictly exceed pre-delete project timestamp ({created_ts})"
+        );
+        assert!(
+            after_delete.updated_at_ms >= del_ts,
+            "HostSyncState.updated_at_ms must never drop backward or reset to 0 after deleting last project"
+        );
+        assert_eq!(after_delete.project_order, vec!["h1::/repo/keep"]);
+
+        // A stale reconnecting client trying to re-seed the pre-deletion project must be rejected.
+        let after_stale_seed = store
+            .upsert_host_project(&HostProjectEntry {
+                project_id: "h1::/repo/deleted".into(),
+                name: "deleted-repo".into(),
+                directories: vec!["/repo/deleted".into()],
+                sort_order: 0,
+                hidden: false,
+                updated_at_ms: created_ts,
+            })
+            .expect("stale seed");
+        assert!(
+            after_stale_seed.projects.is_empty(),
+            "stale pre-deletion UpsertHostProject must not resurrect a tombstoned project"
+        );
+        assert_eq!(
+            after_stale_seed.deleted_projects.get("h1::/repo/deleted"),
+            Some(&del_ts)
+        );
+
+        // An explicit re-add at a strictly newer timestamp clears the tombstone and restores the project.
+        let readd_ts = del_ts + 100;
+        let after_readd = store
+            .upsert_host_project(&HostProjectEntry {
+                project_id: "h1::/repo/deleted".into(),
+                name: "readded-repo".into(),
+                directories: vec!["/repo/deleted".into()],
+                sort_order: 0,
+                hidden: false,
+                updated_at_ms: readd_ts,
+            })
+            .expect("readd");
+        assert_eq!(after_readd.projects.len(), 1);
+        assert_eq!(after_readd.projects[0].name, "readded-repo");
+        assert!(
+            !after_readd
+                .deleted_projects
+                .contains_key("h1::/repo/deleted"),
+            "newer explicit upsert must clear prior deletion tombstone"
+        );
     }
 }

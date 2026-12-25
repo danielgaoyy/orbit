@@ -491,12 +491,16 @@ impl OrbitAppCore {
             h.applied_workspace_scripts_request_ids.clear();
             h.suppressed_legacy_temp_slots.clear();
             h.blocked_terminal_slots.clear();
-            if h.transient_requests.is_empty()
-                && self
-                    .store
-                    .has_pending_outbox(host_id)
-                    .is_ok_and(|pending| !pending)
-            {
+            let has_outbox = self
+                .store
+                .has_pending_outbox(host_id)
+                .is_ok_and(|pending| pending);
+            if !has_outbox {
+                h.pending_delete_guards.clear();
+                h.pending_archive_guards.clear();
+                h.pending_workspace_archive_guards.clear();
+            }
+            if h.transient_requests.is_empty() && !has_outbox {
                 h.agent_req_by_req_id.clear();
                 h.promote_pending_optimistic_prompts_to_catchup_check();
             }
@@ -1541,12 +1545,16 @@ impl OrbitAppCore {
             h.applied_workspace_scripts_request_ids.clear();
             h.suppressed_legacy_temp_slots.clear();
             h.blocked_terminal_slots.clear();
-            if h.transient_requests.is_empty()
-                && self
-                    .store
-                    .has_pending_outbox(host_id)
-                    .is_ok_and(|pending| !pending)
-            {
+            let has_outbox = self
+                .store
+                .has_pending_outbox(host_id)
+                .is_ok_and(|pending| pending);
+            if !has_outbox {
+                h.pending_delete_guards.clear();
+                h.pending_archive_guards.clear();
+                h.pending_workspace_archive_guards.clear();
+            }
+            if h.transient_requests.is_empty() && !has_outbox {
                 h.agent_req_by_req_id.clear();
                 h.promote_pending_optimistic_prompts_to_catchup_check();
                 h.pending_queue_adds.clear();
@@ -1619,13 +1627,80 @@ impl OrbitAppCore {
         is_live_update: bool,
     ) {
         let now_ms = unix_ms_now() as i64;
-        // 1. Reconcile saved projects for this host.
+        // Inspect queued outbox commands for this host so pre-outbox `HostSyncStateSnapshot` frames
+        // never resurrect a project whose `DeleteHostProject` is still waiting to flush on wire.
+        let mut pending_outbox_deletes: HashSet<String> = HashSet::new();
+        let mut pending_outbox_upserts: HashMap<String, HostProjectEntry> = HashMap::new();
+        if let Ok(rows) = self.store.list_pending_outbox(host_id) {
+            for row in rows {
+                if let Ok(msg) = WireMessage::from_json_str(&row.payload_json) {
+                    match msg {
+                        WireMessage::DeleteHostProject { project_id, .. } => {
+                            pending_outbox_upserts.remove(&project_id);
+                            pending_outbox_deletes.insert(project_id);
+                        }
+                        WireMessage::UpsertHostProject { project, .. } => {
+                            pending_outbox_deletes.remove(&project.project_id);
+                            pending_outbox_upserts.insert(project.project_id.clone(), project);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        let mut local_meta = load_sync_meta_from_store(&self.store);
+        let mut meta_mutated = false;
+
+        // 1. Reconcile saved projects & deletion tombstones for this host.
         let mut to_seed_to_daemon: Vec<HostProjectEntry> = Vec::new();
+        let mut to_delete_on_daemon: Vec<String> = Vec::new();
         if let Ok(mut projs) = self.projects.write() {
-            if !is_live_update && sync_state.projects.is_empty() && sync_state.updated_at_ms == 0 {
-                // First connect to a freshly upgraded daemon: seed existing client-local projects upward
-                // so upgrading users never lose their saved Desktop sidebar projects.
-                for p in projs.values().filter(|p| p.host_id == host_id) {
+            for (del_pid, &daemon_del_ts) in &sync_state.deleted_projects {
+                if pending_outbox_upserts
+                    .get(del_pid)
+                    .is_some_and(|queued| queued.updated_at_ms > daemon_del_ts)
+                {
+                    continue;
+                }
+                let local_newer = projs
+                    .get(del_pid)
+                    .is_some_and(|p| p.host_id == host_id && p.updated_at_ms > daemon_del_ts);
+                if !local_newer {
+                    let prev_meta_del = local_meta
+                        .project_deleted_at_ms
+                        .get(del_pid)
+                        .copied()
+                        .unwrap_or(0);
+                    if daemon_del_ts > prev_meta_del {
+                        local_meta.record_project_deleted(del_pid, daemon_del_ts);
+                        meta_mutated = true;
+                    }
+                }
+            }
+
+            if !is_live_update
+                && sync_state.projects.is_empty()
+                && sync_state.deleted_projects.is_empty()
+                && sync_state.updated_at_ms == 0
+            {
+                // First connect to a freshly upgraded daemon with zero project history: seed
+                // existing non-tombstoned client-local projects upward so upgrading users never lose them.
+                let mut stale_ids: Vec<(String, i64)> = Vec::new();
+                for (id, p) in projs.iter().filter(|(_, p)| p.host_id == host_id) {
+                    if pending_outbox_deletes.contains(&p.project_id) {
+                        stale_ids.push((id.clone(), p.updated_at_ms));
+                        continue;
+                    }
+                    if let Some(&del_ts) = local_meta.project_deleted_at_ms.get(&p.project_id)
+                        && del_ts >= p.updated_at_ms
+                    {
+                        stale_ids.push((id.clone(), del_ts));
+                        continue;
+                    }
+                    if pending_outbox_upserts.contains_key(&p.project_id) {
+                        continue;
+                    }
                     to_seed_to_daemon.push(HostProjectEntry {
                         project_id: p.project_id.clone(),
                         name: p.name.clone(),
@@ -1635,18 +1710,38 @@ impl OrbitAppCore {
                         updated_at_ms: p.updated_at_ms,
                     });
                 }
+                for (stale_id, del_ts) in stale_ids {
+                    projs.remove(&stale_id);
+                    let _ = self.store.delete_client_project(&stale_id);
+                    local_meta.record_project_deleted(&stale_id, del_ts.max(now_ms));
+                    meta_mutated = true;
+                }
             } else {
                 let incoming_ids: HashSet<&str> = sync_state
                     .projects
                     .iter()
                     .map(|p| p.project_id.as_str())
                     .collect();
-                let mut stale_ids: Vec<String> = Vec::new();
+                let mut stale_ids: Vec<(String, i64)> = Vec::new();
                 for (id, p) in projs.iter() {
                     if p.host_id == host_id && !incoming_ids.contains(p.project_id.as_str()) {
-                        // On initial connect, protect newer locally synced/created projects from
-                        // being wiped by a stale daemon snapshot; seed them upward instead.
-                        if !is_live_update && p.updated_at_ms > sync_state.updated_at_ms {
+                        if pending_outbox_upserts.contains_key(&p.project_id) {
+                            continue;
+                        }
+                        let daemon_tombstone_ts =
+                            sync_state.deleted_projects.get(&p.project_id).copied();
+                        let local_tombstone_ts =
+                            local_meta.project_deleted_at_ms.get(&p.project_id).copied();
+                        let tombstoned = daemon_tombstone_ts
+                            .is_some_and(|del_ts| del_ts >= p.updated_at_ms)
+                            || local_tombstone_ts.is_some_and(|del_ts| del_ts >= p.updated_at_ms)
+                            || pending_outbox_deletes.contains(&p.project_id);
+                        // On initial connect, protect genuinely newer non-tombstoned local projects
+                        // from being wiped by a stale daemon snapshot; seed them upward instead.
+                        if !tombstoned
+                            && !is_live_update
+                            && p.updated_at_ms > sync_state.updated_at_ms
+                        {
                             to_seed_to_daemon.push(HostProjectEntry {
                                 project_id: p.project_id.clone(),
                                 name: p.name.clone(),
@@ -1656,15 +1751,56 @@ impl OrbitAppCore {
                                 updated_at_ms: p.updated_at_ms,
                             });
                         } else {
-                            stale_ids.push(id.clone());
+                            let effective_del_ts = daemon_tombstone_ts
+                                .or(local_tombstone_ts)
+                                .unwrap_or_else(|| {
+                                    sync_state
+                                        .updated_at_ms
+                                        .max(p.updated_at_ms.saturating_add(1))
+                                        .max(now_ms)
+                                });
+                            stale_ids.push((id.clone(), effective_del_ts));
                         }
                     }
                 }
-                for stale_id in stale_ids {
+                for (stale_id, del_ts) in stale_ids {
                     projs.remove(&stale_id);
                     let _ = self.store.delete_client_project(&stale_id);
+                    local_meta.record_project_deleted(&stale_id, del_ts);
+                    meta_mutated = true;
                 }
                 for entry in &sync_state.projects {
+                    if pending_outbox_deletes.contains(&entry.project_id) {
+                        continue;
+                    }
+                    let daemon_del_ts = sync_state
+                        .deleted_projects
+                        .get(&entry.project_id)
+                        .copied()
+                        .unwrap_or(0);
+                    let local_del_ts = local_meta
+                        .project_deleted_at_ms
+                        .get(&entry.project_id)
+                        .copied()
+                        .unwrap_or(0);
+                    let max_del_ts = daemon_del_ts.max(local_del_ts);
+                    if max_del_ts > 0
+                        && entry.updated_at_ms > 0
+                        && max_del_ts >= entry.updated_at_ms
+                    {
+                        if projs.remove(&entry.project_id).is_some() {
+                            let _ = self.store.delete_client_project(&entry.project_id);
+                        }
+                        if local_del_ts >= entry.updated_at_ms && daemon_del_ts < local_del_ts {
+                            to_delete_on_daemon.push(entry.project_id.clone());
+                        }
+                        continue;
+                    }
+                    if let Some(queued) = pending_outbox_upserts.get(&entry.project_id)
+                        && queued.updated_at_ms > entry.updated_at_ms
+                    {
+                        continue;
+                    }
                     let stored = StoredClientProject {
                         project_id: entry.project_id.clone(),
                         host_id: host_id.to_string(),
@@ -1673,6 +1809,13 @@ impl OrbitAppCore {
                         updated_at_ms: entry.updated_at_ms.max(now_ms.min(1)),
                     };
                     let _ = self.store.upsert_client_project(&stored);
+                    if local_meta
+                        .project_deleted_at_ms
+                        .remove(&entry.project_id)
+                        .is_some()
+                    {
+                        meta_mutated = true;
+                    }
                     projs.insert(
                         entry.project_id.clone(),
                         ClientProjectView {
@@ -1685,6 +1828,18 @@ impl OrbitAppCore {
                     );
                 }
             }
+        }
+        if meta_mutated {
+            let _ = save_sync_meta_to_store(&self.store, &local_meta);
+        }
+        for del_pid in to_delete_on_daemon {
+            self.dispatch_wire_or_queue(
+                host_id,
+                WireMessage::DeleteHostProject {
+                    request_id: Uuid::new_v4(),
+                    project_id: del_pid,
+                },
+            );
         }
         for seed in to_seed_to_daemon {
             self.dispatch_wire_or_queue(

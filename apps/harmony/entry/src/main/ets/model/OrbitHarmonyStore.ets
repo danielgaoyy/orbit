@@ -7029,6 +7029,17 @@ export class OrbitHarmonyStore {
         }
       }
 
+      const curatedWsIds: Set<string> = new Set<string>();
+      for (let i = 0; i < project.workspaces.length; i += 1) {
+        const ws = project.workspaces[i];
+        if (ws.is_curated && ws.workspace_id.trim().length > 0) {
+          curatedWsIds.add(ws.workspace_id.trim());
+        }
+      }
+      curatedWsIds.forEach((wsId: string): void => {
+        this.archiveWorkspaceV2(cleanHost, wsId, false);
+      });
+
       const removedPinnedIds: Set<string> = new Set<string>();
       if (project.pinned_project_id !== null && project.pinned_project_id.trim().length > 0) {
         removedPinnedIds.add(project.pinned_project_id.trim());
@@ -7103,8 +7114,8 @@ export class OrbitHarmonyStore {
           }
         }
         this.startNewSessionDraft(
-          nextCwd.length > 0 ? nextCwd : undefined,
-          nextHostId.length > 0 ? nextHostId : undefined
+          nextCwd.length > 0 ? nextCwd : '~',
+          nextHostId.length > 0 ? nextHostId : cleanHost
         );
       }
 

@@ -646,14 +646,49 @@ impl OrbitAppCore {
         workspace_id: &str,
         keep_agents_unclassified: bool,
     ) {
+        let req_id = Uuid::new_v4();
+        let now = chrono::Utc::now();
+        let mut mutated = false;
+        if let Ok(mut guard) = self.hosts.write()
+            && let Some(h) = guard.get_mut(host_id)
+        {
+            h.pending_workspace_archive_guards.insert(
+                workspace_id.to_string(),
+                PendingWorkspaceArchiveGuard {
+                    req_id,
+                    archived_at: now,
+                    set_at: std::time::Instant::now(),
+                },
+            );
+            if let Some(ws) = h
+                .workspaces
+                .iter_mut()
+                .find(|w| w.workspace_id == workspace_id)
+                && ws.archived_at.is_none()
+            {
+                ws.archived_at = Some(now);
+                mutated = true;
+            }
+            if !keep_agents_unclassified {
+                for ag in h.agents.values_mut() {
+                    if ag.workspace_id == workspace_id && ag.archived_at.is_none() {
+                        ag.archived_at = Some(now);
+                        mutated = true;
+                    }
+                }
+            }
+        }
         self.dispatch_wire_queued(
             host_id,
             WireMessage::ArchiveWorkspace {
-                request_id: Uuid::new_v4(),
+                request_id: req_id,
                 workspace_id: workspace_id.to_string(),
                 keep_agents_unclassified,
             },
         );
+        if mutated {
+            self.emit_fleet_and_host_changed(host_id);
+        }
     }
 
     pub async fn archive_workspace_confirmed(
@@ -672,6 +707,7 @@ impl OrbitAppCore {
         if let Ok(mut guard) = self.hosts.write()
             && let Some(h) = guard.get_mut(host_id)
         {
+            h.pending_workspace_archive_guards.remove(workspace_id);
             let now = chrono::Utc::now();
             if let Some(ws) = h
                 .workspaces
@@ -694,6 +730,18 @@ impl OrbitAppCore {
     }
 
     pub fn unarchive_workspace(self: &Arc<Self>, host_id: &str, workspace_id: &str) {
+        if let Ok(mut guard) = self.hosts.write()
+            && let Some(h) = guard.get_mut(host_id)
+        {
+            h.pending_workspace_archive_guards.remove(workspace_id);
+            if let Some(ws) = h
+                .workspaces
+                .iter_mut()
+                .find(|w| w.workspace_id == workspace_id)
+            {
+                ws.archived_at = None;
+            }
+        }
         self.dispatch_wire_queued(
             host_id,
             WireMessage::UnarchiveWorkspace {
@@ -701,6 +749,7 @@ impl OrbitAppCore {
                 workspace_id: workspace_id.to_string(),
             },
         );
+        self.emit_fleet_and_host_changed(host_id);
     }
 
     pub async fn unarchive_workspace_confirmed(
@@ -716,12 +765,15 @@ impl OrbitAppCore {
         })?;
         if let Ok(mut guard) = self.hosts.write()
             && let Some(h) = guard.get_mut(host_id)
-            && let Some(ws) = h
+        {
+            h.pending_workspace_archive_guards.remove(workspace_id);
+            if let Some(ws) = h
                 .workspaces
                 .iter_mut()
                 .find(|w| w.workspace_id == workspace_id)
-        {
-            ws.archived_at = None;
+            {
+                ws.archived_at = None;
+            }
         }
         self.emit_fleet_and_host_changed(host_id);
         Ok(())

@@ -10,6 +10,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.16.15] - 2026-12-25
+
+### Fixed
+- **Rust 1.101 Clippy Compatibility & Release Re-Cut (`orbit-client-core`)**: passed the `Copy` `card_for` closure by value in `stage_cache.rs` to satisfy Rust `1.101.0`'s `clippy::needless_borrows_for_generic_args` lint and re-cut the `0.16.14` macOS performance, streaming markdown, and `/btw` sandbox release ([#380](https://github.com/danielgaoyy/orbit/pull/380), [#376](https://github.com/danielgaoyy/orbit/pull/376)).
+
+---
+
 ## [0.16.14] - 2026-12-25
 
 ### Changed

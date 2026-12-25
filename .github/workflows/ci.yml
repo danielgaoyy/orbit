@@ -241,16 +241,27 @@ jobs:
     name: Apple macOS CI (Native & Tauri)
     needs: detect-changes
     if: (needs.detect-changes.outputs.tauri_rust == 'true' || needs.detect-changes.outputs.macos_native == 'true') && needs.detect-changes.outputs.release_bump_push != 'true'
-    runs-on: macos-latest
+    # Pin `macos-15` (mature arm64 Sequoia fleet with preinstalled Xcode 26.3 + macOS 26 / iOS 26 SDKs)
+    # to avoid `macos-latest` (`macos-26`) runner pool queue starvation & 15m unacquired-runner drops.
+    runs-on: macos-15
     timeout-minutes: 45
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_CI_SIM_OPT_LEVEL: "0"
       HOMEBREW_NO_AUTO_UPDATE: "1"
       HOMEBREW_NO_INSTALL_CLEANUP: "1"
     steps:
       - uses: actions/checkout@v4
+      - name: Select preinstalled Xcode 26 toolchain
+        run: |
+          XCODE_26_APP="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "$XCODE_26_APP" ]; then
+            sudo xcode-select -s "$XCODE_26_APP"
+            echo "DEVELOPER_DIR=$XCODE_26_APP/Contents/Developer" >> "$GITHUB_ENV"
+          fi
+          xcodebuild -version
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -280,7 +291,6 @@ jobs:
         continue-on-error: true
         run: |
           swift test --package-path apps/apple/Packages/OrbitAppleKit
-          swift build --package-path apps/apple/Packages/OrbitAppleKit --target OrbitAppleCore
       - name: Ensure XcodeGen installed
         if: needs.detect-changes.outputs.macos_native == 'true'
         run: brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
@@ -333,16 +343,25 @@ jobs:
     name: Apple iOS CI (Simulator & Release Guard)
     needs: detect-changes
     if: needs.detect-changes.outputs.ios == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 45
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_CI_SIM_OPT_LEVEL: "0"
       HOMEBREW_NO_AUTO_UPDATE: "1"
       HOMEBREW_NO_INSTALL_CLEANUP: "1"
     steps:
       - uses: actions/checkout@v4
+      - name: Select preinstalled Xcode 26 toolchain
+        run: |
+          XCODE_26_APP="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "$XCODE_26_APP" ]; then
+            sudo xcode-select -s "$XCODE_26_APP"
+            echo "DEVELOPER_DIR=$XCODE_26_APP/Contents/Developer" >> "$GITHUB_ENV"
+          fi
+          xcodebuild -version
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios-sim

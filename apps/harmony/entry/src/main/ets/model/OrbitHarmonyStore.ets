@@ -7030,10 +7030,13 @@ export class OrbitHarmonyStore {
       }
 
       const curatedWsIds: Set<string> = new Set<string>();
-      for (let i = 0; i < project.workspaces.length; i += 1) {
-        const ws = project.workspaces[i];
-        if (ws.is_curated && ws.workspace_id.trim().length > 0) {
-          curatedWsIds.add(ws.workspace_id.trim());
+      const projectWorkspaces = project.workspaces;
+      if (projectWorkspaces !== undefined) {
+        for (let i = 0; i < projectWorkspaces.length; i += 1) {
+          const ws = projectWorkspaces[i];
+          if (ws.is_curated === true && ws.workspace_id.trim().length > 0) {
+            curatedWsIds.add(ws.workspace_id.trim());
+          }
         }
       }
       curatedWsIds.forEach((wsId: string): void => {

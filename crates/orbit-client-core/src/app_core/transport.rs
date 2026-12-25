@@ -491,6 +491,9 @@ impl OrbitAppCore {
             h.applied_workspace_scripts_request_ids.clear();
             h.suppressed_legacy_temp_slots.clear();
             h.blocked_terminal_slots.clear();
+            h.pending_project_upserts.clear();
+            h.pending_project_deletes.clear();
+            h.pending_project_order = None;
             let has_outbox = self
                 .store
                 .has_pending_outbox(host_id)
@@ -1545,6 +1548,9 @@ impl OrbitAppCore {
             h.applied_workspace_scripts_request_ids.clear();
             h.suppressed_legacy_temp_slots.clear();
             h.blocked_terminal_slots.clear();
+            h.pending_project_upserts.clear();
+            h.pending_project_deletes.clear();
+            h.pending_project_order = None;
             let has_outbox = self
                 .store
                 .has_pending_outbox(host_id)
@@ -1627,21 +1633,77 @@ impl OrbitAppCore {
         is_live_update: bool,
     ) {
         let now_ms = unix_ms_now() as i64;
-        // Inspect queued outbox commands for this host so pre-outbox `HostSyncStateSnapshot` frames
-        // never resurrect a project whose `DeleteHostProject` is still waiting to flush on wire.
-        let mut pending_outbox_deletes: HashSet<String> = HashSet::new();
-        let mut pending_outbox_upserts: HashMap<String, HostProjectEntry> = HashMap::new();
+        // Combine active in-flight wire project guards (already flushed from `client_pending_outbox`
+        // onto the socket while awaiting `HostSyncStateSnapshot`) with queued outbox commands so
+        // intermediate or pre-outbox `HostSyncStateSnapshot` frames never resurrect a deleted project
+        // or transiently evict/self-tombstone a newer back-to-back `UpsertHostProject`.
+        let mut pending_deletes: HashMap<String, i64> = HashMap::new();
+        let mut pending_upserts: HashMap<String, HostProjectEntry> = HashMap::new();
+        let mut has_pending_order = false;
+        if let Ok(mut hosts) = self.hosts.write()
+            && let Some(h) = hosts.get_mut(host_id)
+        {
+            h.pending_project_upserts.retain(|pid, g| {
+                if g.set_at.elapsed() >= PENDING_CONFIG_GUARD_TTL {
+                    return false;
+                }
+                let caught_up = sync_state
+                    .projects
+                    .iter()
+                    .any(|p| p.project_id == *pid && p.updated_at_ms >= g.project.updated_at_ms);
+                let deleted_newer = sync_state
+                    .deleted_projects
+                    .get(pid)
+                    .is_some_and(|&del_ts| del_ts > g.project.updated_at_ms);
+                !caught_up && !deleted_newer
+            });
+            h.pending_project_deletes.retain(|pid, g| {
+                if g.set_at.elapsed() >= PENDING_CONFIG_GUARD_TTL {
+                    return false;
+                }
+                let present_entry = sync_state.projects.iter().find(|p| p.project_id == *pid);
+                if present_entry.is_some_and(|p| p.updated_at_ms > g.deleted_at_ms) {
+                    return false;
+                }
+                let confirmed_deleted = present_entry.is_none()
+                    && (sync_state
+                        .deleted_projects
+                        .get(pid)
+                        .is_some_and(|&del_ts| del_ts >= g.deleted_at_ms)
+                        || sync_state.updated_at_ms >= g.deleted_at_ms);
+                !confirmed_deleted
+            });
+            if let Some(ref ord_g) = h.pending_project_order
+                && (ord_g.set_at.elapsed() >= PENDING_CONFIG_GUARD_TTL
+                    || sync_state.project_order == ord_g.project_order)
+            {
+                h.pending_project_order = None;
+            }
+            for (pid, g) in &h.pending_project_upserts {
+                pending_upserts.insert(pid.clone(), g.project.clone());
+            }
+            for (pid, g) in &h.pending_project_deletes {
+                pending_upserts.remove(pid);
+                pending_deletes.insert(pid.clone(), g.deleted_at_ms);
+            }
+            if h.pending_project_order.is_some() {
+                has_pending_order = true;
+            }
+        }
         if let Ok(rows) = self.store.list_pending_outbox(host_id) {
             for row in rows {
                 if let Ok(msg) = WireMessage::from_json_str(&row.payload_json) {
                     match msg {
                         WireMessage::DeleteHostProject { project_id, .. } => {
-                            pending_outbox_upserts.remove(&project_id);
-                            pending_outbox_deletes.insert(project_id);
+                            pending_upserts.remove(&project_id);
+                            pending_deletes.insert(project_id, row.created_at_ms.max(now_ms));
                         }
                         WireMessage::UpsertHostProject { project, .. } => {
-                            pending_outbox_deletes.remove(&project.project_id);
-                            pending_outbox_upserts.insert(project.project_id.clone(), project);
+                            pending_deletes.remove(&project.project_id);
+                            pending_upserts.insert(project.project_id.clone(), project);
+                        }
+                        WireMessage::SetHostProjectOrder { .. } => {
+                            has_pending_order = true;
                         }
                         _ => {}
                     }
@@ -1657,7 +1719,7 @@ impl OrbitAppCore {
         let mut to_delete_on_daemon: Vec<String> = Vec::new();
         if let Ok(mut projs) = self.projects.write() {
             for (del_pid, &daemon_del_ts) in &sync_state.deleted_projects {
-                if pending_outbox_upserts
+                if pending_upserts
                     .get(del_pid)
                     .is_some_and(|queued| queued.updated_at_ms > daemon_del_ts)
                 {
@@ -1688,8 +1750,8 @@ impl OrbitAppCore {
                 // existing non-tombstoned client-local projects upward so upgrading users never lose them.
                 let mut stale_ids: Vec<(String, i64)> = Vec::new();
                 for (id, p) in projs.iter().filter(|(_, p)| p.host_id == host_id) {
-                    if pending_outbox_deletes.contains(&p.project_id) {
-                        stale_ids.push((id.clone(), p.updated_at_ms));
+                    if let Some(&del_ts) = pending_deletes.get(&p.project_id) {
+                        stale_ids.push((id.clone(), del_ts.max(p.updated_at_ms)));
                         continue;
                     }
                     if let Some(&del_ts) = local_meta.project_deleted_at_ms.get(&p.project_id)
@@ -1698,7 +1760,7 @@ impl OrbitAppCore {
                         stale_ids.push((id.clone(), del_ts));
                         continue;
                     }
-                    if pending_outbox_upserts.contains_key(&p.project_id) {
+                    if pending_upserts.contains_key(&p.project_id) {
                         continue;
                     }
                     to_seed_to_daemon.push(HostProjectEntry {
@@ -1722,20 +1784,26 @@ impl OrbitAppCore {
                     .iter()
                     .map(|p| p.project_id.as_str())
                     .collect();
-                let mut stale_ids: Vec<(String, i64)> = Vec::new();
+                let mut stale_ids: Vec<(String, Option<i64>)> = Vec::new();
                 for (id, p) in projs.iter() {
                     if p.host_id == host_id && !incoming_ids.contains(p.project_id.as_str()) {
-                        if pending_outbox_upserts.contains_key(&p.project_id) {
+                        if pending_upserts.contains_key(&p.project_id) {
                             continue;
                         }
                         let daemon_tombstone_ts =
                             sync_state.deleted_projects.get(&p.project_id).copied();
                         let local_tombstone_ts =
                             local_meta.project_deleted_at_ms.get(&p.project_id).copied();
+                        let pending_del_ts = pending_deletes.get(&p.project_id).copied();
+                        let authoritative_del_ts =
+                            [daemon_tombstone_ts, local_tombstone_ts, pending_del_ts]
+                                .into_iter()
+                                .flatten()
+                                .max();
                         let tombstoned = daemon_tombstone_ts
                             .is_some_and(|del_ts| del_ts >= p.updated_at_ms)
                             || local_tombstone_ts.is_some_and(|del_ts| del_ts >= p.updated_at_ms)
-                            || pending_outbox_deletes.contains(&p.project_id);
+                            || pending_del_ts.is_some();
                         // On initial connect, protect genuinely newer non-tombstoned local projects
                         // from being wiped by a stale daemon snapshot; seed them upward instead.
                         if !tombstoned
@@ -1751,26 +1819,27 @@ impl OrbitAppCore {
                                 updated_at_ms: p.updated_at_ms,
                             });
                         } else {
-                            let effective_del_ts = daemon_tombstone_ts
-                                .or(local_tombstone_ts)
-                                .unwrap_or_else(|| {
-                                    sync_state
-                                        .updated_at_ms
-                                        .max(p.updated_at_ms.saturating_add(1))
-                                        .max(now_ms)
-                                });
-                            stale_ids.push((id.clone(), effective_del_ts));
+                            // Never fabricate a synthetic deletion tombstone when neither the daemon
+                            // nor local deletion metadata tombstoned `p` — otherwise an intermediate
+                            // snapshot lacking a newer project would poison `local_meta` and emit a
+                            // bogus `DeleteHostProject` when the real create snapshot arrives next.
+                            stale_ids.push((
+                                id.clone(),
+                                authoritative_del_ts.filter(|&del_ts| del_ts >= p.updated_at_ms),
+                            ));
                         }
                     }
                 }
-                for (stale_id, del_ts) in stale_ids {
+                for (stale_id, maybe_del_ts) in stale_ids {
                     projs.remove(&stale_id);
                     let _ = self.store.delete_client_project(&stale_id);
-                    local_meta.record_project_deleted(&stale_id, del_ts);
-                    meta_mutated = true;
+                    if let Some(del_ts) = maybe_del_ts {
+                        local_meta.record_project_deleted(&stale_id, del_ts);
+                        meta_mutated = true;
+                    }
                 }
                 for entry in &sync_state.projects {
-                    if pending_outbox_deletes.contains(&entry.project_id) {
+                    if pending_deletes.contains_key(&entry.project_id) {
                         continue;
                     }
                     let daemon_del_ts = sync_state
@@ -1796,7 +1865,7 @@ impl OrbitAppCore {
                         }
                         continue;
                     }
-                    if let Some(queued) = pending_outbox_upserts.get(&entry.project_id)
+                    if let Some(queued) = pending_upserts.get(&entry.project_id)
                         && queued.updated_at_ms > entry.updated_at_ms
                     {
                         continue;
@@ -1852,7 +1921,7 @@ impl OrbitAppCore {
         }
 
         // 2. Reconcile manual project order for this host.
-        if is_live_update || !sync_state.project_order.is_empty() {
+        if !has_pending_order && (is_live_update || !sync_state.project_order.is_empty()) {
             let host_project_ids: HashSet<String> = self
                 .projects
                 .read()

@@ -2684,21 +2684,38 @@ impl OrbitAppCore {
         if let Ok(mut guard) = self.projects.write() {
             guard.insert(id, view.clone());
         }
+        self.record_cloud_meta_mutation(|meta| meta.record_project_mutated(&view.project_id));
+        let req_id = Uuid::new_v4();
+        let wire_project = HostProjectEntry {
+            project_id: view.project_id.clone(),
+            name: view.name.clone(),
+            directories: view.directories.clone(),
+            sort_order: 0,
+            hidden: false,
+            updated_at_ms: view.updated_at_ms,
+        };
+        if let Ok(mut hosts) = self.hosts.write()
+            && let Some(h) = hosts.get_mut(host_id)
+        {
+            h.pending_project_deletes.remove(&view.project_id);
+            if h.session.is_some() {
+                h.pending_project_upserts.insert(
+                    view.project_id.clone(),
+                    PendingProjectUpsertGuard {
+                        req_id,
+                        project: wire_project.clone(),
+                        set_at: std::time::Instant::now(),
+                    },
+                );
+            }
+        }
         self.dispatch_wire_or_queue(
             host_id,
             WireMessage::UpsertHostProject {
-                request_id: Uuid::new_v4(),
-                project: HostProjectEntry {
-                    project_id: view.project_id.clone(),
-                    name: view.name.clone(),
-                    directories: view.directories.clone(),
-                    sort_order: 0,
-                    hidden: false,
-                    updated_at_ms: view.updated_at_ms,
-                },
+                request_id: req_id,
+                project: wire_project,
             },
         );
-        self.record_cloud_meta_mutation(|meta| meta.record_project_mutated(&view.project_id));
         self.emit(|revision| CoreNotification::FleetChanged { revision });
         Ok(view)
     }
@@ -2744,10 +2761,26 @@ impl OrbitAppCore {
             self.record_cloud_meta_mutation(|meta| meta.record_project_order_mutated(now_ms));
         }
         if let Some(hid) = resolved_host_id {
+            let req_id = Uuid::new_v4();
+            if let Ok(mut hosts) = self.hosts.write()
+                && let Some(h) = hosts.get_mut(&hid)
+            {
+                h.pending_project_upserts.remove(project_id);
+                if h.session.is_some() {
+                    h.pending_project_deletes.insert(
+                        project_id.to_string(),
+                        PendingProjectDeleteGuard {
+                            req_id,
+                            deleted_at_ms: now_ms,
+                            set_at: std::time::Instant::now(),
+                        },
+                    );
+                }
+            }
             self.dispatch_wire_or_queue(
                 &hid,
                 WireMessage::DeleteHostProject {
-                    request_id: Uuid::new_v4(),
+                    request_id: req_id,
                     project_id: project_id.to_string(),
                 },
             );
@@ -2824,10 +2857,21 @@ impl OrbitAppCore {
                 .map(|v| v.value.as_str().to_string())
         });
         for (hid, host_keys) in per_host {
+            let req_id = Uuid::new_v4();
+            if let Ok(mut hosts) = self.hosts.write()
+                && let Some(h) = hosts.get_mut(&hid)
+                && h.session.is_some()
+            {
+                h.pending_project_order = Some(PendingProjectOrderGuard {
+                    req_id,
+                    project_order: host_keys.clone(),
+                    set_at: std::time::Instant::now(),
+                });
+            }
             self.dispatch_wire_or_queue(
                 &hid,
                 WireMessage::SetHostProjectOrder {
-                    request_id: Uuid::new_v4(),
+                    request_id: req_id,
                     project_order: host_keys,
                     project_sort_mode: current_sort_mode.clone(),
                 },

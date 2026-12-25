@@ -132,6 +132,27 @@ pub(super) struct PendingWorkspaceArchiveGuard {
     pub(super) set_at: std::time::Instant,
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct PendingProjectUpsertGuard {
+    pub(super) req_id: Uuid,
+    pub(super) project: HostProjectEntry,
+    pub(super) set_at: std::time::Instant,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PendingProjectDeleteGuard {
+    pub(super) req_id: Uuid,
+    pub(super) deleted_at_ms: i64,
+    pub(super) set_at: std::time::Instant,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PendingProjectOrderGuard {
+    pub(super) req_id: Uuid,
+    pub(super) project_order: Vec<String>,
+    pub(super) set_at: std::time::Instant,
+}
+
 impl PendingAgentReadGuard {
     /// Applies optimistic read/attention protection against stale in-flight `AgentUpdated` or
     /// `ListAgentsResult` snapshots. Returns `true` if the guard should be retired.
@@ -906,6 +927,9 @@ pub(super) struct HostMemoryState {
     pub(super) pending_delete_guards: HashMap<String, PendingAgentDeleteGuard>,
     pub(super) pending_archive_guards: HashMap<String, PendingAgentArchiveGuard>,
     pub(super) pending_workspace_archive_guards: HashMap<String, PendingWorkspaceArchiveGuard>,
+    pub(super) pending_project_upserts: HashMap<String, PendingProjectUpsertGuard>,
+    pub(super) pending_project_deletes: HashMap<String, PendingProjectDeleteGuard>,
+    pub(super) pending_project_order: Option<PendingProjectOrderGuard>,
     pub(super) os_arch: Option<String>,
     pub(super) reconnect_attempt: u32,
     pub(super) ssh_heal_attempted: bool,
@@ -1291,6 +1315,9 @@ impl HostMemoryState {
             pending_delete_guards: HashMap::new(),
             pending_archive_guards: HashMap::new(),
             pending_workspace_archive_guards: HashMap::new(),
+            pending_project_upserts: HashMap::new(),
+            pending_project_deletes: HashMap::new(),
+            pending_project_order: None,
             os_arch: None,
             reconnect_attempt: 0,
             ssh_heal_attempted: false,

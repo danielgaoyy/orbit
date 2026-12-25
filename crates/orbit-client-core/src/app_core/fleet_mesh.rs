@@ -3495,18 +3495,35 @@ impl OrbitAppCore {
                 );
             }
             if !outcome.hosts_to_remove.contains(&proj.host_id) {
+                let req_id = Uuid::new_v4();
+                let wire_project = HostProjectEntry {
+                    project_id: proj.project_id.clone(),
+                    name: proj.name.clone(),
+                    directories: proj.directories.clone(),
+                    sort_order: 0,
+                    hidden: false,
+                    updated_at_ms: proj.updated_at_ms,
+                };
+                if let Ok(mut hosts) = self.hosts.write()
+                    && let Some(h) = hosts.get_mut(&proj.host_id)
+                {
+                    h.pending_project_deletes.remove(&proj.project_id);
+                    if h.session.is_some() {
+                        h.pending_project_upserts.insert(
+                            proj.project_id.clone(),
+                            PendingProjectUpsertGuard {
+                                req_id,
+                                project: wire_project.clone(),
+                                set_at: std::time::Instant::now(),
+                            },
+                        );
+                    }
+                }
                 self.dispatch_wire_or_queue(
                     &proj.host_id,
                     WireMessage::UpsertHostProject {
-                        request_id: Uuid::new_v4(),
-                        project: HostProjectEntry {
-                            project_id: proj.project_id.clone(),
-                            name: proj.name.clone(),
-                            directories: proj.directories.clone(),
-                            sort_order: 0,
-                            hidden: false,
-                            updated_at_ms: proj.updated_at_ms,
-                        },
+                        request_id: req_id,
+                        project: wire_project,
                     },
                 );
             }
@@ -3561,10 +3578,26 @@ impl OrbitAppCore {
             if let Some(hid) = target_host_id
                 && !outcome.hosts_to_remove.contains(&hid)
             {
+                let req_id = Uuid::new_v4();
+                if let Ok(mut hosts) = self.hosts.write()
+                    && let Some(h) = hosts.get_mut(&hid)
+                {
+                    h.pending_project_upserts.remove(removed_pid);
+                    if h.session.is_some() {
+                        h.pending_project_deletes.insert(
+                            removed_pid.clone(),
+                            PendingProjectDeleteGuard {
+                                req_id,
+                                deleted_at_ms: del_ts,
+                                set_at: std::time::Instant::now(),
+                            },
+                        );
+                    }
+                }
                 self.dispatch_wire_or_queue(
                     &hid,
                     WireMessage::DeleteHostProject {
-                        request_id: Uuid::new_v4(),
+                        request_id: req_id,
                         project_id: removed_pid.clone(),
                     },
                 );

@@ -1718,8 +1718,22 @@ impl OrbitAppCore {
                     notify_host = true;
                 }
                 WireMessage::HostSyncStateSnapshot {
-                    state: sync_state, ..
+                    request_id,
+                    state: sync_state,
                 } => {
+                    state
+                        .pending_project_upserts
+                        .retain(|_, g| g.req_id != request_id);
+                    state
+                        .pending_project_deletes
+                        .retain(|_, g| g.req_id != request_id);
+                    if state
+                        .pending_project_order
+                        .as_ref()
+                        .is_some_and(|g| g.req_id == request_id)
+                    {
+                        state.pending_project_order = None;
+                    }
                     let is_initial = !state.host_sync_supported;
                     state.host_sync_supported = true;
                     state.host_sync_state = *sync_state.clone();
@@ -2577,6 +2591,19 @@ impl OrbitAppCore {
                     state
                         .pending_workspace_archive_guards
                         .retain(|_, g| g.req_id != request_id);
+                    state
+                        .pending_project_upserts
+                        .retain(|_, g| g.req_id != request_id);
+                    state
+                        .pending_project_deletes
+                        .retain(|_, g| g.req_id != request_id);
+                    if state
+                        .pending_project_order
+                        .as_ref()
+                        .is_some_and(|g| g.req_id == request_id)
+                    {
+                        state.pending_project_order = None;
+                    }
                     if let Some(aid) = cleared_guard_agent.or(acked_agent)
                         && clear_local_config_error_notices(state, &aid)
                     {
@@ -2740,6 +2767,21 @@ impl OrbitAppCore {
                     {
                         notify_host = true;
                     }
+                    if let Some(req_id) = request_id {
+                        state
+                            .pending_project_upserts
+                            .retain(|_, g| g.req_id != req_id);
+                        state
+                            .pending_project_deletes
+                            .retain(|_, g| g.req_id != req_id);
+                        if state
+                            .pending_project_order
+                            .as_ref()
+                            .is_some_and(|g| g.req_id == req_id)
+                        {
+                            state.pending_project_order = None;
+                        }
+                    }
                     let formatted_err = format!("[{code}] {message}");
                     if let Some(req_id) = request_id
                         && state.pending_rpcs.fail_rpc(req_id, formatted_err.clone())
@@ -2862,6 +2904,19 @@ impl OrbitAppCore {
                             state
                                 .pending_workspace_archive_guards
                                 .retain(|_, g| g.req_id != req_id);
+                            state
+                                .pending_project_upserts
+                                .retain(|_, g| g.req_id != req_id);
+                            state
+                                .pending_project_deletes
+                                .retain(|_, g| g.req_id != req_id);
+                            if state
+                                .pending_project_order
+                                .as_ref()
+                                .is_some_and(|g| g.req_id == req_id)
+                            {
+                                state.pending_project_order = None;
+                            }
                         }
                         notify_host = true;
                     }

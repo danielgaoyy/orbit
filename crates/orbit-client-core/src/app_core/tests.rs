@@ -25500,3 +25500,138 @@ fn pending_delete_and_archive_guards_block_stale_agent_and_workspace_snapshots()
         sidebar_after.projects
     );
 }
+
+#[test]
+fn back_to_back_online_project_upserts_and_reorder_never_self_tombstone_on_intermediate_snapshot() {
+    let core = OrbitAppCore::open_in_memory().expect("open core");
+    let kp = orbit_crypto::HostIdentityKeypair::generate().expect("keypair");
+    let offer = PairingOffer {
+        host_id: "host_race".into(),
+        hostname: "devbox".into(),
+        label: None,
+        daemon_pubkey_b64: kp.public_key_b64,
+        direct_endpoints: Vec::new(),
+        relay_url: None,
+        pairing_secret: "test_secret".into(),
+    };
+    core.pair_host(&offer.to_qr_uri().expect("uri"))
+        .expect("pair");
+
+    // Simulate an already-connected host (`host_sync_supported == true`).
+    core.handle_inbound_wire(
+        "host_race",
+        WireMessage::HostSyncStateSnapshot {
+            request_id: Uuid::new_v4(),
+            state: Box::new(orbit_protocol::HostSyncState::default()),
+        },
+    );
+
+    let p_alpha = core
+        .upsert_project(
+            None,
+            "host_race",
+            "Alpha Project",
+            vec!["/repo/alpha".into()],
+        )
+        .expect("upsert alpha");
+    let p_beta = core
+        .upsert_project(None, "host_race", "Beta Project", vec!["/repo/beta".into()])
+        .expect("upsert beta");
+    core.reorder_projects(vec![p_beta.project_id.clone(), p_alpha.project_id.clone()])
+        .expect("reorder");
+
+    // Simulate all three wire frames having already flushed out of `client_pending_outbox` onto the
+    // live WebSocket before the daemon replies to the first `UpsertHostProject(alpha)`.
+    let mut req_ids: Vec<Uuid> = Vec::new();
+    for row in core
+        .store
+        .list_pending_outbox("host_race")
+        .expect("list outbox")
+    {
+        if let Ok(
+            WireMessage::UpsertHostProject { request_id, .. }
+            | WireMessage::SetHostProjectOrder { request_id, .. },
+        ) = WireMessage::from_json_str(&row.payload_json)
+        {
+            req_ids.push(request_id);
+        }
+        core.store
+            .remove_pending_outbox(row.id)
+            .expect("pop flushed frame");
+    }
+    assert_eq!(req_ids.len(), 3);
+
+    let alpha_entry = orbit_protocol::HostProjectEntry {
+        project_id: p_alpha.project_id.clone(),
+        name: p_alpha.name.clone(),
+        directories: p_alpha.directories.clone(),
+        sort_order: 0,
+        hidden: false,
+        updated_at_ms: p_alpha.updated_at_ms,
+    };
+    let beta_entry = orbit_protocol::HostProjectEntry {
+        project_id: p_beta.project_id.clone(),
+        name: p_beta.name.clone(),
+        directories: p_beta.directories.clone(),
+        sort_order: 0,
+        hidden: false,
+        updated_at_ms: p_beta.updated_at_ms,
+    };
+
+    // 1. Daemon replies to `UpsertHostProject(alpha)` first (doesn't know about `beta` yet).
+    core.handle_inbound_wire(
+        "host_race",
+        WireMessage::HostSyncStateSnapshot {
+            request_id: req_ids[0],
+            state: Box::new(orbit_protocol::HostSyncState {
+                projects: vec![alpha_entry.clone()],
+                project_order: vec![p_alpha.project_id.clone()],
+                updated_at_ms: p_alpha.updated_at_ms,
+                ..Default::default()
+            }),
+        },
+    );
+
+    // 2. Daemon replies to `UpsertHostProject(beta)` next -> must NOT trigger a self-tombstone
+    //    `DeleteHostProject(beta)` in the outbox!
+    core.handle_inbound_wire(
+        "host_race",
+        WireMessage::HostSyncStateSnapshot {
+            request_id: req_ids[1],
+            state: Box::new(orbit_protocol::HostSyncState {
+                projects: vec![alpha_entry.clone(), beta_entry.clone()],
+                project_order: vec![p_alpha.project_id.clone(), p_beta.project_id.clone()],
+                updated_at_ms: p_beta.updated_at_ms,
+                ..Default::default()
+            }),
+        },
+    );
+
+    // 3. Daemon replies to `SetHostProjectOrder([beta, alpha])`.
+    core.handle_inbound_wire(
+        "host_race",
+        WireMessage::HostSyncStateSnapshot {
+            request_id: req_ids[2],
+            state: Box::new(orbit_protocol::HostSyncState {
+                projects: vec![alpha_entry, beta_entry],
+                project_order: vec![p_beta.project_id.clone(), p_alpha.project_id.clone()],
+                updated_at_ms: p_beta.updated_at_ms + 1,
+                ..Default::default()
+            }),
+        },
+    );
+
+    let outbox_after = core
+        .store
+        .list_pending_outbox("host_race")
+        .expect("outbox after snapshots");
+    assert!(
+        outbox_after.is_empty(),
+        "intermediate HostSyncStateSnapshot must never synthesize a DeleteHostProject: {outbox_after:?}"
+    );
+    assert_eq!(core.fleet_overview().projects.len(), 2);
+    assert_eq!(
+        core.project_order(),
+        vec![p_beta.project_id, p_alpha.project_id]
+    );
+}

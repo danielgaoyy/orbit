@@ -7,22 +7,44 @@ ANDROID_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPO_ROOT="$(cd "$ANDROID_DIR/../.." && pwd)"
 
 ARM64_ONLY=0
+CARGO_PROFILE="release"
+SKIP_BINDGEN=0
 if [ "${ORBIT_ANDROID_ARM64_ONLY:-0}" = "1" ]; then
   ARM64_ONLY=1
 fi
 
-for arg in "$@"; do
-  case "$arg" in
+while [ "$#" -gt 0 ]; do
+  case "$1" in
     --arm64-only)
       ARM64_ONLY=1
+      shift
+      ;;
+    --profile)
+      CARGO_PROFILE="${2:?--profile requires release|ci-sim|dev}"
+      shift 2
+      ;;
+    --skip-bindgen)
+      SKIP_BINDGEN=1
+      shift
       ;;
     *)
-      echo "Unknown argument: $arg" >&2
-      echo "Usage: $0 [--arm64-only]" >&2
+      echo "Unknown argument: $1" >&2
+      echo "Usage: $0 [--arm64-only] [--profile release|ci-sim|dev] [--skip-bindgen]" >&2
       exit 1
       ;;
   esac
 done
+
+if [ "$CARGO_PROFILE" = "release" ]; then
+  PROFILE_FLAGS=(--release)
+  PROFILE_DIR="release"
+elif [ "$CARGO_PROFILE" = "dev" ]; then
+  PROFILE_FLAGS=()
+  PROFILE_DIR="debug"
+else
+  PROFILE_FLAGS=(--profile "$CARGO_PROFILE")
+  PROFILE_DIR="$CARGO_PROFILE"
+fi
 
 if [ "$ARM64_ONLY" = "1" ]; then
   rustup target add aarch64-linux-android
@@ -61,27 +83,29 @@ export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$LLVM_BIN/x86_64-linux-android2
 export CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
 
 cd "$REPO_ROOT"
-cargo build --release -p orbit-ffi-uniffi --target aarch64-linux-android
+cargo build "${PROFILE_FLAGS[@]}" -p orbit-ffi-uniffi --target aarch64-linux-android
 
 mkdir -p "$ANDROID_DIR/app/src/main/jniLibs/arm64-v8a"
-cp -f "$REPO_ROOT/target/aarch64-linux-android/release/liborbit_ffi_uniffi.so" \
+cp -f "$REPO_ROOT/target/aarch64-linux-android/$PROFILE_DIR/liborbit_ffi_uniffi.so" \
   "$ANDROID_DIR/app/src/main/jniLibs/arm64-v8a/"
 
 if [ "$ARM64_ONLY" = "1" ]; then
   rm -f "$ANDROID_DIR/app/src/main/jniLibs/x86_64/liborbit_ffi_uniffi.so"
 else
-  cargo build --release -p orbit-ffi-uniffi --target x86_64-linux-android
+  cargo build "${PROFILE_FLAGS[@]}" -p orbit-ffi-uniffi --target x86_64-linux-android
   mkdir -p "$ANDROID_DIR/app/src/main/jniLibs/x86_64"
-  cp -f "$REPO_ROOT/target/x86_64-linux-android/release/liborbit_ffi_uniffi.so" \
+  cp -f "$REPO_ROOT/target/x86_64-linux-android/$PROFILE_DIR/liborbit_ffi_uniffi.so" \
     "$ANDROID_DIR/app/src/main/jniLibs/x86_64/"
 fi
 
-cargo run -p orbit-uniffi-bindgen --bin uniffi-bindgen -- generate \
-  --library "$REPO_ROOT/target/aarch64-linux-android/release/liborbit_ffi_uniffi.a" \
-  --config "$ANDROID_DIR/uniffi.toml" \
-  --language kotlin \
-  --no-format \
-  --out-dir "$ANDROID_DIR/app/src/main/java"
+if [ "$SKIP_BINDGEN" = "0" ]; then
+  cargo run -p orbit-uniffi-bindgen --bin uniffi-bindgen -- generate \
+    --library "$REPO_ROOT/target/aarch64-linux-android/$PROFILE_DIR/liborbit_ffi_uniffi.a" \
+    --config "$ANDROID_DIR/uniffi.toml" \
+    --language kotlin \
+    --no-format \
+    --out-dir "$ANDROID_DIR/app/src/main/java"
+fi
 
 if [ "$ARM64_ONLY" = "1" ]; then
   echo "Built 16KB-aligned Android JNI library (arm64-v8a) and Kotlin UniFFI bindings."

@@ -71,6 +71,32 @@ class DetectChangesTests(unittest.TestCase):
             gate.ALLOWED_RELEASE_BUMP_FILES,
         )
 
+    def test_backend_rust_pr_skips_untouched_mobile_and_windows_packaging(self) -> None:
+        import io
+        import json
+        import os
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+
+        buf = io.StringIO()
+        with (
+            patch.object(sys, "argv", ["ci-detect-changes.py", "crates/orbit-daemon/src/lib.rs"]),
+            patch.dict(os.environ, {"GITHUB_EVENT_NAME": "pull_request"}, clear=False),
+            redirect_stdout(buf),
+        ):
+            rc = detect.main()
+        self.assertEqual(rc, 0)
+        out = json.loads(buf.getvalue())["outputs"]
+        self.assertEqual(out["rust_core"], "true")
+        self.assertEqual(out["windows_rust"], "true")
+        self.assertEqual(out["windows_packaging"], "false")
+        self.assertEqual(out["windows_frontend"], "false")
+        self.assertEqual(out["ios"], "false")
+        self.assertEqual(out["macos_native"], "false")
+        self.assertEqual(out["android"], "false")
+        self.assertEqual(out["harmony_app"], "false")
+        self.assertEqual(out["docs_site"], "false")
+
 
 class PruneCachesTests(unittest.TestCase):
     def setUp(self) -> None:

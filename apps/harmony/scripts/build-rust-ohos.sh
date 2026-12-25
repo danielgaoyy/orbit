@@ -7,13 +7,25 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 
 arch=both
 features=""
+cargo_profile="release"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --arch) arch="${2:?--arch requires arm64, x86_64 or both}"; shift 2 ;;
     --features) features="${2:?--features requires a Cargo feature list}"; shift 2 ;;
-    *) echo "Usage: $0 [--arch arm64|x86_64|both] [--features perf-hooks]" >&2; exit 2 ;;
+    --profile) cargo_profile="${2:?--profile requires release|ci-sim|dev}"; shift 2 ;;
+    *) echo "Usage: $0 [--arch arm64|x86_64|both] [--features perf-hooks] [--profile release|ci-sim|dev]" >&2; exit 2 ;;
   esac
 done
+if [[ "$cargo_profile" == "release" ]]; then
+  profile_flags=(--release)
+  profile_dir="release"
+elif [[ "$cargo_profile" == "dev" ]]; then
+  profile_flags=()
+  profile_dir="debug"
+else
+  profile_flags=(--profile "$cargo_profile")
+  profile_dir="$cargo_profile"
+fi
 case "$arch" in
   arm64) targets=(aarch64) ;;
   x86_64) targets=(x86_64) ;;
@@ -109,8 +121,8 @@ for cpu in "${targets[@]}"; do
   abi="$cpu"
   [[ $cpu != aarch64 ]] || abi=arm64-v8a
   rustup target add "$triple"
-  cargo build --lib --release --features "$features" -p orbit-ffi-ohos --target "$triple"
+  cargo build --lib "${profile_flags[@]}" --features "$features" -p orbit-ffi-ohos --target "$triple"
   mkdir -p "apps/harmony/entry/libs/$abi"
-  cp "${CARGO_TARGET_DIR:-target}/$triple/release/liborbit_ohos.so" "apps/harmony/entry/libs/$abi/"
-  echo "Built apps/harmony/entry/libs/$abi/liborbit_ohos.so"
+  cp "${CARGO_TARGET_DIR:-target}/$triple/$profile_dir/liborbit_ohos.so" "apps/harmony/entry/libs/$abi/"
+  echo "Built apps/harmony/entry/libs/$abi/liborbit_ohos.so (profile=$cargo_profile)"
 done

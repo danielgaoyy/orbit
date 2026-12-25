@@ -16321,9 +16321,14 @@ final class OrbitMacTests: XCTestCase {
         store.workspacePanel = .conversation
         store.selectSession(hostId: "h1", agentId: "ag_split_perf", revealInSidebar: false)
 
+        final class UnconstrainedTestWindow: NSWindow {
+            override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+                frameRect
+            }
+        }
         let stageVC = OrbitStageContainerViewController(store: store, preferences: prefs)
         stageVC.loadViewIfNeeded()
-        let hostWin = NSWindow(
+        let hostWin = UnconstrainedTestWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1320, height: 800),
             styleMask: [.titled, .resizable],
             backing: .buffered,

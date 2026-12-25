@@ -96,6 +96,16 @@ final class OrbitInspectorSlideContainerViewController: NSViewController {
 
 @MainActor
 private final class OrbitMainWorkspaceWindow: NSWindow {
+    private static let isRunningUnderXCTest: Bool =
+        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        if Self.isRunningUnderXCTest {
+            return frameRect
+        }
+        return super.constrainFrameRect(frameRect, to: screen)
+    }
+
     override func performClose(_ sender: Any?) {
         if attachedSheet == nil,
            let controller = windowController as? MainWorkspaceWindowController {

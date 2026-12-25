@@ -587,20 +587,40 @@ extension OrbitIosStore {
             agentStageHostId = nil
             agentStageScopeKey = nil
         }
-        if selectedHostId == hid,
-           dirs.contains(where: { OrbitPathLogic.areCanonicalPathsEqual($0, activeCwd) }) {
-            let fallback = sidebarState.view.projects.first(where: {
-                $0.id != project.id && !hiddenMap.keys.contains("\( $0.hostId )::\( OrbitPathLogic.normalizePath($0.primaryCwd) )")
-            })
-            selectWorkspaceCwd(fallback?.primaryCwd ?? "~", hostId: fallback?.hostId ?? hid)
+        var removedPinnedIds = Set<String>()
+        if let pinnedId = project.pinnedProjectId, !pinnedId.isEmpty {
+            removedPinnedIds.insert(pinnedId)
         }
-        let pinnedId = project.pinnedProjectId
+        for pinned in projects where pinned.hostId == hid {
+            let matched = pinned.directories.contains { pDir in
+                OrbitPathLogic.areCanonicalPathsEqual(project.primaryCwd, pDir)
+                    || dirs.contains(where: { OrbitPathLogic.areCanonicalPathsEqual($0, pDir) })
+            }
+            if matched {
+                removedPinnedIds.insert(pinned.projectId)
+            }
+        }
+        let normActive = OrbitPathLogic.normalizePath(activeCwd)
+        let activeMatchesRemovedDir = dirs.contains { dir in
+            let normDir = OrbitPathLogic.normalizePath(dir)
+            return OrbitPathLogic.areCanonicalPathsEqual(normDir, normActive)
+                || (!normDir.isEmpty && normDir != "/" && normActive.hasPrefix(normDir + "/"))
+        }
+        if selectedHostId == hid, activeMatchesRemovedDir {
+            let fallback = (sidebarView?.projects ?? []).first(where: {
+                $0.id != project.id
+                    && !$0.isHomeWorkspace
+                    && hiddenMap["\($0.hostId)::\(OrbitPathLogic.normalizePath($0.primaryCwd))"] != true
+            })
+            startNewSessionDraft(cwd: fallback?.primaryCwd ?? "~", hostId: fallback?.hostId ?? hid)
+        }
         updateUiPreferencesPatch(
             FfiClientUiPreferencesPatch(
                 collapsedProjectIds: [project.id: false],
                 hiddenProjectKeys: hiddenMap
             )
         )
+        let pinnedIdsSnapshot = removedPinnedIds
         coreWriteQueue.async { [weak self] in
             for aid in agentIds {
                 core.archiveAgent(hostId: hid, agentId: aid)
@@ -608,8 +628,8 @@ extension OrbitIosStore {
             for wsId in curatedWsIds {
                 core.archiveWorkspace(hostId: hid, workspaceId: wsId, keepAgentsUnclassified: false)
             }
-            if let pinnedId, !pinnedId.isEmpty {
-                try? core.removeProject(projectId: pinnedId)
+            for pid in pinnedIdsSnapshot {
+                try? core.removeProject(projectId: pid)
             }
             Task { @MainActor [weak self] in
                 guard let self, self.core === core else { return }

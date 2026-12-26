@@ -2536,8 +2536,9 @@ async fn zombie_fleet_upgrade_cleanup_on_migrate_sync_and_startup_preserves_acti
         .await
         .expect("create zombie idle agent");
         drop(master_zombie);
-        // Wait for the pre-upgrade mock turn to settle to Idle AND the closed pre-upgrade session
-        // to unregister so the test accurately models an idle historical zombie Fleet.
+        // Wait for the pre-upgrade mock turn to actually execute (`latest_seq >= 2`) and settle
+        // to `Idle` AND the closed pre-upgrade session to unregister so the test accurately models
+        // an idle historical zombie Fleet (not the brief pre-dispatch `Idle` window on boot).
         let ag_id_wait = ag.agent_id.clone();
         assert!(
             wait_until(Duration::from_secs(10), || async {
@@ -2546,7 +2547,9 @@ async fn zombie_fleet_upgrade_cleanup_on_migrate_sync_and_startup_preserves_acti
                     .get_agent(&ag_id_wait)
                     .ok()
                     .flatten()
-                    .is_some_and(|a| matches!(a.status, orbit_protocol::AgentStatus::Idle));
+                    .is_some_and(|a| {
+                        a.latest_seq >= 2 && matches!(a.status, orbit_protocol::AgentStatus::Idle)
+                    });
                 let session_gone = !dev_rt
                     .snapshot_active_session_meshes()
                     .contains(fleet_zombie_pre_upgrade);

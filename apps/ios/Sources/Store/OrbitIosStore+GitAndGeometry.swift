@@ -108,7 +108,7 @@ extension OrbitIosStore {
     // MARK: - Tool Step Descriptor & Approvals / Questions
 
     public func describeTool(_ item: FfiTimelineItem, cwd: String? = nil) -> FfiToolStepDescriptor? {
-        if case let .toolCall(_, _, _, _, _, _, _, stepDescriptor, _, _) = item,
+        if case let .toolCall(_, _, _, _, _, _, stepDescriptor, _, _) = item,
            let precomputed = stepDescriptor {
             return precomputed
         }

@@ -15,8 +15,9 @@ use crate::{OrbitStore, StoreError};
 /// from bloating the FTS5 inverted index.
 const MAX_INDEXED_BODY_BYTES: usize = 16_384;
 
-/// Maximum UTF-8 byte length indexed from a shell tool's output preview.
-const MAX_TOOL_OUTPUT_INDEX_BYTES: usize = 2_048;
+/// Maximum UTF-8 byte length indexed from a shell tool's output preview (keeps commands, paths,
+/// and leading error/test diagnostics searchable without indexing multi-KB noisy stdout dumps).
+const MAX_TOOL_OUTPUT_INDEX_BYTES: usize = 512;
 
 /// Maximum number of clauses emitted into a single FTS5 MATCH expression.
 const MAX_FTS_QUERY_TERMS: usize = 16;
@@ -75,71 +76,121 @@ pub struct FtsBackfillProgress {
     pub done: bool,
 }
 
-/// Idempotent SQLite v6 schema migration creating `client_timeline_fts` and `timeline_events_fts`
-/// plus bounded initial backfill for pre-existing databases.
+fn fts_table_needs_contentless_upgrade(
+    conn: &Connection,
+    table_name: &str,
+) -> Result<bool, StoreError> {
+    let sql_opt: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            params![table_name],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(sql_opt.is_some_and(|sql| !sql.to_ascii_lowercase().contains("contentless_delete")))
+}
+
+/// Idempotent SQLite v6 schema migration creating contentless-delete `client_timeline_fts` and
+/// `timeline_events_fts` (`content='', contentless_delete=1`, eliminating duplicate `*_fts_content`
+/// tables while preserving `PRAGMA user_version = 6`) plus bounded initial backfill.
 pub(crate) fn migrate_fts5_schema(conn: &mut Connection) -> Result<(), StoreError> {
-    conn.execute_batch(
-        "
-        CREATE VIRTUAL TABLE IF NOT EXISTS client_timeline_fts USING fts5(
-            host_id UNINDEXED,
-            agent_id UNINDEXED,
-            seq UNINDEXED,
-            role UNINDEXED,
-            body,
-            cjk_tokens,
-            tokenize='unicode61 remove_diacritics 2'
-        );
-
-        CREATE VIRTUAL TABLE IF NOT EXISTS timeline_events_fts USING fts5(
-            agent_id UNINDEXED,
-            seq UNINDEXED,
-            role UNINDEXED,
-            body,
-            cjk_tokens,
-            tokenize='unicode61 remove_diacritics 2'
-        );
-
-        CREATE INDEX IF NOT EXISTS idx_replica_agents_agent_id
-            ON client_replica_agents(agent_id);
-        ",
-    )?;
-
     let (need_replica_initial, need_daemon_initial) = {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let upgrade_replica = fts_table_needs_contentless_upgrade(&tx, "client_timeline_fts")?;
+        let upgrade_daemon = fts_table_needs_contentless_upgrade(&tx, "timeline_events_fts")?;
+
+        if upgrade_replica {
+            tx.execute_batch("DROP TABLE IF EXISTS client_timeline_fts;")?;
+        }
+        if upgrade_daemon {
+            tx.execute_batch("DROP TABLE IF EXISTS timeline_events_fts;")?;
+        }
+
+        tx.execute_batch(
+            "
+            CREATE VIRTUAL TABLE IF NOT EXISTS client_timeline_fts USING fts5(
+                body,
+                cjk_tokens,
+                content='',
+                contentless_delete=1,
+                tokenize='unicode61 remove_diacritics 2'
+            );
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS timeline_events_fts USING fts5(
+                body,
+                cjk_tokens,
+                content='',
+                contentless_delete=1,
+                tokenize='unicode61 remove_diacritics 2'
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_replica_agents_agent_id
+                ON client_replica_agents(agent_id);
+            ",
+        )?;
+
         let user_ver: i64 = tx
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap_or(0);
-        if user_ver < 6 {
-            let has_replica_rows: bool = tx
-                .query_row("SELECT 1 FROM client_replica_events LIMIT 1", [], |_| {
-                    Ok(true)
-                })
-                .optional()?
-                .unwrap_or(false);
-            if has_replica_rows {
-                write_kv_if_absent(&tx, KvTable::Client, KV_REPLICA_LAST_ROWID, "0")?;
-                write_kv_if_absent(&tx, KvTable::Client, KV_REPLICA_DONE, "false")?;
-            } else {
-                write_kv_if_absent(&tx, KvTable::Client, KV_REPLICA_DONE, "true")?;
+        let (trig_rep, trig_dae) = if user_ver < 6 || upgrade_replica || upgrade_daemon {
+            let mut trig_rep = false;
+            let mut trig_dae = false;
+
+            if user_ver < 6 || upgrade_replica {
+                let has_replica_rows: bool = tx
+                    .query_row("SELECT 1 FROM client_replica_events LIMIT 1", [], |_| {
+                        Ok(true)
+                    })
+                    .optional()?
+                    .unwrap_or(false);
+                if upgrade_replica {
+                    write_kv(&tx, KvTable::Client, KV_REPLICA_LAST_ROWID, "0")?;
+                    write_kv(
+                        &tx,
+                        KvTable::Client,
+                        KV_REPLICA_DONE,
+                        if has_replica_rows { "false" } else { "true" },
+                    )?;
+                } else if has_replica_rows {
+                    write_kv_if_absent(&tx, KvTable::Client, KV_REPLICA_LAST_ROWID, "0")?;
+                    write_kv_if_absent(&tx, KvTable::Client, KV_REPLICA_DONE, "false")?;
+                } else {
+                    write_kv_if_absent(&tx, KvTable::Client, KV_REPLICA_DONE, "true")?;
+                }
+                trig_rep = has_replica_rows;
             }
 
-            let has_daemon_rows: bool = tx
-                .query_row("SELECT 1 FROM timeline_events LIMIT 1", [], |_| Ok(true))
-                .optional()?
-                .unwrap_or(false);
-            if has_daemon_rows {
-                write_kv_if_absent(&tx, KvTable::Host, KV_DAEMON_LAST_ROWID, "0")?;
-                write_kv_if_absent(&tx, KvTable::Host, KV_DAEMON_DONE, "false")?;
-            } else {
-                write_kv_if_absent(&tx, KvTable::Host, KV_DAEMON_DONE, "true")?;
+            if user_ver < 6 || upgrade_daemon {
+                let has_daemon_rows: bool = tx
+                    .query_row("SELECT 1 FROM timeline_events LIMIT 1", [], |_| Ok(true))
+                    .optional()?
+                    .unwrap_or(false);
+                if upgrade_daemon {
+                    write_kv(&tx, KvTable::Host, KV_DAEMON_LAST_ROWID, "0")?;
+                    write_kv(
+                        &tx,
+                        KvTable::Host,
+                        KV_DAEMON_DONE,
+                        if has_daemon_rows { "false" } else { "true" },
+                    )?;
+                } else if has_daemon_rows {
+                    write_kv_if_absent(&tx, KvTable::Host, KV_DAEMON_LAST_ROWID, "0")?;
+                    write_kv_if_absent(&tx, KvTable::Host, KV_DAEMON_DONE, "false")?;
+                } else {
+                    write_kv_if_absent(&tx, KvTable::Host, KV_DAEMON_DONE, "true")?;
+                }
+                trig_dae = has_daemon_rows;
             }
 
-            tx.execute_batch("PRAGMA user_version = 6;")?;
-            tx.commit()?;
-            (has_replica_rows, has_daemon_rows)
+            if user_ver < 6 {
+                tx.execute_batch("PRAGMA user_version = 6;")?;
+            }
+            (trig_rep, trig_dae)
         } else {
             (false, false)
-        }
+        };
+        tx.commit()?;
+        (trig_rep, trig_dae)
     };
 
     // Bounded synchronous initial pass (<10ms for <=500 rows) so existing small/medium stores
@@ -513,106 +564,178 @@ fn strip_literal_mark_tags(text: &str) -> Cow<'_, str> {
     }
 }
 
-/// Format a snippet returned by SQLite FTS5 `snippet()`, falling back to Rust-side centered
-/// highlighting when the query contains CJK (matched via `cjk_tokens`) or when `body` has no FTS5 markers.
-fn finalize_snippet(raw_sqlite_snippet: &str, full_body: &str, raw_query: &str) -> String {
-    let has_cjk_query = raw_query.chars().any(is_cjk_char);
-    if !has_cjk_query && raw_sqlite_snippet.contains(SNIPPET_MARK_START) {
-        let cleaned = strip_literal_mark_tags(raw_sqlite_snippet);
-        let mut out = String::with_capacity(cleaned.len() + 32);
-        let mut prev_space = true;
-        for ch in cleaned.chars() {
-            if ch == SNIPPET_MARK_START {
-                out.push_str("<mark>");
-                prev_space = false;
-            } else if ch == SNIPPET_MARK_END {
-                out.push_str("</mark>");
-                prev_space = false;
-            } else if ch.is_whitespace() {
-                if !prev_space && !out.is_empty() {
-                    out.push(' ');
-                    prev_space = true;
-                }
-            } else {
-                out.push(ch);
-                prev_space = false;
-            }
-        }
-        return out.trim().to_string();
+fn push_folded_fts_char(out: &mut String, ch: char) {
+    if is_combining_diacritic(ch) {
+        return;
     }
-    build_fallback_snippet(full_body, raw_query, 150)
+    for lc in ch.to_lowercase() {
+        if is_combining_diacritic(lc) {
+            continue;
+        }
+        let folded = match lc {
+            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => 'a',
+            'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => 'c',
+            'ď' | 'đ' => 'd',
+            'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => 'e',
+            'ĝ' | 'ğ' | 'ġ' | 'ģ' => 'g',
+            'ĥ' | 'ħ' => 'h',
+            'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => 'i',
+            'ĵ' => 'j',
+            'ķ' => 'k',
+            'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => 'l',
+            'ñ' | 'ń' | 'ņ' | 'ň' => 'n',
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => 'o',
+            'ŕ' | 'ŗ' | 'ř' => 'r',
+            'ś' | 'ŝ' | 'ş' | 'š' => 's',
+            'ţ' | 'ť' | 'ŧ' => 't',
+            'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => 'u',
+            'ŵ' => 'w',
+            'ý' | 'ÿ' | 'ŷ' => 'y',
+            'ź' | 'ż' | 'ž' => 'z',
+            other => other,
+        };
+        out.push(folded);
+    }
 }
 
-fn build_fallback_snippet(full_body: &str, raw_query: &str, max_chars: usize) -> String {
+fn fold_word_for_fts(word: &str) -> String {
+    let mut out = String::with_capacity(word.len());
+    for ch in word.chars() {
+        push_folded_fts_char(&mut out, ch);
+    }
+    out
+}
+
+struct BodyWordSpan {
+    start: usize,
+    end: usize,
+    folded: String,
+}
+
+fn tokenize_body_words(clean_body: &str) -> Vec<BodyWordSpan> {
+    let mut tokens = Vec::new();
+    let mut cur_start: Option<usize> = None;
+    let mut cur_end = 0usize;
+    let mut cur_folded = String::new();
+
+    for (idx, ch) in clean_body.char_indices() {
+        let ch_end = idx + ch.len_utf8();
+        if is_word_char(ch) {
+            if cur_start.is_none() {
+                cur_start = Some(idx);
+            }
+            cur_end = ch_end;
+            push_folded_fts_char(&mut cur_folded, ch);
+        } else if is_combining_diacritic(ch) && cur_start.is_some() {
+            cur_end = ch_end;
+        } else if let Some(start) = cur_start.take() {
+            if !cur_folded.is_empty() {
+                tokens.push(BodyWordSpan {
+                    start,
+                    end: cur_end,
+                    folded: std::mem::take(&mut cur_folded),
+                });
+            } else {
+                cur_folded.clear();
+            }
+        }
+    }
+    if let Some(start) = cur_start
+        && !cur_folded.is_empty()
+    {
+        tokens.push(BodyWordSpan {
+            start,
+            end: cur_end,
+            folded: cur_folded,
+        });
+    }
+    tokens
+}
+
+/// Build a centered `<mark>...</mark>` highlighted snippet in pure Rust from `full_body`
+/// (matching SQLite `unicode61 remove_diacritics 2` word prefixes, multi-word phrases such as
+/// `snake_case_identifier`, and CJK / mixed-script runs) so contentless FTS5 tables need zero
+/// duplicate `*_fts_content` storage.
+fn build_highlighted_snippet(full_body: &str, raw_query: &str, max_chars: usize) -> String {
     let clean_body = strip_literal_mark_tags(full_body);
+    if clean_body.is_empty() {
+        return String::new();
+    }
     let atoms = parse_query_atoms(raw_query);
 
-    // Collect searchable literal needles for highlighting in `clean_body`.
     // When longer words or CJK runs are present, skip 1-char ASCII words to avoid noisy highlights.
     let has_substantial_atom = atoms.iter().any(|atom| match atom {
         QueryAtom::Cjk(run) => !run.is_empty(),
         QueryAtom::WordPhrase(words) => words.iter().any(|w| w.len() > 1 || !w.is_ascii()),
     });
-    let mut needles: Vec<String> = Vec::new();
+
+    let body_words = tokenize_body_words(&clean_body);
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+
     for atom in &atoms {
         match atom {
             QueryAtom::Cjk(run) => {
-                if !run.is_empty() {
-                    needles.push(run.clone());
+                if run.is_empty() {
+                    continue;
+                }
+                let mut offset = 0;
+                while let Some(pos) = clean_body[offset..].find(run.as_str()) {
+                    let start = offset + pos;
+                    let end = start + run.len();
+                    ranges.push((start, end));
+                    offset = end;
                 }
             }
             QueryAtom::WordPhrase(words) => {
-                for w in words {
-                    if w.is_empty() {
+                let folded_words: Vec<String> = words
+                    .iter()
+                    .map(|w| fold_word_for_fts(w))
+                    .filter(|w| !w.is_empty())
+                    .collect();
+                if folded_words.is_empty() {
+                    continue;
+                }
+                if folded_words.len() == 1 {
+                    let needle = &folded_words[0];
+                    if has_substantial_atom && needle.len() == 1 && needle.is_ascii() {
                         continue;
                     }
-                    if has_substantial_atom && w.len() == 1 && w.is_ascii() {
-                        continue;
+                    for tok in &body_words {
+                        if tok.folded.starts_with(needle) {
+                            ranges.push((tok.start, tok.end));
+                        }
                     }
-                    needles.push(w.to_lowercase());
+                } else if body_words.len() >= folded_words.len() {
+                    let k = folded_words.len();
+                    let mut matched_phrase = false;
+                    for win in body_words.windows(k) {
+                        let exact_prefix = win[..k - 1]
+                            .iter()
+                            .zip(&folded_words[..k - 1])
+                            .all(|(t, q)| t.folded == *q);
+                        if exact_prefix && win[k - 1].folded.starts_with(&folded_words[k - 1]) {
+                            ranges.push((win[0].start, win[k - 1].end));
+                            matched_phrase = true;
+                        }
+                    }
+                    if !matched_phrase {
+                        for needle in &folded_words {
+                            if has_substantial_atom && needle.len() == 1 && needle.is_ascii() {
+                                continue;
+                            }
+                            for tok in &body_words {
+                                if tok.folded.starts_with(needle) {
+                                    ranges.push((tok.start, tok.end));
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 
-    // Find all match byte ranges in `clean_body`.
-    let body_lower = clean_body.to_lowercase();
-    let lower_matches_byte_len = body_lower.len() == clean_body.len();
-    let mut ranges: Vec<(usize, usize)> = Vec::new();
-
-    if lower_matches_byte_len {
-        for needle in &needles {
-            let needle_lower = needle.to_lowercase();
-            if needle_lower.is_empty() {
-                continue;
-            }
-            let mut offset = 0;
-            while let Some(pos) = body_lower[offset..].find(&needle_lower) {
-                let start = offset + pos;
-                let end = start + needle_lower.len();
-                if clean_body.is_char_boundary(start) && clean_body.is_char_boundary(end) {
-                    ranges.push((start, end));
-                }
-                offset = end;
-            }
-        }
-    } else {
-        // Rare Unicode case-folding length change (e.g. Turkish dotted I): fall back to exact match.
-        for needle in &needles {
-            if needle.is_empty() {
-                continue;
-            }
-            let mut offset = 0;
-            while let Some(pos) = clean_body[offset..].find(needle.as_str()) {
-                let start = offset + pos;
-                let end = start + needle.len();
-                ranges.push((start, end));
-                offset = end;
-            }
-        }
-    }
-
-    // Sort and merge overlapping match ranges.
+    // Sort and merge overlapping or immediately adjacent match ranges.
     ranges.sort_by_key(|&(s, e)| (s, std::cmp::Reverse(e)));
     let mut merged: Vec<(usize, usize)> = Vec::new();
     for (s, e) in ranges {
@@ -625,7 +748,6 @@ fn build_fallback_snippet(full_body: &str, raw_query: &str, max_chars: usize) ->
         merged.push((s, e));
     }
 
-    // Choose a clean char-aligned window centered on the first match.
     let char_indices: Vec<(usize, char)> = clean_body.char_indices().collect();
     let total_chars = char_indices.len();
     if total_chars == 0 {
@@ -706,43 +828,37 @@ pub(crate) fn resolve_replica_host_id(
     .unwrap_or_default()
 }
 
+/// Insert a freshly created (known-unused `rowid`) replica timeline row into `client_timeline_fts`
+/// without paying an extra `DELETE FROM client_timeline_fts WHERE rowid = ?1` probe.
+pub(crate) fn sync_replica_fts_insert(
+    tx: &Transaction<'_>,
+    rowid: i64,
+    payload: &TimelinePayload,
+) -> Result<(), StoreError> {
+    let Some((_role, body)) = extract_indexable_content(payload) else {
+        return Ok(());
+    };
+    let cjk_tokens = build_cjk_tokens(&body);
+    let mut ins_stmt = tx.prepare_cached(
+        "INSERT OR REPLACE INTO client_timeline_fts (rowid, body, cjk_tokens)
+         VALUES (?1, ?2, ?3)",
+    )?;
+    ins_stmt.execute(params![rowid, body, cjk_tokens])?;
+    Ok(())
+}
+
+/// Synchronize an overwritten (`ON CONFLICT DO UPDATE`) replica timeline row in `client_timeline_fts`,
+/// deleting any prior FTS5 entry even when the new payload is unindexable (e.g. `streaming: true`).
 pub(crate) fn sync_replica_fts_upsert(
     tx: &Transaction<'_>,
     rowid: i64,
-    host_id: &str,
-    agent_id: &str,
-    seq: u64,
     payload: &TimelinePayload,
 ) -> Result<(), StoreError> {
-    // Streaming assistant chunks are never indexed in FTS5 and never overwrite a finalized row;
-    // skipping the FTS5 DELETE avoids hundreds of wasted index writes per streamed reply.
-    if matches!(
-        payload,
-        TimelinePayload::AssistantMessage {
-            streaming: true,
-            ..
-        }
-    ) {
-        return Ok(());
-    }
     {
         let mut del_stmt = tx.prepare_cached("DELETE FROM client_timeline_fts WHERE rowid = ?1")?;
         del_stmt.execute(params![rowid])?;
     }
-    let Some((role, body)) = extract_indexable_content(payload) else {
-        return Ok(());
-    };
-    let seq_i64 = i64::try_from(seq)
-        .map_err(|_| StoreError::InvalidArgument("sequence number exceeds i64".into()))?;
-    let cjk_tokens = build_cjk_tokens(&body);
-    let mut ins_stmt = tx.prepare_cached(
-        "INSERT INTO client_timeline_fts (rowid, host_id, agent_id, seq, role, body, cjk_tokens)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-    )?;
-    ins_stmt.execute(params![
-        rowid, host_id, agent_id, seq_i64, role, body, cjk_tokens
-    ])?;
-    Ok(())
+    sync_replica_fts_insert(tx, rowid, payload)
 }
 
 pub(crate) fn delete_replica_fts_by_rowids(
@@ -793,10 +909,6 @@ pub(crate) fn delete_replica_fts_and_events_for_host(
         params![host_id],
     )?;
     delete_replica_fts_by_rowids(tx, &rowids)?;
-    tx.execute(
-        "DELETE FROM client_timeline_fts WHERE host_id = ?1",
-        params![host_id],
-    )?;
     Ok(())
 }
 
@@ -805,18 +917,18 @@ pub(crate) fn delete_replica_fts_and_events_for_host(
 pub(crate) fn sync_daemon_fts_insert(
     tx: &Transaction<'_>,
     seq: i64,
-    agent_id: &str,
+    _agent_id: &str,
     payload: &TimelinePayload,
 ) -> Result<(), StoreError> {
-    let Some((role, body)) = extract_indexable_content(payload) else {
+    let Some((_role, body)) = extract_indexable_content(payload) else {
         return Ok(());
     };
     let cjk_tokens = build_cjk_tokens(&body);
     let mut ins_stmt = tx.prepare_cached(
-        "INSERT INTO timeline_events_fts (rowid, agent_id, seq, role, body, cjk_tokens)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT OR REPLACE INTO timeline_events_fts (rowid, body, cjk_tokens)
+         VALUES (?1, ?2, ?3)",
     )?;
-    ins_stmt.execute(params![seq, agent_id, seq, role, body, cjk_tokens])?;
+    ins_stmt.execute(params![seq, body, cjk_tokens])?;
     Ok(())
 }
 
@@ -874,7 +986,16 @@ pub(crate) fn delete_daemon_fts_from_seq(
 }
 
 pub(crate) fn clear_daemon_fts(conn: &Connection) -> Result<(), StoreError> {
-    conn.execute("DELETE FROM timeline_events_fts", [])?;
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS timeline_events_fts;
+         CREATE VIRTUAL TABLE timeline_events_fts USING fts5(
+             body,
+             cjk_tokens,
+             content='',
+             contentless_delete=1,
+             tokenize='unicode61 remove_diacritics 2'
+         );",
+    )?;
     Ok(())
 }
 
@@ -937,18 +1058,11 @@ fn write_kv_if_absent(
 
 struct RawReplicaBackfillRow {
     rowid: i64,
-    agent_id: String,
-    seq: i64,
     payload_json: String,
-    host_id: String,
 }
 
 struct PreparedReplicaFtsRow {
     rowid: i64,
-    host_id: String,
-    agent_id: String,
-    seq: i64,
-    role: &'static str,
     body: String,
     cjk_tokens: String,
 }
@@ -962,14 +1076,7 @@ fn fetch_replica_backfill_batch(
         .unwrap_or(0);
     let mut stmt = conn.prepare(
         "SELECT e.rowid,
-                e.agent_id,
-                e.seq,
-                e.payload_json,
-                COALESCE(
-                    NULLIF(e.host_id, ''),
-                    (SELECT cra.host_id FROM client_replica_agents cra WHERE cra.agent_id = e.agent_id LIMIT 1),
-                    ''
-                )
+                e.payload_json
          FROM client_replica_events e
          WHERE e.rowid > ?1
            AND NOT EXISTS (SELECT 1 FROM client_timeline_fts f WHERE f.rowid = e.rowid)
@@ -979,10 +1086,7 @@ fn fetch_replica_backfill_batch(
     let mapped = stmt.query_map(params![last_rowid, batch], |r| {
         Ok(RawReplicaBackfillRow {
             rowid: r.get::<_, i64>(0)?,
-            agent_id: r.get::<_, String>(1)?,
-            seq: r.get::<_, i64>(2)?.max(0),
-            payload_json: r.get::<_, String>(3)?,
-            host_id: r.get::<_, String>(4)?,
+            payload_json: r.get::<_, String>(1)?,
         })
     })?;
     let rows = mapped.collect::<Result<Vec<_>, _>>()?;
@@ -995,15 +1099,11 @@ fn prepare_replica_backfill_entries(
     let mut prepared = Vec::with_capacity(rows.len());
     for row in rows {
         if let Ok(payload) = serde_json::from_str::<TimelinePayload>(&row.payload_json)
-            && let Some((role, body)) = extract_indexable_content(&payload)
+            && let Some((_role, body)) = extract_indexable_content(&payload)
         {
             let cjk_tokens = build_cjk_tokens(&body);
             prepared.push(PreparedReplicaFtsRow {
                 rowid: row.rowid,
-                host_id: row.host_id,
-                agent_id: row.agent_id,
-                seq: row.seq,
-                role,
                 body,
                 cjk_tokens,
             });
@@ -1025,11 +1125,10 @@ fn commit_replica_backfill_batch(
         let mut exists_stmt =
             tx.prepare_cached("SELECT 1 FROM client_timeline_fts WHERE rowid = ?1 LIMIT 1")?;
         let mut ins_stmt = tx.prepare_cached(
-            "INSERT INTO client_timeline_fts (rowid, host_id, agent_id, seq, role, body, cjk_tokens)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO client_timeline_fts (rowid, body, cjk_tokens)
+             VALUES (?1, ?2, ?3)",
         )?;
         for entry in prepared {
-            // Skip if a concurrent live write already indexed this rowid with an authoritative host_id.
             let already_indexed = exists_stmt
                 .query_row(params![entry.rowid], |_| Ok(true))
                 .optional()?
@@ -1037,15 +1136,7 @@ fn commit_replica_backfill_batch(
             if already_indexed {
                 continue;
             }
-            ins_stmt.execute(params![
-                entry.rowid,
-                entry.host_id,
-                entry.agent_id,
-                entry.seq,
-                entry.role,
-                entry.body,
-                entry.cjk_tokens
-            ])?;
+            ins_stmt.execute(params![entry.rowid, entry.body, entry.cjk_tokens])?;
             indexed += 1;
         }
     }
@@ -1098,14 +1189,11 @@ fn backfill_replica_fts_batch_on_conn(
 
 struct RawDaemonBackfillRow {
     seq: i64,
-    agent_id: String,
     payload_json: String,
 }
 
 struct PreparedDaemonFtsRow {
     seq: i64,
-    agent_id: String,
-    role: &'static str,
     body: String,
     cjk_tokens: String,
 }
@@ -1118,7 +1206,7 @@ fn fetch_daemon_backfill_batch(
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(0);
     let mut stmt = conn.prepare(
-        "SELECT e.seq, e.agent_id, e.payload_json
+        "SELECT e.seq, e.payload_json
          FROM timeline_events e
          WHERE e.seq > ?1
            AND NOT EXISTS (SELECT 1 FROM timeline_events_fts f WHERE f.rowid = e.seq)
@@ -1128,8 +1216,7 @@ fn fetch_daemon_backfill_batch(
     let mapped = stmt.query_map(params![last_rowid, batch], |r| {
         Ok(RawDaemonBackfillRow {
             seq: r.get::<_, i64>(0)?,
-            agent_id: r.get::<_, String>(1)?,
-            payload_json: r.get::<_, String>(2)?,
+            payload_json: r.get::<_, String>(1)?,
         })
     })?;
     let rows = mapped.collect::<Result<Vec<_>, _>>()?;
@@ -1140,13 +1227,11 @@ fn prepare_daemon_backfill_entries(rows: Vec<RawDaemonBackfillRow>) -> Vec<Prepa
     let mut prepared = Vec::with_capacity(rows.len());
     for row in rows {
         if let Ok(payload) = serde_json::from_str::<TimelinePayload>(&row.payload_json)
-            && let Some((role, body)) = extract_indexable_content(&payload)
+            && let Some((_role, body)) = extract_indexable_content(&payload)
         {
             let cjk_tokens = build_cjk_tokens(&body);
             prepared.push(PreparedDaemonFtsRow {
                 seq: row.seq,
-                agent_id: row.agent_id,
-                role,
                 body,
                 cjk_tokens,
             });
@@ -1168,8 +1253,8 @@ fn commit_daemon_backfill_batch(
         let mut exists_stmt =
             tx.prepare_cached("SELECT 1 FROM timeline_events_fts WHERE rowid = ?1 LIMIT 1")?;
         let mut ins_stmt = tx.prepare_cached(
-            "INSERT INTO timeline_events_fts (rowid, agent_id, seq, role, body, cjk_tokens)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO timeline_events_fts (rowid, body, cjk_tokens)
+             VALUES (?1, ?2, ?3)",
         )?;
         for entry in prepared {
             let already_indexed = exists_stmt
@@ -1179,14 +1264,7 @@ fn commit_daemon_backfill_batch(
             if already_indexed {
                 continue;
             }
-            ins_stmt.execute(params![
-                entry.seq,
-                entry.agent_id,
-                entry.seq,
-                entry.role,
-                entry.body,
-                entry.cjk_tokens
-            ])?;
+            ins_stmt.execute(params![entry.seq, entry.body, entry.cjk_tokens])?;
             indexed += 1;
         }
     }
@@ -1351,34 +1429,30 @@ impl OrbitStore {
         };
         let host_filter = host_id.map(str::trim).filter(|s| !s.is_empty());
         let effective_limit = limit.min(200);
-        let mark_start = SNIPPET_MARK_START.to_string();
-        let mark_end = SNIPPET_MARK_END.to_string();
 
         let conn = self.read_conn()?;
         let mut stmt = conn.prepare_cached(
             "WITH matched AS (
                 SELECT
                     COALESCE(
-                        NULLIF(client_timeline_fts.host_id, ''),
-                        (SELECT cra.host_id FROM client_replica_agents cra WHERE cra.agent_id = client_timeline_fts.agent_id LIMIT 1),
+                        NULLIF(e.host_id, ''),
+                        (SELECT cra.host_id FROM client_replica_agents cra WHERE cra.agent_id = e.agent_id LIMIT 1),
                         ''
                     ) AS resolved_host_id,
-                    client_timeline_fts.agent_id AS agent_id,
-                    client_timeline_fts.seq AS seq,
+                    e.agent_id AS agent_id,
+                    e.seq AS seq,
                     e.turn_id AS turn_id,
-                    client_timeline_fts.role AS role,
-                    snippet(client_timeline_fts, 4, ?2, ?3, '…', 20) AS raw_snippet,
-                    client_timeline_fts.body AS body,
-                    bm25(client_timeline_fts, 0.0, 0.0, 0.0, 0.0, 1.0, 0.5) AS rank,
+                    e.payload_json AS payload_json,
+                    bm25(client_timeline_fts, 1.0, 0.5) AS rank,
                     e.timestamp AS timestamp
                 FROM client_timeline_fts
-                LEFT JOIN client_replica_events e ON e.rowid = client_timeline_fts.rowid
+                INNER JOIN client_replica_events e ON e.rowid = client_timeline_fts.rowid
                 WHERE client_timeline_fts MATCH ?1
-                  AND (?5 IS NULL OR COALESCE(
-                        NULLIF(client_timeline_fts.host_id, ''),
-                        (SELECT cra.host_id FROM client_replica_agents cra WHERE cra.agent_id = client_timeline_fts.agent_id LIMIT 1),
+                  AND (?3 IS NULL OR COALESCE(
+                        NULLIF(e.host_id, ''),
+                        (SELECT cra.host_id FROM client_replica_agents cra WHERE cra.agent_id = e.agent_id LIMIT 1),
                         ''
-                  ) = ?5)
+                  ) = ?3)
              ),
              ranked AS (
                 SELECT
@@ -1386,9 +1460,7 @@ impl OrbitStore {
                     agent_id,
                     seq,
                     turn_id,
-                    role,
-                    raw_snippet,
-                    body,
+                    payload_json,
                     rank,
                     timestamp,
                     ROW_NUMBER() OVER (
@@ -1397,21 +1469,15 @@ impl OrbitStore {
                     ) AS rn
                 FROM matched
              )
-             SELECT resolved_host_id, agent_id, seq, turn_id, role, raw_snippet, body, rank, timestamp
+             SELECT resolved_host_id, agent_id, seq, turn_id, payload_json, rank, timestamp
              FROM ranked
              WHERE rn = 1
              ORDER BY rank ASC, seq DESC
-             LIMIT ?4",
+             LIMIT ?2",
         )?;
 
         let rows = stmt.query_map(
-            params![
-                fts_query,
-                mark_start,
-                mark_end,
-                effective_limit as i64,
-                host_filter
-            ],
+            params![fts_query, effective_limit as i64, host_filter],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -1419,19 +1485,21 @@ impl OrbitStore {
                     row.get::<_, i64>(2)?.max(0) as u64,
                     row.get::<_, Option<String>>(3)?,
                     row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, String>(6)?,
-                    row.get::<_, f64>(7)?,
-                    row.get::<_, Option<String>>(8)?,
+                    row.get::<_, f64>(5)?,
+                    row.get::<_, Option<String>>(6)?,
                 ))
             },
         )?;
 
         let mut hits = Vec::with_capacity(effective_limit);
         for row in rows {
-            let (host_id, agent_id, seq, turn_id, role, raw_snippet, body, rank, timestamp_rfc3339) =
-                row?;
-            let snippet = finalize_snippet(&raw_snippet, &body, query);
+            let (host_id, agent_id, seq, turn_id, payload_json, rank, timestamp_rfc3339) = row?;
+            let (role, body) = serde_json::from_str::<TimelinePayload>(&payload_json)
+                .ok()
+                .and_then(|p| extract_indexable_content(&p))
+                .map(|(r, b)| (r.to_string(), b))
+                .unwrap_or_else(|| ("assistant".to_string(), String::new()));
+            let snippet = build_highlighted_snippet(&body, query, 150);
             hits.push(MessageSearchHit {
                 host_id,
                 agent_id,
@@ -1465,47 +1533,36 @@ impl OrbitStore {
         };
         let host_filter = host_id.map(str::trim).filter(|s| !s.is_empty());
         let effective_limit = limit.min(100);
-        let mark_start = SNIPPET_MARK_START.to_string();
-        let mark_end = SNIPPET_MARK_END.to_string();
 
         let conn = self.read_conn()?;
         let mut stmt = conn.prepare_cached(
             "SELECT
                 COALESCE(
-                    NULLIF(client_timeline_fts.host_id, ''),
-                    (SELECT cra.host_id FROM client_replica_agents cra WHERE cra.agent_id = client_timeline_fts.agent_id LIMIT 1),
+                    NULLIF(e.host_id, ''),
+                    (SELECT cra.host_id FROM client_replica_agents cra WHERE cra.agent_id = e.agent_id LIMIT 1),
                     ''
                 ) AS resolved_host_id,
-                client_timeline_fts.agent_id AS agent_id,
-                client_timeline_fts.seq AS seq,
+                e.agent_id AS agent_id,
+                e.seq AS seq,
                 e.turn_id AS turn_id,
-                client_timeline_fts.role AS role,
-                snippet(client_timeline_fts, 4, ?2, ?3, '…', 20) AS raw_snippet,
-                client_timeline_fts.body AS body,
-                bm25(client_timeline_fts, 0.0, 0.0, 0.0, 0.0, 1.0, 0.5) AS rank,
+                e.payload_json AS payload_json,
+                bm25(client_timeline_fts, 1.0, 0.5) AS rank,
                 e.timestamp AS timestamp
              FROM client_timeline_fts
-             LEFT JOIN client_replica_events e ON e.rowid = client_timeline_fts.rowid
+             INNER JOIN client_replica_events e ON e.rowid = client_timeline_fts.rowid
              WHERE client_timeline_fts MATCH ?1
-               AND client_timeline_fts.agent_id = ?6
-               AND (?5 IS NULL OR COALESCE(
-                    NULLIF(client_timeline_fts.host_id, ''),
-                    (SELECT cra.host_id FROM client_replica_agents cra WHERE cra.agent_id = client_timeline_fts.agent_id LIMIT 1),
+               AND e.agent_id = ?4
+               AND (?3 IS NULL OR COALESCE(
+                    NULLIF(e.host_id, ''),
+                    (SELECT cra.host_id FROM client_replica_agents cra WHERE cra.agent_id = e.agent_id LIMIT 1),
                     ''
-               ) = ?5)
-             ORDER BY rank ASC, client_timeline_fts.seq DESC
-             LIMIT ?4",
+               ) = ?3)
+             ORDER BY rank ASC, e.seq DESC
+             LIMIT ?2",
         )?;
 
         let rows = stmt.query_map(
-            params![
-                fts_query,
-                mark_start,
-                mark_end,
-                effective_limit as i64,
-                host_filter,
-                agent_filter
-            ],
+            params![fts_query, effective_limit as i64, host_filter, agent_filter],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -1513,19 +1570,21 @@ impl OrbitStore {
                     row.get::<_, i64>(2)?.max(0) as u64,
                     row.get::<_, Option<String>>(3)?,
                     row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, String>(6)?,
-                    row.get::<_, f64>(7)?,
-                    row.get::<_, Option<String>>(8)?,
+                    row.get::<_, f64>(5)?,
+                    row.get::<_, Option<String>>(6)?,
                 ))
             },
         )?;
 
         let mut hits = Vec::with_capacity(effective_limit);
         for row in rows {
-            let (host_id, agent_id, seq, turn_id, role, raw_snippet, body, rank, timestamp_rfc3339) =
-                row?;
-            let snippet = finalize_snippet(&raw_snippet, &body, query);
+            let (host_id, agent_id, seq, turn_id, payload_json, rank, timestamp_rfc3339) = row?;
+            let (role, body) = serde_json::from_str::<TimelinePayload>(&payload_json)
+                .ok()
+                .and_then(|p| extract_indexable_content(&p))
+                .map(|(r, b)| (r.to_string(), b))
+                .unwrap_or_else(|| ("assistant".to_string(), String::new()));
+            let snippet = build_highlighted_snippet(&body, query, 150);
             hits.push(MessageSearchHit {
                 host_id,
                 agent_id,
@@ -1584,8 +1643,6 @@ impl OrbitStore {
         };
         let agent_filter = agent_id.map(str::trim).filter(|s| !s.is_empty());
         let effective_limit = limit.min(100);
-        let mark_start = SNIPPET_MARK_START.to_string();
-        let mark_end = SNIPPET_MARK_END.to_string();
 
         let conn = self.read_conn()?;
         let mut hits = Vec::with_capacity(effective_limit);
@@ -1593,61 +1650,46 @@ impl OrbitStore {
         if let Some(target_agent_id) = agent_filter {
             let mut stmt = conn.prepare_cached(
                 "SELECT
-                    timeline_events_fts.agent_id AS agent_id,
-                    timeline_events_fts.seq AS seq,
+                    e.agent_id AS agent_id,
+                    e.seq AS seq,
                     e.turn_id AS turn_id,
-                    timeline_events_fts.role AS role,
-                    snippet(timeline_events_fts, 3, ?2, ?3, '…', 20) AS raw_snippet,
-                    timeline_events_fts.body AS body,
-                    bm25(timeline_events_fts, 0.0, 0.0, 0.0, 1.0, 0.5) AS rank,
+                    e.payload_json AS payload_json,
+                    bm25(timeline_events_fts, 1.0, 0.5) AS rank,
                     e.timestamp AS timestamp,
                     a.title AS agent_title,
                     a.cwd AS cwd
                  FROM timeline_events_fts
-                 INNER JOIN agents a ON a.agent_id = timeline_events_fts.agent_id
-                 LEFT JOIN timeline_events e ON e.seq = timeline_events_fts.rowid
+                 INNER JOIN timeline_events e ON e.seq = timeline_events_fts.rowid
+                 INNER JOIN agents a ON a.agent_id = e.agent_id
                  WHERE timeline_events_fts MATCH ?1
-                   AND timeline_events_fts.agent_id = ?5
-                 ORDER BY rank ASC, timeline_events_fts.seq DESC
-                 LIMIT ?4",
+                   AND e.agent_id = ?3
+                 ORDER BY rank ASC, e.seq DESC
+                 LIMIT ?2",
             )?;
             let rows = stmt.query_map(
-                params![
-                    fts_query,
-                    mark_start,
-                    mark_end,
-                    effective_limit as i64,
-                    target_agent_id
-                ],
+                params![fts_query, effective_limit as i64, target_agent_id],
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, i64>(1)?.max(0) as u64,
                         row.get::<_, Option<String>>(2)?,
                         row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, String>(5)?,
-                        row.get::<_, f64>(6)?,
-                        row.get::<_, Option<String>>(7)?,
-                        row.get::<_, String>(8)?,
-                        row.get::<_, String>(9)?,
+                        row.get::<_, f64>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, String>(7)?,
                     ))
                 },
             )?;
             for row in rows {
-                let (
-                    agent_id,
-                    seq,
-                    turn_id,
-                    role,
-                    raw_snippet,
-                    body,
-                    bm25_score,
-                    timestamp,
-                    agent_title,
-                    cwd,
-                ) = row?;
-                let snippet = finalize_snippet(&raw_snippet, &body, query);
+                let (agent_id, seq, turn_id, payload_json, bm25_score, timestamp, agent_title, cwd) =
+                    row?;
+                let (role, body) = serde_json::from_str::<TimelinePayload>(&payload_json)
+                    .ok()
+                    .and_then(|p| extract_indexable_content(&p))
+                    .map(|(r, b)| (r.to_string(), b))
+                    .unwrap_or_else(|| ("assistant".to_string(), String::new()));
+                let snippet = build_highlighted_snippet(&body, query, 150);
                 hits.push(DaemonMessageSearchHit {
                     agent_id,
                     seq,
@@ -1664,19 +1706,17 @@ impl OrbitStore {
             let mut stmt = conn.prepare_cached(
                 "WITH matched AS (
                     SELECT
-                        timeline_events_fts.agent_id AS agent_id,
-                        timeline_events_fts.seq AS seq,
+                        e.agent_id AS agent_id,
+                        e.seq AS seq,
                         e.turn_id AS turn_id,
-                        timeline_events_fts.role AS role,
-                        snippet(timeline_events_fts, 3, ?2, ?3, '…', 20) AS raw_snippet,
-                        timeline_events_fts.body AS body,
-                        bm25(timeline_events_fts, 0.0, 0.0, 0.0, 1.0, 0.5) AS rank,
+                        e.payload_json AS payload_json,
+                        bm25(timeline_events_fts, 1.0, 0.5) AS rank,
                         e.timestamp AS timestamp,
                         a.title AS agent_title,
                         a.cwd AS cwd
                     FROM timeline_events_fts
-                    INNER JOIN agents a ON a.agent_id = timeline_events_fts.agent_id
-                    LEFT JOIN timeline_events e ON e.seq = timeline_events_fts.rowid
+                    INNER JOIN timeline_events e ON e.seq = timeline_events_fts.rowid
+                    INNER JOIN agents a ON a.agent_id = e.agent_id
                     WHERE timeline_events_fts MATCH ?1
                  ),
                  ranked AS (
@@ -1684,9 +1724,7 @@ impl OrbitStore {
                         agent_id,
                         seq,
                         turn_id,
-                        role,
-                        raw_snippet,
-                        body,
+                        payload_json,
                         rank,
                         timestamp,
                         agent_title,
@@ -1697,43 +1735,33 @@ impl OrbitStore {
                         ) AS rn
                     FROM matched
                  )
-                 SELECT agent_id, seq, turn_id, role, raw_snippet, body, rank, timestamp, agent_title, cwd
+                 SELECT agent_id, seq, turn_id, payload_json, rank, timestamp, agent_title, cwd
                  FROM ranked
                  WHERE rn = 1
                  ORDER BY rank ASC, seq DESC
-                 LIMIT ?4",
+                 LIMIT ?2",
             )?;
-            let rows = stmt.query_map(
-                params![fts_query, mark_start, mark_end, effective_limit as i64],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?.max(0) as u64,
-                        row.get::<_, Option<String>>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, String>(5)?,
-                        row.get::<_, f64>(6)?,
-                        row.get::<_, Option<String>>(7)?,
-                        row.get::<_, String>(8)?,
-                        row.get::<_, String>(9)?,
-                    ))
-                },
-            )?;
+            let rows = stmt.query_map(params![fts_query, effective_limit as i64], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?.max(0) as u64,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, f64>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                ))
+            })?;
             for row in rows {
-                let (
-                    agent_id,
-                    seq,
-                    turn_id,
-                    role,
-                    raw_snippet,
-                    body,
-                    bm25_score,
-                    timestamp,
-                    agent_title,
-                    cwd,
-                ) = row?;
-                let snippet = finalize_snippet(&raw_snippet, &body, query);
+                let (agent_id, seq, turn_id, payload_json, bm25_score, timestamp, agent_title, cwd) =
+                    row?;
+                let (role, body) = serde_json::from_str::<TimelinePayload>(&payload_json)
+                    .ok()
+                    .and_then(|p| extract_indexable_content(&p))
+                    .map(|(r, b)| (r.to_string(), b))
+                    .unwrap_or_else(|| ("assistant".to_string(), String::new()));
+                let snippet = build_highlighted_snippet(&body, query, 150);
                 hits.push(DaemonMessageSearchHit {
                     agent_id,
                     seq,
@@ -3169,6 +3197,175 @@ mod tests {
             rep_session
                 .iter()
                 .any(|h| h.seq == e2.seq && h.turn_id.as_deref() == Some("turn_2"))
+        );
+    }
+
+    #[test]
+    fn fts5_contentless_upgrade_eliminates_content_shadow_table_and_preserves_v6() {
+        let unique = format!(
+            "orbit_fts5_contentless_upg_{}_{}.sqlite",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        let db_path = std::env::temp_dir().join(unique);
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+                let _ = std::fs::remove_file(format!("{}-wal", self.0.display()));
+                let _ = std::fs::remove_file(format!("{}-shm", self.0.display()));
+            }
+        }
+        let _guard = Cleanup(db_path.clone());
+
+        {
+            let store = OrbitStore::open(&db_path).expect("initial open");
+            let now = Utc::now();
+            store
+                .upsert_workspace(&WorkspaceSummary {
+                    workspace_id: "ws_upg".into(),
+                    title: "Upgrade".into(),
+                    cwd: "/tmp/upg".into(),
+                    git_branch: None,
+                    is_worktree: false,
+                    updated_at: now,
+                    source_cwd: None,
+                    base_ref: None,
+                    parent_workspace_id: None,
+                    archived_at: None,
+                    background: false,
+                    setup_status: WorkspaceSetupStatus::Idle,
+                    mission_goal: None,
+                    project_root: None,
+                    board_revision: 0,
+                    title_locked: false,
+                    auto_clustered: false,
+                    is_curated: false,
+                })
+                .expect("ws");
+            store
+                .upsert_agent(&mk_agent("ag_upg", "ws_upg", "Upgrade Thread"), None)
+                .expect("agent");
+            store
+                .append_timeline_event(
+                    "ag_upg",
+                    1,
+                    Some("t1"),
+                    TimelinePayload::UserPrompt {
+                        message_id: "m_upg".into(),
+                        text: "legacy_contentful_shadow_upgrade_token".into(),
+                        badges: Vec::new(),
+                    },
+                )
+                .expect("append");
+
+            // Downgrade FTS tables in-place to legacy contentful v6 layout to simulate pre-upgrade DB.
+            let conn = store.conn.lock().expect("lock");
+            conn.execute_batch(
+                "DROP TABLE timeline_events_fts;
+                 CREATE VIRTUAL TABLE timeline_events_fts USING fts5(
+                     agent_id UNINDEXED,
+                     seq UNINDEXED,
+                     role UNINDEXED,
+                     body,
+                     cjk_tokens,
+                     tokenize='unicode61 remove_diacritics 2'
+                 );",
+            )
+            .expect("downgrade to contentful");
+            let has_shadow_before: bool = conn
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE name = 'timeline_events_fts_content'",
+                    [],
+                    |_| Ok(true),
+                )
+                .optional()
+                .expect("query")
+                .unwrap_or(false);
+            assert!(
+                has_shadow_before,
+                "legacy contentful FTS creates _content shadow table"
+            );
+        }
+
+        // Reopen: `migrate_fts5_schema` upgrades to contentless_delete=1, keeps user_version=6, and backfills!
+        let store = OrbitStore::open(&db_path).expect("reopen upgrade");
+        {
+            let conn = store.conn.lock().expect("lock");
+            let ver: i64 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .expect("ver");
+            assert_eq!(ver, 6, "PRAGMA user_version must stay 6");
+            let has_shadow_after: bool = conn
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE name = 'timeline_events_fts_content'",
+                    [],
+                    |_| Ok(true),
+                )
+                .optional()
+                .expect("query")
+                .unwrap_or(false);
+            assert!(
+                !has_shadow_after,
+                "contentless_delete=1 FTS5 must NOT allocate duplicate _fts_content shadow table"
+            );
+        }
+        let hits = store
+            .search_daemon_messages("legacy_contentful_shadow_upgrade_token", 5)
+            .expect("search migrated");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].agent_id, "ag_upg");
+
+        // Overwriting an indexed replica row in-place (`ON CONFLICT(host_id, agent_id, seq)`)
+        // with an unindexable streaming chunk must purge the stale FTS5 posting.
+        let ts_now = Utc::now();
+        store
+            .upsert_replica_timeline_event_for_host(
+                "host_a",
+                &TimelineEvent {
+                    seq: 1,
+                    epoch: 1,
+                    agent_id: "ag_upg".into(),
+                    turn_id: Some("t1".into()),
+                    timestamp: ts_now,
+                    payload: TimelinePayload::AssistantMessage {
+                        item_id: "m_rep".into(),
+                        text: "ephemeral_overwritten_replica_token".into(),
+                        streaming: false,
+                    },
+                },
+            )
+            .expect("seed finalized replica row");
+        assert_eq!(
+            store
+                .search_replica_messages("ephemeral_overwritten_replica_token", 5)
+                .expect("search before overwrite")
+                .len(),
+            1
+        );
+        store
+            .upsert_replica_timeline_event_for_host(
+                "host_a",
+                &TimelineEvent {
+                    seq: 1,
+                    epoch: 1,
+                    agent_id: "ag_upg".into(),
+                    turn_id: Some("t1".into()),
+                    timestamp: ts_now,
+                    payload: TimelinePayload::AssistantMessage {
+                        item_id: "m_rep_new".into(),
+                        text: "ephemeral_overwritten_replica_token".into(),
+                        streaming: true,
+                    },
+                },
+            )
+            .expect("overwrite with streaming chunk");
+        assert!(
+            store
+                .search_replica_messages("ephemeral_overwritten_replica_token", 5)
+                .expect("search after overwrite")
+                .is_empty(),
+            "overwritten unindexable replica row must not leave ghost FTS hit"
         );
     }
 }

@@ -128,6 +128,22 @@ pub(crate) const SQLITE_CACHE_SIZE_KIB: i64 = 4_000;
 #[cfg(not(any(target_os = "ios", target_os = "android", target_env = "ohos")))]
 pub(crate) const SQLITE_CACHE_SIZE_KIB: i64 = 16_000;
 
+/// Per-connection OS page-cache memory-mapped read window in bytes (`PRAGMA mmap_size`).
+/// Eliminates millions of 4 KiB `pread64` syscalls on desktop/server and Android/HarmonyOS while
+/// keeping `0` on iOS (avoiding background `NSFileProtection` mmap suspension hazards) and 32-bit targets.
+#[cfg(all(
+    target_pointer_width = "64",
+    not(any(target_os = "ios", target_os = "android", target_env = "ohos"))
+))]
+pub(crate) const SQLITE_MMAP_SIZE_BYTES: i64 = 268_435_456; // 256 MiB
+#[cfg(all(
+    target_pointer_width = "64",
+    any(target_os = "android", target_env = "ohos")
+))]
+pub(crate) const SQLITE_MMAP_SIZE_BYTES: i64 = 33_554_432; // 32 MiB
+#[cfg(any(target_os = "ios", not(target_pointer_width = "64")))]
+pub(crate) const SQLITE_MMAP_SIZE_BYTES: i64 = 0;
+
 /// Bounded pool of read-only SQLite WAL connections (`PRAGMA query_only = ON`) allowing
 /// concurrent readers without contending with the primary write mutex or each other.
 pub(crate) struct ReadPool {
@@ -147,7 +163,9 @@ impl ReadPool {
         let pragma_sql = format!(
             "PRAGMA query_only = ON;
              PRAGMA temp_store = MEMORY;
-             PRAGMA cache_size = -{cache_size_kib};"
+             PRAGMA cache_size = -{cache_size_kib};
+             PRAGMA mmap_size = {};",
+            SQLITE_MMAP_SIZE_BYTES
         );
         for _ in 0..pool_size {
             let conn = Connection::open_with_flags(
@@ -490,6 +508,41 @@ impl OrbitStore {
         if let Some(pool) = &self.read_pool {
             pool.shrink_memory();
         }
+    }
+
+    /// Low-overhead background maintenance safe to run during idle daemon windows: updates planner
+    /// statistics, performs a non-blocking passive WAL checkpoint, and incrementally reclaims up to
+    /// `max_free_pages` free B-tree pages when `auto_vacuum = INCREMENTAL` is active.
+    pub fn run_idle_maintenance(&self, max_free_pages: u32) {
+        let Ok(conn) = self.write_conn() else {
+            return;
+        };
+        let _ = conn.execute_batch("PRAGMA optimize = 0x10002; PRAGMA wal_checkpoint(PASSIVE);");
+        if max_free_pages > 0 {
+            let auto_vac: i64 = conn
+                .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+                .unwrap_or(0);
+            let freelist: i64 = conn
+                .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+                .unwrap_or(0);
+            if auto_vac == 2 && freelist > 64 {
+                let _ = conn.execute_batch(&format!(
+                    "PRAGMA incremental_vacuum({});",
+                    max_free_pages.min(4_000)
+                ));
+            }
+        }
+    }
+
+    /// Fast O(1) primary-key lookup of `agents.latest_seq` without deserializing full `AgentSummary` JSON columns.
+    pub fn get_agent_latest_seq(&self, agent_id: &str) -> Result<Option<u64>, StoreError> {
+        use rusqlite::OptionalExtension;
+        let conn = self.read_conn()?;
+        let mut stmt = conn.prepare_cached("SELECT latest_seq FROM agents WHERE agent_id = ?1")?;
+        let seq_opt = stmt
+            .query_row(rusqlite::params![agent_id], |r| r.get::<_, i64>(0))
+            .optional()?;
+        Ok(seq_opt.map(|s| s.max(0) as u64))
     }
 }
 

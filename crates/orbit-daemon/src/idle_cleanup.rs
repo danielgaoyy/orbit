@@ -45,9 +45,21 @@ impl IdleRuntimeCleanup {
         let this = Arc::clone(self);
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(60));
+            let mut ticks = 0u64;
             loop {
                 interval.tick().await;
+                ticks = ticks.wrapping_add(1);
                 let _ = this.sweep_once(Utc::now()).await;
+                // Every 30 minutes, run passive SQLite WAL checkpoint, planner `PRAGMA optimize`,
+                // and bounded incremental vacuum when no live agent runtime is foreground-busy.
+                if ticks.is_multiple_of(30)
+                    && this.orchestrator.list_live_agent_ids().await.is_empty()
+                {
+                    let _ = crate::manager::with_store(&this.store, |s| {
+                        s.run_idle_maintenance(1_000);
+                    })
+                    .await;
+                }
             }
         })
     }

@@ -228,6 +228,14 @@ impl OrbitStore {
 
         patch_agent_message_delivery_in_table(tx, Some(resolved_host), &ev.agent_id, &ev.payload)?;
 
+        let existing_rowid: Option<i64> = {
+            let mut rid_stmt = tx.prepare_cached(
+                "SELECT rowid FROM client_replica_events WHERE host_id = ?1 AND agent_id = ?2 AND seq = ?3",
+            )?;
+            rid_stmt
+                .query_row(params![resolved_host, ev.agent_id, seq_i64], |r| r.get(0))
+                .optional()?
+        };
         {
             let mut ins_stmt = tx.prepare_cached(
                 "INSERT INTO client_replica_events (host_id, agent_id, seq, epoch, turn_id, timestamp, payload_json, event_type, coalesce_key)
@@ -249,20 +257,12 @@ impl OrbitStore {
                 ckey.as_deref()
             ])?;
         }
-        let rowid: i64 = {
-            let mut rid_stmt = tx.prepare_cached(
-                "SELECT rowid FROM client_replica_events WHERE host_id = ?1 AND agent_id = ?2 AND seq = ?3",
-            )?;
-            rid_stmt.query_row(params![resolved_host, ev.agent_id, seq_i64], |r| r.get(0))?
-        };
-        search::sync_replica_fts_upsert(
-            tx,
-            rowid,
-            resolved_host,
-            &ev.agent_id,
-            ev.seq,
-            &ev.payload,
-        )?;
+        if let Some(rowid) = existing_rowid {
+            search::sync_replica_fts_upsert(tx, rowid, &ev.payload)?;
+        } else {
+            let rowid = tx.last_insert_rowid();
+            search::sync_replica_fts_insert(tx, rowid, &ev.payload)?;
+        }
         Ok(())
     }
 
@@ -679,14 +679,7 @@ impl OrbitStore {
                 ])?;
             }
             let rowid = tx.last_insert_rowid();
-            search::sync_replica_fts_upsert(
-                &tx,
-                rowid,
-                &resolved_host,
-                agent_id,
-                ev.seq,
-                &ev.payload,
-            )?;
+            search::sync_replica_fts_insert(&tx, rowid, &ev.payload)?;
             if ev.seq > max_seq {
                 max_seq = ev.seq;
             }

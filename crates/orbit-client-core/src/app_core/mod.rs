@@ -660,12 +660,10 @@ pub struct OrbitAppCore {
 
 impl Drop for OrbitAppCore {
     fn drop(&mut self) {
-        // Flush pending batched SQLite writes synchronously when dropping outside a Tokio worker
-        // so `Arc<OrbitStore>` (and any exclusive advisory lock) releases cleanly before immediate
-        // reopen or process exit.
-        if tokio::runtime::Handle::try_current().is_err() {
-            self.replica_writer.flush_sync();
-        }
+        // Close and join the batched SQLite replica writer thread when dropping outside a Tokio
+        // worker so `Arc<OrbitStore>` (and any exclusive advisory lock) releases deterministically
+        // before immediate reopen or process exit.
+        self.replica_writer.shutdown_and_join();
     }
 }
 
@@ -1342,13 +1340,15 @@ impl OrbitAppCore {
             });
         }
         if !core.store.is_replica_fts_backfill_done() {
-            let store_bg = Arc::clone(&core.store);
+            let weak_store = Arc::downgrade(&core.store);
             core.runtime.spawn(async move {
                 const BACKFILL_BATCH_SIZE: usize = 200;
                 const MAX_CONSECUTIVE_ERRORS: u32 = 5;
                 let mut consecutive_errors: u32 = 0;
                 loop {
-                    let store_step = Arc::clone(&store_bg);
+                    let Some(store_step) = weak_store.upgrade() else {
+                        break;
+                    };
                     let step = tokio::task::spawn_blocking(move || {
                         store_step.backfill_replica_fts_batch(BACKFILL_BATCH_SIZE)
                     })

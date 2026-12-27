@@ -85,7 +85,8 @@ pub(super) enum ReplicaWriteOp {
 }
 
 pub(super) struct ReplicaWriter {
-    tx: std::sync::mpsc::Sender<ReplicaWriteOp>,
+    tx: Option<std::sync::mpsc::Sender<ReplicaWriteOp>>,
+    join_handle: Option<std::thread::JoinHandle<()>>,
 }
 
 fn run_replica_writer_loop(store: Arc<OrbitStore>, rx: std::sync::mpsc::Receiver<ReplicaWriteOp>) {
@@ -147,36 +148,72 @@ impl ReplicaWriter {
         let rx_slot = Arc::new(std::sync::Mutex::new(Some(rx)));
         let rx_for_thread = Arc::clone(&rx_slot);
         let store_for_thread = Arc::clone(&store);
-        if std::thread::Builder::new()
+        let join_handle = match std::thread::Builder::new()
             .name("orbit-replica".into())
             .spawn(move || {
                 if let Some(rx) = rx_for_thread.lock().ok().and_then(|mut g| g.take()) {
                     run_replica_writer_loop(store_for_thread, rx);
                 }
-            })
-            .is_err()
-        {
-            runtime.spawn_blocking(move || {
-                if let Some(rx) = rx_slot.lock().ok().and_then(|mut g| g.take()) {
-                    run_replica_writer_loop(store, rx);
-                }
-            });
+            }) {
+            Ok(handle) => Some(handle),
+            Err(_) => {
+                runtime.spawn_blocking(move || {
+                    if let Some(rx) = rx_slot.lock().ok().and_then(|mut g| g.take()) {
+                        run_replica_writer_loop(store, rx);
+                    }
+                });
+                None
+            }
+        };
+        Self {
+            tx: Some(tx),
+            join_handle,
         }
-        Self { tx }
     }
 
     pub(super) fn enqueue(&self, op: ReplicaWriteOp) {
-        let _ = self.tx.send(op);
+        if let Some(ref tx) = self.tx {
+            let _ = tx.send(op);
+        }
     }
 
     /// Block until all previously enqueued replica writes have committed to SQLite.
     /// Used by synchronous test helpers (`handle_inbound_wire`) and shutdown paths — never
     /// call from an async Tokio worker thread.
     pub(super) fn flush_sync(&self) {
+        let Some(ref sender) = self.tx else {
+            return;
+        };
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        if self.tx.send(ReplicaWriteOp::Flush(tx)).is_ok() {
+        if sender.send(ReplicaWriteOp::Flush(tx)).is_ok() {
             let _ = rx.recv_timeout(Duration::from_secs(10));
         }
+    }
+
+    /// Close the writer channel (draining any remaining queued operations immediately) and join
+    /// the dedicated `"orbit-replica"` thread when outside an async Tokio worker so its captured
+    /// `Arc<OrbitStore>` and exclusive advisory lock release deterministically before `Drop` returns.
+    pub(super) fn shutdown_and_join(&mut self) {
+        drop(self.tx.take());
+        if let Some(handle) = self.join_handle.take()
+            && handle.thread().id() != std::thread::current().id()
+        {
+            if tokio::runtime::Handle::try_current().is_err() {
+                let _ = handle.join();
+            } else {
+                let _ = std::thread::Builder::new()
+                    .name("orbit-replica-join".into())
+                    .spawn(move || {
+                        let _ = handle.join();
+                    });
+            }
+        }
+    }
+}
+
+impl Drop for ReplicaWriter {
+    fn drop(&mut self) {
+        self.shutdown_and_join();
     }
 }
 

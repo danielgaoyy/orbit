@@ -292,7 +292,22 @@ impl OrbitAppCore {
                     }
                     notify_host = true;
                 }
-                WireMessage::WorkspacesSnapshot { workspaces, .. } => {
+                WireMessage::WorkspacesSnapshot { mut workspaces, .. } => {
+                    for ws in &mut workspaces {
+                        if let Some(guard) =
+                            state.pending_workspace_archive_guards.get(&ws.workspace_id)
+                        {
+                            if ws.archived_at.is_some()
+                                || guard.set_at.elapsed() >= PENDING_CONFIG_GUARD_TTL
+                            {
+                                state
+                                    .pending_workspace_archive_guards
+                                    .remove(&ws.workspace_id);
+                            } else {
+                                ws.archived_at = Some(guard.archived_at);
+                            }
+                        }
+                    }
                     replica_ops.push(ReplicaWriteOp::UpsertWorkspaces {
                         host_id: host_id.to_string(),
                         workspaces: workspaces.clone(),
@@ -301,8 +316,22 @@ impl OrbitAppCore {
                     notify_fleet = true;
                     notify_host = true;
                 }
-                WireMessage::WorkspaceCreated { workspace, .. }
-                | WireMessage::WorkspaceUpdated { workspace } => {
+                WireMessage::WorkspaceCreated { mut workspace, .. }
+                | WireMessage::WorkspaceUpdated { mut workspace } => {
+                    if let Some(guard) = state
+                        .pending_workspace_archive_guards
+                        .get(&workspace.workspace_id)
+                    {
+                        if workspace.archived_at.is_some()
+                            || guard.set_at.elapsed() >= PENDING_CONFIG_GUARD_TTL
+                        {
+                            state
+                                .pending_workspace_archive_guards
+                                .remove(&workspace.workspace_id);
+                        } else {
+                            workspace.archived_at = Some(guard.archived_at);
+                        }
+                    }
                     replica_ops.push(ReplicaWriteOp::UpsertSingleWorkspace {
                         host_id: host_id.to_string(),
                         workspace: *workspace.clone(),
@@ -374,10 +403,39 @@ impl OrbitAppCore {
                     let sync_pin_authoritative = state.host_sync_supported;
                     state.initial_agents_hydrated = true;
                     state.agents.retain(|k, _| k.starts_with("opt_"));
+                    let mut seen_snapshot_ids: HashSet<String> =
+                        HashSet::with_capacity(agents.len());
                     let mut persisted_agents: Vec<AgentSummary> = Vec::with_capacity(agents.len());
                     for mut a in agents {
-                        reconcile_pending_queue_ops(state, &mut a);
                         let ag_id = a.agent_id.clone();
+                        seen_snapshot_ids.insert(ag_id.clone());
+                        if let Some(del_guard) = state.pending_delete_guards.get(&ag_id) {
+                            if del_guard.set_at.elapsed() < PENDING_CONFIG_GUARD_TTL {
+                                continue;
+                            }
+                            state.pending_delete_guards.remove(&ag_id);
+                        }
+                        if let Some(arch_guard) = state.pending_archive_guards.get(&ag_id) {
+                            if a.archived_at.is_some()
+                                || arch_guard.set_at.elapsed() >= PENDING_CONFIG_GUARD_TTL
+                            {
+                                state.pending_archive_guards.remove(&ag_id);
+                            } else {
+                                a.archived_at = Some(arch_guard.archived_at);
+                                a.attention = AttentionState::None;
+                                if matches!(
+                                    a.status,
+                                    AgentStatus::Running { .. }
+                                        | AgentStatus::Initializing
+                                        | AgentStatus::AutonomousWakeup { .. }
+                                        | AgentStatus::Waiting { .. }
+                                        | AgentStatus::AwaitingPermission { .. }
+                                ) {
+                                    a.status = AgentStatus::Closed;
+                                }
+                            }
+                        }
+                        reconcile_pending_queue_ops(state, &mut a);
                         if let Some(guard) = state.pending_config_guards.get(&ag_id) {
                             if guard.set_at.elapsed() >= PENDING_CONFIG_GUARD_TTL
                                 || guard.matches_agent(&a)
@@ -430,6 +488,10 @@ impl OrbitAppCore {
                         persisted_agents.push(a.clone());
                         state.agents.insert(ag_id, a);
                     }
+                    state.pending_delete_guards.retain(|aid, g| {
+                        seen_snapshot_ids.contains(aid)
+                            && g.set_at.elapsed() < PENDING_CONFIG_GUARD_TTL
+                    });
                     replica_ops.push(ReplicaWriteOp::UpsertAgents {
                         host_id: host_id.to_string(),
                         agents: persisted_agents,
@@ -596,139 +658,178 @@ impl OrbitAppCore {
                     state.pending_rpcs.resolve_with(request_id, || *outcome);
                 }
                 WireMessage::AgentUpdated { mut agent } => {
-                    reconcile_pending_queue_ops(state, &mut agent);
                     let ag_id = agent.agent_id.clone();
-                    if let Some(guard) = state.pending_config_guards.get(&ag_id) {
-                        if guard.set_at.elapsed() >= PENDING_CONFIG_GUARD_TTL
-                            || guard.matches_agent(&agent)
-                        {
-                            state.pending_config_guards.remove(&ag_id);
-                        } else {
-                            guard.apply_overlay(&mut agent);
-                        }
-                    }
-                    if let Some(guard) = state.pending_read_guards.get(&ag_id)
-                        && guard.apply_or_should_retire(&mut agent)
-                    {
-                        state.pending_read_guards.remove(&ag_id);
-                    }
-                    if state.cancelled_optimistic_agents.contains(&ag_id) {
-                        if !agent.status.is_foreground_busy() {
-                            state.cancelled_optimistic_agents.remove(&ag_id);
-                        } else {
-                            agent.status = AgentStatus::Idle;
-                        }
-                    }
-                    let prev_summary = state.agents.get(&ag_id);
-                    let prev_epoch = prev_summary.map(|a| a.timeline_epoch);
-                    let prev_pinned = prev_summary.map(|a| a.is_pinned);
-                    let prev_parent_id = prev_summary.and_then(|a| a.parent_agent_id.clone());
-                    let prev_parent_host_id = prev_summary.and_then(|a| a.parent_host_id.clone());
-                    let prev_human_prompt_at = prev_summary.and_then(|a| a.last_human_prompt_at);
-                    agent.last_human_prompt_at =
-                        merge_monotonic_opt_utc(prev_human_prompt_at, agent.last_human_prompt_at);
-                    let human_prompt_ts_changed = prev_summary
-                        .is_none_or(|prev| prev.last_human_prompt_at != agent.last_human_prompt_at);
-                    let stage_fields_unchanged =
-                        prev_summary.is_some_and(|prev| agent_stage_meta_unchanged(prev, &agent));
-                    let unread_badge_changed = prev_summary.is_none_or(|prev| {
-                        let prev_running = agent_status_is_foreground_running(&prev.status);
-                        let next_running = agent_status_is_foreground_running(&agent.status);
-                        let prev_pending = prev.has_pending_async_work || prev.status.is_waiting();
-                        let next_pending =
-                            agent.has_pending_async_work || agent.status.is_waiting();
-                        let prev_preserve = matches!(
-                            prev.attention,
-                            AttentionState::ManualUnread
-                                | AttentionState::Error
-                                | AttentionState::Permission
-                        );
-                        let next_preserve = matches!(
-                            agent.attention,
-                            AttentionState::ManualUnread
-                                | AttentionState::Error
-                                | AttentionState::Permission
-                        );
-                        let prev_unread = !prev_running
-                            && (prev_preserve
-                                || (!prev_pending
-                                    && (prev.attention != AttentionState::None
-                                        || (prev.latest_seq > 0
-                                            && prev.latest_seq > prev.read_seq))));
-                        let next_unread = !next_running
-                            && (next_preserve
-                                || (!next_pending
-                                    && (agent.attention != AttentionState::None
-                                        || (agent.latest_seq > 0
-                                            && agent.latest_seq > agent.read_seq))));
-                        prev_unread != next_unread
-                            || prev.attention != agent.attention
-                            || prev_pending != next_pending
-                    });
-                    let router_role_changed = prev_summary
-                        .map_or(agent.is_personal_router(), |prev| {
-                            prev.is_personal_router() != agent.is_personal_router()
-                        });
-                    let timeline_reset = reconcile_summary_timeline(
-                        state,
-                        &mut agent,
-                        prev_epoch,
-                        false,
-                        &mut stale_replica_agents,
-                        &mut gap_watchdog_agents,
-                    );
-                    if !timeline_reset {
-                        if router_role_changed {
-                            state.mark_stage_dirty(&ag_id, 0, true);
-                        } else if !stage_fields_unchanged {
-                            state.mark_stage_meta_dirty(&ag_id);
-                        }
-                    }
-                    if !stage_fields_unchanged {
-                        if let Some(ref parent_id) = agent.parent_agent_id {
-                            push_ancestor_seed(agent.parent_host_id.as_deref(), parent_id);
-                        }
-                        if let Some(prev_pid) = prev_parent_id
-                            && (agent.parent_agent_id.as_deref() != Some(prev_pid.as_str())
-                                || agent.parent_host_id != prev_parent_host_id)
-                        {
-                            push_ancestor_seed(prev_parent_host_id.as_deref(), &prev_pid);
-                        }
-                    }
-                    let pin_sync = if state.host_sync_supported
-                        || agent.is_pinned
-                        || prev_pinned.is_some_and(|p| p != agent.is_pinned)
-                    {
-                        Some((agent.is_pinned, agent.pinned_order))
-                    } else {
-                        None
-                    };
-                    if agent.read_seq > 0 || pin_sync.is_some() {
-                        server_pref_syncs.push((ag_id.clone(), agent.read_seq, pin_sync));
-                    }
-                    let perms_pruned =
-                        if !matches!(agent.status, AgentStatus::AwaitingPermission { .. }) {
-                            let before = state.pending_permissions.len();
-                            state.pending_permissions.retain(|p| p.agent_id != ag_id);
-                            state.pending_permissions.len() != before
+                    let is_pending_delete =
+                        if let Some(del_guard) = state.pending_delete_guards.get(&ag_id) {
+                            if del_guard.set_at.elapsed() < PENDING_CONFIG_GUARD_TTL {
+                                true
+                            } else {
+                                state.pending_delete_guards.remove(&ag_id);
+                                false
+                            }
                         } else {
                             false
                         };
-                    replica_ops.push(ReplicaWriteOp::UpsertSingleAgent {
-                        host_id: host_id.to_string(),
-                        agent: *agent.clone(),
-                    });
-                    state.agents.insert(ag_id.clone(), *agent);
-                    if !stage_fields_unchanged
-                        || unread_badge_changed
-                        || perms_pruned
-                        || human_prompt_ts_changed
-                    {
-                        notify_fleet = true;
-                        notify_host = true;
-                    }
-                    if timeline_reset || !stage_fields_unchanged {
-                        push_notify_timeline(ag_id);
+                    if !is_pending_delete {
+                        if let Some(arch_guard) = state.pending_archive_guards.get(&ag_id) {
+                            if agent.archived_at.is_some()
+                                || arch_guard.set_at.elapsed() >= PENDING_CONFIG_GUARD_TTL
+                            {
+                                state.pending_archive_guards.remove(&ag_id);
+                            } else {
+                                agent.archived_at = Some(arch_guard.archived_at);
+                                agent.attention = AttentionState::None;
+                                if matches!(
+                                    agent.status,
+                                    AgentStatus::Running { .. }
+                                        | AgentStatus::Initializing
+                                        | AgentStatus::AutonomousWakeup { .. }
+                                        | AgentStatus::Waiting { .. }
+                                        | AgentStatus::AwaitingPermission { .. }
+                                ) {
+                                    agent.status = AgentStatus::Closed;
+                                }
+                            }
+                        }
+                        reconcile_pending_queue_ops(state, &mut agent);
+                        if let Some(guard) = state.pending_config_guards.get(&ag_id) {
+                            if guard.set_at.elapsed() >= PENDING_CONFIG_GUARD_TTL
+                                || guard.matches_agent(&agent)
+                            {
+                                state.pending_config_guards.remove(&ag_id);
+                            } else {
+                                guard.apply_overlay(&mut agent);
+                            }
+                        }
+                        if let Some(guard) = state.pending_read_guards.get(&ag_id)
+                            && guard.apply_or_should_retire(&mut agent)
+                        {
+                            state.pending_read_guards.remove(&ag_id);
+                        }
+                        if state.cancelled_optimistic_agents.contains(&ag_id) {
+                            if !agent.status.is_foreground_busy() {
+                                state.cancelled_optimistic_agents.remove(&ag_id);
+                            } else {
+                                agent.status = AgentStatus::Idle;
+                            }
+                        }
+                        let prev_summary = state.agents.get(&ag_id);
+                        let prev_epoch = prev_summary.map(|a| a.timeline_epoch);
+                        let prev_pinned = prev_summary.map(|a| a.is_pinned);
+                        let prev_parent_id = prev_summary.and_then(|a| a.parent_agent_id.clone());
+                        let prev_parent_host_id =
+                            prev_summary.and_then(|a| a.parent_host_id.clone());
+                        let prev_human_prompt_at =
+                            prev_summary.and_then(|a| a.last_human_prompt_at);
+                        agent.last_human_prompt_at = merge_monotonic_opt_utc(
+                            prev_human_prompt_at,
+                            agent.last_human_prompt_at,
+                        );
+                        let human_prompt_ts_changed = prev_summary.is_none_or(|prev| {
+                            prev.last_human_prompt_at != agent.last_human_prompt_at
+                        });
+                        let stage_fields_unchanged = prev_summary
+                            .is_some_and(|prev| agent_stage_meta_unchanged(prev, &agent));
+                        let unread_badge_changed = prev_summary.is_none_or(|prev| {
+                            let prev_running = agent_status_is_foreground_running(&prev.status);
+                            let next_running = agent_status_is_foreground_running(&agent.status);
+                            let prev_pending =
+                                prev.has_pending_async_work || prev.status.is_waiting();
+                            let next_pending =
+                                agent.has_pending_async_work || agent.status.is_waiting();
+                            let prev_preserve = matches!(
+                                prev.attention,
+                                AttentionState::ManualUnread
+                                    | AttentionState::Error
+                                    | AttentionState::Permission
+                            );
+                            let next_preserve = matches!(
+                                agent.attention,
+                                AttentionState::ManualUnread
+                                    | AttentionState::Error
+                                    | AttentionState::Permission
+                            );
+                            let prev_unread = !prev_running
+                                && (prev_preserve
+                                    || (!prev_pending
+                                        && (prev.attention != AttentionState::None
+                                            || (prev.latest_seq > 0
+                                                && prev.latest_seq > prev.read_seq))));
+                            let next_unread = !next_running
+                                && (next_preserve
+                                    || (!next_pending
+                                        && (agent.attention != AttentionState::None
+                                            || (agent.latest_seq > 0
+                                                && agent.latest_seq > agent.read_seq))));
+                            prev_unread != next_unread
+                                || prev.attention != agent.attention
+                                || prev_pending != next_pending
+                        });
+                        let router_role_changed = prev_summary
+                            .map_or(agent.is_personal_router(), |prev| {
+                                prev.is_personal_router() != agent.is_personal_router()
+                            });
+                        let timeline_reset = reconcile_summary_timeline(
+                            state,
+                            &mut agent,
+                            prev_epoch,
+                            false,
+                            &mut stale_replica_agents,
+                            &mut gap_watchdog_agents,
+                        );
+                        if !timeline_reset {
+                            if router_role_changed {
+                                state.mark_stage_dirty(&ag_id, 0, true);
+                            } else if !stage_fields_unchanged {
+                                state.mark_stage_meta_dirty(&ag_id);
+                            }
+                        }
+                        if !stage_fields_unchanged {
+                            if let Some(ref parent_id) = agent.parent_agent_id {
+                                push_ancestor_seed(agent.parent_host_id.as_deref(), parent_id);
+                            }
+                            if let Some(prev_pid) = prev_parent_id
+                                && (agent.parent_agent_id.as_deref() != Some(prev_pid.as_str())
+                                    || agent.parent_host_id != prev_parent_host_id)
+                            {
+                                push_ancestor_seed(prev_parent_host_id.as_deref(), &prev_pid);
+                            }
+                        }
+                        let pin_sync = if state.host_sync_supported
+                            || agent.is_pinned
+                            || prev_pinned.is_some_and(|p| p != agent.is_pinned)
+                        {
+                            Some((agent.is_pinned, agent.pinned_order))
+                        } else {
+                            None
+                        };
+                        if agent.read_seq > 0 || pin_sync.is_some() {
+                            server_pref_syncs.push((ag_id.clone(), agent.read_seq, pin_sync));
+                        }
+                        let perms_pruned =
+                            if !matches!(agent.status, AgentStatus::AwaitingPermission { .. }) {
+                                let before = state.pending_permissions.len();
+                                state.pending_permissions.retain(|p| p.agent_id != ag_id);
+                                state.pending_permissions.len() != before
+                            } else {
+                                false
+                            };
+                        replica_ops.push(ReplicaWriteOp::UpsertSingleAgent {
+                            host_id: host_id.to_string(),
+                            agent: *agent.clone(),
+                        });
+                        state.agents.insert(ag_id.clone(), *agent);
+                        if !stage_fields_unchanged
+                            || unread_badge_changed
+                            || perms_pruned
+                            || human_prompt_ts_changed
+                        {
+                            notify_fleet = true;
+                            notify_host = true;
+                        }
+                        if timeline_reset || !stage_fields_unchanged {
+                            push_notify_timeline(ag_id);
+                        }
                     }
                 }
                 WireMessage::AgentDeleted { agent_id } => {
@@ -742,6 +843,8 @@ impl OrbitAppCore {
                             .map(|pid| (a.parent_host_id.clone(), pid))
                     });
                     state.agents.remove(&agent_id);
+                    state.pending_delete_guards.remove(&agent_id);
+                    state.pending_archive_guards.remove(&agent_id);
                     state.pending_permissions.retain(|p| p.agent_id != agent_id);
                     state.cancelled_optimistic_agents.remove(&agent_id);
                     state.timelines.remove(&agent_id);
@@ -1615,8 +1718,22 @@ impl OrbitAppCore {
                     notify_host = true;
                 }
                 WireMessage::HostSyncStateSnapshot {
-                    state: sync_state, ..
+                    request_id,
+                    state: sync_state,
                 } => {
+                    state
+                        .pending_project_upserts
+                        .retain(|_, g| g.req_id != request_id);
+                    state
+                        .pending_project_deletes
+                        .retain(|_, g| g.req_id != request_id);
+                    if state
+                        .pending_project_order
+                        .as_ref()
+                        .is_some_and(|g| g.req_id == request_id)
+                    {
+                        state.pending_project_order = None;
+                    }
                     let is_initial = !state.host_sync_supported;
                     state.host_sync_supported = true;
                     state.host_sync_state = *sync_state.clone();
@@ -2465,6 +2582,28 @@ impl OrbitAppCore {
                     state
                         .pending_read_guards
                         .retain(|_, g| g.req_id != request_id);
+                    state
+                        .pending_delete_guards
+                        .retain(|_, g| g.req_id != request_id);
+                    state
+                        .pending_archive_guards
+                        .retain(|_, g| g.req_id != request_id);
+                    state
+                        .pending_workspace_archive_guards
+                        .retain(|_, g| g.req_id != request_id);
+                    state
+                        .pending_project_upserts
+                        .retain(|_, g| g.req_id != request_id);
+                    state
+                        .pending_project_deletes
+                        .retain(|_, g| g.req_id != request_id);
+                    if state
+                        .pending_project_order
+                        .as_ref()
+                        .is_some_and(|g| g.req_id == request_id)
+                    {
+                        state.pending_project_order = None;
+                    }
                     if let Some(aid) = cleared_guard_agent.or(acked_agent)
                         && clear_local_config_error_notices(state, &aid)
                     {
@@ -2628,6 +2767,21 @@ impl OrbitAppCore {
                     {
                         notify_host = true;
                     }
+                    if let Some(req_id) = request_id {
+                        state
+                            .pending_project_upserts
+                            .retain(|_, g| g.req_id != req_id);
+                        state
+                            .pending_project_deletes
+                            .retain(|_, g| g.req_id != req_id);
+                        if state
+                            .pending_project_order
+                            .as_ref()
+                            .is_some_and(|g| g.req_id == req_id)
+                        {
+                            state.pending_project_order = None;
+                        }
+                    }
                     let formatted_err = format!("[{code}] {message}");
                     if let Some(req_id) = request_id
                         && state.pending_rpcs.fail_rpc(req_id, formatted_err.clone())
@@ -2740,6 +2894,28 @@ impl OrbitAppCore {
                                     notify_fleet = true;
                                 }
                                 push_notify_timeline(agent_id);
+                            }
+                            state
+                                .pending_delete_guards
+                                .retain(|_, g| g.req_id != req_id);
+                            state
+                                .pending_archive_guards
+                                .retain(|_, g| g.req_id != req_id);
+                            state
+                                .pending_workspace_archive_guards
+                                .retain(|_, g| g.req_id != req_id);
+                            state
+                                .pending_project_upserts
+                                .retain(|_, g| g.req_id != req_id);
+                            state
+                                .pending_project_deletes
+                                .retain(|_, g| g.req_id != req_id);
+                            if state
+                                .pending_project_order
+                                .as_ref()
+                                .is_some_and(|g| g.req_id == req_id)
+                            {
+                                state.pending_project_order = None;
                             }
                         }
                         notify_host = true;

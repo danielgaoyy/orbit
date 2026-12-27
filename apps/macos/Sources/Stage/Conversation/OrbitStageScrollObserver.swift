@@ -68,10 +68,10 @@ struct OrbitMacStageScrollObserverBridge: View {
                 }
             },
             onRegisterWidthTransitionPrep: { handler in
-                controller.onPrepareForWidthTransition = handler
+                controller.scrollObserverOnPrepareForWidthTransition = handler
             },
             onRegisterWidthTransitionEnd: { handler in
-                controller.onDidEndWidthTransition = handler
+                controller.scrollObserverOnDidEndWidthTransition = handler
             },
             onRegisterWindowMaterializePrep: { handler in
                 controller.onPrepareForWindowMaterialize = handler
@@ -453,6 +453,7 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
         private var docFrameObserver: NSObjectProtocol?
         private var willLiveScrollObserver: NSObjectProtocol?
         private var didLiveScrollObserver: NSObjectProtocol?
+        private var scrollerStyleObserver: NSObjectProtocol?
         private var hasScheduledResizeBottomSync: Bool = false
 
         private var onNearBottom: ((Bool) -> Void)?
@@ -526,6 +527,7 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
             if let docFrameObserver { NotificationCenter.default.removeObserver(docFrameObserver) }
             if let willLiveScrollObserver { NotificationCenter.default.removeObserver(willLiveScrollObserver) }
             if let didLiveScrollObserver { NotificationCenter.default.removeObserver(didLiveScrollObserver) }
+            if let scrollerStyleObserver { NotificationCenter.default.removeObserver(scrollerStyleObserver) }
         }
 
         func syncFromSwiftUI(_ rep: OrbitMacScrollViewObserver, probeView: NSView) {
@@ -713,8 +715,23 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
             if let old = clipFrameObserver { NotificationCenter.default.removeObserver(old) }
             if let old = willLiveScrollObserver { NotificationCenter.default.removeObserver(old) }
             if let old = didLiveScrollObserver { NotificationCenter.default.removeObserver(old) }
+            if let old = scrollerStyleObserver { NotificationCenter.default.removeObserver(old) }
 
             observedScrollView = scrollView
+            if scrollView.scrollerStyle != .overlay {
+                scrollView.scrollerStyle = .overlay
+            }
+            scrollerStyleObserver = NotificationCenter.default.addObserver(
+                forName: NSScroller.preferredScrollerStyleDidChangeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak scrollView] _ in
+                MainActor.assumeIsolated {
+                    if let scrollView, scrollView.scrollerStyle != .overlay {
+                        scrollView.scrollerStyle = .overlay
+                    }
+                }
+            }
             OrbitMacScrollPhysicsController.calibrateScrollView(scrollView)
             OrbitMacScrollPhysicsController.shared.registerBoostedScrollView(scrollView)
             OrbitStageCrossBlockSelectionCoordinator.attach(to: scrollView)

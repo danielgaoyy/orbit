@@ -48,6 +48,38 @@ public enum OrbitMacSidebarPresentation {
         return keys
     }
 
+    /// Canonical directory matcher mirroring Rust `matches_project_directory` and Desktop `matchesProjectDirectory`
+    /// (canonical equality, nested path containment, and `/worktrees/<repoBase>-` worktree association).
+    public static func matchesProjectDirectories(
+        _ directories: [String],
+        primaryCwd: String = "",
+        cwd: String?
+    ) -> Bool {
+        guard let rawCwd = cwd?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawCwd.isEmpty else {
+            return false
+        }
+        let cleanCwd = OrbitPathLogic.normalizePath(rawCwd)
+        guard !cleanCwd.isEmpty else { return false }
+        let dirs = directories.isEmpty ? (primaryCwd.isEmpty ? [] : [primaryCwd]) : directories
+        for dir in dirs {
+            let cleanDir = OrbitPathLogic.normalizePath(dir)
+            guard !cleanDir.isEmpty else { continue }
+            if OrbitPathLogic.areCanonicalPathsEqual(cleanDir, cleanCwd) {
+                return true
+            }
+            if cleanDir != "/" && cleanDir != "~" && cleanCwd.hasPrefix(cleanDir + "/") {
+                return true
+            }
+            let repoBase = OrbitProjectMatcher.basenameOfProjectPath(cleanDir)
+            if !repoBase.isEmpty && repoBase != "~" && repoBase != "/"
+                && cleanCwd.contains("/worktrees/\(repoBase)-") {
+                return true
+            }
+        }
+        return false
+    }
+
     /// Mirrors Tauri `buildSidebarDisplayModel` (`sidebar-model.ts`) and Rust
     /// `build_fleet_sidebar_with_ui_prefs` (`sidebar.rs`):
     /// - `hiddenProjectKeys` ONLY hides an empty, unpinned, non-curated, non-active project.

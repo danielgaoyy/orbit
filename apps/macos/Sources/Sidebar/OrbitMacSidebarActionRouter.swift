@@ -493,6 +493,41 @@ final class OrbitMacSidebarActionRouter {
 
     func confirmRemoveOrHideProject(model: OrbitSidebarProjectHeaderModel) {
         guard let project = self.project(forId: model.projectId) else { return }
+        let hostDetail = store?.fleet.hostDetailsById[project.hostId]
+        let wsIdSet = Set(project.workspaceIds)
+        let activeAgentsFromDetail = (hostDetail?.agents ?? []).filter { ag in
+            guard OrbitMacSidebarPresentation.isVisibleSidebarCard(ag) else { return false }
+            if !ag.workspaceId.isEmpty && wsIdSet.contains(ag.workspaceId) {
+                return true
+            }
+            return OrbitMacSidebarPresentation.matchesProjectDirectories(
+                project.directories,
+                primaryCwd: project.primaryCwd,
+                cwd: ag.cwd
+            )
+        }
+        var activeAgentIds = Set(
+            (project.conversations + project.unclassifiedConversations + project.workspaces.flatMap(\.conversations))
+                .filter { OrbitMacSidebarPresentation.isVisibleSidebarCard($0.agent) }
+                .map(\.agent.agentId)
+        )
+        for ag in activeAgentsFromDetail {
+            activeAgentIds.insert(ag.agentId)
+        }
+        let hasActiveCuratedWorkspaces = project.workspaces.contains(where: \.isCurated)
+            || (hostDetail?.workspaces ?? []).contains { ws in
+                guard ws.isCurated, ws.archivedAtRfc3339 == nil, !ws.background else { return false }
+                if wsIdSet.contains(ws.workspaceId) { return true }
+                let root = ws.projectRoot ?? ws.sourceCwd ?? ws.cwd
+                return OrbitMacSidebarPresentation.matchesProjectDirectories(
+                    project.directories,
+                    primaryCwd: project.primaryCwd,
+                    cwd: root
+                )
+            }
+        let totalActiveCount = max(model.activeConversationCount, activeAgentIds.count)
+        let hasActiveContent = totalActiveCount > 0 || hasActiveCuratedWorkspaces
+
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = OrbitL10n.fmt("Remove project \"%@\"?", model.name)
@@ -500,31 +535,53 @@ final class OrbitMacSidebarActionRouter {
         if model.runningConversationCount > 0 {
             summary = OrbitL10n.fmt(
                 "%d active conversation(s), %d currently running. Files on disk will not be modified.",
-                model.activeConversationCount,
+                totalActiveCount,
                 model.runningConversationCount
             )
-        } else if model.activeConversationCount > 0 {
+        } else if totalActiveCount > 0 {
             summary = OrbitL10n.fmt(
                 "%d active conversation(s). Files on disk will not be modified.",
-                model.activeConversationCount
+                totalActiveCount
             )
         } else {
             summary = OrbitL10n.tr("Files on disk will not be modified.")
         }
         alert.informativeText = summary
-        alert.addButton(withTitle: OrbitL10n.tr("Remove Project Only"))
-        let archiveBtn = alert.addButton(withTitle: OrbitL10n.tr("Remove & Archive Conversations"))
-        archiveBtn.hasDestructiveAction = true
-        alert.addButton(withTitle: OrbitL10n.tr("Cancel"))
 
-        presentConfirmationAlert(alert) { [weak self] response in
-            switch response {
-            case .alertFirstButtonReturn:
-                self?.store?.hideOrDeleteProject(project, archiveConversations: false)
-            case .alertSecondButtonReturn:
-                self?.store?.hideOrDeleteProject(project, archiveConversations: true)
-            default:
-                break
+        let pinnedId = project.pinnedProjectId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasPinnedId = (pinnedId?.isEmpty == false)
+
+        if hasActiveContent {
+            let archiveBtn = alert.addButton(withTitle: OrbitL10n.tr("Remove & Archive Conversations"))
+            archiveBtn.hasDestructiveAction = true
+            if hasPinnedId {
+                alert.addButton(withTitle: OrbitL10n.tr("Unpin Project"))
+            }
+            alert.addButton(withTitle: OrbitL10n.tr("Cancel"))
+
+            presentConfirmationAlert(alert) { [weak self] response in
+                switch response {
+                case .alertFirstButtonReturn:
+                    self?.store?.hideOrDeleteProject(project, archiveConversations: true)
+                case .alertSecondButtonReturn where hasPinnedId:
+                    if let pinnedId {
+                        Task { @MainActor in
+                            await self?.store?.removePinnedProject(projectId: pinnedId)
+                        }
+                    }
+                default:
+                    break
+                }
+            }
+        } else {
+            let removeBtn = alert.addButton(withTitle: OrbitL10n.tr("Remove Project"))
+            removeBtn.hasDestructiveAction = true
+            alert.addButton(withTitle: OrbitL10n.tr("Cancel"))
+
+            presentConfirmationAlert(alert) { [weak self] response in
+                if response == .alertFirstButtonReturn {
+                    self?.store?.hideOrDeleteProject(project, archiveConversations: true)
+                }
             }
         }
     }

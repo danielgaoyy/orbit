@@ -1017,7 +1017,9 @@ impl OrbitAppCore {
     }
 
     pub fn archive_agent(self: &Arc<Self>, host_id: &str, agent_id: &str) {
-        let mut cross_host_children: Vec<(String, String)> = Vec::new();
+        let req_id = Uuid::new_v4();
+        let archived_now = Utc::now();
+        let mut cross_host_children: Vec<(String, String, Uuid)> = Vec::new();
         if let Ok(mut guard) = self.hosts.write() {
             if let Some(h) = guard.get_mut(host_id) {
                 if agent_id.starts_with("opt_") {
@@ -1031,8 +1033,16 @@ impl OrbitAppCore {
                     h.stage_cache.remove(agent_id);
                     h.stage_dirty.remove(agent_id);
                 } else {
+                    h.pending_archive_guards.insert(
+                        agent_id.to_string(),
+                        PendingAgentArchiveGuard {
+                            req_id,
+                            archived_at: archived_now,
+                            set_at: std::time::Instant::now(),
+                        },
+                    );
                     if let Some(ag) = h.agents.get_mut(agent_id) {
-                        ag.archived_at = Some(Utc::now());
+                        ag.archived_at = Some(archived_now);
                         ag.attention = AttentionState::None;
                         if matches!(
                             ag.status,
@@ -1049,25 +1059,39 @@ impl OrbitAppCore {
                     h.mark_stage_meta_dirty(agent_id);
                 }
             }
-            cross_host_children =
-                Self::collect_and_mark_cross_host_subagents_archived(&mut guard, host_id, agent_id);
+            for (child_host, child_id) in
+                Self::collect_and_mark_cross_host_subagents_archived(&mut guard, host_id, agent_id)
+            {
+                let child_req_id = Uuid::new_v4();
+                if let Some(ch) = guard.get_mut(&child_host) {
+                    ch.pending_archive_guards.insert(
+                        child_id.clone(),
+                        PendingAgentArchiveGuard {
+                            req_id: child_req_id,
+                            archived_at: archived_now,
+                            set_at: std::time::Instant::now(),
+                        },
+                    );
+                }
+                cross_host_children.push((child_host, child_id, child_req_id));
+            }
         }
         if !agent_id.starts_with("opt_") {
             self.dispatch_wire_queued(
                 host_id,
                 WireMessage::ArchiveAgent {
-                    request_id: Uuid::new_v4(),
+                    request_id: req_id,
                     agent_id: agent_id.to_string(),
                 },
             );
         }
         let mut extra_hosts: HashSet<String> = HashSet::new();
-        for (child_host, child_id) in cross_host_children {
+        for (child_host, child_id, child_req_id) in cross_host_children {
             extra_hosts.insert(child_host.clone());
             self.dispatch_wire_queued(
                 &child_host,
                 WireMessage::ArchiveAgent {
-                    request_id: Uuid::new_v4(),
+                    request_id: child_req_id,
                     agent_id: child_id,
                 },
             );
@@ -1088,9 +1112,11 @@ impl OrbitAppCore {
     pub fn unarchive_agent(self: &Arc<Self>, host_id: &str, agent_id: &str) {
         if let Ok(mut guard) = self.hosts.write()
             && let Some(h) = guard.get_mut(host_id)
-            && let Some(ag) = h.agents.get_mut(agent_id)
         {
-            ag.archived_at = None;
+            h.pending_archive_guards.remove(agent_id);
+            if let Some(ag) = h.agents.get_mut(agent_id) {
+                ag.archived_at = None;
+            }
         }
         self.dispatch_wire_queued(
             host_id,
@@ -1107,9 +1133,21 @@ impl OrbitAppCore {
     }
 
     pub fn delete_agent(self: &Arc<Self>, host_id: &str, agent_id: &str) {
-        let mut cross_host_children: Vec<(String, String)> = Vec::new();
+        let req_id = Uuid::new_v4();
+        let archived_now = Utc::now();
+        let mut cross_host_children: Vec<(String, String, Uuid)> = Vec::new();
         if let Ok(mut guard) = self.hosts.write() {
             if let Some(h) = guard.get_mut(host_id) {
+                h.pending_archive_guards.remove(agent_id);
+                if !agent_id.starts_with("opt_") {
+                    h.pending_delete_guards.insert(
+                        agent_id.to_string(),
+                        PendingAgentDeleteGuard {
+                            req_id,
+                            set_at: std::time::Instant::now(),
+                        },
+                    );
+                }
                 h.agents.remove(agent_id);
                 h.timelines.remove(agent_id);
                 h.full_outline_prompts.remove(agent_id);
@@ -1126,8 +1164,22 @@ impl OrbitAppCore {
                 h.stage_dirty.remove(agent_id);
                 h.pending_permissions.retain(|p| p.agent_id != agent_id);
             }
-            cross_host_children =
-                Self::collect_and_mark_cross_host_subagents_archived(&mut guard, host_id, agent_id);
+            for (child_host, child_id) in
+                Self::collect_and_mark_cross_host_subagents_archived(&mut guard, host_id, agent_id)
+            {
+                let child_req_id = Uuid::new_v4();
+                if let Some(ch) = guard.get_mut(&child_host) {
+                    ch.pending_archive_guards.insert(
+                        child_id.clone(),
+                        PendingAgentArchiveGuard {
+                            req_id: child_req_id,
+                            archived_at: archived_now,
+                            set_at: std::time::Instant::now(),
+                        },
+                    );
+                }
+                cross_host_children.push((child_host, child_id, child_req_id));
+            }
         }
         if let Ok(mut prefs) = self.thread_prefs.write() {
             prefs.remove(&(host_id.to_string(), agent_id.to_string()));
@@ -1143,18 +1195,18 @@ impl OrbitAppCore {
             self.dispatch_wire_queued(
                 host_id,
                 WireMessage::DeleteAgent {
-                    request_id: Uuid::new_v4(),
+                    request_id: req_id,
                     agent_id: agent_id.to_string(),
                 },
             );
         }
         let mut extra_hosts: HashSet<String> = HashSet::new();
-        for (child_host, child_id) in cross_host_children {
+        for (child_host, child_id, child_req_id) in cross_host_children {
             extra_hosts.insert(child_host.clone());
             self.dispatch_wire_queued(
                 &child_host,
                 WireMessage::ArchiveAgent {
-                    request_id: Uuid::new_v4(),
+                    request_id: child_req_id,
                     agent_id: child_id,
                 },
             );

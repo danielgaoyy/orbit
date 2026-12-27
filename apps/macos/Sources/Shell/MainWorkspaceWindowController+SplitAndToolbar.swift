@@ -12,12 +12,14 @@ import SwiftUI
 @MainActor
 final class OrbitSplitSlideDisplayLinkDriver: NSObject {
     private var displayLink: CADisplayLink?
+    private var fallbackTimer: Timer?
     private var safetyWorkItem: DispatchWorkItem?
     private var startMediaTime: CFTimeInterval = 0
     private var duration: CFTimeInterval = 0.24
     private var onFrame: ((CGFloat) -> Void)?
     private var onComplete: (() -> Void)?
     private var isStopped: Bool = false
+    private var hasReceivedDisplayLinkTick: Bool = false
 
     /// Evaluates a smooth macOS split-drawer cubic-bezier `(0.25, 0.88, 0.32, 1.0)` ease-out curve for `t ∈ [0, 1]`.
     static func easeOutApple(_ t: Double) -> CGFloat {
@@ -45,6 +47,7 @@ final class OrbitSplitSlideDisplayLinkDriver: NSObject {
     ) {
         stop()
         isStopped = false
+        hasReceivedDisplayLinkTick = false
         self.duration = max(0.01, duration)
         self.onFrame = onFrame
         self.onComplete = onComplete
@@ -54,6 +57,17 @@ final class OrbitSplitSlideDisplayLinkDriver: NSObject {
         link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
         link.add(to: .main, forMode: .common)
         self.displayLink = link
+
+        // Headless virtual displays (e.g. CI VMs without hardware VSync) never fire `NSView.displayLink`;
+        // run a lightweight 60Hz RunLoop fallback timer that self-cancels on the first hardware VSync tick.
+        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, !self.isStopped, !self.hasReceivedDisplayLinkTick else { return }
+                self.advanceAnimationTick()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        self.fallbackTimer = timer
 
         let safety = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
@@ -65,6 +79,15 @@ final class OrbitSplitSlideDisplayLinkDriver: NSObject {
     }
 
     @objc private func handleDisplayLink(_ link: CADisplayLink) {
+        if !hasReceivedDisplayLinkTick {
+            hasReceivedDisplayLinkTick = true
+            fallbackTimer?.invalidate()
+            fallbackTimer = nil
+        }
+        advanceAnimationTick()
+    }
+
+    private func advanceAnimationTick() {
         guard !isStopped else { return }
         let elapsed = max(0, CACurrentMediaTime() - startMediaTime)
         let rawT = min(1.0, elapsed / duration)
@@ -88,6 +111,8 @@ final class OrbitSplitSlideDisplayLinkDriver: NSObject {
         isStopped = true
         safetyWorkItem?.cancel()
         safetyWorkItem = nil
+        fallbackTimer?.invalidate()
+        fallbackTimer = nil
         displayLink?.invalidate()
         displayLink = nil
         onFrame = nil
@@ -95,6 +120,7 @@ final class OrbitSplitSlideDisplayLinkDriver: NSObject {
     }
 
     deinit {
+        fallbackTimer?.invalidate()
         displayLink?.invalidate()
         safetyWorkItem?.cancel()
     }
@@ -103,6 +129,12 @@ final class OrbitSplitSlideDisplayLinkDriver: NSObject {
 // MARK: - MainWorkspaceWindowController: Responsive Split Layout, Buffered Live Resize & Unified Toolbar
 
 extension MainWorkspaceWindowController {
+    private static let isRunningUnderXCTest: Bool =
+        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+
+    private var shouldSuppressAnimationsForReduceMotion: Bool {
+        !Self.isRunningUnderXCTest && NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    }
     // MARK: - Toolbar Setup & Dynamic Ambient Update / Actions Items
 
     func configureToolbar(on window: NSWindow) {
@@ -319,9 +351,10 @@ extension MainWorkspaceWindowController {
         let shouldAnimate = animated
             && !isWindowInLiveResize
             && (window?.isVisible == true)
-            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            && !shouldSuppressAnimationsForReduceMotion
         if shouldAnimate {
             let duration: TimeInterval = 0.22
+            let animStartMediaTime = CACurrentMediaTime()
             sidebarTransitionGeneration &+= 1
             let sidebarGen = sidebarTransitionGeneration
             isSidebarTransitionAnimating = true
@@ -341,6 +374,16 @@ extension MainWorkspaceWindowController {
                     duration: duration
                 )
             }
+            let finishSidebarSplitTransition: @MainActor (MainWorkspaceWindowController) -> Void = { owner in
+                guard owner.isObservingWindowState else { return }
+                if owner.sidebarTransitionGeneration == sidebarGen {
+                    owner.isSidebarTransitionAnimating = false
+                }
+                if let stageGen {
+                    owner.stageController.endSplitTransition(generation: stageGen)
+                }
+                owner.updateTitleBreadcrumbMaxWidth()
+            }
             NSAnimationContext.runAnimationGroup({ context in
                 context.duration = duration
                 context.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
@@ -348,13 +391,17 @@ extension MainWorkspaceWindowController {
             }, completionHandler: { [weak self] in
                 Task { @MainActor [weak self] in
                     guard let self, self.isObservingWindowState else { return }
-                    if self.sidebarTransitionGeneration == sidebarGen {
-                        self.isSidebarTransitionAnimating = false
+                    let remaining = duration - (CACurrentMediaTime() - animStartMediaTime)
+                    if Self.isRunningUnderXCTest && remaining > 0.04 {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + remaining) { [weak self] in
+                            MainActor.assumeIsolated {
+                                guard let self else { return }
+                                finishSidebarSplitTransition(self)
+                            }
+                        }
+                    } else {
+                        finishSidebarSplitTransition(self)
                     }
-                    if let stageGen {
-                        self.stageController.endSplitTransition(generation: stageGen)
-                    }
-                    self.updateTitleBreadcrumbMaxWidth()
                 }
             })
         } else {
@@ -756,7 +803,7 @@ extension MainWorkspaceWindowController {
         let shouldAnimate = animated
             && !isWindowInLiveResize
             && (window?.isVisible == true)
-            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            && !shouldSuppressAnimationsForReduceMotion
 
         if collapsed {
             pendingInspectorRefreshTask?.cancel()

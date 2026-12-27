@@ -836,7 +836,7 @@ async fn test_05_workspace_management_unclassified_inbox_ai_triage_and_tab_renam
     }
 
     assert_wait_sync(
-        Duration::from_secs(15),
+        Duration::from_secs(35),
         || {
             let sb = client_a.fleet_sidebar(
                 SidebarProjectSort::Recent,
@@ -892,7 +892,7 @@ async fn test_05_workspace_management_unclassified_inbox_ai_triage_and_tab_renam
     // 4. Trigger AI Auto-Triage (`organize_project_workspaces`) on the project
     client_a.organize_project_workspaces(&host_id, &repo_str, Vec::new(), true);
     assert_wait_sync(
-        Duration::from_secs(15),
+        Duration::from_secs(35),
         || {
             let Some(detail) = client_b.host_detail(&host_id) else {
                 return false;

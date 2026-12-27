@@ -195,12 +195,17 @@ def main() -> int:
             "release_bump_push": "true" if release_bump_push else "false",
             "rust_core": "false" if release_bump_push else "true",
             "desktop": "true",
+            "docs_site": "true",
             "tauri_rust": "false" if release_bump_push else "true",
             "windows_rust": "false" if release_bump_push else "true",
+            "windows_packaging": "false" if release_bump_push else "true",
             "windows_frontend": "false" if release_bump_push else "true",
             "ios": "false" if release_bump_push else "true",
+            "ios_swift": "false" if release_bump_push else "true",
             "macos_native": "false" if release_bump_push else "true",
             "android": "false" if release_bump_push else "true",
+            "android_app": "false" if release_bump_push else "true",
+            "harmony_app": "false" if release_bump_push else "true",
             "bindings_sync": "false" if release_bump_push else "true",
         }
     else:
@@ -218,12 +223,17 @@ def main() -> int:
                 "release_bump_push": "false",
                 "rust_core": "true",
                 "desktop": "true",
+                "docs_site": "true",
                 "tauri_rust": "true",
                 "windows_rust": "true",
+                "windows_packaging": "true",
                 "windows_frontend": "true",
                 "ios": "true",
+                "ios_swift": "true",
                 "macos_native": "true",
                 "android": "true",
+                "android_app": "true",
+                "harmony_app": "true",
                 "bindings_sync": "true",
             }
         elif release_bump_push:
@@ -234,27 +244,38 @@ def main() -> int:
                 "release_bump_push": "true",
                 "rust_core": "false",
                 "desktop": "true",
+                "docs_site": "true",
                 "tauri_rust": "false",
                 "windows_rust": "false",
+                "windows_packaging": "false",
                 "windows_frontend": "false",
                 "ios": "false",
+                "ios_swift": "false",
                 "macos_native": "false",
                 "android": "false",
+                "android_app": "false",
+                "harmony_app": "false",
                 "bindings_sync": "false",
             }
         elif docs_only:
+            has_docs_site = matches_any(files, ("apps/docs/",))
             outputs = {
                 "docs_only": "true",
                 "version_bump_only": "false",
                 "release_bump_push": "false",
                 "rust_core": "false",
-                "desktop": "true" if matches_any(files, ("apps/docs/",)) else "false",
+                "desktop": "true" if has_docs_site else "false",
+                "docs_site": "true" if has_docs_site else "false",
                 "tauri_rust": "false",
                 "windows_rust": "false",
+                "windows_packaging": "false",
                 "windows_frontend": "false",
                 "ios": "false",
+                "ios_swift": "false",
                 "macos_native": "false",
                 "android": "false",
+                "android_app": "false",
+                "harmony_app": "false",
                 "bindings_sync": "false",
             }
         elif version_bump_only:
@@ -264,12 +285,17 @@ def main() -> int:
                 "release_bump_push": "false",
                 "rust_core": "false",
                 "desktop": "true",
+                "docs_site": "true",
                 "tauri_rust": "false",
                 "windows_rust": "false",
+                "windows_packaging": "false",
                 "windows_frontend": "false",
                 "ios": "false",
+                "ios_swift": "false",
                 "macos_native": "false",
                 "android": "false",
+                "android_app": "false",
+                "harmony_app": "false",
                 "bindings_sync": "false",
             }
         else:
@@ -294,11 +320,15 @@ def main() -> int:
                     "scripts/verify-release-artifacts.sh",
                 },
             )
-            desktop = ci_touched or matches_any(
+            docs_site = matches_any(
+                files,
+                ("apps/docs/",),
+                {"apps/desktop/scripts/build-docs-demo.mjs"},
+            )
+            desktop = ci_touched or docs_site or matches_any(
                 files,
                 (
                     "apps/desktop/",
-                    "apps/docs/",
                     "crates/orbit-client-core/",
                     "crates/orbit-protocol/",
                 ),
@@ -309,24 +339,26 @@ def main() -> int:
                     "scripts/check-version-sync.mjs",
                 },
             )
-            tauri_rust = ci_touched or matches_any(
+            tauri_rust = matches_any(
                 files,
-                (
-                    "apps/desktop/src-tauri/",
-                    "crates/orbit-client-core/",
-                    "crates/orbit-protocol/",
-                    "crates/orbit-crypto/",
-                    "crates/orbit-providers/",
-                    "crates/orbit-store/",
-                ),
-                {"Cargo.toml", "Cargo.lock"} | TAURI_RELEASE_COUPLED_FILES,
+                ("apps/desktop/src-tauri/",),
+                TAURI_RELEASE_COUPLED_FILES,
             )
-            windows_rust = ci_touched or matches_any(
+            windows_packaging = (
+                matches_any(
+                    files,
+                    ("apps/desktop/src-tauri/", "crates/orbit-shim/", "crates/orbit-cli/src/service/")
+                    + WINDOWS_RELEASE_COUPLED_PREFIXES,
+                    WINDOWS_RELEASE_COUPLED_FILES,
+                )
+                or any("windows" in f.lower() for f in files)
+            )
+            windows_rust = ci_touched or windows_packaging or matches_any(
                 files,
                 ("crates/", "apps/desktop/src-tauri/") + WINDOWS_RELEASE_COUPLED_PREFIXES,
                 {"Cargo.toml", "Cargo.lock"} | WINDOWS_RELEASE_COUPLED_FILES,
             )
-            windows_frontend = ci_touched or windows_rust or matches_any(
+            windows_frontend = matches_any(
                 files,
                 ("apps/desktop/src/", "apps/desktop/scripts/"),
                 {
@@ -336,24 +368,21 @@ def main() -> int:
                     "scripts/check-windows-guards.mjs",
                 },
             )
-            ios = ci_touched or matches_any(
+            ios_swift = matches_any(
+                files,
+                ("apps/ios/", "apps/apple/"),
+                {"scripts/build-apple-xcframework.sh"},
+            )
+            ios = ci_touched or ios_swift or matches_any(
                 files,
                 (
-                    "apps/ios/",
-                    "apps/apple/",
                     "crates/orbit-ffi-uniffi/",
                     "crates/orbit-uniffi-bindgen/",
-                    "crates/orbit-client-core/",
-                    "crates/orbit-protocol/",
-                    "crates/orbit-crypto/",
-                    "crates/orbit-store/",
-                    "crates/orbit-relay-transport/",
                 ),
                 {
                     "Cargo.toml",
                     "Cargo.lock",
                     "scripts/sync-bindings.sh",
-                    "scripts/build-apple-xcframework.sh",
                     "scripts/gen-mobile-avatars.mjs",
                     "scripts/check-mobile-guards.mjs",
                 },
@@ -365,11 +394,6 @@ def main() -> int:
                     "apps/apple/",
                     "crates/orbit-ffi-uniffi/",
                     "crates/orbit-uniffi-bindgen/",
-                    "crates/orbit-client-core/",
-                    "crates/orbit-protocol/",
-                    "crates/orbit-crypto/",
-                    "crates/orbit-store/",
-                    "crates/orbit-relay-transport/",
                 ),
                 {
                     "Cargo.toml",
@@ -380,31 +404,41 @@ def main() -> int:
                     "scripts/package-macos-native.sh",
                     "scripts/check-mobile-guards.mjs",
                     ".github/workflows/release.yml",
-                    "scripts/prune-gh-caches.py",
-                    "scripts/verify-release-gate.py",
-                    "scripts/test-ci-scripts.py",
                 },
             )
-            android = ci_touched or matches_any(
+            android_app = matches_any(
+                files,
+                ("apps/android/",),
+                {
+                    "scripts/gen-mobile-avatars.mjs",
+                    "scripts/gen-android-lucide-icons.mjs",
+                },
+            )
+            android = ci_touched or android_app or matches_any(
                 files,
                 (
-                    "apps/android/",
                     "crates/orbit-ffi-uniffi/",
                     "crates/orbit-uniffi-bindgen/",
-                    "crates/orbit-client-core/",
-                    "crates/orbit-protocol/",
-                    "crates/orbit-crypto/",
-                    "crates/orbit-store/",
-                    "crates/orbit-relay-transport/",
                 ),
                 {
                     "Cargo.toml",
                     "Cargo.lock",
                     "scripts/sync-bindings.sh",
-                    "scripts/gen-mobile-avatars.mjs",
-                    "scripts/gen-android-lucide-icons.mjs",
                     "scripts/check-mobile-guards.mjs",
                     "scripts/verify-release-artifacts.sh",
+                },
+            )
+            harmony_app = matches_any(
+                files,
+                ("apps/harmony/", "crates/orbit-ffi-ohos/"),
+                {
+                    ".github/workflows/harmony-ci.yml",
+                    "scripts/check-ohos-dts-sync.sh",
+                    "scripts/check-harmony-dto-contract.mjs",
+                    "scripts/check-harmony-i18n.sh",
+                    "scripts/gen-harmony-strings.mjs",
+                    "scripts/gen-harmony-avatars.mjs",
+                    "scripts/gen-harmony-symbol-font.mjs",
                 },
             )
             bindings_sync = ci_touched or matches_any(
@@ -426,12 +460,17 @@ def main() -> int:
                 "release_bump_push": "false",
                 "rust_core": "true" if rust_core else "false",
                 "desktop": "true" if desktop else "false",
+                "docs_site": "true" if docs_site else "false",
                 "tauri_rust": "true" if tauri_rust else "false",
                 "windows_rust": "true" if windows_rust else "false",
+                "windows_packaging": "true" if windows_packaging else "false",
                 "windows_frontend": "true" if windows_frontend else "false",
                 "ios": "true" if ios else "false",
+                "ios_swift": "true" if ios_swift else "false",
                 "macos_native": "true" if macos_native else "false",
                 "android": "true" if android else "false",
+                "android_app": "true" if android_app else "false",
+                "harmony_app": "true" if harmony_app else "false",
                 "bindings_sync": "true" if bindings_sync else "false",
             }
 

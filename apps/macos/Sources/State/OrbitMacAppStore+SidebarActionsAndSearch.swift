@@ -376,63 +376,237 @@ extension OrbitMacAppStore {
         guard let core = session?.core else { return }
         Task { @MainActor [weak self] in
             do {
-                let allIds: Set<String> = archiveConversations
-                    ? Set(
-                        (project.conversations + project.unclassifiedConversations + project.workspaces.flatMap(\.conversations))
-                            .filter { $0.agent.archivedAtRfc3339 == nil }
-                            .map(\.agent.agentId)
-                    )
-                    : []
-                if !allIds.isEmpty {
-                    await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
-                        for aid in allIds {
-                            core.archiveAgent(hostId: project.hostId, agentId: aid)
-                        }
-                    }
-                    guard let self, self.session != nil else { return }
-                    var archivedScopes = Set<OrbitSessionScopeKey>()
-                    for aid in allIds {
-                        let scope = OrbitSessionScopeKey(hostId: project.hostId, agentId: aid)
-                        let canonical = self.resolvedCanonicalScope(for: scope)
-                        archivedScopes.insert(scope)
-                        archivedScopes.insert(canonical)
-                        self.stagePool.evict(scope)
-                        if canonical != scope {
-                            self.stagePool.evict(canonical)
-                        }
-                        self.purgeConversationClientState(
-                            hostId: project.hostId,
-                            agentId: aid,
-                            clearPersistedDraft: true
-                        )
-                    }
-                    if let currentScope = self.activeScope, archivedScopes.contains(currentScope) {
-                        let nextSibling = self.flattenedVisibleSidebarSessions().first { !archivedScopes.contains($0) }
-                        self.activeStageStore = nil
-                        if let nextSibling {
-                            self.selectSession(hostId: nextSibling.hostId, agentId: nextSibling.agentId)
-                        } else {
-                            self.startNewSessionDraft(hostId: project.hostId)
-                        }
-                    }
-                }
-                if let pinnedId = project.pinnedProjectId, !pinnedId.isEmpty {
-                    try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                        try core.removeProject(projectId: pinnedId)
-                    }
-                }
                 guard let self, self.session != nil else { return }
-                let hiddenKey = OrbitMacSidebarPresentation.projectHiddenLookupKey(
-                    hostId: project.hostId,
+                let hostId = project.hostId
+                let projectDirs = project.directories.isEmpty ? [project.primaryCwd] : project.directories
+                let projectWsIdSet = Set(project.workspaceIds)
+                let hostDetail = self.fleet.hostDetailsById[hostId]
+
+                var allIds: Set<String> = []
+                var curatedWsIdsToArchive: Set<String> = []
+                if archiveConversations {
+                    for conv in (project.conversations + project.unclassifiedConversations + project.workspaces.flatMap(\.conversations))
+                        where conv.agent.archivedAtRfc3339 == nil {
+                        allIds.insert(conv.agent.agentId)
+                    }
+                    // Also capture any unarchived primary conversations filtered out of `project.conversations`
+                    // when `ActiveUnread` or search filtering is currently active.
+                    for ag in (hostDetail?.agents ?? []) where OrbitMacSidebarPresentation.isVisibleSidebarCard(ag) {
+                        if (!ag.workspaceId.isEmpty && projectWsIdSet.contains(ag.workspaceId))
+                            || OrbitMacSidebarPresentation.matchesProjectDirectories(
+                                projectDirs,
+                                primaryCwd: project.primaryCwd,
+                                cwd: ag.cwd
+                            ) {
+                            allIds.insert(ag.agentId)
+                        }
+                    }
+                    // Archive curated Mission Workspaces belonging to the removed project so empty
+                    // curated workspace groups never recreate the deleted project in the sidebar.
+                    for ws in project.workspaces where ws.isCurated && !ws.workspaceId.isEmpty {
+                        curatedWsIdsToArchive.insert(ws.workspaceId)
+                    }
+                    for ws in (hostDetail?.workspaces ?? [])
+                        where ws.isCurated && ws.archivedAtRfc3339 == nil && !ws.background {
+                        let root = ws.projectRoot ?? ws.sourceCwd ?? ws.cwd
+                        if projectWsIdSet.contains(ws.workspaceId)
+                            || OrbitMacSidebarPresentation.matchesProjectDirectories(
+                                projectDirs,
+                                primaryCwd: project.primaryCwd,
+                                cwd: root
+                            ) {
+                            curatedWsIdsToArchive.insert(ws.workspaceId)
+                        }
+                    }
+                }
+
+                if !allIds.isEmpty || !curatedWsIdsToArchive.isEmpty {
+                    let capturedAgentIds = allIds
+                    let capturedWsIds = curatedWsIdsToArchive
+                    await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
+                        for aid in capturedAgentIds {
+                            core.archiveAgent(hostId: hostId, agentId: aid)
+                        }
+                        for wsId in capturedWsIds {
+                            core.archiveWorkspace(
+                                hostId: hostId,
+                                workspaceId: wsId,
+                                keepAgentsUnclassified: false
+                            )
+                        }
+                    }
+                    guard self.session != nil else { return }
+                }
+
+                var archivedScopes = Set<OrbitSessionScopeKey>()
+                for aid in allIds {
+                    let scope = OrbitSessionScopeKey(hostId: hostId, agentId: aid)
+                    let canonical = self.resolvedCanonicalScope(for: scope)
+                    archivedScopes.insert(scope)
+                    archivedScopes.insert(canonical)
+                    self.stagePool.evict(scope)
+                    if canonical != scope {
+                        self.stagePool.evict(canonical)
+                    }
+                    self.purgeConversationClientState(
+                        hostId: hostId,
+                        agentId: aid,
+                        clearPersistedDraft: true
+                    )
+                }
+
+                // Remove `pinnedProjectId` plus any overlapping pinned `ClientProject` entries for this host.
+                var pinnedIdsToRemove = Set<String>()
+                if let pinnedId = project.pinnedProjectId?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !pinnedId.isEmpty {
+                    pinnedIdsToRemove.insert(pinnedId)
+                }
+                for pinned in (self.fleet.overview?.projects ?? []) where pinned.hostId == hostId {
+                    if pinned.directories.contains(where: { dir in
+                        OrbitMacSidebarPresentation.matchesProjectDirectories(
+                            projectDirs,
+                            primaryCwd: project.primaryCwd,
+                            cwd: dir
+                        )
+                    }) {
+                        pinnedIdsToRemove.insert(pinned.projectId)
+                    }
+                }
+                if !pinnedIdsToRemove.isEmpty {
+                    let idsToDelete = Array(pinnedIdsToRemove)
+                    try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
+                        for pid in idsToDelete {
+                            try core.removeProject(projectId: pid)
+                        }
+                    }
+                    guard self.session != nil else { return }
+                }
+
+                // Mark `primaryCwd` and all extra directories hidden, and clear collapsed state.
+                var hiddenPatch: [String: Bool] = [:]
+                let primaryHiddenKey = OrbitMacSidebarPresentation.projectHiddenLookupKey(
+                    hostId: hostId,
                     primaryCwd: project.primaryCwd
                 )
-                self.sidebarPrefs.hiddenProjectKeys.insert(hiddenKey)
+                self.sidebarPrefs.hiddenProjectKeys.insert(primaryHiddenKey)
+                hiddenPatch[primaryHiddenKey] = true
+                for dir in projectDirs {
+                    let key = OrbitMacSidebarPresentation.projectHiddenLookupKey(
+                        hostId: hostId,
+                        primaryCwd: dir
+                    )
+                    self.sidebarPrefs.hiddenProjectKeys.insert(key)
+                    hiddenPatch[key] = true
+                }
+                var collapsedPatch: [String: Bool] = [project.id: false]
+                self.collapsedProjectIds.remove(project.id)
+                for pid in pinnedIdsToRemove {
+                    self.collapsedProjectIds.remove(pid)
+                    collapsedPatch[pid] = false
+                }
+
+                // Evict `activeScope`, `draftCwd`, and `fleet.activeCwd` off the removed project so
+                // `isActiveTarget` never resurrects the hidden project now or on a future `⌘N` draft.
+                let fallbackProject = (self.fleet.sidebar?.projects ?? []).first { candidate in
+                    guard candidate.id != project.id else { return false }
+                    if candidate.hostId == hostId,
+                       OrbitMacSidebarPresentation.matchesProjectDirectories(
+                           projectDirs,
+                           primaryCwd: project.primaryCwd,
+                           cwd: candidate.primaryCwd
+                       ) {
+                        return false
+                    }
+                    let candKey = OrbitMacSidebarPresentation.projectHiddenLookupKey(
+                        hostId: candidate.hostId,
+                        primaryCwd: candidate.primaryCwd
+                    )
+                    return !self.sidebarPrefs.hiddenProjectKeys.contains(candKey)
+                }
+                let fallbackHostId = fallbackProject?.hostId ?? hostId
+                let fallbackCwd = fallbackProject?.primaryCwd ?? "~"
+
+                let wasActiveArchived = self.activeScope.map { archivedScopes.contains($0) } ?? false
+                let wasActiveDraftInRemovedProject = self.isDraftNewSession
+                    && self.fleet.selectedHostId == hostId
+                    && (OrbitMacSidebarPresentation.matchesProjectDirectories(
+                        projectDirs,
+                        primaryCwd: project.primaryCwd,
+                        cwd: self.activeCwd
+                    ) || OrbitMacSidebarPresentation.matchesProjectDirectories(
+                        projectDirs,
+                        primaryCwd: project.primaryCwd,
+                        cwd: self.draftCwd
+                    ))
+
+                if wasActiveArchived || wasActiveDraftInRemovedProject {
+                    let nextSibling: OrbitSessionScopeKey? = wasActiveArchived
+                        ? self.flattenedVisibleSidebarSessions().first { candidate in
+                            guard !archivedScopes.contains(candidate) else { return false }
+                            if candidate.hostId == hostId,
+                               let cwd = self.resolvedConversationCwd(
+                                   hostId: candidate.hostId,
+                                   agentId: candidate.agentId
+                               ),
+                               OrbitMacSidebarPresentation.matchesProjectDirectories(
+                                   projectDirs,
+                                   primaryCwd: project.primaryCwd,
+                                   cwd: cwd
+                               ) {
+                                return false
+                            }
+                            return true
+                        }
+                        : nil
+                    self.activeStageStore = nil
+                    if OrbitMacSidebarPresentation.matchesProjectDirectories(
+                        projectDirs,
+                        primaryCwd: project.primaryCwd,
+                        cwd: self.draftCwd
+                    ) {
+                        self.draftCwd = fallbackCwd
+                    }
+                    if let nextSibling {
+                        self.selectSession(hostId: nextSibling.hostId, agentId: nextSibling.agentId)
+                    } else {
+                        self.startNewSessionDraft(hostId: fallbackHostId, cwd: fallbackCwd)
+                    }
+                } else {
+                    if OrbitMacSidebarPresentation.matchesProjectDirectories(
+                        projectDirs,
+                        primaryCwd: project.primaryCwd,
+                        cwd: self.draftCwd
+                    ) {
+                        let replacementDraftCwd = self.activeAgent?.cwd ?? fallbackCwd
+                        self.draftCwd = replacementDraftCwd.isEmpty ? "~" : replacementDraftCwd
+                    }
+                    if self.fleet.selectedHostId == hostId,
+                       OrbitMacSidebarPresentation.matchesProjectDirectories(
+                           projectDirs,
+                           primaryCwd: project.primaryCwd,
+                           cwd: self.fleet.activeCwd
+                       ) {
+                        let replacementActiveCwd = self.activeAgent?.cwd ?? fallbackCwd
+                        self.fleet.selectSession(
+                            hostId: self.fleet.selectedHostId,
+                            agentId: self.fleet.selectedAgentId,
+                            cwd: replacementActiveCwd.isEmpty ? "~" : replacementActiveCwd
+                        )
+                    }
+                }
+
                 self.enqueueUiPreferencesWrite(
-                    patch: FfiClientUiPreferencesPatch(hiddenProjectKeys: [hiddenKey: true]),
+                    patch: FfiClientUiPreferencesPatch(
+                        collapsedProjectIds: collapsedPatch,
+                        hiddenProjectKeys: hiddenPatch
+                    ),
                     refreshSidebarAfter: true
                 )
-                if !allIds.isEmpty {
-                    await self.refreshAndReconcileHostDetail(hostId: project.hostId, core: core)
+                if !pinnedIdsToRemove.isEmpty {
+                    await self.fleet.refreshOverview(core: core)
+                }
+                if !allIds.isEmpty || !curatedWsIdsToArchive.isEmpty {
+                    await self.refreshAndReconcileHostDetail(hostId: hostId, core: core)
                 }
                 await self.fleet.refreshSidebar(core: core)
                 self.syncDerivedActiveState()

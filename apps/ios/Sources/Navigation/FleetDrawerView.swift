@@ -220,11 +220,7 @@ struct FleetDrawerView: View, Equatable {
                     ) {
                         OrbitHaptics.trigger(.warning)
                         confirmRemoveProject = nil
-                        if let pinnedId = proj.pinnedProjectId {
-                            store.deleteProject(pinnedId, hostId: proj.hostId)
-                        } else {
-                            store.hideProject(hostId: proj.hostId, primaryCwd: proj.primaryCwd)
-                        }
+                        store.removeSidebarProject(proj)
                     }
                 }
                 Button(OrbitL10n.tr("Cancel"), role: .cancel) {

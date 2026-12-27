@@ -997,6 +997,7 @@ export interface HostProjectEntry {
 
 export interface HostSyncState {
   projects: HostProjectEntry[];
+  deleted_projects?: Record<string, number>;
   project_order: string[];
   project_sort_mode?: string | null;
   updated_at_ms: number;

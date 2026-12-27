@@ -741,6 +741,106 @@ extension OrbitMacAppStore {
         }
     }
 
+    private func isHiddenEmptyDraftTarget(hostId: String?, cwd: String) -> Bool {
+        guard let hid = hostId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !hid.isEmpty else {
+            return false
+        }
+        let norm = OrbitProjectMatcher.normalizeProjectPath(cwd)
+        if norm.isEmpty || norm == "~" || norm == "/" {
+            return false
+        }
+        let candidates = OrbitMacSidebarPresentation.projectHiddenKeyCandidates(
+            hostId: hid,
+            primaryCwd: norm
+        )
+        var matchedHiddenDir: String? = !sidebarPrefs.hiddenProjectKeys.isDisjoint(with: candidates)
+            ? norm
+            : nil
+        if matchedHiddenDir == nil {
+            let hostPrefix = "\(hid)::"
+            let projPrefix = "proj:\(hid)::"
+            for key in sidebarPrefs.hiddenProjectKeys {
+                let dirPart: String?
+                if key.hasPrefix(hostPrefix) {
+                    dirPart = String(key.dropFirst(hostPrefix.count))
+                } else if key.hasPrefix(projPrefix) {
+                    dirPart = String(key.dropFirst(projPrefix.count))
+                } else {
+                    dirPart = nil
+                }
+                if let dirPart,
+                   !dirPart.isEmpty,
+                   dirPart != "~",
+                   dirPart != "/",
+                   OrbitMacSidebarPresentation.matchesProjectDirectories([dirPart], cwd: norm) {
+                    matchedHiddenDir = dirPart
+                    break
+                }
+            }
+        }
+        guard let matchedHiddenDir else {
+            return false
+        }
+        let checkDirs = matchedHiddenDir == norm ? [norm] : [matchedHiddenDir, norm]
+        if (fleet.overview?.projects ?? []).contains(where: { pinned in
+            pinned.hostId == hid && pinned.directories.contains(where: { dir in
+                OrbitMacSidebarPresentation.matchesProjectDirectories(checkDirs, cwd: dir)
+                    || OrbitMacSidebarPresentation.matchesProjectDirectories([dir], cwd: norm)
+            })
+        }) {
+            return false
+        }
+        if let detail = fleet.hostDetailsById[hid] {
+            if detail.agents.contains(where: { ag in
+                OrbitMacSidebarPresentation.isVisibleSidebarCard(ag)
+                    && OrbitMacSidebarPresentation.matchesProjectDirectories(checkDirs, cwd: ag.cwd)
+            }) {
+                return false
+            }
+            if detail.workspaces.contains(where: { ws in
+                ws.isCurated
+                    && ws.archivedAtRfc3339 == nil
+                    && !ws.background
+                    && OrbitMacSidebarPresentation.matchesProjectDirectories(
+                        checkDirs,
+                        cwd: ws.projectRoot ?? ws.sourceCwd ?? ws.cwd
+                    )
+            }) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private func resolveFallbackNonHiddenDraftCwd(forHostId hostId: String?) -> String {
+        guard let hid = hostId, !hid.isEmpty else { return "~" }
+        if let visibleProj = (fleet.sidebar?.projects ?? []).first(where: { proj in
+            proj.hostId == hid
+                && !proj.isHomeWorkspace
+                && !isHiddenEmptyDraftTarget(hostId: hid, cwd: proj.primaryCwd)
+        }) {
+            return visibleProj.primaryCwd
+        }
+        if let pinnedProj = (fleet.overview?.projects ?? []).first(where: { $0.hostId == hid }),
+           let firstDir = pinnedProj.directories.first,
+           !firstDir.isEmpty {
+            return firstDir
+        }
+        if let detail = fleet.hostDetailsById[hid] {
+            if let dp = detail.discoveredProjects.first(where: { item in
+                let norm = OrbitProjectMatcher.normalizeProjectPath(item.path)
+                return norm != "~"
+                    && norm != "/"
+                    && !norm.contains("/worktrees/")
+                    && !isHiddenEmptyDraftTarget(hostId: hid, cwd: item.path)
+            }) {
+                return dp.path
+            }
+        }
+        return "~"
+    }
+
     public func startNewSessionDraft(
         hostId: String? = nil,
         cwd: String? = nil,
@@ -748,7 +848,16 @@ extension OrbitMacAppStore {
         initialSlashDirective: OrbitSlashDirectiveKind? = nil
     ) {
         let resolvedHost = hostId ?? fleet.selectedHostId ?? fleet.hosts.first?.hostId
-        let resolvedCwd = (cwd?.isEmpty == false) ? cwd! : draftCwd
+        let explicitCwd = (cwd?.isEmpty == false) ? cwd : nil
+        let resolvedCwd: String = {
+            if let explicitCwd {
+                return explicitCwd
+            }
+            if isHiddenEmptyDraftTarget(hostId: resolvedHost, cwd: draftCwd) {
+                return resolveFallbackNonHiddenDraftCwd(forHostId: resolvedHost)
+            }
+            return draftCwd
+        }()
         if workspacePanel == .conversation,
            isDraftNewSession,
            fleet.selectedHostId == resolvedHost,
@@ -770,8 +879,8 @@ extension OrbitMacAppStore {
         if workspacePanel != .conversation { workspacePanel = .conversation }
         if !isDraftNewSession { isDraftNewSession = true }
         if isOverviewPopoverOpen { isOverviewPopoverOpen = false }
-        if let cwd, !cwd.isEmpty, draftCwd != cwd {
-            draftCwd = cwd
+        if !resolvedCwd.isEmpty, draftCwd != resolvedCwd {
+            draftCwd = resolvedCwd
         }
         fleet.selectSession(hostId: resolvedHost, agentId: nil, cwd: draftCwd)
         activeStageStore = nil

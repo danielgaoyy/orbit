@@ -38,11 +38,12 @@ import {
   sharedDisclosureStateStore,
 } from "@/lib/disclosure-state";
 import {
-  isBareHomeDir,
   isLocalHostCard,
   matchesProjectDirectory,
+  pickFallbackDraftProjectCwd,
   projectPathScopeKey,
 } from "@/lib/projects";
+import { isHiddenFromSidebarCard } from "@/lib/session-tier";
 import {
   SIDEBAR_DEFAULT_WIDTH_PX,
   clampSidebarPrefWidth,
@@ -1009,10 +1010,14 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
         const nextCwd = !activeHostId
           ? "~"
           : activeAgent?.cwd ||
-            s.selectedWorkspaceCwd ||
-            activeDetail?.workspaces[0]?.cwd ||
-            activeDetail?.discovered_projects[0]?.path ||
-            "~";
+            pickFallbackDraftProjectCwd({
+              hostId: activeHostId,
+              preferredCwd: s.selectedWorkspaceCwd,
+              sidebarView: s.sidebarView,
+              detail: activeDetail,
+              hiddenProjectKeys: s.hiddenProjectKeys,
+              pinnedProjects: snap.projects,
+            });
 
         const nextDraftProvider = resolveAvailableDraftProvider(activeDetail, s.draftProvider);
 
@@ -1594,23 +1599,15 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
               !a.archived_at_rfc3339 &&
               !getState().archivedThreads[threadScopeKey(hostId, a.agent_id)],
           ) ?? null);
-      const sidebarHostProj = getState().sidebarView?.projects.find(
-        (p) => p.host_id === hostId && !p.is_home_workspace,
-      );
-      const firstValidWorkspace = detail?.workspaces.find(
-        (w) => !w.archived_at && !w.background && !w.is_worktree && !isBareHomeDir(w.cwd),
-      );
-      const firstDiscovered = detail?.discovered_projects.find(
-        (p) => !isBareHomeDir(p.path) && !p.path.includes("/worktrees/"),
-      );
       const nextCwd =
         firstAgent?.cwd ??
-        sidebarHostProj?.primary_cwd ??
-        firstValidWorkspace?.project_root ??
-        firstValidWorkspace?.cwd ??
-        firstDiscovered?.path ??
-        detail?.discovered_projects[0]?.path ??
-        "~";
+        pickFallbackDraftProjectCwd({
+          hostId,
+          sidebarView: getState().sidebarView,
+          detail,
+          hiddenProjectKeys: getState().hiddenProjectKeys,
+          pinnedProjects: getState().fleet.projects,
+        });
       const nextAgentId = firstAgent?.agent_id ?? null;
       const nextIsDraft = stayInDraft || firstAgent === null;
       setState((s) => {
@@ -1820,10 +1817,15 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
       const detail = targetHostId ? getState().hostDetails[targetHostId] : undefined;
       const defaultCwd =
         cwd ||
-        (targetHostId === getState().selectedHostId ? getState().selectedWorkspaceCwd : "") ||
-        detail?.workspaces[0]?.cwd ||
-        detail?.discovered_projects[0]?.path ||
-        "~";
+        pickFallbackDraftProjectCwd({
+          hostId: targetHostId,
+          preferredCwd:
+            targetHostId === getState().selectedHostId ? getState().selectedWorkspaceCwd : null,
+          sidebarView: getState().sidebarView,
+          detail,
+          hiddenProjectKeys: getState().hiddenProjectKeys,
+          pinnedProjects: getState().fleet.projects,
+        });
 
       const nextProvider = resolveAvailableDraftProvider(detail, getState().draftProvider);
       if (targetHostId) {
@@ -3455,21 +3457,70 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
     async deleteProject(project: SidebarProjectGroupView): Promise<void> {
       const hostId = project.host_id;
       try {
-        const running = project.conversations.filter(
-          ({ agent }) =>
+        const hostDetail = getState().hostDetails[hostId];
+        const projectWsIdSet = new Set<string>(project.workspace_ids ?? []);
+        for (const ws of project.workspaces ?? []) {
+          if (ws.workspace_id) projectWsIdSet.add(ws.workspace_id);
+        }
+
+        // Collect all primary conversations belonging to this project (including any hidden
+        // from `project.conversations` when `active_unread` or search filtering is active).
+        const targetAgentsById = new Map<string, SidebarProjectGroupView["conversations"][number]["agent"]>();
+        for (const { agent } of project.conversations) {
+          targetAgentsById.set(agent.agent_id, agent);
+        }
+        for (const ag of hostDetail?.agents ?? []) {
+          if (ag.background || isHiddenFromSidebarCard(ag)) continue;
+          if (
+            (ag.workspace_id && projectWsIdSet.has(ag.workspace_id)) ||
+            matchesProjectDirectory(project.directories, ag.cwd)
+          ) {
+            targetAgentsById.set(ag.agent_id, ag);
+          }
+        }
+        const targetAgents = Array.from(targetAgentsById.values());
+
+        const running = targetAgents.filter(
+          (agent) =>
             isAgentForegroundRunning(agent) ||
             isAgentBackgroundWaiting(agent) ||
             agent.is_awaiting_permission,
         );
         if (running.length > 0) {
           await Promise.allSettled(
-            running.map(({ agent }) => orbitIpc.interruptAgent(hostId, agent.agent_id)),
+            running.map((agent) => orbitIpc.interruptAgent(hostId, agent.agent_id)),
           );
         }
 
-        if (project.conversations.length > 0) {
+        if (targetAgents.length > 0) {
           await Promise.allSettled(
-            project.conversations.map(({ agent }) => orbitIpc.deleteAgent(hostId, agent.agent_id)),
+            targetAgents.map((agent) => orbitIpc.deleteAgent(hostId, agent.agent_id)),
+          );
+        }
+
+        // Archive unarchived curated Mission Workspaces belonging to this project so empty
+        // curated workspace groups never recreate the deleted project in the sidebar.
+        const curatedWsIds = new Set<string>();
+        for (const ws of project.workspaces ?? []) {
+          if (ws.is_curated !== false && ws.workspace_id) {
+            curatedWsIds.add(ws.workspace_id);
+          }
+        }
+        for (const ws of hostDetail?.workspaces ?? []) {
+          if (!ws.is_curated || ws.archived_at || ws.background) continue;
+          const root = ws.project_root || ws.source_cwd || ws.cwd;
+          if (
+            projectWsIdSet.has(ws.workspace_id) ||
+            matchesProjectDirectory(project.directories, root)
+          ) {
+            curatedWsIds.add(ws.workspace_id);
+          }
+        }
+        if (curatedWsIds.size > 0) {
+          await Promise.allSettled(
+            Array.from(curatedWsIds).map((wsId) =>
+              orbitIpc.archiveWorkspace(hostId, wsId, false),
+            ),
           );
         }
 
@@ -3491,9 +3542,9 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
           );
         }
 
-        const deletedAgentIds = new Set(project.conversations.map((c) => c.agent.agent_id));
+        const deletedAgentIds = new Set(targetAgents.map((a) => a.agent_id));
         const deletedThreadKeys = new Set(
-          project.conversations.map((c) => threadScopeKey(hostId, c.agent.agent_id)),
+          targetAgents.map((a) => threadScopeKey(hostId, a.agent_id)),
         );
 
         setState((s) => {
@@ -3505,6 +3556,9 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
 
           const nextCollapsed = { ...s.collapsedProjectIds };
           delete nextCollapsed[project.id];
+          for (const pid of removedPinnedIds) {
+            delete nextCollapsed[pid];
+          }
 
           const wasSelectedAgent =
             !s.isDraftNewSession &&
@@ -3539,7 +3593,7 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
               nextDraft = true;
             } else {
               nextAgentId = null;
-              nextCwd = "";
+              nextCwd = "~";
               nextDraft = true;
             }
           }
@@ -3547,7 +3601,7 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
           let scoped = dropSidePanelScopes(
             s,
             deletedThreadKeys,
-            project.conversations.map((c) => ({ hostId, agentId: c.agent.agent_id })),
+            targetAgents.map((a) => ({ hostId, agentId: a.agent_id })),
           );
           if (wasSelectedAgent || wasSelectedProjectCwd) {
             const nextScopeKey = resolveSidePanelScopeKey({
@@ -3558,7 +3612,7 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
               archivedThreads: s.archivedThreads,
             });
             scoped = switchSidePanelScope(scoped, nextScopeKey, {
-              dropCurrent: wasSelectedAgent || (nextDraft && !nextCwd),
+              dropCurrent: wasSelectedAgent || (nextDraft && (!nextCwd || nextCwd === "~")),
             });
             if (nextDraft && nextCwd) {
               scoped = rebindDraftSidePanelCwd(

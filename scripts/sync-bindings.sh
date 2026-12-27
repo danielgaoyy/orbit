@@ -31,15 +31,21 @@ ext=so
 if [[ $(uname -s) == Darwin ]]; then
   ext=dylib
 fi
-library="${CARGO_TARGET_DIR:-target}/debug/liborbit_ffi_uniffi.$ext"
+target_dir="${CARGO_TARGET_DIR:-target}"
+library="$target_dir/debug/liborbit_ffi_uniffi.$ext"
+bindgen_bin="$target_dir/debug/uniffi-bindgen"
+
+cargo build -p orbit-uniffi-bindgen --bin uniffi-bindgen
+
+# Build Android (default features) first, then Apple/Desktop (`--features desktop-ffi`) last so
+# `target/debug` remains aligned with the workspace's `--features orbit-ffi-uniffi/desktop-ffi` cache.
+cargo build -p orbit-ffi-uniffi
+"$bindgen_bin" generate \
+  --library "$library" --config apps/android/uniffi.toml --language kotlin --no-format --out-dir "$gen_kotlin"
 
 cargo build -p orbit-ffi-uniffi --features desktop-ffi
-cargo run -p orbit-uniffi-bindgen --bin uniffi-bindgen -- generate \
+"$bindgen_bin" generate \
   --library "$library" --language swift --out-dir "$gen_swift"
-
-cargo build -p orbit-ffi-uniffi
-cargo run -p orbit-uniffi-bindgen --bin uniffi-bindgen -- generate \
-  --library "$library" --config apps/android/uniffi.toml --language kotlin --no-format --out-dir "$gen_kotlin"
 
 if [[ $check_mode == 1 ]]; then
   node - "$swift_src_dir" "$swift_c_dir" "$gen_swift" "$kotlin_dir/uniffi" "$gen_kotlin/uniffi" <<'NODE'

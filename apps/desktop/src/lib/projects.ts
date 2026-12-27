@@ -1,10 +1,12 @@
 import { hostPathKey } from "./host-path.ts";
 import type {
   AgentCardView,
+  ClientProjectView,
   FleetSidebarView,
   HostCardView,
   HostDetailView,
 } from "./orbit-ipc.ts";
+import { isHiddenFromSidebarCard } from "./session-tier.ts";
 import { stripWindowsVerbatimPrefix } from "./stage-cache.ts";
 
 export function basenameOfProjectPath(path: string): string {
@@ -224,12 +226,156 @@ export function matchesProjectDirectory(directories: string[], cwd: string): boo
   for (const dir of directories) {
     const cleanDir = hostPathKey(normalizeProjectPath(dir));
     if (cleanDir === cleanCwd || cleanDir.replace(/\\/g, "/") === slashCwd) return true;
+    if (
+      cleanDir &&
+      cleanDir !== "/" &&
+      cleanDir !== "~" &&
+      slashCwd.startsWith(`${cleanDir.replace(/\\/g, "/")}/`)
+    ) {
+      return true;
+    }
     const repoBase = basenameOfProjectPath(cleanDir);
     if (repoBase && repoBase !== "~" && slashCwd.includes(`/worktrees/${repoBase}-`)) {
       return true;
     }
   }
   return false;
+}
+
+/**
+ * Returns `true` when `rawPath` on `hostId` was explicitly hidden/deleted by the user
+ * (`hiddenProjectKeys`) and has no active pin, active primary conversation, or active curated
+ * workspace — meaning passive draft/reload fallback selection MUST NOT auto-target it (which
+ * would trigger `isActiveTarget` and resurrect the deleted project in the left sidebar).
+ */
+export function isHiddenEmptyProjectPath(
+  hostId: string | null | undefined,
+  rawPath: string | null | undefined,
+  hiddenProjectKeys: Record<string, boolean>,
+  pinnedProjects: readonly ClientProjectView[] | undefined,
+  detail: HostDetailView | undefined,
+): boolean {
+  if (!hostId || !rawPath || !rawPath.trim()) return false;
+  if (isBareHomeDir(rawPath)) return false;
+
+  let matchedHiddenDir: string | null = null;
+  const exactKey = projectPathScopeKey(hostId, rawPath);
+  if (hiddenProjectKeys[exactKey]) {
+    matchedHiddenDir = normalizeProjectPath(rawPath);
+  } else {
+    const hostPrefix = `${hostId}::`;
+    const projPrefix = `proj:${hostId}::`;
+    for (const [key, isHidden] of Object.entries(hiddenProjectKeys)) {
+      if (!isHidden) continue;
+      let dirPart: string | null = null;
+      if (key.startsWith(hostPrefix)) {
+        dirPart = key.slice(hostPrefix.length);
+      } else if (key.startsWith(projPrefix)) {
+        dirPart = key.slice(projPrefix.length);
+      }
+      if (dirPart && !isBareHomeDir(dirPart) && matchesProjectDirectory([dirPart], rawPath)) {
+        matchedHiddenDir = dirPart;
+        break;
+      }
+    }
+  }
+  if (!matchedHiddenDir) return false;
+
+  const checkDirs = [matchedHiddenDir, rawPath];
+  if (
+    pinnedProjects?.some(
+      (p) =>
+        p.host_id === hostId &&
+        p.directories.some(
+          (dir) =>
+            matchesProjectDirectory(checkDirs, dir) || matchesProjectDirectory([dir], rawPath),
+        ),
+    )
+  ) {
+    return false;
+  }
+  if (
+    detail?.agents.some(
+      (a) =>
+        !a.background &&
+        !isHiddenFromSidebarCard(a) &&
+        !a.archived_at_rfc3339 &&
+        matchesProjectDirectory(checkDirs, a.cwd),
+    )
+  ) {
+    return false;
+  }
+  if (
+    detail?.workspaces.some(
+      (w) =>
+        w.is_curated &&
+        !w.archived_at &&
+        !w.background &&
+        matchesProjectDirectory(checkDirs, w.project_root || w.source_cwd || w.cwd),
+    )
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Picks a fallback draft workspace `cwd` for `hostId` while strictly skipping directories
+ * that belong to hidden/deleted empty projects.
+ */
+export function pickFallbackDraftProjectCwd(opts: {
+  hostId: string | null | undefined;
+  preferredCwd?: string | null;
+  sidebarView?: FleetSidebarView | null;
+  detail?: HostDetailView;
+  hiddenProjectKeys: Record<string, boolean>;
+  pinnedProjects?: readonly ClientProjectView[];
+}): string {
+  const { hostId, preferredCwd, sidebarView, detail, hiddenProjectKeys, pinnedProjects } = opts;
+  if (!hostId) return "~";
+  if (
+    preferredCwd &&
+    preferredCwd.trim() &&
+    !isHiddenEmptyProjectPath(hostId, preferredCwd, hiddenProjectKeys, pinnedProjects, detail)
+  ) {
+    return preferredCwd;
+  }
+  const sidebarHostProj = sidebarView?.projects.find(
+    (p) =>
+      p.host_id === hostId &&
+      !p.is_home_workspace &&
+      !isHiddenEmptyProjectPath(hostId, p.primary_cwd, hiddenProjectKeys, pinnedProjects, detail),
+  );
+  if (sidebarHostProj?.primary_cwd) {
+    return sidebarHostProj.primary_cwd;
+  }
+  const pinnedOnHost = pinnedProjects?.find(
+    (p) => p.host_id === hostId && Boolean(p.directories[0]?.trim()),
+  );
+  if (pinnedOnHost?.directories[0]) {
+    return pinnedOnHost.directories[0];
+  }
+  const firstValidWorkspace = detail?.workspaces.find((w) => {
+    if (w.archived_at || w.background || w.is_worktree) return false;
+    const candidate = w.project_root || w.cwd;
+    return (
+      !isBareHomeDir(candidate) &&
+      !isHiddenEmptyProjectPath(hostId, candidate, hiddenProjectKeys, pinnedProjects, detail)
+    );
+  });
+  if (firstValidWorkspace) {
+    return firstValidWorkspace.project_root || firstValidWorkspace.cwd;
+  }
+  const firstDiscovered = detail?.discovered_projects.find(
+    (p) =>
+      !isBareHomeDir(p.path) &&
+      !p.path.includes("/worktrees/") &&
+      !isHiddenEmptyProjectPath(hostId, p.path, hiddenProjectKeys, pinnedProjects, detail),
+  );
+  if (firstDiscovered?.path) {
+    return firstDiscovered.path;
+  }
+  return "~";
 }
 
 /**

@@ -825,6 +825,10 @@ pub struct HostProjectEntry {
 pub struct HostSyncState {
     #[serde(default)]
     pub projects: Vec<HostProjectEntry>,
+    /// Per-project deletion tombstones (`project_id -> deleted_at_ms`) preventing stale clients or
+    /// pre-outbox snapshots from re-seeding or resurrecting deleted sidebar projects.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub deleted_projects: std::collections::BTreeMap<String, i64>,
     /// Ordered list of stable project keys (`project_id` or normalized `primary_cwd`) for Manual sidebar sort.
     #[serde(default)]
     pub project_order: Vec<String>,

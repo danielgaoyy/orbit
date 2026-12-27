@@ -561,6 +561,86 @@ extension OrbitIosStore {
         refreshSidebar()
     }
 
+    public func removeSidebarProject(_ project: FfiSidebarProjectGroup) {
+        guard let core else { return }
+        let hid = project.hostId
+        let dirs = project.directories.isEmpty ? [project.primaryCwd] : project.directories
+        let agentIds = Set(
+            (project.conversations + project.unclassifiedConversations + project.workspaces.flatMap(\.conversations))
+                .filter { $0.agent.archivedAtRfc3339 == nil }
+                .map(\.agent.agentId)
+        )
+        let curatedWsIds = Set(
+            project.workspaces
+                .filter { $0.isCurated && !$0.workspaceId.isEmpty }
+                .map(\.workspaceId)
+        )
+        var hiddenMap: [String: Bool] = [
+            "\(hid)::\(OrbitPathLogic.normalizePath(project.primaryCwd))": true
+        ]
+        for dir in dirs {
+            hiddenMap["\(hid)::\(OrbitPathLogic.normalizePath(dir))"] = true
+        }
+        if selectedHostId == hid, let selAgent = selectedAgentId, agentIds.contains(selAgent) {
+            selectedAgentId = nil
+            agentStage = nil
+            agentStageHostId = nil
+            agentStageScopeKey = nil
+        }
+        var removedPinnedIds = Set<String>()
+        if let pinnedId = project.pinnedProjectId, !pinnedId.isEmpty {
+            removedPinnedIds.insert(pinnedId)
+        }
+        for pinned in projects where pinned.hostId == hid {
+            let matched = pinned.directories.contains { pDir in
+                OrbitPathLogic.areCanonicalPathsEqual(project.primaryCwd, pDir)
+                    || dirs.contains(where: { OrbitPathLogic.areCanonicalPathsEqual($0, pDir) })
+            }
+            if matched {
+                removedPinnedIds.insert(pinned.projectId)
+            }
+        }
+        let normActive = OrbitPathLogic.normalizePath(activeCwd)
+        let activeMatchesRemovedDir = dirs.contains { dir in
+            let normDir = OrbitPathLogic.normalizePath(dir)
+            return OrbitPathLogic.areCanonicalPathsEqual(normDir, normActive)
+                || (!normDir.isEmpty && normDir != "/" && normActive.hasPrefix(normDir + "/"))
+        }
+        if selectedHostId == hid, activeMatchesRemovedDir {
+            let fallback = (sidebarView?.projects ?? []).first(where: {
+                $0.id != project.id
+                    && !$0.isHomeWorkspace
+                    && hiddenMap["\($0.hostId)::\(OrbitPathLogic.normalizePath($0.primaryCwd))"] != true
+            })
+            startNewSessionDraft(cwd: fallback?.primaryCwd ?? "~", hostId: fallback?.hostId ?? hid)
+        }
+        updateUiPreferencesPatch(
+            FfiClientUiPreferencesPatch(
+                collapsedProjectIds: [project.id: false],
+                hiddenProjectKeys: hiddenMap
+            )
+        )
+        let pinnedIdsSnapshot = removedPinnedIds
+        coreWriteQueue.async { [weak self] in
+            for aid in agentIds {
+                core.archiveAgent(hostId: hid, agentId: aid)
+            }
+            for wsId in curatedWsIds {
+                core.archiveWorkspace(hostId: hid, workspaceId: wsId, keepAgentsUnclassified: false)
+            }
+            for pid in pinnedIdsSnapshot {
+                try? core.removeProject(projectId: pid)
+            }
+            Task { @MainActor [weak self] in
+                guard let self, self.core === core else { return }
+                self.reloadFleet()
+                self.reloadHostDetail(hid)
+                self.refreshSidebar()
+                self.showToast(OrbitL10n.tr("Removed project"))
+            }
+        }
+    }
+
     public func renameSidebarProject(_ project: FfiSidebarProjectGroup, newName: String) {
         let clean = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }

@@ -105,8 +105,20 @@ final class OrbitMacStageConversationController {
     /// Non-observed hook invoked by `OrbitStageContainerViewController` immediately before a
     /// split-pane width transition changes the reading column width so `OrbitMacScrollViewObserver`
     /// preserves the user's exact visible turn anchor without triggering any SwiftUI invalidation.
+    @ObservationIgnored var scrollObserverOnPrepareForWidthTransition: (() -> Void)?
+    @ObservationIgnored var scrollObserverOnDidEndWidthTransition: (() -> Void)?
     @ObservationIgnored var onPrepareForWidthTransition: (() -> Void)?
     @ObservationIgnored var onDidEndWidthTransition: (() -> Void)?
+
+    func notifyPrepareForWidthTransition() {
+        scrollObserverOnPrepareForWidthTransition?()
+        onPrepareForWidthTransition?()
+    }
+
+    func notifyDidEndWidthTransition() {
+        scrollObserverOnDidEndWidthTransition?()
+        onDidEndWidthTransition?()
+    }
     /// Non-observed hook invoked immediately before idle progressive backfill mounts turns above
     /// a scrolled-up viewport so `OrbitMacScrollViewObserver` preserves exact visual anchor position.
     @ObservationIgnored var onPrepareForWindowMaterialize: (() -> Void)?

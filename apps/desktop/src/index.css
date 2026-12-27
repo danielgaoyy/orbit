@@ -636,6 +636,7 @@ html:not(.orbit-mac).dark .orbit-native-scroll {
 
 .orbit-heavy-block-settled {
   contain: layout style paint;
+  content-visibility: auto;
 }
 
 .tabular-nums {

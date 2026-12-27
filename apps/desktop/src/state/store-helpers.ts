@@ -1137,3 +1137,64 @@ export function syncStageRunningSubagentMeta(
   }
   return nextMap;
 }
+
+const MAX_TERMINAL_TAIL_CHUNKS = 96;
+const MAX_TERMINAL_TAIL_BYTES = 128 * 1024;
+
+export function pushBoundedTerminalChunk(
+  ch: { chunks: Uint8Array[]; totalBytes?: number },
+  bytes: Uint8Array,
+): void {
+  ch.chunks.push(bytes);
+  let total = (ch.totalBytes ?? 0) + bytes.byteLength;
+  while (
+    ch.chunks.length > 1 &&
+    (ch.chunks.length > MAX_TERMINAL_TAIL_CHUNKS || total > MAX_TERMINAL_TAIL_BYTES)
+  ) {
+    const dropped = ch.chunks.shift();
+    if (dropped) {
+      total = Math.max(0, total - dropped.byteLength);
+    }
+  }
+  ch.totalBytes = total;
+}
+
+export function createTimelineSignalBus(): {
+  notify(hostId: string, agentId: string): void;
+  wait(tlKey: string, timeoutMs: number): Promise<void>;
+} {
+  const waiters = new Map<string, Set<() => void>>();
+  return {
+    notify(hostId, agentId) {
+      const tlKey = `${hostId}::${agentId}`;
+      const set = waiters.get(tlKey);
+      if (!set || set.size === 0) return;
+      waiters.delete(tlKey);
+      for (const wake of set) wake();
+    },
+    wait(tlKey, timeoutMs) {
+      if (timeoutMs <= 0) return Promise.resolve();
+      return new Promise((resolve) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          const cur = waiters.get(tlKey);
+          if (cur) {
+            cur.delete(finish);
+            if (cur.size === 0) waiters.delete(tlKey);
+          }
+          resolve();
+        };
+        const timer = setTimeout(finish, timeoutMs);
+        let set = waiters.get(tlKey);
+        if (!set) {
+          set = new Set();
+          waiters.set(tlKey, set);
+        }
+        set.add(finish);
+      });
+    },
+  };
+}

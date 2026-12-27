@@ -1517,30 +1517,32 @@ fun OrbitInlineMediaBlock(
                         .clickable(enabled = mediaCtx != null, role = Role.Button) {
                             val ctx = mediaCtx ?: return@clickable
                             haptics.perform(OrbitHapticTier.SELECTION)
-                            val rawStreamUrl = if (
+                            val openResolvedUrl: (String?) -> Unit = { rawStreamUrl ->
+                                val streamUrl = if (rawStreamUrl != null && normalizedKind == OrbitNativeMediaKind.VIDEO) {
+                                    OrbitPromptImageCache.appendLoopbackMediaVariantQuery(rawStreamUrl, "stream=preview")
+                                } else {
+                                    rawStreamUrl
+                                }
+                                if (!streamUrl.isNullOrBlank()) {
+                                    ctx.onOpenMedia(
+                                        OrbitNativeMediaRequest(
+                                            kind = normalizedKind,
+                                            hostId = ctx.hostId,
+                                            cwd = ctx.cwd,
+                                            path = cleanUrl,
+                                            title = displayTitle,
+                                            streamUrl = streamUrl,
+                                        ),
+                                    )
+                                }
+                            }
+                            if (
                                 cleanUrl.startsWith("http://", ignoreCase = true) ||
                                 cleanUrl.startsWith("https://", ignoreCase = true)
                             ) {
-                                cleanUrl
+                                openResolvedUrl(cleanUrl)
                             } else {
-                                ctx.store.resolveMediaUrl(ctx.hostId, ctx.cwd, cleanUrl)?.url
-                            }
-                            val streamUrl = if (rawStreamUrl != null && normalizedKind == OrbitNativeMediaKind.VIDEO) {
-                                OrbitPromptImageCache.appendLoopbackMediaVariantQuery(rawStreamUrl, "stream=preview")
-                            } else {
-                                rawStreamUrl
-                            }
-                            if (!streamUrl.isNullOrBlank()) {
-                                ctx.onOpenMedia(
-                                    OrbitNativeMediaRequest(
-                                        kind = normalizedKind,
-                                        hostId = ctx.hostId,
-                                        cwd = ctx.cwd,
-                                        path = cleanUrl,
-                                        title = displayTitle,
-                                        streamUrl = streamUrl,
-                                    ),
-                                )
+                                ctx.store.resolveMediaUrlAsync(ctx.hostId, ctx.cwd, cleanUrl, openResolvedUrl)
                             }
                         },
                 ) {

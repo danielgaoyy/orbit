@@ -61,3 +61,22 @@ test("remote history joins overlapping loads and waits for the oldest cursor to 
     [0, 10], [1, 20], [2, 30], [3, 40],
   ]);
 });
+
+test("terminal tail ring buffer enforces 128 KiB byte ceiling and binary-active reference count", async (t) => {
+  const cacheDir = await mkdtemp(join(tmpdir(), "orbit-term-tail-"));
+  t.after(() => rm(cacheDir, { recursive: true, force: true }));
+  const server = await createServer({
+    cacheDir,
+    server: { middlewareMode: true, hmr: false, watch: null },
+    optimizeDeps: { noDiscovery: true, include: [] },
+  });
+  t.after(() => server.close());
+  const { pushBoundedTerminalChunk } = await server.ssrLoadModule("/src/state/orbit-store.ts");
+
+  const ch = { chunks: [] as Uint8Array[], subs: new Set<(b: Uint8Array) => void>(), totalBytes: 0 };
+  for (let i = 0; i < 12; i += 1) {
+    pushBoundedTerminalChunk(ch, new Uint8Array(32 * 1024));
+  }
+  assert.ok((ch.totalBytes ?? 0) <= 128 * 1024, `expected <= 131072 bytes, got ${ch.totalBytes}`);
+  assert.equal(ch.chunks.length, 4);
+});

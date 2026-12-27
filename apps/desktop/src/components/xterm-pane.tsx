@@ -123,6 +123,40 @@ export function XtermPane({
   const lastSizeRef = useRef<{ cols: number; rows: number }>({ cols: 0, rows: 0 });
   const resizeTimerRef = useRef<number | null>(null);
   const isFocusedRef = useRef<boolean>(false);
+  const visibleAndActiveRef = useRef<boolean>(active && visible);
+  visibleAndActiveRef.current = active && visible;
+
+  const detachWebglAddon = useCallback(() => {
+    const addon = webglAddonRef.current;
+    if (!addon) return;
+    webglAddonRef.current = null;
+    try {
+      addon.dispose();
+    } catch {
+      // ignore disposal errors after context loss
+    }
+  }, []);
+
+  const attachWebglAddonIfVisible = useCallback((term: Terminal | null) => {
+    if (!term || !visibleAndActiveRef.current || webglAddonRef.current) return;
+    try {
+      const addon = new WebglAddon();
+      addon.onContextLoss(() => {
+        if (webglAddonRef.current === addon) {
+          webglAddonRef.current = null;
+        }
+        try {
+          addon.dispose();
+        } catch {
+          // ignore disposal errors after context loss
+        }
+      });
+      term.loadAddon(addon);
+      webglAddonRef.current = addon;
+    } catch {
+      // Fallback to DOM renderer when WebGL2 is unavailable
+    }
+  }, []);
 
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState("");
@@ -414,24 +448,7 @@ export function XtermPane({
     const fitAddon = new FitAddon();
     term.loadAddon(fitAddon);
     term.open(el);
-
-    let webglAddon: WebglAddon | null = null;
-    try {
-      webglAddon = new WebglAddon();
-      webglAddon.onContextLoss(() => {
-        try {
-          webglAddon?.dispose();
-        } catch {
-          // ignore disposal errors after context loss
-        }
-        webglAddon = null;
-        webglAddonRef.current = null;
-      });
-      term.loadAddon(webglAddon);
-      webglAddonRef.current = webglAddon;
-    } catch {
-      // Fallback to DOM renderer when WebGL2 is unavailable
-    }
+    attachWebglAddonIfVisible(term);
 
     // Register Cmd/Ctrl+Click link provider for URLs and file:line references
     const linkDisposable = term.registerLinkProvider({
@@ -693,15 +710,43 @@ export function XtermPane({
       }
     };
 
+    const activeBinarySubIds = new Set<string>();
+    const addBinaryActiveSub = (subId: string) => {
+      if (detached || disposed || !subId.trim() || activeBinarySubIds.has(subId)) return;
+      activeBinarySubIds.add(subId);
+      orbitActions.setTerminalBinaryActive(hostId, slot, true);
+    };
+    const removeBinaryActiveSub = (subId: string) => {
+      if (activeBinarySubIds.delete(subId)) {
+        orbitActions.setTerminalBinaryActive(hostId, slot, false);
+      }
+    };
+    const clearAllBinaryActiveSubs = () => {
+      const count = activeBinarySubIds.size;
+      if (count === 0) return;
+      activeBinarySubIds.clear();
+      for (let i = 0; i < count; i += 1) {
+        orbitActions.setTerminalBinaryActive(hostId, slot, false);
+      }
+    };
+
     const streamController = createXtermStreamController({
       isTauri: isTauriRuntime(),
       hostId,
       terminalId: effectiveTerminalId,
       slot,
       detached,
-      subscribeBinary: (h, tid, onChunk, s) =>
-        orbitIpc.subscribeTerminalBinary(h, tid, onChunk, s),
-      unsubscribeBinary: (subId) => orbitIpc.unsubscribeTerminalBinary(subId),
+      subscribeBinary: async (h, tid, onChunk, s) => {
+        const subId = await orbitIpc.subscribeTerminalBinary(h, tid, onChunk, s);
+        if (typeof subId === "string" && subId.trim().length > 0) {
+          addBinaryActiveSub(subId);
+        }
+        return subId;
+      },
+      unsubscribeBinary: (subId) => {
+        removeBinaryActiveSub(subId);
+        return orbitIpc.unsubscribeTerminalBinary(subId);
+      },
       subscribeLegacySlot: (h, s, onChunk) =>
         orbitActions.subscribeTerminalSlot(h, s, onChunk),
       onChunk: enqueueBinaryChunk,
@@ -782,20 +827,16 @@ export function XtermPane({
       syncPasteTarget(false);
       dataDisposable.dispose();
       streamController.dispose();
+      clearAllBinaryActiveSubs();
       if (streamControllerRef.current === streamController) {
         streamControllerRef.current = null;
       }
-      try {
-        webglAddon?.dispose();
-      } catch {
-        // ignore
-      }
-      webglAddonRef.current = null;
+      detachWebglAddon();
       term.dispose();
       termRef.current = null;
       fitRef.current = null;
     };
-  }, [hostId, cwd, effectiveTerminalId, slot, detached, syncRemoteSize]);
+  }, [hostId, cwd, effectiveTerminalId, slot, detached, syncRemoteSize, attachWebglAddonIfVisible, detachWebglAddon]);
 
   // Dynamically update live xterm palette & typography when preferences change
   useEffect(() => {
@@ -855,9 +896,11 @@ export function XtermPane({
   ]);
 
   // Re-fit, sync remote PTY size, and focus when this persistent tab becomes visible/active;
-  // also release terminal focus whenever hidden or deactivated (React does not fire blur on hide).
+  // also release WebGL context & terminal focus whenever hidden or deactivated so background
+  // terminal tabs never exhaust Chromium's 16-context WebGL2 limit.
   useEffect(() => {
     if (!active || !visible) {
+      detachWebglAddon();
       if (isFocusedRef.current) {
         isFocusedRef.current = false;
         if (!detached) {
@@ -866,6 +909,7 @@ export function XtermPane({
       }
       return;
     }
+    attachWebglAddonIfVisible(termRef.current);
     const id = requestAnimationFrame(() => {
       fitRef.current?.fit();
       if (termRef.current) {
@@ -876,7 +920,7 @@ export function XtermPane({
       }
     });
     return () => cancelAnimationFrame(id);
-  }, [active, isFocusedPane, visible, detached, syncRemoteSize]);
+  }, [active, isFocusedPane, visible, detached, syncRemoteSize, attachWebglAddonIfVisible, detachWebglAddon]);
 
   const handleWrapperKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLDivElement>) => {

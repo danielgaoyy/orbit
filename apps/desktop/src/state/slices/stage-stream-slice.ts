@@ -715,11 +715,12 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
           if (!started) {
             return 0;
           }
-          // Immediately pull once (instant for local SQLite replica hits), then wait cleanly
-          // with adaptive backoff up to 6s so high-latency remote Relay pages never bail at 1s.
+          // Immediately pull once (instant for local SQLite replica hits), then await
+          // event-driven `timeline_changed` notifications (with exponential safety fallback up to
+          // 800ms / 6s deadline) so high-latency remote Relay pages never busy-poll 50+ IPC calls.
           const deadlineMs = Date.now() + 6000;
-          let sleepMs = 25;
-          while (Date.now() < deadlineMs) {
+          let sleepMs = 40;
+          while (true) {
             await ctx.actions.pullStageDelta(hostId, agentId);
             const refreshed = getState().stages[tlKey];
             if (!refreshed) return 0;
@@ -727,8 +728,10 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
             // Streaming can append turns while the remote page is still pending.
             if (oldest > 0 && oldest < prevOldest) return 1;
             if (!refreshed.has_older_history) return 0;
-            await new Promise((resolve) => setTimeout(resolve, sleepMs));
-            sleepMs = Math.min(120, Math.round(sleepMs * 1.35));
+            const remainingMs = deadlineMs - Date.now();
+            if (remainingMs <= 0) break;
+            await ctx.waitForTimelineSignal(tlKey, Math.min(sleepMs, remainingMs));
+            sleepMs = Math.min(800, Math.round(sleepMs * 2.2));
           }
           return 0;
         }

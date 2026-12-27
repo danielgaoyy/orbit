@@ -2226,21 +2226,22 @@ internal fun WorkspaceFileContent(
                             )
                             FilledTonalButton(
                                 onClick = {
-                                    val rawStreamUrl = store.resolveMediaUrl(host, cwd, path)?.url
-                                    val streamUrl = if (rawStreamUrl != null && mediaKind == OrbitNativeMediaKind.VIDEO) {
-                                        OrbitPromptImageCache.appendLoopbackMediaVariantQuery(rawStreamUrl, "stream=preview")
-                                    } else {
-                                        rawStreamUrl
-                                    }
-                                    if (!streamUrl.isNullOrBlank()) {
-                                        nativeMediaOverlay = OrbitNativeMediaRequest(
-                                            kind = mediaKind,
-                                            hostId = host,
-                                            cwd = cwd,
-                                            path = path,
-                                            title = path.substringAfterLast('/'),
-                                            streamUrl = streamUrl,
-                                        )
+                                    store.resolveMediaUrlAsync(host, cwd, path) { rawStreamUrl ->
+                                        val streamUrl = if (rawStreamUrl != null && mediaKind == OrbitNativeMediaKind.VIDEO) {
+                                            OrbitPromptImageCache.appendLoopbackMediaVariantQuery(rawStreamUrl, "stream=preview")
+                                        } else {
+                                            rawStreamUrl
+                                        }
+                                        if (!streamUrl.isNullOrBlank()) {
+                                            nativeMediaOverlay = OrbitNativeMediaRequest(
+                                                kind = mediaKind,
+                                                hostId = host,
+                                                cwd = cwd,
+                                                path = path,
+                                                title = path.substringAfterLast('/'),
+                                                streamUrl = streamUrl,
+                                            )
+                                        }
                                     }
                                 },
                             ) {

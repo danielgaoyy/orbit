@@ -499,4 +499,5 @@ export interface OrbitStoreContext {
 
   readonly fileLoadSeqByKey: Map<string, number>;
   bumpFileLoadSeq(cKey: string): number;
+  waitForTimelineSignal(tlKey: string, timeoutMs: number): Promise<void>;
 }

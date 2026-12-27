@@ -232,7 +232,12 @@ final class OrbitPromptImageCache {
             return await existingTask.value
         }
 
-        let resolvedDirectUrl = resolvedMediaUrl(hostId: hostId, cwd: cwd, path: trimmedPath)
+        let lowerPath = trimmedPath.lowercased()
+        let inlineHttpUrl: URL? =
+            (lowerPath.hasPrefix("https://") || lowerPath.hasPrefix("http://"))
+            ? URL(string: trimmedPath)
+            : nil
+        let capturedResolver = inlineHttpUrl == nil ? mediaUrlResolver : nil
         let allowDirectLocalRead = Self.canReadLocalFilesystemPath(
             trimmedPath,
             hostId: hostId,
@@ -258,6 +263,18 @@ final class OrbitPromptImageCache {
                 if let localDecoded {
                     return localDecoded
                 }
+            }
+
+            // Resolve UniFFI loopback media URL off `@MainActor` so 120Hz Stage scrolling never blocks on FFI.
+            let resolvedDirectUrl: URL?
+            if let inlineHttpUrl {
+                resolvedDirectUrl = inlineHttpUrl
+            } else if let capturedResolver {
+                resolvedDirectUrl = await Task.detached(priority: .userInitiated) {
+                    capturedResolver(hostId, cwd, trimmedPath)
+                }.value
+            } else {
+                resolvedDirectUrl = nil
             }
 
             // Ultra-fast zero-Base64 loopback HTTP Range URL (backed by Rust disk cache -> zero double-fetch).

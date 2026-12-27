@@ -947,6 +947,8 @@ export interface AutoGitRefreshGate {
 export interface TerminalStreamChannel {
   chunks: Uint8Array[];
   subs: Set<(bytes: Uint8Array) => void>;
+  totalBytes?: number;
+  binaryActiveCount?: number;
 }
 
 export interface PendingDraftCreateState {

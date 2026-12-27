@@ -127,7 +127,7 @@ if [ "$SKIP_RUST" -eq 0 ]; then
   bash "$ROOT_DIR/scripts/build-apple-xcframework.sh" "${XCF_ARGS[@]}"
   if [ -z "$CLI_BIN" ]; then
     echo "==> Building Release orbit CLI sidecar (aarch64-apple-darwin)..."
-    cargo build --release -p orbit-cli --target aarch64-apple-darwin --manifest-path "$ROOT_DIR/Cargo.toml"
+    CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="${CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS:-} -C force-unwind-tables=no" cargo build --release -p orbit-cli --target aarch64-apple-darwin --manifest-path "$ROOT_DIR/Cargo.toml"
     CLI_BIN="${CARGO_TARGET_DIR:-$ROOT_DIR/target}/aarch64-apple-darwin/release/orbit"
   fi
 fi

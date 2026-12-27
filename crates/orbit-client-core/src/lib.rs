@@ -7,7 +7,9 @@
 //! - `0ms` instant-open local SQLite WAL replica cache with monotonic `since_seq` catch-up
 //! - Pure-Rust streaming Markdown AST, `syntect` syntax highlighting, Git diff model, and VT100 terminal grid
 
-#[cfg(feature = "native")]
+#![cfg_attr(not(feature = "app-core"), allow(dead_code))]
+
+#[cfg(feature = "app-core")]
 pub mod app_core;
 pub mod catalog;
 #[cfg(feature = "native")]
@@ -122,7 +124,7 @@ pub mod local_daemon;
 #[cfg(feature = "native")]
 pub mod logging;
 pub mod math;
-#[cfg(feature = "native")]
+#[cfg(feature = "app-core")]
 pub(crate) mod media_server;
 pub mod personal_agent;
 #[cfg(feature = "native")]
@@ -139,7 +141,7 @@ pub use viewmodel::{HostConnectionState, HostRouteMode, SavedHostProfile};
 
 #[cfg(feature = "native")]
 mod native;
-#[cfg(feature = "native")]
+#[cfg(feature = "app-core")]
 pub(crate) use native::OutboxSendError;
 #[cfg(feature = "native")]
 pub use native::*;

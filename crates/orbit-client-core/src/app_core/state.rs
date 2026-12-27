@@ -631,23 +631,7 @@ pub(super) const MAX_GLOBAL_CACHED_TIMELINES: usize = 16;
 #[cfg(not(any(target_os = "ios", target_os = "android", target_env = "ohos")))]
 pub(super) const MAX_GLOBAL_CACHED_TIMELINES: usize = 24;
 
-#[derive(Default)]
-pub(crate) struct StageMarkdownCaches {
-    pub(crate) settled: crate::viewmodel::SettledMarkdownCache,
-    pub(crate) streaming: crate::viewmodel::StreamingMarkdownCache,
-}
-
-impl StageMarkdownCaches {
-    pub(crate) fn clear(&mut self) {
-        self.settled.clear();
-        self.streaming.clear();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.settled.is_empty() && self.streaming.is_empty()
-    }
-}
+pub(crate) use crate::viewmodel::StageMarkdownCaches;
 
 pub(super) type PendingArtifactListEntry = (
     bool,

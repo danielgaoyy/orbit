@@ -55,6 +55,7 @@ const WATCH_REGISTER_CHANNEL_CAPACITY: usize = 256;
 
 /// Noisy directories ignored anywhere inside a watched workspace tree.
 const IGNORED_DIR_COMPONENTS: &[&str] = &[
+    ".orbit-dev",
     "target",
     "node_modules",
     "dist",
@@ -2272,5 +2273,28 @@ mod tests {
 
         mgr.unwatch_workspace("ws_rec");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classify_watched_path_ignores_nested_orbit_dev_worktrees_but_allows_direct_worktree_root() {
+        let repo_root = Path::new("/repo/orbit");
+        assert!(
+            classify_watched_path_with_case(
+                repo_root,
+                Path::new("/repo/orbit/.orbit-dev/wave2-perf/crates/lib.rs"),
+                false,
+            )
+            .is_none(),
+            "nested .orbit-dev worktree inside watched parent repo must be ignored"
+        );
+
+        let direct_wt_root = Path::new("/repo/orbit/.orbit-dev/wave2-perf");
+        let direct_change = classify_watched_path_with_case(
+            direct_wt_root,
+            Path::new("/repo/orbit/.orbit-dev/wave2-perf/crates/lib.rs"),
+            false,
+        )
+        .expect("file inside directly watched .orbit-dev worktree root must still classify");
+        assert_eq!(direct_change.rel_path, "crates/lib.rs");
     }
 }

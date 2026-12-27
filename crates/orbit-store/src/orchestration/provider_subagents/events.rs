@@ -349,12 +349,14 @@ impl OrbitStore {
         let conn = self.read_conn()?;
         // Read in index order until we have one *decodable* event beyond the page.
         // Older binaries can encounter payload variants written by a newer daemon.
-        let mut stmt = conn.prepare(
+        // Every legacy row has `updated_seq` backfilled to `seq` at schema init and every write
+        // populates `updated_seq >= seq`, allowing `idx_psub_events_updated` range seeks directly.
+        let mut stmt = conn.prepare_cached(
             "SELECT seq, timestamp, payload_json
              FROM provider_subagent_events
              WHERE parent_agent_id = ?1
                AND subagent_id = ?2
-               AND COALESCE(updated_seq, seq) > ?3
+               AND updated_seq > ?3
                AND seq > ?4
              ORDER BY seq ASC",
         )?;

@@ -12,17 +12,24 @@
 use std::fs;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+#[cfg(feature = "app-core")]
 use std::sync::Arc;
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use orbit_crypto::{constant_time_eq, generate_random_vault_key};
+use orbit_crypto::constant_time_eq;
+#[cfg(any(test, feature = "app-core"))]
+use orbit_crypto::generate_random_vault_key;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{UnixListener, UnixStream};
+#[cfg(any(test, feature = "app-core"))]
+use tokio::net::UnixListener;
+use tokio::net::UnixStream;
+#[cfg(feature = "app-core")]
 use tokio::sync::Notify;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+#[cfg(feature = "app-core")]
 use crate::app_core::OrbitAppCore;
 
 /// Environment variable carrying the `0600` Unix socket path to `orbit term-relay`.
@@ -282,6 +289,7 @@ pub fn validate_socket_before_connect(socket_path: &Path) -> Result<u32, String>
 ///
 /// Dropping this handle cancels the background pump, unsubscribes its `TerminalBinaryReceiver`,
 /// and unlinks the Unix socket without ever terminating the remote/local `orbit shim`.
+#[cfg(feature = "app-core")]
 pub struct TermRelayHandle {
     relay_id: String,
     socket_path: PathBuf,
@@ -290,6 +298,7 @@ pub struct TermRelayHandle {
     task: tokio::task::JoinHandle<()>,
 }
 
+#[cfg(feature = "app-core")]
 impl std::fmt::Debug for TermRelayHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TermRelayHandle")
@@ -300,6 +309,7 @@ impl std::fmt::Debug for TermRelayHandle {
     }
 }
 
+#[cfg(feature = "app-core")]
 impl TermRelayHandle {
     pub fn relay_id(&self) -> &str {
         &self.relay_id
@@ -496,6 +506,7 @@ impl TermRelayHandle {
     }
 }
 
+#[cfg(feature = "app-core")]
 impl Drop for TermRelayHandle {
     fn drop(&mut self) {
         self.shutdown.notify_waiters();

@@ -2349,6 +2349,7 @@ mod tests {
         assert!(blocks[2].code.contains("```rust"));
     }
 
+    #[cfg(feature = "app-core")]
     #[test]
     fn app_core_exports_full_persisted_replica_and_code_blocks_multi_host() {
         let dir =
@@ -2609,6 +2610,7 @@ mod tests {
         assert!(md.contains("> **Notice (warn)**: First notice line\n> Second notice line\n"));
     }
 
+    #[cfg(feature = "app-core")]
     #[test]
     fn merge_persisted_and_memory_preserves_middle_gaps_and_dedups_optimistic_prompts() {
         let persisted = vec![

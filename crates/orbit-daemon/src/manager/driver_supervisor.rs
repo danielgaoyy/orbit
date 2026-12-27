@@ -1018,6 +1018,29 @@ impl AgentOrchestrator {
             }
         }
 
+        // Ensure OS filesystem watching is active whenever a driver starts or resumes (e.g.,
+        // waking a previously `Closed` session whose workspace watch was released while idle).
+        if summary.archived_at.is_none()
+            && !summary.workspace_id.trim().is_empty()
+            && let Some(watcher) = self.workspace_watcher.read().await.clone()
+        {
+            let ws_id = summary.workspace_id.clone();
+            let fallback_cwd = summary.cwd.clone();
+            let watch_cwd = self
+                .with_store(move |s| {
+                    s.get_workspace(&ws_id)
+                        .ok()
+                        .flatten()
+                        .filter(|ws| ws.archived_at.is_none())
+                        .map(|ws| ws.cwd)
+                })
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(fallback_cwd);
+            watcher.watch_workspace_async(&summary.workspace_id, Path::new(&watch_cwd));
+        }
+
         Ok(cmd_tx)
     }
 

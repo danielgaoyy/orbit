@@ -206,6 +206,8 @@ jobs:
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
       CARGO_INCREMENTAL: "0"
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: "-C force-unwind-tables=no"
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: "-C force-unwind-tables=no"
     steps:
       - uses: actions/checkout@v4
       - name: Install musl-tools, WebKit2GTK 4.1 dependencies & fast lld linker
@@ -276,6 +278,7 @@ jobs:
       HOMEBREW_NO_AUTO_UPDATE: "1"
       HOMEBREW_NO_INSTALL_CLEANUP: "1"
       CARGO_INCREMENTAL: "0"
+      CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS: "-C force-unwind-tables=no"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -311,12 +314,15 @@ jobs:
       - name: Build Release OrbitCoreFFI & orbit CLI together (shared deps)
         run: |
           set -euo pipefail
-          # Compile both crates in one Cargo graph so ~85% of dependencies build once and Tauri
-          # reuses the resulting `orbit` sidecar without rebuilding it.
+          # Compile in two sequential invocations sharing `$CARGO_TARGET_DIR` + target-scoped
+          # `CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS` so ~98% of dependencies build once
+          # (preserving Phase 2 Tauri crate fingerprints) while `orbit-cli` stays free of
+          # `orbit-client-core/app-core` (`syntect` / `diagram-renderer`) feature unification.
           cargo build --release --target aarch64-apple-darwin \
             -p orbit-ffi-uniffi \
-            -p orbit-cli \
             --features orbit-ffi-uniffi/desktop-ffi
+          cargo build --release --target aarch64-apple-darwin \
+            -p orbit-cli
       - name: Warm Tauri desktop & iOS release crate caches (warm_caches_only)
         if: ${{ inputs.warm_caches_only == true }}
         run: |

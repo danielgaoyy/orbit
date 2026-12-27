@@ -2383,12 +2383,31 @@ pub(crate) fn find_settled_streaming_split(markdown: &str) -> usize {
     last_safe_split
 }
 
+#[derive(Default)]
+pub(crate) struct StageMarkdownCaches {
+    pub(crate) settled: SettledMarkdownCache,
+    pub(crate) streaming: StreamingMarkdownCache,
+}
+
+impl StageMarkdownCaches {
+    #[cfg_attr(not(feature = "app-core"), allow(dead_code))]
+    pub(crate) fn clear(&mut self) {
+        self.settled.clear();
+        self.streaming.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.settled.is_empty() && self.streaming.is_empty()
+    }
+}
+
 enum MarkdownCacheAccess<'a> {
     Exclusive {
         settled: &'a mut SettledMarkdownCache,
         streaming: &'a mut StreamingMarkdownCache,
     },
-    Shared(&'a std::sync::Mutex<crate::app_core::StageMarkdownCaches>),
+    Shared(&'a std::sync::Mutex<StageMarkdownCaches>),
 }
 
 impl MarkdownCacheAccess<'_> {
@@ -2585,7 +2604,7 @@ pub(crate) fn render_timeline_event_view_with_shared_caches(
     all_resolved_questions: &HashMap<String, Vec<Vec<String>>>,
     delivery_updates: &HashMap<String, AgentMessageDeliveryFold>,
     highlight_diff: bool,
-    markdown_caches: &std::sync::Mutex<crate::app_core::StageMarkdownCaches>,
+    markdown_caches: &std::sync::Mutex<StageMarkdownCaches>,
 ) -> Option<TimelineItemView> {
     render_timeline_event_view_in_session_core(
         agent_id,
@@ -2638,7 +2657,7 @@ pub(crate) fn render_timeline_event_view_in_session_with_shared_caches(
     all_resolved_questions: &HashMap<String, Vec<Vec<String>>>,
     delivery_updates: &HashMap<String, AgentMessageDeliveryFold>,
     highlight_diff: bool,
-    markdown_caches: &std::sync::Mutex<crate::app_core::StageMarkdownCaches>,
+    markdown_caches: &std::sync::Mutex<StageMarkdownCaches>,
     agent_message_ctx: &crate::stage::AgentMessageRenderContext,
 ) -> Option<TimelineItemView> {
     render_timeline_event_view_in_session_core(
@@ -4337,9 +4356,7 @@ mod tests {
 
     #[test]
     fn shared_streaming_markdown_cache_parses_unlocked_and_prevents_stale_regression() {
-        let shared = std::sync::Arc::new(std::sync::Mutex::new(
-            crate::app_core::StageMarkdownCaches::default(),
-        ));
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(StageMarkdownCaches::default()));
         let doc = "First paragraph.\n\n```rust\nfn work() -> usize { 7 }\n```\n\nTrailing streaming summary...";
 
         std::thread::scope(|scope| {

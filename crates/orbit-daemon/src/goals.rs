@@ -5016,6 +5016,9 @@ mod tests {
         );
 
         runtime.goals.shutdown_all().await;
+        for aid in ["ag_owner", "ag_child", "ag_attacker"] {
+            let _ = runtime.orchestrator.kill_agent(aid).await;
+        }
         let _ = std::fs::remove_dir_all(&home);
     }
 

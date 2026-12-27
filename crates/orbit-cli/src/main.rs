@@ -316,8 +316,15 @@ fn main_impl() -> anyhow::Result<()> {
     let cli = Cli::from_arg_matches(&matches)?;
 
     // Only spawn the multi-threaded server runtime for foreground `orbit daemon` / `orbit relay`.
+    // Keep 8 MiB on Windows where recursive Win32 ACL / provider spawn call frames run deeper;
+    // on Unix, 2 MiB per Tokio worker saves 60 MiB of thread stack VmSize across 10 workers.
+    let daemon_stack_bytes = if cfg!(windows) {
+        8 * 1024 * 1024
+    } else {
+        2 * 1024 * 1024
+    };
     let server_stack_bytes = match &cli.command {
-        Commands::Daemon(DaemonArgs { action: None, .. }) => Some(8 * 1024 * 1024),
+        Commands::Daemon(DaemonArgs { action: None, .. }) => Some(daemon_stack_bytes),
         Commands::Relay(RelayArgs { action: None, .. }) => Some(2 * 1024 * 1024),
         _ => None,
     };

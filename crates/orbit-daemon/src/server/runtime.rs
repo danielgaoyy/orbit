@@ -1072,7 +1072,9 @@ impl DaemonRuntime {
         drop(self.lsp.spawn_idle_reaper());
         drop(self.browser.spawn_idle_reaper());
 
-        // 4a. Start OS-native debounced file watching for existing non-background active workspace roots
+        // 4a. Start OS-native debounced file watching only for workspaces currently hosting active
+        // (non-archived, non-Closed) sessions; idle historical workspaces activate lazily when a
+        // session starts/unarchives or a workspace is explicitly created/unarchived.
         if let Ok(active_workspaces) = crate::manager::with_store(&self.store, |s| {
             let active_agent_ws: std::collections::HashSet<String> = s
                 .list_agents_filtered(None, false, true, None)
@@ -1084,7 +1086,7 @@ impl DaemonRuntime {
             s.list_workspaces_filtered(false, true)
                 .unwrap_or_default()
                 .into_iter()
-                .filter(|w| !w.background || active_agent_ws.contains(&w.workspace_id))
+                .filter(|w| active_agent_ws.contains(&w.workspace_id))
                 .filter_map(|w| {
                     let p = PathBuf::from(&w.cwd);
                     p.is_dir().then_some((w.workspace_id, p))

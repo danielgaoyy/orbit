@@ -4602,6 +4602,7 @@ mod tests {
         assert_ne!(resolved, "orbit-host");
     }
 
+    #[cfg(feature = "app-core")]
     #[test]
     #[ignore]
     fn live_devbox_ssh_one_click_e2e() {

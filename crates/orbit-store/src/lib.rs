@@ -122,11 +122,18 @@ pub(crate) const READ_POOL_SIZE: usize = 2;
 #[cfg(not(any(target_os = "ios", target_os = "android", target_env = "ohos")))]
 pub(crate) const READ_POOL_SIZE: usize = 4;
 
-/// Per-connection SQLite page cache ceiling in KiB (`PRAGMA cache_size = -N`).
+/// Per-connection SQLite page cache ceiling in KiB (`PRAGMA cache_size = -N`) for the primary
+/// write connection.
 #[cfg(any(target_os = "ios", target_os = "android", target_env = "ohos"))]
 pub(crate) const SQLITE_CACHE_SIZE_KIB: i64 = 4_000;
 #[cfg(not(any(target_os = "ios", target_os = "android", target_env = "ohos")))]
 pub(crate) const SQLITE_CACHE_SIZE_KIB: i64 = 16_000;
+
+/// Per-connection SQLite user-space page cache ceiling in KiB for pooled read-only WAL connections.
+/// Because desktop/server and Android/HarmonyOS read connections already map up to 256 MiB / 32 MiB
+/// directly from the OS page cache via `PRAGMA mmap_size`, keeping each reader's private heap cache
+/// at 4 MiB saves up to 48 MiB of redundant `RssAnon` across the 4-reader pool.
+pub(crate) const SQLITE_READ_CACHE_SIZE_KIB: i64 = 4_000;
 
 /// Per-connection OS page-cache memory-mapped read window in bytes (`PRAGMA mmap_size`).
 /// Eliminates millions of 4 KiB `pread64` syscalls on desktop/server and Android/HarmonyOS while
@@ -422,9 +429,13 @@ impl OrbitStore {
         let conn = Connection::open(path)?;
         let raw_key = opts.master_key.as_ref().map(|k| **k);
         let read_pool_size = opts.read_pool_size.unwrap_or(READ_POOL_SIZE).clamp(1, 8);
-        let cache_size_kib = opts
+        let write_cache_size_kib = opts
             .cache_size_kib
             .unwrap_or(SQLITE_CACHE_SIZE_KIB)
+            .clamp(512, 64_000);
+        let read_cache_size_kib = opts
+            .cache_size_kib
+            .unwrap_or(SQLITE_READ_CACHE_SIZE_KIB)
             .clamp(512, 64_000);
         let store = Self::init_connection(
             conn,
@@ -432,7 +443,8 @@ impl OrbitStore {
             Some(path.to_path_buf()),
             exclusive_lock,
             read_pool_size,
-            cache_size_kib,
+            write_cache_size_kib,
+            read_cache_size_kib,
         )?;
         #[cfg(unix)]
         harden_sqlite_db_and_sidecars(path)?;
@@ -455,6 +467,7 @@ impl OrbitStore {
             None,
             READ_POOL_SIZE,
             SQLITE_CACHE_SIZE_KIB,
+            SQLITE_READ_CACHE_SIZE_KIB,
         )
     }
 
@@ -510,28 +523,80 @@ impl OrbitStore {
         }
     }
 
-    /// Low-overhead background maintenance safe to run during idle daemon windows: updates planner
-    /// statistics, performs a non-blocking passive WAL checkpoint, and incrementally reclaims up to
-    /// `max_free_pages` free B-tree pages when `auto_vacuum = INCREMENTAL` is active.
+    /// Low-overhead background maintenance safe to run during idle daemon windows:
+    /// - Sweeps orphaned `provider_subagent_events` / `provider_subagents` rows left behind by
+    ///   deleted parent sessions (only when `agents` is populated so standalone table tests are untouched)
+    /// - Performs bounded FTS5 segment merges (`'merge', 400`) on `timeline_events_fts` and
+    ///   `client_timeline_fts` to collapse fragmented b-tree segments
+    /// - Updates planner statistics, runs a non-blocking passive WAL checkpoint, incrementally
+    ///   reclaims up to `max_free_pages` free B-tree pages when `auto_vacuum = INCREMENTAL` is
+    ///   active, and releases unused SQLite heap page-cache memory across write + read connections.
     pub fn run_idle_maintenance(&self, max_free_pages: u32) {
-        let Ok(conn) = self.write_conn() else {
-            return;
-        };
-        let _ = conn.execute_batch("PRAGMA optimize = 0x10002; PRAGMA wal_checkpoint(PASSIVE);");
-        if max_free_pages > 0 {
-            let auto_vac: i64 = conn
-                .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
-                .unwrap_or(0);
-            let freelist: i64 = conn
-                .query_row("PRAGMA freelist_count", [], |r| r.get(0))
-                .unwrap_or(0);
-            if auto_vac == 2 && freelist > 64 {
-                let _ = conn.execute_batch(&format!(
-                    "PRAGMA incremental_vacuum({});",
-                    max_free_pages.min(4_000)
-                ));
+        {
+            let Ok(conn) = self.write_conn() else {
+                return;
+            };
+            let has_orphan_psubs: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM agents LIMIT 1)
+                        AND (
+                            EXISTS(
+                                SELECT 1 FROM provider_subagent_events e
+                                WHERE NOT EXISTS (
+                                    SELECT 1 FROM agents a WHERE a.agent_id = e.parent_agent_id
+                                )
+                                LIMIT 1
+                            )
+                            OR EXISTS(
+                                SELECT 1 FROM provider_subagents p
+                                WHERE NOT EXISTS (
+                                    SELECT 1 FROM agents a WHERE a.agent_id = p.parent_agent_id
+                                )
+                                LIMIT 1
+                            )
+                        )",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            if has_orphan_psubs {
+                let _ = conn.execute_batch(
+                    "DELETE FROM provider_subagent_events
+                     WHERE NOT EXISTS (
+                         SELECT 1 FROM agents a
+                         WHERE a.agent_id = provider_subagent_events.parent_agent_id
+                     );
+                     DELETE FROM provider_subagents
+                     WHERE NOT EXISTS (
+                         SELECT 1 FROM agents a
+                         WHERE a.agent_id = provider_subagents.parent_agent_id
+                     );",
+                );
+            }
+            for fts_table in ["timeline_events_fts", "client_timeline_fts"] {
+                let _ = conn.execute(
+                    &format!("INSERT INTO {fts_table}({fts_table}, rank) VALUES('merge', 400)"),
+                    [],
+                );
+            }
+            let _ =
+                conn.execute_batch("PRAGMA optimize = 0x10002; PRAGMA wal_checkpoint(PASSIVE);");
+            if max_free_pages > 0 {
+                let auto_vac: i64 = conn
+                    .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+                    .unwrap_or(0);
+                let freelist: i64 = conn
+                    .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+                    .unwrap_or(0);
+                if auto_vac == 2 && freelist > 64 {
+                    let _ = conn.execute_batch(&format!(
+                        "PRAGMA incremental_vacuum({});",
+                        max_free_pages.min(4_000)
+                    ));
+                }
             }
         }
+        self.shrink_memory();
     }
 
     /// Fast O(1) primary-key lookup of `agents.latest_seq` without deserializing full `AgentSummary` JSON columns.

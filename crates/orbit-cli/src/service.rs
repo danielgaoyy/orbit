@@ -485,8 +485,26 @@ fn stop_unix_service(role: ServiceRole, home_dir: &Path) -> anyhow::Result<StopO
     stop_pid_file_process(&role.pid_file(home_dir))
 }
 
-fn resolve_self_exe() -> anyhow::Result<PathBuf> {
+#[cfg_attr(windows, allow(dead_code))]
+fn strip_deleted_exe_suffix(path: &Path, check_exists: impl Fn(&Path) -> bool) -> PathBuf {
+    if check_exists(path) {
+        return path.to_path_buf();
+    }
+    if let Some(raw) = path.to_str()
+        && let Some(stripped) = raw.strip_suffix(" (deleted)")
+    {
+        let candidate = PathBuf::from(stripped);
+        if check_exists(&candidate) {
+            return candidate;
+        }
+    }
+    path.to_path_buf()
+}
+
+pub(crate) fn resolve_self_exe() -> anyhow::Result<PathBuf> {
     let cur = std::env::current_exe()?;
+    #[cfg(not(windows))]
+    let cur = strip_deleted_exe_suffix(&cur, |p| p.exists());
     #[cfg(windows)]
     let cur = orbit_daemon::platform::canonicalize_clean(&cur)?;
     #[cfg(not(windows))]
@@ -1440,7 +1458,10 @@ pub async fn self_upgrade_cli(
 
     let asset_name = release_asset(std::env::consts::OS, std::env::consts::ARCH)?;
 
-    let target_exe = orbit_daemon::platform::canonicalize_clean(&std::env::current_exe()?)?;
+    let raw_exe = std::env::current_exe()?;
+    #[cfg(not(windows))]
+    let raw_exe = strip_deleted_exe_suffix(&raw_exe, |p| p.exists());
+    let target_exe = orbit_daemon::platform::canonicalize_clean(&raw_exe)?;
     let parent_dir = target_exe
         .parent()
         .ok_or_else(|| anyhow::anyhow!("cannot resolve executable parent dir"))?;
@@ -1930,5 +1951,26 @@ mod tests {
         assert!(!pid_matches_command(0, &["orbit"]));
         assert!(!pid_matches_command(1, &["orbit"]));
         assert!(!pid_matches_command(std::process::id(), &["orbit"]));
+    }
+
+    #[test]
+    fn strip_deleted_exe_suffix_heals_linux_self_replace() {
+        let replaced = Path::new("/home/ec2-user/.local/bin/orbit");
+        let deleted = Path::new("/home/ec2-user/.local/bin/orbit (deleted)");
+        assert_eq!(
+            strip_deleted_exe_suffix(deleted, |p| p == replaced),
+            replaced.to_path_buf(),
+            "Linux /proc/self/exe `(deleted)` suffix after atomic upgrade must resolve to live binary"
+        );
+        // When no replacement exists on disk, preserve the original path untouched.
+        assert_eq!(
+            strip_deleted_exe_suffix(deleted, |_| false),
+            deleted.to_path_buf()
+        );
+        // If a file literally named `foo (deleted)` exists on disk, preserve it untouched.
+        assert_eq!(
+            strip_deleted_exe_suffix(deleted, |p| p == deleted),
+            deleted.to_path_buf()
+        );
     }
 }

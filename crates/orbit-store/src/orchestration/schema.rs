@@ -220,6 +220,18 @@ pub(crate) fn migrate_orchestration_schema(
             ON mesh_tokens(mesh_id, peer_host_id);
         ",
     )?;
+    let has_null_updated_seq: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM provider_subagent_events WHERE updated_seq IS NULL LIMIT 1)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if has_null_updated_seq {
+        conn.execute_batch(
+            "UPDATE provider_subagent_events SET updated_seq = seq WHERE updated_seq IS NULL;",
+        )?;
+    }
     let cur_ver: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap_or(0);

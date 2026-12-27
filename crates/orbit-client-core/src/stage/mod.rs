@@ -1154,7 +1154,7 @@ pub use envelopes::{
     clean_user_prompt_presentation_with_badges, extract_clean_agent_message_body,
     parse_orbit_system_envelope_meta,
 };
-#[cfg(feature = "native")]
+#[cfg(feature = "app-core")]
 pub(crate) use insights::derive_session_insights_borrowed;
 pub use insights::{
     build_side_question_context_summary, derive_session_insights, summarize_background_task_title,
@@ -1173,7 +1173,7 @@ pub use turns::{
     process_timeline_turns_slice, process_timeline_turns_slice_with_options,
     resolve_active_turn_key, settle_timeline_items_for_finished_session,
 };
-#[cfg(feature = "native")]
+#[cfg(feature = "app-core")]
 pub(crate) use turns::{
     collect_stage_auxiliary_state_borrowed, process_timeline_turns_slice_borrowed,
     resolve_active_turn_key_borrowed,

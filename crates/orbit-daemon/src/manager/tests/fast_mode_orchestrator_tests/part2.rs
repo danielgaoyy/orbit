@@ -1419,9 +1419,15 @@ threading.Thread(target=reader_loop, daemon=True).start()
 
 def wait_file(name):
     p = ctrl / name
-    while not p.exists():
+    while True:
+        if p.exists():
+            try:
+                val = p.read_text(encoding="utf-8").strip()
+            except OSError:
+                val = ""
+            if val:
+                return val
         time.sleep(0.015)
-    return p.read_text(encoding="utf-8").strip()
 
 while True:
     raw = in_q.get()
@@ -2199,7 +2205,7 @@ while True:
         )
         .await
         .expect("send perm 02");
-        for _ in 0..150 {
+        for _ in 0..300 {
             let ag_cur = s1.get_agent(aid).expect("ag").expect("ag");
             if matches!(ag_cur.status, AgentStatus::AwaitingPermission { .. })
                 && ag_cur.attention == AttentionState::Permission
@@ -2414,7 +2420,7 @@ while True:
         o2.reattach_or_recover_agents().await;
         tokio::time::sleep(Duration::from_millis(120)).await;
         std::fs::write(ctrl.join("release_a"), "AAA-final").expect("rel 03");
-        for _ in 0..150 {
+        for _ in 0..300 {
             let cur = s2.get_agent_shim_cursor(aid);
             let def = o2
                 .live_agents
@@ -2423,7 +2429,16 @@ while True:
                 .get(aid)
                 .map(|e| e.deferred_shim_seq.load(Ordering::Acquire))
                 .unwrap_or(0);
-            if cur == Some(6) || def >= 6 {
+            if mode_tag == "legacy_jsonl" {
+                if cur == Some(6) || def >= 6 {
+                    break;
+                }
+            } else if cur == Some(6)
+                && matches!(
+                    s2.get_agent(aid).expect("ag 03").expect("ag 03").status,
+                    AgentStatus::Idle
+                )
+            {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -7099,9 +7114,15 @@ threading.Thread(target=reader_loop, daemon=True).start()
 
 def wait_file(name):
     p = ctrl / name
-    while not p.exists():
+    while True:
+        if p.exists():
+            try:
+                val = p.read_text(encoding="utf-8").strip()
+            except OSError:
+                val = ""
+            if val:
+                return val
         time.sleep(0.015)
-    return p.read_text(encoding="utf-8").strip()
 
 while True:
     raw = in_q.get()

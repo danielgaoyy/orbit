@@ -580,7 +580,7 @@ public final class OrbitFleetStore {
     private static func higherPriorityLane(_ lhs: OrbitCoreLane, _ rhs: OrbitCoreLane) -> OrbitCoreLane {
         func rank(_ lane: OrbitCoreLane) -> Int {
             switch lane {
-            case .userInteractive: return 3
+            case .userInteractive, .terminalInput: return 3
             case .localStore: return 2
             case .userInitiated: return 1
             case .utility: return 0

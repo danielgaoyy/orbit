@@ -10,6 +10,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.16.17] - 2026-12-27
+
+### Changed
+- **Wave-2 Native macOS 120Hz Stage, FFI Tail Segment Patching, On-Demand Workspace Watching, CLI Feature Slimming & Cross-Client Overhaul (`apps/macos`, `apps/apple`, `orbit-client-core`, `orbit-ffi-uniffi`, `orbit-daemon`, `orbit-store`, `orbit-cli`, `apps/desktop`, `apps/ios`, `apps/android`, `apps/harmony`)**: ([#385](https://github.com/danielgaoyy/orbit/pull/385))
+  - **Native macOS 120Hz Stage Isolation & Workbench Throughput**: isolated per-turn observation via `@Observable OrbitStageTurnSlot` (eliminating $O(N)$ SwiftUI `body` fan-out on streaming deltas), wired `OrbitStageMarkdownCache` streaming `NSAttributedString` prefix caching + `OrbitMacStreamingTextPacer` integer budget & collapsed `>12`-line code fold short-circuits, unified wrapped code line numbers into a single-`NSTextView` `OrbitWrappedCodeGutterStyle`, added lazy `OrbitNativeDiffLazyStyleSpec` (`0` off-screen `NSAttributedString` allocations in SwiftUI `body` + 4,096-entry clock-stamped diff cache), throttled `/btw` `OrbitInspectorAsyncMarkdownView` (0ms-leading + 60ms-trailing) with closed-tab state eviction, shared `OrbitMacStreamTurnWindowing` (`>24` turns), and switched Code Editor highlighting to 0-based `highlightedLineSlots` with off-`@MainActor` symbol/LSP parsing.
+  - **Incremental FFI Tail Segment Patching, Persistent `2 MiB` Worker Pool & Packed RGB Tokens**: added `StageTailSegmentPatchView` (`tail_segment_patch` + `known_tail_*` baseline hints) cutting active-turn streaming FFI payload cloning by `~98%`, monotonic `StageTurnView.turn_revision` (`OrbitStageStore.turnsEqualFast` $O(1)$ equality), packed `0x01RRGGBB` `fg_rgb` / `light_fg_rgb` syntax tokens across Apple & Android, persistent `2 MiB`-stack `OrbitCoreExecutor` worker threads with synchronous FIFO `.terminalInput` enqueueing, memoized provider catalogs, and zero-alloc `host_detail` agent projection.
+  - **On-Demand Daemon Workspace Watching, CLI Binary Slimming & SQLite Compaction**: gated `WorkspaceWatcherManager` registrations strictly to workspaces with live active sessions (plus `".orbit-dev"` exclusion, eliminating thousands of idle kernel `inotify` watches), set Unix `2 MiB` Tokio daemon worker stacks, isolated `syntect` / `OrbitAppCore` / `media_server` behind `orbit-client-core/app-core` out of standalone `orbit-cli` alongside target-scoped `-C force-unwind-tables=no`, converted `list_local_descendant_subagents` to a single recursive CTE, skipped transient `ToolCallStatus::Running` FTS5 churn, indexed `provider_subagent_events.updated_seq`, and expanded `run_idle_maintenance` with orphan `provider_subagent*` sweeps, bounded FTS5 `'merge', 400`, and `shrink_memory()`.
+  - **Cross-Client Desktop, iOS, Android & HarmonyOS Pipeline Optimizations**: completed 38-field `stabilizeHostDetail`, `areSidebarHostDetailsEqual` selector memoization, bounded LRU caches, and 64-line `HighlightedCodeChunk` memoization on Desktop; gated no-op fleet/host heartbeats and fast-pathed `describeTool` on iOS; enabled UniFFI `generate_immutable_records = true` + Kotlin 2.1 Compose stability config on Android; demand-gated `reloadWorkspaceFiles()` and coalesced `scheduleMarkAgentSeen` on HarmonyOS.
+
+### Fixed
+- **Linux Upgrade `(deleted)` Systemd Self-Heal & Reconnect Tombstone Linearization (`orbit-cli`, `orbit-client-core`)**: stripped Linux `/proc/self/exe` `" (deleted)"` suffixes in `resolve_self_exe()` across `orbit-daemon.service` and `orbit-relay-tunnel.service`, and linearized `pending_delete_guards` / `pending_archive_guards` / `pending_workspace_archive_guards` with SQLite `outbox` persistence via `in_flight_outbox_enqueues` across reconnect teardown ([#385](https://github.com/danielgaoyy/orbit/pull/385)).
+
+---
+
 ## [0.16.16] - 2026-12-27
 
 ### Changed

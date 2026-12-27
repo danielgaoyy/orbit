@@ -1491,7 +1491,9 @@ impl AgentOrchestrator {
                                 .broadcast_tx
                                 .send(DaemonBroadcast::AgentUpdated(updated));
                         }
-                        let _ = self.broadcast_tx.send(DaemonBroadcast::TimelineLive(*ev));
+                        let _ = self
+                            .broadcast_tx
+                            .send(DaemonBroadcast::TimelineLive((*ev).into()));
                     }
                 }
                 let files_to_delete = self.drain_buffered_events_strict(agent_id, &msg_id).await?;
@@ -1637,7 +1639,9 @@ impl AgentOrchestrator {
                                     .broadcast_tx
                                     .send(DaemonBroadcast::AgentUpdated(updated));
                             }
-                            let _ = self.broadcast_tx.send(DaemonBroadcast::TimelineLive(*ev));
+                            let _ = self
+                                .broadcast_tx
+                                .send(DaemonBroadcast::TimelineLive((*ev).into()));
                         }
                     }
                     let files_to_delete =
@@ -2567,7 +2571,9 @@ impl AgentOrchestrator {
                         .broadcast_tx
                         .send(DaemonBroadcast::AgentUpdated(updated));
                 }
-                let _ = self.broadcast_tx.send(DaemonBroadcast::TimelineLive(*ev));
+                let _ = self
+                    .broadcast_tx
+                    .send(DaemonBroadcast::TimelineLive((*ev).into()));
             }
         }
 
@@ -2782,7 +2788,9 @@ impl AgentOrchestrator {
             })
             .await?;
         for ev in saved_evs {
-            let _ = self.broadcast_tx.send(DaemonBroadcast::TimelineLive(ev));
+            let _ = self
+                .broadcast_tx
+                .send(DaemonBroadcast::TimelineLive(ev.into()));
         }
 
         if blocking_turn_id.is_none() || batch.active_turn_behavior == ActiveTurnBehavior::Interrupt
@@ -2840,7 +2848,7 @@ impl AgentOrchestrator {
                 for saved_ev in dropped_evs {
                     let _ = self
                         .broadcast_tx
-                        .send(DaemonBroadcast::TimelineLive(saved_ev));
+                        .send(DaemonBroadcast::TimelineLive(saved_ev.into()));
                 }
             }
             anyhow::bail!("agent session channel closed");
@@ -3463,7 +3471,9 @@ impl AgentOrchestrator {
                     .broadcast_tx
                     .send(DaemonBroadcast::AgentUpdated(read_ag));
             }
-            let _ = self.broadcast_tx.send(DaemonBroadcast::TimelineLive(ev));
+            let _ = self
+                .broadcast_tx
+                .send(DaemonBroadcast::TimelineLive(ev.into()));
         }
         let finalize_lock = self.prompt_finalize_lock(agent_id, &committed_msg_id).await;
         let _finalize_guard = finalize_lock.lock().await;
@@ -3581,7 +3591,9 @@ impl AgentOrchestrator {
                         .broadcast_tx
                         .send(DaemonBroadcast::AgentUpdated(updated));
                 }
-                let _ = self.broadcast_tx.send(DaemonBroadcast::TimelineLive(*ev));
+                let _ = self
+                    .broadcast_tx
+                    .send(DaemonBroadcast::TimelineLive((*ev).into()));
             }
         }
 

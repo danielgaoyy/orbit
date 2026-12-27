@@ -189,8 +189,9 @@ export const AgentStagePane = memo(function AgentStagePane({
   useEffect(() => {
     if (!hostId || !agentId) return;
     let cancelled = false;
-    setHydrating(turns.length === 0);
-    void orbitActions.pullStageDelta(hostId, agentId, true);
+    const coldStart = turns.length === 0;
+    setHydrating(coldStart);
+    void orbitActions.pullStageDelta(hostId, agentId, coldStart);
     void orbitIpc
       .openAgentTimeline(hostId, agentId)
       .then(() => {

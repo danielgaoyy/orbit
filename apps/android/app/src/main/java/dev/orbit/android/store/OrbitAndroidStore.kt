@@ -1260,6 +1260,43 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
     private var lastContextOccupancyFetchMs: Long = 0L
 
     private val composerDraftsByScope = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val lastMarkedSeenByAgent = java.util.concurrent.ConcurrentHashMap<String, Pair<ULong, Long>>()
+    private val lastHostChangedHandledMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val pendingHostChangedJobs = java.util.concurrent.ConcurrentHashMap<String, Job>()
+
+    private fun cardNeedsSeenSync(card: FfiAgentCard?): Boolean {
+        if (card == null) return false
+        val attn = card.attentionLabel
+        return card.isUnread || (!attn.isNullOrBlank() && !attn.equals("none", ignoreCase = true))
+    }
+
+    private fun markAgentSeenThrottled(
+        hostId: String,
+        agentId: String,
+        seq: ULong,
+        immediate: Boolean,
+        force: Boolean = false,
+        targetCore: OrbitMobileCore? = core,
+    ) {
+        if (hostId.isBlank() || agentId.isBlank()) return
+        if (seq == 0uL) {
+            if (force) {
+                runCatching { targetCore?.markAgentSeen(hostId, agentId, 0uL) }
+            }
+            return
+        }
+        val key = agentQueueKey(hostId, agentId)
+        val nowMs = android.os.SystemClock.elapsedRealtime()
+        val prev = lastMarkedSeenByAgent[key]
+        if (!force && prev != null) {
+            // Only skip on exact equality (`seq == prev.first`); if `seq < prev.first` (rewind
+            // lowered `latestSeq`), propagate the rewound cursor immediately.
+            if (seq == prev.first) return
+            if (seq > prev.first && !immediate && (nowMs - prev.second) < 1500L) return
+        }
+        lastMarkedSeenByAgent[key] = seq to nowMs
+        runCatching { targetCore?.markAgentSeen(hostId, agentId, seq) }
+    }
 
     private fun saveComposerTextForScope(scope: String?, text: String) {
         if (scope == null) return
@@ -1372,13 +1409,42 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                 _state.value.selectedHostId?.let { reloadHostDetailInternal(it) }
             }
             is FfiCoreEvent.HostChanged -> {
-                reloadFleetInternal()
-                if (event.hostId == _state.value.selectedHostId) {
-                    reloadHostDetailInternal(event.hostId)
+                val nowMs = android.os.SystemClock.elapsedRealtime()
+                val latestState = _state.value
+                val isSelectedStreaming = event.hostId == latestState.selectedHostId &&
+                    (latestState.activeAgent?.isForegroundRunning() == true)
+                val lastMs = lastHostChangedHandledMs[event.hostId] ?: 0L
+                val minIntervalMs = if (isSelectedStreaming) 300L else 0L
+                val elapsed = nowMs - lastMs
+                if (minIntervalMs > 0L && elapsed < minIntervalMs) {
+                    if (!pendingHostChangedJobs.containsKey(event.hostId)) {
+                        val waitMs = (minIntervalMs - elapsed).coerceAtLeast(16L)
+                        val hostId = event.hostId
+                        val job = viewModelScope.launch(coreEventDispatcher) {
+                            delay(waitMs)
+                            pendingHostChangedJobs.remove(hostId)
+                            lastHostChangedHandledMs[hostId] = android.os.SystemClock.elapsedRealtime()
+                            reloadFleetInternal()
+                            if (hostId == _state.value.selectedHostId) {
+                                reloadHostDetailInternal(hostId)
+                            } else {
+                                checkHostNotifications(hostId)
+                            }
+                            _hostChangeEvents.tryEmit(hostId)
+                        }
+                        pendingHostChangedJobs[hostId] = job
+                    }
                 } else {
-                    checkHostNotifications(event.hostId)
+                    pendingHostChangedJobs.remove(event.hostId)?.cancel()
+                    lastHostChangedHandledMs[event.hostId] = nowMs
+                    reloadFleetInternal()
+                    if (event.hostId == latestState.selectedHostId) {
+                        reloadHostDetailInternal(event.hostId)
+                    } else {
+                        checkHostNotifications(event.hostId)
+                    }
+                    _hostChangeEvents.tryEmit(event.hostId)
                 }
-                _hostChangeEvents.tryEmit(event.hostId)
             }
             is FfiCoreEvent.TimelineChanged -> {
                 val latest = _state.value
@@ -1882,6 +1948,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
     }
 
     fun markAgentUnread(hostId: String, agentId: String) {
+        lastMarkedSeenByAgent.remove(agentQueueKey(hostId, agentId))
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { core?.markAgentUnread(hostId, agentId) }
             refreshSidebarInternal()
@@ -2121,6 +2188,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                     hostSelectionEpoch = prev.nextHostSelectionEpoch(hostId),
                     showGlobalOverview = false,
                     hostDetail = prev.hostDetail?.takeIf { it.host.hostId == hostId },
+                    workspaceFiles = if (prev.selectedHostId == hostId) prev.workspaceFiles else emptyList(),
                     gitReview = null,
                     terminalScreen = null,
                     pushDevicesSnapshot = null,
@@ -2277,8 +2345,16 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         detail.replacedOptimisticAgents.forEach { (optimisticId, confirmedId) ->
             val oldKey = agentQueueKey(hostId, optimisticId)
             val newKey = agentQueueKey(hostId, confirmedId)
-            if (oldKey != newKey && runningAgentKeys.remove(oldKey)) {
-                runningAgentKeys.add(newKey)
+            if (oldKey != newKey) {
+                if (runningAgentKeys.remove(oldKey)) {
+                    runningAgentKeys.add(newKey)
+                }
+                lastMarkedSeenByAgent.remove(oldKey)?.let { seenEntry ->
+                    val curNew = lastMarkedSeenByAgent[newKey]
+                    if (curNew == null || seenEntry.first > curNew.first) {
+                        lastMarkedSeenByAgent[newKey] = seenEntry
+                    }
+                }
             }
             val oldDraftKey = "$hostId::$optimisticId"
             val newDraftKey = "$hostId::$confirmedId"
@@ -2341,7 +2417,14 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                 desiredEffort = ag.effort,
             )
         }
-        val fetchedFiles = runCatching { core?.workspaceFiles(hostId, preNextCwd) }.getOrNull()
+        val shouldFetchFiles = preState.hostDetail?.host?.hostId != hostId ||
+            preNextCwd != preState.activeCwd ||
+            preState.workspaceFiles.isEmpty()
+        val fetchedFiles = if (shouldFetchFiles) {
+            runCatching { core?.workspaceFiles(hostId, preNextCwd) }.getOrNull()
+        } else {
+            null
+        }
 
         var stateUpdated = false
         _state.update { prev ->
@@ -2462,7 +2545,13 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         val activeAgentId = stateSnapshot.selectedAgentId
         if (!stateSnapshot.isNewSessionMode && activeAgentId != null) {
             detail.agents.firstOrNull { it.agentId == activeAgentId }?.let { activeCard ->
-                runCatching { core?.markAgentSeen(hostId, activeAgentId, activeCard.latestSeq) }
+                markAgentSeenThrottled(
+                    hostId = hostId,
+                    agentId = activeAgentId,
+                    seq = activeCard.latestSeq,
+                    immediate = !activeCard.isForegroundRunning(),
+                    force = cardNeedsSeenSync(activeCard),
+                )
             }
         }
 
@@ -2667,6 +2756,24 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         return runCatching {
             core?.resolveMediaUrl(cleanHost, cleanCwd, cleanPath)
         }.getOrNull()
+    }
+
+    /**
+     * Resolves a loopback HTTP media URL off the UI thread (`Dispatchers.IO`) and delivers the
+     * URL back on `Dispatchers.Main.immediate` so Compose tap handlers never block on JNA.
+     */
+    fun resolveMediaUrlAsync(
+        hostId: String,
+        cwd: String,
+        path: String,
+        onResult: (String?) -> Unit,
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val url = resolveMediaUrl(hostId, cwd, path)?.url
+            withContext(Dispatchers.Main.immediate) {
+                onResult(url)
+            }
+        }
     }
 
     /**
@@ -2877,8 +2984,15 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         val curAfter = _state.value
         if (!curAfter.isNewSessionMode && curAfter.selectedHostId == hostId && curAfter.selectedAgentId == agentId) {
             val seenSeq = maxOf(stage.agent?.latestSeq ?: 0uL, stage.latestSeq)
-            runCatching { core?.markAgentSeen(hostId, agentId, seenSeq) }
-            if (stage.agent?.isForegroundRunning() != true) {
+            val settled = stage.agent?.isForegroundRunning() != true
+            markAgentSeenThrottled(
+                hostId = hostId,
+                agentId = agentId,
+                seq = seenSeq,
+                immediate = settled,
+                force = cardNeedsSeenSync(stage.agent),
+            )
+            if (settled) {
                 refreshSidebarInternal()
             }
         }
@@ -3486,7 +3600,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
             }
             hydrateRemoteSyncedComposerDraft(hostId, agentId, false)
             val matchedSeq = _state.value.hostDetail?.agents?.firstOrNull { it.agentId == agentId }?.latestSeq ?: 0uL
-            runCatching { core?.markAgentSeen(hostId, agentId, matchedSeq) }
+            markAgentSeenThrottled(hostId, agentId, matchedSeq, immediate = true, force = true)
             runCatching { core?.openAgentTimeline(hostId, agentId) }
             if (navigationGeneration.get() != navGen) return@launch
             reloadStageInternal(hostId, agentId)
@@ -7200,7 +7314,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                 ?.agents
                 ?.firstOrNull { it.agentId == cleanAgent }
                 ?.latestSeq ?: 0uL
-            runCatching { activeCore.markAgentSeen(cleanHost, cleanAgent, matchedSeq) }
+            markAgentSeenThrottled(cleanHost, cleanAgent, matchedSeq, immediate = true, force = true, targetCore = activeCore)
             runCatching { activeCore.openAgentTimeline(cleanHost, cleanAgent) }
             if (navigationGeneration.get() != navGen) return@launch
             reloadStageInternal(cleanHost, cleanAgent)

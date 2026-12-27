@@ -181,7 +181,7 @@ impl OrbitStore {
         Ok((seq, effective_gen))
     }
     pub(crate) fn set_agent_shim_cursor_for_generation_in_tx(
-        tx: &rusqlite::Transaction<'_>,
+        tx: &rusqlite::Connection,
         agent_id: &str,
         expected_generation_id: &str,
         seq: u64,

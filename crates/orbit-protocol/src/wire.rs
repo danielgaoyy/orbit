@@ -4118,7 +4118,7 @@ impl WireMessage {
         if compressed {
             #[cfg(all(feature = "zstd-compression", not(target_arch = "wasm32")))]
             {
-                return zstd_codec::encode_wire_message(self, 3, Some(E2EE_FRAME_WIRE));
+                return zstd_codec::encode_e2ee_auto(self);
             }
             #[cfg(not(all(feature = "zstd-compression", not(target_arch = "wasm32"))))]
             return Err(ProtocolError::UnsupportedWireFrame(E2EE_FRAME_WIRE));
@@ -4146,6 +4146,13 @@ impl WireMessage {
     #[cfg(all(feature = "zstd-compression", not(target_arch = "wasm32")))]
     pub fn encode_zstd(&self, level: i32) -> Result<Vec<u8>, ProtocolError> {
         zstd_codec::encode_wire_message(self, level, None)
+    }
+
+    /// Encode message as Zstd-compressed JSON bytes prefixed with a 1-byte wire tag in-place
+    /// (zero secondary buffer allocation or `memcpy`).
+    #[cfg(all(feature = "zstd-compression", not(target_arch = "wasm32")))]
+    pub fn encode_zstd_prefixed(&self, level: i32, prefix: u8) -> Result<Vec<u8>, ProtocolError> {
+        zstd_codec::encode_wire_message(self, level, Some(prefix))
     }
 
     /// Decode a Zstd-compressed WireMessage (with a 40 MiB anti-bomb cap).
@@ -4322,6 +4329,59 @@ mod zstd_codec {
 
     thread_local! {
         static ZSTD_TLS: RefCell<ThreadLocalZstd> = RefCell::new(ThreadLocalZstd::new());
+    }
+
+    /// Tiny control frames (`Ping`, `Pong`, `MarkAgentRead`, `SubscribeTimeline`, etc.) below 192B
+    /// skip Zstd `CCtx` framing/header overhead (which expands <120B payloads) and emit raw
+    /// `E2EE_FRAME_WIRE_JSON` (`0x02`), decoded universally by every `WireMessage::decode_e2ee`.
+    const SMALL_E2EE_RAW_JSON_MAX_BYTES: usize = 192;
+
+    pub(super) fn encode_e2ee_auto(msg: &WireMessage) -> Result<Vec<u8>, ProtocolError> {
+        ZSTD_TLS.with(|cell| {
+            if let Ok(mut tls) = cell.try_borrow_mut() {
+                tls.encode_scratch.clear();
+                let write_res = msg.write_json_to_vec(&mut tls.encode_scratch);
+                if let Err(err) = write_res {
+                    trim_scratch(&mut tls.encode_scratch);
+                    return Err(err.into());
+                }
+                if tls.encode_scratch.len() < SMALL_E2EE_RAW_JSON_MAX_BYTES {
+                    let mut out = Vec::with_capacity(1 + tls.encode_scratch.len());
+                    out.push(super::E2EE_FRAME_WIRE_JSON);
+                    out.extend_from_slice(&tls.encode_scratch);
+                    trim_scratch(&mut tls.encode_scratch);
+                    return Ok(out);
+                }
+                let ThreadLocalZstd {
+                    ref mut compressor,
+                    ref encode_scratch,
+                    ..
+                } = *tls;
+                let res = ThreadLocalZstd::compress_with_slot(
+                    compressor,
+                    encode_scratch,
+                    3,
+                    Some(super::E2EE_FRAME_WIRE),
+                );
+                trim_scratch(&mut tls.encode_scratch);
+                res
+            } else {
+                let mut fallback = ThreadLocalZstd::new();
+                msg.write_json_to_vec(&mut fallback.encode_scratch)?;
+                if fallback.encode_scratch.len() < SMALL_E2EE_RAW_JSON_MAX_BYTES {
+                    let mut out = Vec::with_capacity(1 + fallback.encode_scratch.len());
+                    out.push(super::E2EE_FRAME_WIRE_JSON);
+                    out.extend_from_slice(&fallback.encode_scratch);
+                    return Ok(out);
+                }
+                ThreadLocalZstd::compress_with_slot(
+                    &mut fallback.compressor,
+                    &fallback.encode_scratch,
+                    3,
+                    Some(super::E2EE_FRAME_WIRE),
+                )
+            }
+        })
     }
 
     pub(super) fn encode_wire_message(

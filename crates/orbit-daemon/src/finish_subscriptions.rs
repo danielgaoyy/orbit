@@ -463,11 +463,23 @@ impl FinishSubscriptionManager {
         }
     }
 
+    #[cfg(test)]
     fn local_tail_events(&self, agent_id: &str) -> Vec<TimelineEvent> {
         self.store
             .fetch_timeline_tail_budgeted(agent_id, 200, usize::MAX)
             .map(|(events, _)| events)
             .unwrap_or_default()
+    }
+
+    async fn local_tail_events_async(&self, agent_id: &str) -> Vec<TimelineEvent> {
+        let aid = agent_id.to_string();
+        crate::manager::with_store(&self.store, move |s| {
+            s.fetch_timeline_tail_budgeted(&aid, 200, usize::MAX)
+                .map(|(events, _)| events)
+                .unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default()
     }
 
     async fn fetch_remote_tail_events(
@@ -499,7 +511,11 @@ impl FinishSubscriptionManager {
     }
 
     async fn delete_subscription_silently(&self, sub: &StoredFinishSubscription) {
-        let _ = self.store.delete_finish_subscription(&sub.id);
+        let sub_id = sub.id.clone();
+        let _ = crate::manager::with_store(&self.store, move |s| {
+            let _ = s.delete_finish_subscription(&sub_id);
+        })
+        .await;
         self.orchestrator
             .notify_ancestors_async_dependency_settled(&sub.caller_agent_id)
             .await;
@@ -523,7 +539,7 @@ impl FinishSubscriptionManager {
         if saw_running_or_perm {
             return true;
         }
-        let events = self.local_tail_events(&ag.agent_id);
+        let events = self.local_tail_events_async(&ag.agent_id).await;
         timeline_has_prompt_after(&events, base)
     }
 
@@ -539,7 +555,7 @@ impl FinishSubscriptionManager {
         if self.delivery.has_pending(&ag.agent_id).await {
             return false;
         }
-        let events = self.local_tail_events(&ag.agent_id);
+        let events = self.local_tail_events_async(&ag.agent_id).await;
         timeline_ready_for_terminal_settlement(
             &events,
             sub.min_settled_seq,
@@ -559,7 +575,7 @@ impl FinishSubscriptionManager {
         if sub.min_settled_seq.is_some() && self.delivery.has_pending(&ag.agent_id).await {
             return false;
         }
-        let events = self.local_tail_events(&ag.agent_id);
+        let events = self.local_tail_events_async(&ag.agent_id).await;
         timeline_ready_for_idle_settlement(
             &events,
             sub.min_settled_seq,
@@ -702,7 +718,10 @@ impl FinishSubscriptionManager {
             && matches!(source, LocalWatchSource::Startup)
             && let Some(base) = sub.min_settled_seq
             && !self.delivery.has_pending(&child.agent_id).await
-            && !timeline_has_prompt_after(&self.local_tail_events(&child.agent_id), base)
+            && !timeline_has_prompt_after(
+                &self.local_tail_events_async(&child.agent_id).await,
+                base,
+            )
         {
             // The queued follow-up was lost before dispatch. Remove its recovered watch.
             self.delete_subscription_silently(sub).await;
@@ -785,7 +804,7 @@ impl FinishSubscriptionManager {
                                     }
                                 )
                             {
-                                let events = self.local_tail_events(&sub.child_agent_id);
+                                let events = self.local_tail_events_async(&sub.child_agent_id).await;
                                 let det = detect_repeated_tool_failure_loop(&events);
                                 if det.consecutive_failures >= policy.loop_warn_threshold
                                     && det
@@ -870,7 +889,7 @@ impl FinishSubscriptionManager {
                                 .stall_warn_after
                                 .is_some_and(|warn| silent >= warn);
                         if should_pause || should_warn {
-                            let events = self.local_tail_events(&child.agent_id);
+                            let events = self.local_tail_events_async(&child.agent_id).await;
                             let snap = inspect_agent_liveness(
                                 &child,
                                 &events,

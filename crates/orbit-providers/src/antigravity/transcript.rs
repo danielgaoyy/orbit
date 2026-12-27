@@ -5749,16 +5749,20 @@ fn read_checkpoint_file_sig(path: &Path) -> Option<CheckpointFileSig> {
     Some((meta.len(), meta.modified().ok()))
 }
 
-fn query_latest_in_progress_checkpoint_sync(
-    db_path: &Path,
-    max_seen_step: u64,
-) -> Result<Option<u64>, rusqlite::Error> {
+fn open_readonly_checkpoint_conn(db_path: &Path) -> Result<Connection, rusqlite::Error> {
     let conn = Connection::open_with_flags(
         db_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     conn.busy_timeout(Duration::from_millis(50))?;
     conn.pragma_update(None, "query_only", "ON")?;
+    Ok(conn)
+}
+
+fn query_latest_in_progress_checkpoint_on_conn(
+    conn: &Connection,
+    max_seen_step: u64,
+) -> Result<Option<u64>, rusqlite::Error> {
     let mut stmt =
         conn.prepare_cached("SELECT idx, step_type, status FROM steps ORDER BY idx DESC LIMIT 4")?;
     let mut rows = stmt.query([])?;
@@ -5777,6 +5781,29 @@ fn query_latest_in_progress_checkpoint_sync(
     Ok(None)
 }
 
+fn query_latest_in_progress_checkpoint_cached(
+    conn_slot: &std::sync::Mutex<Option<Connection>>,
+    db_path: &Path,
+    max_seen_step: u64,
+) -> Result<Option<u64>, rusqlite::Error> {
+    let mut guard = match conn_slot.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Some(ref conn) = *guard {
+        match query_latest_in_progress_checkpoint_on_conn(conn, max_seen_step) {
+            Ok(res) => return Ok(res),
+            Err(_) => {
+                *guard = None;
+            }
+        }
+    }
+    let fresh = open_readonly_checkpoint_conn(db_path)?;
+    let res = query_latest_in_progress_checkpoint_on_conn(&fresh, max_seen_step)?;
+    *guard = Some(fresh);
+    Ok(res)
+}
+
 /// Strictly read-only, change-fingerprinted probe of `agy`'s per-conversation SQLite WAL database
 /// (`$AGY_DATA_DIR/conversations/<session_id>.db`) used to surface in-progress auto-compaction
 /// (`CHECKPOINT`, `step_type = 23`) immediately before `transcript_full.jsonl` flushes `DONE`.
@@ -5785,6 +5812,7 @@ pub(super) struct AgyLiveCheckpointProbe {
     wal_path: PathBuf,
     last_fingerprint: Option<CheckpointDbFingerprint>,
     emitted_steps: HashSet<u64>,
+    cached_conn: std::sync::Arc<std::sync::Mutex<Option<Connection>>>,
 }
 
 impl AgyLiveCheckpointProbe {
@@ -5795,6 +5823,7 @@ impl AgyLiveCheckpointProbe {
             wal_path: conv_dir.join(format!("{session_id}.db-wal")),
             last_fingerprint: None,
             emitted_steps: HashSet::new(),
+            cached_conn: std::sync::Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -5814,16 +5843,20 @@ impl AgyLiveCheckpointProbe {
         let db_path = self.db_path.clone();
         let wal_path = self.wal_path.clone();
         let prev_fp = self.last_fingerprint;
+        let conn_slot = std::sync::Arc::clone(&self.cached_conn);
         let (next_fp, found) = tokio::task::spawn_blocking(move || {
             let db_sig = read_checkpoint_file_sig(&db_path);
             if db_sig.is_none() {
+                if let Ok(mut g) = conn_slot.lock() {
+                    *g = None;
+                }
                 return (None, None);
             }
             let fp: CheckpointDbFingerprint = (db_sig, read_checkpoint_file_sig(&wal_path));
             if prev_fp.as_ref() == Some(&fp) {
                 return (Some(fp), None);
             }
-            match query_latest_in_progress_checkpoint_sync(&db_path, max_seen_step) {
+            match query_latest_in_progress_checkpoint_cached(&conn_slot, &db_path, max_seen_step) {
                 Ok(hit) => (Some(fp), hit),
                 Err(_) => (prev_fp, None),
             }

@@ -58,12 +58,14 @@ import {
   collectChangedRecordKeys,
   composerScopeKey,
   createDefaultInitialState,
+  createTimelineSignalBus,
   detectSystemTheme,
   fileCacheKey,
   isAutoRefreshableCwd,
   isHourInQuietWindow,
   isSubagentArchived,
   loadPrefs,
+  pushBoundedTerminalChunk,
   resolveFleetTargetVersion,
   resolveTheme,
   scheduleCoalescedGate,
@@ -305,6 +307,8 @@ const pendingSeenTimers = new Map<
 const autoGitRefreshGates = new Map<string, AutoGitRefreshGate>();
 const terminalChannels = hmrData?.terminalChannels ?? new Map<string, TerminalStreamChannel>();
 const detachedTerminalIds = new Set<string>();
+const timelineSignals = createTimelineSignalBus();
+export { pushBoundedTerminalChunk };
 const notifiedApprovalAgents = new Set<string>();
 const notifiedTerminalGoals = new Set<string>();
 const fileLoadSeqByKey = new Map<string, number>();
@@ -978,6 +982,7 @@ function subscribeCoreEvents(): Promise<void> {
           }, remaining);
         }
       } else if (ev.kind === "timeline_changed") {
+        timelineSignals.notify(ev.host_id, ev.agent_id);
         const isMainStage =
           !snap.isDraftNewSession &&
           ev.host_id === snap.selectedHostId &&
@@ -1060,17 +1065,14 @@ function subscribeCoreEvents(): Promise<void> {
         const chKey = `${ev.host_id}::${ev.slot}`;
         let ch = terminalChannels.get(chKey);
         if (!ch) {
-          ch = { chunks: [], subs: new Set() };
+          ch = { chunks: [], subs: new Set(), totalBytes: 0, binaryActiveCount: 0 };
           terminalChannels.set(chKey, ch);
         }
+        const binaryActive = (ch.binaryActiveCount ?? 0) > 0;
+        if (binaryActive && ch.subs.size === 0) return;
         const bytes = Uint8Array.from(ev.raw_bytes);
-        ch.chunks.push(bytes);
-        if (ch.chunks.length > 96) {
-          ch.chunks.splice(0, ch.chunks.length - 96);
-        }
-        for (const sub of ch.subs) {
-          sub(bytes);
-        }
+        if (!binaryActive) pushBoundedTerminalChunk(ch, bytes);
+        for (const sub of ch.subs) sub(bytes);
       }
     })
     .catch(() => undefined);
@@ -1125,6 +1127,7 @@ const storeContext: OrbitStoreContext = {
   trackNotifiedTerminalGoal,
   fileLoadSeqByKey,
   bumpFileLoadSeq,
+  waitForTimelineSignal: timelineSignals.wait,
 };
 
 const fleetSlice = createFleetSlice(storeContext);

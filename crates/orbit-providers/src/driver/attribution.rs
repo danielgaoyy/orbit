@@ -1466,6 +1466,40 @@ pub fn list_attribution_journals(
     out
 }
 
+static ATTRIBUTION_JOURNAL_EPOCH: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+/// Monotonic process-wide epoch bumped whenever a new cross-process attribution journal is created
+/// on disk, allowing steady-state `shim_cursor` commits to skip redundant `read_dir` scans once an
+/// agent's journal directory has been verified empty.
+pub fn attribution_journal_epoch() -> u64 {
+    ATTRIBUTION_JOURNAL_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Deletes persisted attribution journals matching `prefix` in `dir` whose frames are completely
+/// covered by `confirmed_cursor` (`max_seq <= confirmed_cursor`, or empty with no `ExitPreserved`),
+/// returning `(removed_count, remaining_uncovered_count)` (R27-01 / R27-03).
+pub fn cleanup_confirmed_attribution_journals_with_remaining(
+    dir: &std::path::Path,
+    prefix: &str,
+    confirmed_cursor: u64,
+) -> (usize, usize) {
+    let mut removed = 0usize;
+    let mut remaining = 0usize;
+    for j in list_attribution_journals(dir, prefix) {
+        let covered = match j.max_seq {
+            Some(max_s) => max_s <= confirmed_cursor,
+            None => j.frame_count == 0 && j.exit_preserved.is_none(),
+        };
+        if covered && std::fs::remove_file(&j.path).is_ok() {
+            removed += 1;
+        } else {
+            remaining += 1;
+        }
+    }
+    (removed, remaining)
+}
+
 /// Deletes persisted attribution journals matching `prefix` in `dir` whose frames are completely
 /// covered by `confirmed_cursor` (`max_seq <= confirmed_cursor`, or empty with no `ExitPreserved`),
 /// returning the number of removed files (R27-01 / R27-03).
@@ -1474,17 +1508,7 @@ pub fn cleanup_confirmed_attribution_journals(
     prefix: &str,
     confirmed_cursor: u64,
 ) -> usize {
-    let mut removed = 0usize;
-    for j in list_attribution_journals(dir, prefix) {
-        let covered = match j.max_seq {
-            Some(max_s) => max_s <= confirmed_cursor,
-            None => j.frame_count == 0 && j.exit_preserved.is_none(),
-        };
-        if covered && std::fs::remove_file(&j.path).is_ok() {
-            removed += 1;
-        }
-    }
-    removed
+    cleanup_confirmed_attribution_journals_with_remaining(dir, prefix, confirmed_cursor).0
 }
 
 /// Ordered NDJSON spill / deterministic cross-process journal file backing
@@ -1565,7 +1589,9 @@ impl AttributionSpillFile {
     fn create_persistent_journal(
         cfg: &AttributionJournalConfig,
         first_seq: u64,
+        first_frame: &orbit_shim::ShimFrame,
         max_spill_bytes: u64,
+        cached_in_ram: bool,
     ) -> Result<Self, String> {
         use std::fs::OpenOptions;
         use std::io::Write;
@@ -1576,11 +1602,18 @@ impl AttributionSpillFile {
             shim_instance_id: cfg.shim_instance_id.clone(),
             exit_ledger_path: cfg.exit_ledger_path.clone(),
         };
-        let mut header_line = serde_json::to_string(&AttributionJournalLine::Header(header))
+        let mut combined = serde_json::to_string(&AttributionJournalLine::Header(header))
             .map_err(|err| format!("failed to serialize attribution journal header: {err}"))?;
-        header_line.push('\n');
-        let header_len = header_line.len() as u64;
-        if header_len > max_spill_bytes {
+        combined.push('\n');
+        let header_len = combined.len() as u64;
+        let frame_line = serde_json::to_string(&AttributionJournalLine::Frame {
+            frame: first_frame.clone(),
+        })
+        .map_err(|err| format!("failed to serialize spilled shim frame: {err}"))?;
+        combined.push_str(&frame_line);
+        combined.push('\n');
+        let total_len = combined.len() as u64;
+        if total_len > max_spill_bytes {
             return Err(format!(
                 "pending attribution disk spill limit ({max_spill_bytes} bytes) exceeded"
             ));
@@ -1602,7 +1635,10 @@ impl AttributionSpillFile {
             }
             match opts.open(&path) {
                 Ok(mut file) => {
-                    if let Err(err) = file.write_all(header_line.as_bytes()) {
+                    // Write both Header and Frame #1 in one atomic `write_all` before bumping
+                    // `ATTRIBUTION_JOURNAL_EPOCH` so concurrent `cleanup_confirmed_attribution_journals`
+                    // can never observe a header-only (`frame_count == 0`) journal on disk.
+                    if let Err(err) = file.write_all(combined.as_bytes()) {
                         drop(file);
                         let _ = std::fs::remove_file(&path);
                         return Err(format!(
@@ -1610,16 +1646,17 @@ impl AttributionSpillFile {
                             path.display()
                         ));
                     }
+                    ATTRIBUTION_JOURNAL_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
                     return Ok(Self {
                         path,
                         writer: Some(file),
                         reader: None,
-                        spilled_count: 0,
-                        total_written_frames: 0,
+                        spilled_count: usize::from(!cached_in_ram),
+                        total_written_frames: 1,
                         remaining_count: None,
-                        spilled_bytes: header_len,
+                        spilled_bytes: total_len,
                         first_frame_offset: header_len,
-                        seek_start_offset: header_len,
+                        seek_start_offset: if cached_in_ram { total_len } else { header_len },
                         after_seq_filter: 0,
                         journal_envelope: true,
                         unlink_on_drop: false,
@@ -1752,6 +1789,9 @@ impl AttributionSpillFile {
             .write_all(line.as_bytes())
             .map_err(|err| format!("failed to write pending attribution spill file: {err}"))?;
         self.total_written_frames += 1;
+        if self.journal_envelope && self.total_written_frames == 1 {
+            ATTRIBUTION_JOURNAL_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
         self.spilled_bytes = self.spilled_bytes.saturating_add(line_len);
         if cached_in_ram {
             self.seek_start_offset = self.spilled_bytes;
@@ -1778,6 +1818,7 @@ impl AttributionSpillFile {
             .map_err(|err| format!("failed to write exit-preserved metadata: {err}"))?;
         let _ = writer.sync_data();
         self.unlink_on_drop = false;
+        ATTRIBUTION_JOURNAL_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 
@@ -2181,15 +2222,16 @@ impl PendingAttributionBuffer {
         if let Some(ref jcfg) = self.journal_cfg {
             let can_cache_in_ram = self.frames.len() < self.max_mem_frames
                 && self.spill.as_ref().is_none_or(|s| s.spilled_count == 0);
-            if self.spill.is_none() {
+            if let Some(spill) = self.spill.as_mut() {
+                spill.append_frame(&frame, self.max_spill_bytes, can_cache_in_ram)?;
+            } else {
                 self.spill = Some(AttributionSpillFile::create_persistent_journal(
                     jcfg,
                     seq.unwrap_or(0),
+                    &frame,
                     self.max_spill_bytes,
+                    can_cache_in_ram,
                 )?);
-            }
-            if let Some(spill) = self.spill.as_mut() {
-                spill.append_frame(&frame, self.max_spill_bytes, can_cache_in_ram)?;
             }
             if can_cache_in_ram {
                 self.frames.push_back(frame);

@@ -53,6 +53,7 @@ struct HandleRoute {
     indexed_prefixes: Vec<PathBuf>,
     indexed_bare_dirs: Vec<PathBuf>,
     tx: mpsc::Sender<()>,
+    needs_reconcile: Arc<AtomicBool>,
 }
 
 /// Lock-minimal, syscall-free event routing table indexed by pre-canonicalized watched prefixes
@@ -104,13 +105,22 @@ impl RouteTable {
         }
     }
 
-    fn collect_matching_senders(&self, event_paths: &[PathBuf]) -> Vec<mpsc::Sender<()>> {
+    fn collect_matching_senders(
+        &self,
+        event_paths: &[PathBuf],
+        may_invalidate_leaf: bool,
+    ) -> Vec<mpsc::Sender<()>> {
         if event_paths.is_empty() {
             return self
                 .handles
                 .values()
                 .filter(|entry| !entry.effective_dirs.is_empty())
-                .map(|entry| entry.tx.clone())
+                .map(|entry| {
+                    if may_invalidate_leaf {
+                        entry.needs_reconcile.store(true, Ordering::Release);
+                    }
+                    entry.tx.clone()
+                })
                 .collect();
         }
 
@@ -137,7 +147,14 @@ impl RouteTable {
 
         matched_ids
             .into_iter()
-            .filter_map(|hid| self.handles.get(&hid).map(|r| r.tx.clone()))
+            .filter_map(|hid| {
+                self.handles.get(&hid).map(|r| {
+                    if may_invalidate_leaf {
+                        r.needs_reconcile.store(true, Ordering::Release);
+                    }
+                    r.tx.clone()
+                })
+            })
             .collect()
     }
 }
@@ -146,6 +163,7 @@ fn build_handle_route(
     target_pairs: Vec<(PathBuf, PathBuf)>,
     effective_dirs: HashSet<PathBuf>,
     tx: mpsc::Sender<()>,
+    needs_reconcile: Arc<AtomicBool>,
 ) -> HandleRoute {
     let mut prefix_set: HashSet<PathBuf> = HashSet::new();
     let mut bare_dir_set: HashSet<PathBuf> = HashSet::new();
@@ -167,6 +185,7 @@ fn build_handle_route(
         indexed_prefixes: prefix_set.into_iter().collect(),
         indexed_bare_dirs: bare_dir_set.into_iter().collect(),
         tx,
+        needs_reconcile,
     }
 }
 
@@ -187,6 +206,7 @@ struct ManagerHandleEntry {
     last_failed_retry_at: Option<Instant>,
     tx: mpsc::Sender<()>,
     reconcile_queued: Arc<AtomicBool>,
+    needs_reconcile: Arc<AtomicBool>,
     healthy: Arc<AtomicBool>,
 }
 
@@ -196,6 +216,7 @@ enum WatcherCmd {
         desired_leaves: Vec<PathBuf>,
         tx: mpsc::Sender<()>,
         reconcile_queued: Arc<AtomicBool>,
+        needs_reconcile: Arc<AtomicBool>,
         handle_healthy: Arc<AtomicBool>,
     },
     SetTargets {
@@ -243,6 +264,7 @@ impl<W: WatchBackend> ManagerState<W> {
         desired_leaves: Vec<PathBuf>,
         tx: mpsc::Sender<()>,
         reconcile_queued: Arc<AtomicBool>,
+        needs_reconcile: Arc<AtomicBool>,
         healthy: Arc<AtomicBool>,
     ) {
         let normalized_leaves = normalize_unique_leaves(desired_leaves);
@@ -256,6 +278,7 @@ impl<W: WatchBackend> ManagerState<W> {
                 last_failed_retry_at: None,
                 tx,
                 reconcile_queued,
+                needs_reconcile,
                 healthy,
             },
         );
@@ -270,6 +293,7 @@ impl<W: WatchBackend> ManagerState<W> {
         let targets_changed = entry.desired_leaves != normalized_leaves;
         if targets_changed {
             entry.desired_leaves = normalized_leaves;
+            entry.needs_reconcile.store(true, Ordering::Release);
         }
         self.reconcile_handle(handle_id, targets_changed);
     }
@@ -281,16 +305,23 @@ impl<W: WatchBackend> ManagerState<W> {
     }
 
     fn reconcile_handle(&mut self, handle_id: u64, force_retry_failed: bool) {
-        let Some((desired_leaves, tx)) = self
-            .handles
-            .get(&handle_id)
-            .map(|h| (h.desired_leaves.clone(), h.tx.clone()))
-        else {
+        let Some((desired_leaves, tx, needs_reconcile)) = self.handles.get(&handle_id).map(|h| {
+            (
+                h.desired_leaves.clone(),
+                h.tx.clone(),
+                Arc::clone(&h.needs_reconcile),
+            )
+        }) else {
             return;
         };
 
         // Reconcile up to a small bound so parent->child directory creation races resolve cleanly.
         for _ in 0..8 {
+            // Clear `needs_reconcile` BEFORE inspecting filesystem state so a concurrent `Remove`
+            // or `Modify(Name)` arriving on the `notify` thread during reconciliation sets it back
+            // to `true` and can never be clobbered by a trailing `store(false)`.
+            needs_reconcile.store(false, Ordering::Release);
+
             let mut desired_pairs: Vec<(PathBuf, PathBuf)> =
                 Vec::with_capacity(desired_leaves.len());
             let mut candidate_effective: HashSet<PathBuf> = HashSet::new();
@@ -326,6 +357,10 @@ impl<W: WatchBackend> ManagerState<W> {
                 && old_pairs == desired_pairs
                 && !had_failed_dirs;
             if unchanged {
+                let missing_any = desired_pairs.len() < desired_leaves.len();
+                if has_ancestor_fallback || missing_any {
+                    needs_reconcile.store(true, Ordering::Release);
+                }
                 return;
             }
             // If only failed dirs remain and the retry cooldown hasn't elapsed yet, avoid
@@ -363,7 +398,12 @@ impl<W: WatchBackend> ManagerState<W> {
                 };
                 routes.upsert(
                     handle_id,
-                    build_handle_route(pre_pairs, pre_effective, tx.clone()),
+                    build_handle_route(
+                        pre_pairs,
+                        pre_effective,
+                        tx.clone(),
+                        Arc::clone(&needs_reconcile),
+                    ),
                 );
             }
 
@@ -446,10 +486,16 @@ impl<W: WatchBackend> ManagerState<W> {
                 .cloned()
                 .collect();
             if let Some(entry) = self.handles.get_mut(&handle_id) {
+                let missing_any = desired_pairs.len() < desired_leaves.len();
+                let still_pending =
+                    has_ancestor_fallback || missing_any || !failed_dirs.is_empty() || !handle_ok;
                 entry.effective_dirs = applied_effective.clone();
                 entry.target_pairs = desired_pairs;
                 entry.last_failed_retry_at = (!failed_dirs.is_empty()).then(Instant::now);
                 entry.failed_dirs = failed_dirs;
+                if still_pending {
+                    entry.needs_reconcile.store(true, Ordering::Release);
+                }
                 entry.healthy.store(handle_ok, Ordering::Release);
             }
             {
@@ -460,7 +506,12 @@ impl<W: WatchBackend> ManagerState<W> {
                 if self.handles.contains_key(&handle_id) {
                     routes.upsert(
                         handle_id,
-                        build_handle_route(active_pairs, applied_effective, tx.clone()),
+                        build_handle_route(
+                            active_pairs,
+                            applied_effective,
+                            tx.clone(),
+                            Arc::clone(&needs_reconcile),
+                        ),
                     );
                 }
             }
@@ -570,6 +621,7 @@ fn run_watcher_manager<W: WatchBackend>(
                 desired_leaves,
                 tx,
                 reconcile_queued,
+                needs_reconcile,
                 handle_healthy,
             } => {
                 state.subscribe_handle(
@@ -577,6 +629,7 @@ fn run_watcher_manager<W: WatchBackend>(
                     desired_leaves,
                     tx,
                     reconcile_queued,
+                    needs_reconcile,
                     handle_healthy,
                 );
             }
@@ -672,6 +725,7 @@ impl AgyBrainWatcher {
         let (tx, rx) = mpsc::channel(1);
         let handle_id = self.next_handle_id.fetch_add(1, Ordering::Relaxed);
         let reconcile_queued = Arc::new(AtomicBool::new(false));
+        let needs_reconcile = Arc::new(AtomicBool::new(true));
         let handle_healthy = Arc::new(AtomicBool::new(
             self.backend_healthy.load(Ordering::Acquire),
         ));
@@ -682,6 +736,7 @@ impl AgyBrainWatcher {
             desired_leaves,
             tx,
             reconcile_queued: Arc::clone(&reconcile_queued),
+            needs_reconcile: Arc::clone(&needs_reconcile),
             handle_healthy: Arc::clone(&handle_healthy),
         });
 
@@ -690,6 +745,8 @@ impl AgyBrainWatcher {
             handle_id,
             last_raw_leaves,
             reconcile_queued,
+            needs_reconcile,
+            last_reconcile_check_at: Instant::now(),
             healthy: handle_healthy,
             rx,
         }
@@ -728,18 +785,30 @@ pub(crate) struct AgyWatchHandle {
     handle_id: u64,
     last_raw_leaves: Vec<PathBuf>,
     reconcile_queued: Arc<AtomicBool>,
+    needs_reconcile: Arc<AtomicBool>,
+    last_reconcile_check_at: Instant,
     healthy: Arc<AtomicBool>,
     rx: mpsc::Receiver<()>,
 }
 
 impl AgyWatchHandle {
-    /// Update desired leaf directories (no-op if unchanged, aside from upgrade reconciliation).
+    /// Update desired leaf directories (skips redundant high-frequency reconciles during sub-2s
+    /// streaming bursts once leaf watches are settled, while allowing low-frequency 2s safety-net
+    /// checks to self-heal Windows silent unwatches and ancestor directory renames).
     pub(crate) fn set_targets(&mut self, desired_leaves: Vec<PathBuf>) {
         if desired_leaves == self.last_raw_leaves {
-            self.reconcile_upgrades();
+            if self.needs_reconcile.load(Ordering::Acquire)
+                || !self.is_healthy()
+                || self.last_reconcile_check_at.elapsed() >= FAILED_WATCH_RETRY_COOLDOWN
+            {
+                self.last_reconcile_check_at = Instant::now();
+                self.reconcile_upgrades();
+            }
             return;
         }
         self.last_raw_leaves = desired_leaves.clone();
+        self.last_reconcile_check_at = Instant::now();
+        self.needs_reconcile.store(true, Ordering::Release);
         let _ = self.watcher.cmd_tx.send(WatcherCmd::SetTargets {
             handle_id: self.handle_id,
             desired_leaves,
@@ -764,7 +833,9 @@ impl AgyWatchHandle {
     /// Cancel-safe wait for a relevant filesystem notification on any subscribed directory.
     pub(crate) async fn recv(&mut self) {
         if self.rx.recv().await.is_some() {
-            self.reconcile_upgrades();
+            if self.needs_reconcile.load(Ordering::Acquire) || !self.is_healthy() {
+                self.reconcile_upgrades();
+            }
         } else {
             std::future::pending::<()>().await;
         }
@@ -800,6 +871,13 @@ fn handle_notify_event(routes_mutex: &Mutex<RouteTable>, res: notify::Result<not
         return;
     }
 
+    let may_invalidate_leaf = event.need_rescan()
+        || event.paths.is_empty()
+        || matches!(
+            event.kind,
+            EventKind::Remove(_) | EventKind::Modify(notify::event::ModifyKind::Name(_))
+        );
+
     // Pure in-memory normalization (zero `std::fs::canonicalize` / filesystem syscalls!).
     // All registered watch directories are pre-canonicalized on the control thread, so OS
     // notifications from `inotify` / `FSEvents` / `ReadDirectoryChangesW` already carry matching
@@ -815,7 +893,7 @@ fn handle_notify_event(routes_mutex: &Mutex<RouteTable>, res: notify::Result<not
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        guard.collect_matching_senders(&event_paths)
+        guard.collect_matching_senders(&event_paths, may_invalidate_leaf)
     };
 
     if !to_notify.is_empty() {
@@ -1312,5 +1390,52 @@ mod tests {
             "degraded handle must self-recover automatically once OS watch succeeds"
         );
         assert_eq!(bad_handle.effective_watch_dirs(), vec![norm_bad]);
+    }
+
+    #[tokio::test]
+    async fn settled_leaf_skips_redundant_reconcile_on_file_appends_and_recovers_on_remove() {
+        let dir = TempTestDir::new("orbit_agy_settled_fastpath");
+        let leaf = dir.path().join("brain/sess-fast/.system_generated/logs");
+        std::fs::create_dir_all(&leaf).expect("mkdir");
+
+        let watcher = AgyBrainWatcher::new_internal();
+        let mut handle = watcher.subscribe(vec![leaf.clone()]);
+        assert_eq!(
+            handle.effective_watch_dirs(),
+            vec![normalize_watch_path(&leaf)]
+        );
+        assert!(
+            !handle.needs_reconcile.load(Ordering::Acquire),
+            "settled leaf watch must clear needs_reconcile"
+        );
+
+        // Drain initial registration nudge
+        while tokio::time::timeout(Duration::from_millis(80), handle.recv())
+            .await
+            .is_ok()
+        {}
+
+        // Repeated identical set_targets and file appends must NOT re-flag needs_reconcile
+        handle.set_targets(vec![leaf.clone()]);
+        assert!(!handle.needs_reconcile.load(Ordering::Acquire));
+
+        let file_path = leaf.join("transcript_full.jsonl");
+        std::fs::write(&file_path, "{\"step\":1}\n").expect("write");
+        let _ = tokio::time::timeout(Duration::from_millis(500), handle.recv()).await;
+        assert!(
+            !handle.needs_reconcile.load(Ordering::Acquire),
+            "normal file append on settled leaf must not schedule redundant reconcile syscalls"
+        );
+
+        // Removing the leaf directory must re-enable needs_reconcile via set_targets and downgrade cleanly
+        std::fs::remove_dir_all(&leaf).expect("rm leaf");
+        let _ = tokio::time::timeout(Duration::from_millis(500), handle.recv()).await;
+        handle.last_reconcile_check_at = Instant::now() - FAILED_WATCH_RETRY_COOLDOWN;
+        handle.set_targets(vec![leaf.clone()]);
+        let _ = watcher.active_watch_dir_count();
+        assert!(
+            handle.needs_reconcile.load(Ordering::Acquire),
+            "downgraded ancestor watch must keep needs_reconcile=true until leaf returns"
+        );
     }
 }

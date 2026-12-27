@@ -289,8 +289,47 @@ pub fn refresh_antigravity_slot_isolation_markers(home: &Path) {
 /// macOS, and Windows without a 1-hour expiry and scopes the unified session flag inside the
 /// slot's `antigravity-cli/` directory; also refreshes `antigravity-keyring-unavailable` for
 /// older `agy` versions and blocks Linux D-Bus Secret Service as defense-in-depth.
+fn cmd_lookup_env(cmd: &tokio::process::Command, key: &str) -> Option<std::ffi::OsString> {
+    let key_os = std::ffi::OsStr::new(key);
+    for (k, v) in cmd
+        .as_std()
+        .get_envs()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        if k == key_os {
+            return v
+                .map(std::ffi::OsStr::to_os_string)
+                .filter(|s| !s.is_empty());
+        }
+    }
+    std::env::var_os(key).filter(|s| !s.is_empty())
+}
+
 pub fn configure_isolated_agy_command(cmd: &mut tokio::process::Command, home: &Path) {
     refresh_antigravity_slot_isolation_markers(home);
+    // Preserve host package/toolchain caches before overriding `HOME` so isolated account slots
+    // never duplicate multi-GB `.cache/uv`, pip, npm, or cargo caches inside `$ORBIT_HOME/account_slots`,
+    // respecting any `shell_snapshot` overrides already populated on `cmd`.
+    let host_home_key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    if let Some(real_home) = cmd_lookup_env(cmd, host_home_key).map(PathBuf::from)
+        && real_home != home
+    {
+        for (env_key, rel) in [
+            ("XDG_CACHE_HOME", ".cache"),
+            ("CARGO_HOME", ".cargo"),
+            ("RUSTUP_HOME", ".rustup"),
+            ("NPM_CONFIG_CACHE", ".npm"),
+        ] {
+            if cmd_lookup_env(cmd, env_key).is_none() {
+                let candidate = real_home.join(rel);
+                if candidate.is_dir() {
+                    cmd.env(env_key, candidate);
+                }
+            }
+        }
+    }
     cmd.env("HOME", home)
         .env("USERPROFILE", home)
         .env(AGY_FORCE_FILE_TOKEN_STORAGE_ENV, "1")

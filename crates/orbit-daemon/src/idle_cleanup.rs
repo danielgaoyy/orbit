@@ -45,9 +45,21 @@ impl IdleRuntimeCleanup {
         let this = Arc::clone(self);
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(60));
+            let mut ticks = 0u64;
             loop {
                 interval.tick().await;
+                ticks = ticks.wrapping_add(1);
                 let _ = this.sweep_once(Utc::now()).await;
+                // Every 30 minutes, run passive SQLite WAL checkpoint, planner `PRAGMA optimize`,
+                // and bounded incremental vacuum when no live agent runtime is foreground-busy.
+                if ticks.is_multiple_of(30)
+                    && this.orchestrator.list_live_agent_ids().await.is_empty()
+                {
+                    let _ = crate::manager::with_store(&this.store, |s| {
+                        s.run_idle_maintenance(1_000);
+                    })
+                    .await;
+                }
             }
         })
     }
@@ -62,14 +74,36 @@ impl IdleRuntimeCleanup {
         if live_ids.is_empty() {
             return Vec::new();
         }
-        let all_agents = self
-            .store
-            .list_agents_filtered(None, false, true, None)
-            .unwrap_or_default();
-        let by_id: HashMap<String, AgentSummary> = all_agents
-            .into_iter()
-            .map(|a| (a.agent_id.clone(), a))
-            .collect();
+        let live_ids_for_query = live_ids.clone();
+        let Ok((by_id, persisted_ids, heartbeat_ids)) =
+            crate::manager::with_store(&self.store, move |s| {
+                let all_agents = s
+                    .list_agents_filtered(None, false, true, None)
+                    .unwrap_or_default();
+                let mut persisted = HashSet::new();
+                for id in &live_ids_for_query {
+                    if s.get_persistence_ref(id).ok().flatten().is_some() {
+                        persisted.insert(id.clone());
+                    }
+                }
+                let mut heartbeats = HashSet::new();
+                for ag in &all_agents {
+                    if s.has_active_heartbeats_for_agent(&ag.agent_id)
+                        .unwrap_or(false)
+                    {
+                        heartbeats.insert(ag.agent_id.clone());
+                    }
+                }
+                let map: HashMap<String, AgentSummary> = all_agents
+                    .into_iter()
+                    .map(|a| (a.agent_id.clone(), a))
+                    .collect();
+                (map, persisted, heartbeats)
+            })
+            .await
+        else {
+            return Vec::new();
+        };
 
         let timeout = chrono::Duration::seconds(cfg.idle_timeout_secs as i64);
         let mut collected = Vec::new();
@@ -79,20 +113,17 @@ impl IdleRuntimeCleanup {
                 continue;
             };
             // Must have a durable provider persistence handle so next prompt resumes transparently
-            if self
-                .store
-                .get_persistence_ref(&agent_id)
-                .ok()
-                .flatten()
-                .is_none()
-            {
+            if !persisted_ids.contains(&agent_id) {
                 continue;
             }
             let last_act = agent.last_activity_at.unwrap_or(agent.updated_at);
             if now - last_act < timeout {
                 continue;
             }
-            if !self.is_family_eligible(&agent_id, &by_id).await {
+            if !self
+                .is_family_eligible(&agent_id, &by_id, &heartbeat_ids)
+                .await
+            {
                 continue;
             }
             // Final atomic revalidation before releasing runtime
@@ -108,6 +139,7 @@ impl IdleRuntimeCleanup {
         &self,
         root_id: &str,
         by_id: &HashMap<String, AgentSummary>,
+        heartbeat_ids: &HashSet<String>,
     ) -> bool {
         // BFS over root and all managed descendants
         let mut visited: HashSet<String> = HashSet::new();
@@ -136,11 +168,7 @@ impl IdleRuntimeCleanup {
             if self.finish_subs.has_pending_for_caller(&cur_id) {
                 return false;
             }
-            if self
-                .store
-                .has_active_heartbeats_for_agent(&cur_id)
-                .unwrap_or(false)
-            {
+            if heartbeat_ids.contains(&cur_id) {
                 return false;
             }
             if self.orchestrator.has_pending_human_gates(&cur_id).await {

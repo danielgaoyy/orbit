@@ -930,14 +930,17 @@ impl ImChannelBridge {
                     }
                     Ok(DaemonBroadcast::TimelineLive(ev)) => {
                         if let TimelinePayload::PermissionRequest {
-                            request_id,
-                            title,
-                            detail,
+                            ref request_id,
+                            ref title,
+                            ref detail,
                             ..
                         } = ev.payload
                         {
                             let b = Arc::clone(&bridge);
                             let agent_id = ev.agent_id.clone();
+                            let request_id = request_id.clone();
+                            let title = title.clone();
+                            let detail = detail.clone();
                             tokio::spawn(async move {
                                 b.forward_permission_if_bound(
                                     &agent_id,

@@ -543,7 +543,7 @@ impl AgentOrchestrator {
             healed_ag.waiting_on = waiting_on;
             let _ = self
                 .broadcast_tx
-                .send(DaemonBroadcast::TimelineLive(healed_ev));
+                .send(DaemonBroadcast::TimelineLive(healed_ev.into()));
             let _ = self
                 .broadcast_tx
                 .send(DaemonBroadcast::AgentUpdated(healed_ag));
@@ -930,6 +930,7 @@ impl AgentOrchestrator {
             persisted_shim_seq: Arc::clone(&persisted_shim_seq),
             deferred_shim_seq: Arc::clone(&deferred_shim_seq),
             ingest_progress: Arc::clone(&ingest_progress),
+            clean_journal_epoch: 0,
         };
         let ingest_task = Self::spawn_ingest_loop(
             ingest_ctx,

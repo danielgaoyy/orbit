@@ -100,7 +100,9 @@ impl OrbitMobileCore {
 
     pub fn agent_stage_delta_request(&self, req: FfiAgentStageDeltaRequest) -> FfiAgentStageDelta {
         let core_req: AgentStageDeltaRequest = req.into();
-        self.inner.agent_stage_delta_by_request(&core_req).into()
+        self.inner
+            .agent_stage_delta_by_request_for_mobile(&core_req)
+            .into()
     }
 
     pub fn agent_stage_delta_with_aux(
@@ -111,7 +113,12 @@ impl OrbitMobileCore {
         since_aux_revision: Option<u64>,
     ) -> FfiAgentStageDelta {
         self.inner
-            .agent_stage_delta_with_aux(&host_id, &agent_id, since_revision, since_aux_revision)
+            .agent_stage_delta_with_aux_for_mobile(
+                &host_id,
+                &agent_id,
+                since_revision,
+                since_aux_revision,
+            )
             .into()
     }
 
@@ -223,7 +230,7 @@ impl OrbitMobileCore {
     }
 
     pub fn agent_stage(&self, host_id: String, agent_id: String) -> FfiAgentStage {
-        self.inner.agent_stage(&host_id, &agent_id).into()
+        self.inner.agent_stage_for_mobile(&host_id, &agent_id).into()
     }
 
     pub fn agent_stage_delta(
@@ -233,7 +240,7 @@ impl OrbitMobileCore {
         since_revision: u64,
     ) -> FfiAgentStageDelta {
         self.inner
-            .agent_stage_delta(&host_id, &agent_id, since_revision)
+            .agent_stage_delta_for_mobile(&host_id, &agent_id, since_revision)
             .into()
     }
 

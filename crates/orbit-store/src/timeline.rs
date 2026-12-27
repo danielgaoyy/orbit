@@ -114,14 +114,43 @@ impl OrbitStore {
         source_shim_seq: u64,
         source_shim_gen: &str,
     ) -> Result<(TimelineEvent, bool), StoreError> {
+        let (ev, mutated, _) = self.append_timeline_event_deduped_with_shim_source_and_cursor(
+            agent_id,
+            epoch,
+            turn_id,
+            payload,
+            source_shim_seq,
+            source_shim_gen,
+            None,
+        )?;
+        Ok((ev, mutated))
+    }
+
+    /// Appends or coalesces a timeline event AND optionally advances the generation-scoped
+    /// `shim_cursor` watermark inside ONE atomic `IMMEDIATE` SQLite transaction, cutting streaming
+    /// write-lock acquisitions and WAL commits in half.
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_timeline_event_deduped_with_shim_source_and_cursor(
+        &self,
+        agent_id: &str,
+        epoch: u32,
+        turn_id: Option<&str>,
+        payload: TimelinePayload,
+        source_shim_seq: u64,
+        source_shim_gen: &str,
+        advance_shim_cursor: Option<u64>,
+    ) -> Result<(TimelineEvent, bool, bool), StoreError> {
         let shim_src = (source_shim_seq > 0).then_some((source_shim_seq, source_shim_gen));
-        let (ev_opt, mutated) = self.append_timeline_event_deduped_inner(
-            agent_id, epoch, turn_id, payload, None, shim_src,
+        let cursor_req = advance_shim_cursor
+            .filter(|&seq| seq > 0 && !source_shim_gen.is_empty())
+            .map(|seq| (seq, source_shim_gen));
+        let (ev_opt, mutated, cursor_advanced) = self.append_timeline_event_deduped_inner(
+            agent_id, epoch, turn_id, payload, None, shim_src, cursor_req,
         )?;
         let ev = ev_opt.ok_or_else(|| {
             StoreError::InvalidArgument("uncheckpointed timeline append returned None".into())
         })?;
-        Ok((ev, mutated))
+        Ok((ev, mutated, cursor_advanced))
     }
     /// Appends a timeline event AND advances `pending_turn_replay_checkpoints` to
     /// `(spill_index, next_byte_offset)` in ONE atomic SQLite transaction (R10-02 / R10-03).
@@ -170,7 +199,7 @@ impl OrbitStore {
         source_shim_gen: &str,
     ) -> Result<Option<(TimelineEvent, bool)>, StoreError> {
         let shim_src = (source_shim_seq > 0).then_some((source_shim_seq, source_shim_gen));
-        let (ev_opt, mutated) = self.append_timeline_event_deduped_inner(
+        let (ev_opt, mutated, _) = self.append_timeline_event_deduped_inner(
             agent_id,
             epoch,
             turn_id,
@@ -182,6 +211,7 @@ impl OrbitStore {
                 next_byte_offset,
             )),
             shim_src,
+            None,
         )?;
         Ok(ev_opt.map(|ev| (ev, mutated)))
     }
@@ -227,6 +257,7 @@ impl OrbitStore {
         tx.commit()?;
         Ok(out)
     }
+    #[allow(clippy::too_many_arguments)]
     fn append_timeline_event_deduped_inner(
         &self,
         agent_id: &str,
@@ -235,9 +266,10 @@ impl OrbitStore {
         payload: TimelinePayload,
         replay_cp: Option<(&str, &str, u64, u64)>,
         shim_source: Option<(u64, &str)>,
-    ) -> Result<(Option<TimelineEvent>, bool), StoreError> {
+        advance_cursor: Option<(u64, &str)>,
+    ) -> Result<(Option<TimelineEvent>, bool, bool), StoreError> {
         let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if let Some((cp_msg_id, _, spill_index, _)) = replay_cp
             && Self::replay_checkpoint_already_committed_in_tx(
                 &tx,
@@ -247,7 +279,7 @@ impl OrbitStore {
             )?
         {
             tx.commit()?;
-            return Ok((None, false));
+            return Ok((None, false, false));
         }
         let (ev, mutated) = self.append_timeline_event_in_tx_with_shim_source(
             &tx,
@@ -258,8 +290,33 @@ impl OrbitStore {
             shim_source,
         )?;
         Self::upsert_replay_checkpoint_in_tx(&tx, agent_id, replay_cp)?;
+        // Isolate optional fused `shim_cursor` advancement in a nested SQLite SAVEPOINT so any
+        // `host_kv` write error or fault-injected trigger (`RAISE(ABORT)` / `RAISE(FAIL)`, R18-04)
+        // rolls back only the cursor sub-step without aborting the outer `timeline_events` commit.
+        let cursor_advanced = if let Some((cursor_seq, cursor_gen)) = advance_cursor {
+            match tx.savepoint() {
+                Ok(mut sp) => {
+                    match Self::set_agent_shim_cursor_for_generation_in_tx(
+                        &sp, agent_id, cursor_gen, cursor_seq,
+                    ) {
+                        Ok(adv) => match sp.commit() {
+                            Ok(()) => adv,
+                            Err(_) => false,
+                        },
+                        Err(_) => {
+                            let _ = sp.rollback();
+                            let _ = sp.commit();
+                            false
+                        }
+                    }
+                }
+                Err(_) => false,
+            }
+        } else {
+            false
+        };
         tx.commit()?;
-        Ok((Some(ev), mutated))
+        Ok((Some(ev), mutated, cursor_advanced))
     }
     pub(crate) fn append_timeline_event_in_tx(
         &self,
@@ -816,6 +873,7 @@ impl OrbitStore {
                                 false,
                             ));
                         }
+                        search::delete_daemon_fts_by_seqs(tx, &[existing_seq])?;
                         tx.execute(
                             "UPDATE timeline_events
                              SET payload_json = ?1,
@@ -835,7 +893,6 @@ impl OrbitStore {
                                 effective_first_shim_seq as i64
                             ],
                         )?;
-                        search::delete_daemon_fts_by_seqs(tx, &[existing_seq])?;
                         search::sync_daemon_fts_insert(tx, existing_seq, agent_id, &payload)?;
                         sync_provider_bg_task_for_tool_call_in_tx(
                             tx,
@@ -962,8 +1019,8 @@ impl OrbitStore {
                         effective_first_shim_seq as i64
                     ],
                 )?;
-                search::delete_daemon_fts_by_seqs(tx, &[ex_seq])?;
-                search::sync_daemon_fts_insert(tx, ex_seq, agent_id, &payload)?;
+                // Streaming `AssistantMessage` (`streaming: true`) rows are never inserted into
+                // `timeline_events_fts`, so in-place gap-fence updates require no FTS5 mutation.
                 tx.execute(
                     "UPDATE agents
                      SET timeline_epoch = timeline_epoch + 1, updated_at = ?1
@@ -986,13 +1043,33 @@ impl OrbitStore {
                 ));
             }
             if !superseded_seqs.is_empty() {
+                let fts_superseded_seqs: Vec<i64> = superseded_rows
+                    .iter()
+                    .filter(|row| {
+                        // Unindexed `AssistantThinking` and `streaming: true` `AssistantMessage`
+                        // chunks never exist in `timeline_events_fts`.
+                        !matches!(
+                            serde_json::from_str::<TimelinePayload>(&row.payload_json).ok(),
+                            Some(
+                                TimelinePayload::AssistantThinking { .. }
+                                    | TimelinePayload::AssistantMessage {
+                                        streaming: true,
+                                        ..
+                                    }
+                            )
+                        )
+                    })
+                    .map(|row| row.seq)
+                    .collect();
+                if !fts_superseded_seqs.is_empty() {
+                    search::delete_daemon_fts_by_seqs(tx, &fts_superseded_seqs)?;
+                }
                 {
                     let mut del_stmt = tx.prepare_cached(
                         "DELETE FROM timeline_events WHERE agent_id = ?1 AND seq > ?2 AND coalesce_key = ?3",
                     )?;
                     del_stmt.execute(params![agent_id, boundary_seq, key_val])?;
                 }
-                search::delete_daemon_fts_by_seqs(tx, &superseded_seqs)?;
             }
         }
 
@@ -2125,7 +2202,7 @@ impl OrbitStore {
                 ])?;
             }
             let new_seq_i64 = tx.last_insert_rowid();
-            search::sync_daemon_fts_upsert(&tx, new_seq_i64, target_agent_id, &row.payload)?;
+            search::sync_daemon_fts_insert(&tx, new_seq_i64, target_agent_id, &row.payload)?;
             new_latest_seq_i64 = new_seq_i64;
             copied_count += 1;
         }

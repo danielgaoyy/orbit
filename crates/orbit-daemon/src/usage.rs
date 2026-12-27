@@ -488,7 +488,7 @@ pub(crate) fn record_cost_with_metrics(
                     ),
                 },
             )?;
-            let _ = tx.send(crate::manager::DaemonBroadcast::TimelineLive(event));
+            let _ = tx.send(crate::manager::DaemonBroadcast::TimelineLive(event.into()));
         }
     }
     Ok(())

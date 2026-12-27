@@ -115,7 +115,7 @@ impl ClaudeActorState {
                     .evt_tx
                     .send(DriverEvent::AssistantText {
                         item_id: format!("slash_{}", Uuid::new_v4().simple()),
-                        text: cleaned,
+                        text: cleaned.into_owned(),
                         streaming: false,
                     })
                     .await;
@@ -168,7 +168,7 @@ impl ClaudeActorState {
             let err_msg = if cleaned_err.is_empty() {
                 format!("Claude turn failed ({subtype})")
             } else {
-                cleaned_err
+                cleaned_err.into_owned()
             };
             let _ = self
                 .evt_tx

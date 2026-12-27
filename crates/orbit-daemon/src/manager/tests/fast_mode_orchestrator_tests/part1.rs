@@ -6606,6 +6606,9 @@ async fn r11_01_r11_02_r11_03_r11_04_fifo_turn_barrier_durable_replay_tombstone_
                 StreamPushOutcome::Buffered
                 | StreamPushOutcome::ShimBegin(_)
                 | StreamPushOutcome::ShimBoundary(_) => {}
+                StreamPushOutcome::PassThrough { current, .. } => {
+                    orch.ingest_driver_event(aid, gen_01, *current).await;
+                }
                 StreamPushOutcome::FlushAndIngest {
                     flushed, current, ..
                 } => {
@@ -6727,6 +6730,9 @@ async fn r11_01_r11_02_r11_03_r11_04_fifo_turn_barrier_durable_replay_tombstone_
                 StreamPushOutcome::Buffered
                 | StreamPushOutcome::ShimBegin(_)
                 | StreamPushOutcome::ShimBoundary(_) => {}
+                StreamPushOutcome::PassThrough { current, .. } => {
+                    orch.ingest_driver_event(aid, gen_01, *current).await;
+                }
                 StreamPushOutcome::FlushAndIngest {
                     flushed, current, ..
                 } => {

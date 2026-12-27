@@ -7,8 +7,8 @@
 //! ID namespacing (preventing `<defs>` collisions across inline SVGs), and a bounded
 //! in-memory LRU cache shared across Desktop, iOS, Android, and HarmonyOS clients.
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Mutex, OnceLock};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use layout::backends::svg::SVGWriter;
 use layout::gv::{DotParser, GraphBuilder};
@@ -99,17 +99,25 @@ fn looks_like_standalone_svg(source: &str) -> bool {
     )
 }
 
-#[derive(Hash, PartialEq, Eq, Clone)]
-struct DiagramCacheKey {
+#[derive(Hash, PartialEq, Eq, Clone, Copy)]
+struct DiagramCacheLookupKey {
     kind: DiagramKind,
     theme: DiagramTheme,
-    source: String,
+    source_len: usize,
+    source_hash: u64,
+}
+
+struct DiagramCacheEntry {
+    source: Arc<str>,
+    view: RenderDiagramView,
+    last_access_gen: u64,
 }
 
 struct DiagramLruCache {
     capacity: usize,
-    entries: HashMap<DiagramCacheKey, RenderDiagramView>,
-    order: VecDeque<DiagramCacheKey>,
+    entries: HashMap<DiagramCacheLookupKey, Vec<DiagramCacheEntry>>,
+    total_entries: usize,
+    next_gen: u64,
 }
 
 impl DiagramLruCache {
@@ -117,33 +125,94 @@ impl DiagramLruCache {
         Self {
             capacity,
             entries: HashMap::with_capacity(capacity),
-            order: VecDeque::with_capacity(capacity),
+            total_entries: 0,
+            next_gen: 0,
         }
     }
 
-    fn get(&mut self, key: &DiagramCacheKey) -> Option<RenderDiagramView> {
-        let value = self.entries.get(key)?.clone();
-        if let Some(pos) = self.order.iter().position(|k| k == key)
-            && pos + 1 < self.order.len()
+    fn make_lookup_key(
+        kind: DiagramKind,
+        theme: DiagramTheme,
+        source: &str,
+    ) -> DiagramCacheLookupKey {
+        DiagramCacheLookupKey {
+            kind,
+            theme,
+            source_len: source.len(),
+            source_hash: crate::render::fnv1a_64(source.as_bytes()),
+        }
+    }
+
+    fn get_by_ref(
+        &mut self,
+        key: DiagramCacheLookupKey,
+        source: &str,
+    ) -> Option<RenderDiagramView> {
+        let bucket = self.entries.get_mut(&key)?;
+        let entry = bucket.iter_mut().find(|e| e.source.as_ref() == source)?;
+        self.next_gen = self.next_gen.wrapping_add(1);
+        entry.last_access_gen = self.next_gen;
+        Some(entry.view.clone())
+    }
+
+    fn insert(&mut self, key: DiagramCacheLookupKey, source: &str, value: RenderDiagramView) {
+        if self.capacity == 0 {
+            return;
+        }
+        self.next_gen = self.next_gen.wrapping_add(1);
+        let generation = self.next_gen;
+
+        if let Some(bucket) = self.entries.get_mut(&key)
+            && let Some(existing) = bucket.iter_mut().find(|e| e.source.as_ref() == source)
         {
-            self.order.remove(pos);
-            self.order.push_back(key.clone());
+            existing.view = value;
+            existing.last_access_gen = generation;
+            return;
         }
-        Some(value)
+
+        if self.total_entries >= self.capacity {
+            self.evict_oldest_one();
+        }
+
+        self.entries
+            .entry(key)
+            .or_default()
+            .push(DiagramCacheEntry {
+                source: Arc::from(source),
+                view: value,
+                last_access_gen: generation,
+            });
+        self.total_entries = self.total_entries.saturating_add(1);
     }
 
-    fn insert(&mut self, key: DiagramCacheKey, value: RenderDiagramView) {
-        if self.entries.contains_key(&key) {
-            if let Some(pos) = self.order.iter().position(|k| k == &key) {
-                self.order.remove(pos);
+    fn evict_oldest_one(&mut self) {
+        let oldest = self
+            .entries
+            .iter()
+            .flat_map(|(k, bucket)| {
+                bucket
+                    .iter()
+                    .enumerate()
+                    .map(move |(idx, entry)| (*k, idx, entry.last_access_gen))
+            })
+            .min_by_key(|(_, _, generation)| *generation);
+
+        if let Some((oldest_key, idx, _)) = oldest {
+            let mut drop_bucket = false;
+            if let Some(bucket) = self.entries.get_mut(&oldest_key) {
+                bucket.swap_remove(idx);
+                drop_bucket = bucket.is_empty();
             }
-        } else if self.entries.len() >= self.capacity
-            && let Some(evicted) = self.order.pop_front()
-        {
-            self.entries.remove(&evicted);
+            if drop_bucket {
+                self.entries.remove(&oldest_key);
+            }
+            self.total_entries = self.total_entries.saturating_sub(1);
         }
-        self.order.push_back(key.clone());
-        self.entries.insert(key, value);
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_entries = 0;
     }
 }
 
@@ -155,8 +224,7 @@ fn global_diagram_cache() -> &'static Mutex<DiagramLruCache> {
 /// Clear the global diagram SVG LRU cache (invoked on mobile memory pressure).
 pub fn clear_diagram_render_cache() {
     if let Ok(mut guard) = global_diagram_cache().lock() {
-        guard.entries.clear();
-        guard.order.clear();
+        guard.clear();
     }
 }
 
@@ -173,13 +241,9 @@ pub fn render_diagram(req: &RenderDiagramRequest) -> RenderDiagramView {
         return error_view(req.kind, req.theme, "Empty diagram source".into());
     }
 
-    let key = DiagramCacheKey {
-        kind: req.kind,
-        theme: req.theme,
-        source: req.source.clone(),
-    };
+    let key = DiagramLruCache::make_lookup_key(req.kind, req.theme, &req.source);
     if let Ok(mut guard) = global_diagram_cache().lock()
-        && let Some(hit) = guard.get(&key)
+        && let Some(hit) = guard.get_by_ref(key, &req.source)
     {
         return hit;
     }
@@ -191,7 +255,7 @@ pub fn render_diagram(req: &RenderDiagramRequest) -> RenderDiagramView {
     };
 
     if let Ok(mut guard) = global_diagram_cache().lock() {
-        guard.insert(key, rendered.clone());
+        guard.insert(key, &req.source, rendered.clone());
     }
     rendered
 }
@@ -3045,5 +3109,59 @@ mod tests {
         assert_eq!(parse_svg_relative_length("12中文", 14.0), Some(12.0));
         assert_eq!(parse_svg_relative_length("中", 14.0), None);
         assert_eq!(parse_svg_relative_length("1.5EM", 10.0), Some(15.0));
+    }
+
+    #[test]
+    fn diagram_cache_reuses_entries_by_ref_and_evicts_lru_accurately() {
+        let mut cache = DiagramLruCache::new(2);
+        let mk_view = |label: &str| RenderDiagramView {
+            kind: DiagramKind::Mermaid,
+            theme: DiagramTheme::Dark,
+            svg: Some(format!("<svg>{label}</svg>")),
+            width: 100.0,
+            height: 50.0,
+            error: None,
+            diagram_type_label: Some(label.to_string()),
+        };
+
+        let s1 = "graph LR; A-->B";
+        let s2 = "graph LR; B-->C";
+        let s3 = "graph LR; C-->D";
+        let k1 = DiagramLruCache::make_lookup_key(DiagramKind::Mermaid, DiagramTheme::Dark, s1);
+        let k2 = DiagramLruCache::make_lookup_key(DiagramKind::Mermaid, DiagramTheme::Dark, s2);
+        let k3 = DiagramLruCache::make_lookup_key(DiagramKind::Mermaid, DiagramTheme::Dark, s3);
+
+        cache.insert(k1, s1, mk_view("v1"));
+        cache.insert(k2, s2, mk_view("v2"));
+        // Touch s1 so s2 becomes LRU.
+        assert_eq!(
+            cache
+                .get_by_ref(k1, s1)
+                .and_then(|v| v.diagram_type_label)
+                .as_deref(),
+            Some("v1")
+        );
+        cache.insert(k3, s3, mk_view("v3"));
+        assert!(cache.get_by_ref(k1, s1).is_some(), "s1 must remain cached");
+        assert!(
+            cache.get_by_ref(k2, s2).is_none(),
+            "s2 must be evicted as oldest"
+        );
+        assert!(cache.get_by_ref(k3, s3).is_some(), "s3 must be cached");
+
+        // Verify synthetic hash collision inside same bucket resolves strictly by full source text.
+        cache.insert(k1, "distinct_source_same_key", mk_view("collision_peer"));
+        assert_eq!(
+            cache
+                .get_by_ref(k1, "distinct_source_same_key")
+                .and_then(|v| v.diagram_type_label)
+                .as_deref(),
+            Some("collision_peer")
+        );
+
+        let mut zero_cap = DiagramLruCache::new(0);
+        zero_cap.insert(k1, s1, mk_view("v_none"));
+        assert_eq!(zero_cap.total_entries, 0);
+        assert!(zero_cap.get_by_ref(k1, s1).is_none());
     }
 }

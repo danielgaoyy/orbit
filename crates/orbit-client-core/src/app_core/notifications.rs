@@ -57,6 +57,32 @@ pub enum CoreNotification {
     },
 }
 
+impl CoreNotification {
+    #[inline]
+    pub(super) fn affects_sidebar(&self) -> bool {
+        matches!(
+            self,
+            Self::FleetChanged { .. }
+                | Self::HostChanged { .. }
+                | Self::GitChanged { .. }
+                | Self::UiPreferencesChanged { .. }
+        )
+    }
+
+    #[inline]
+    pub(super) fn set_revision(&mut self, next_revision: u64) {
+        match self {
+            Self::FleetChanged { revision }
+            | Self::HostChanged { revision, .. }
+            | Self::TimelineChanged { revision, .. }
+            | Self::GitChanged { revision, .. }
+            | Self::TerminalChanged { revision, .. }
+            | Self::ComposerDraftChanged { revision, .. }
+            | Self::UiPreferencesChanged { revision } => *revision = next_revision,
+        }
+    }
+}
+
 pub trait CoreEventSubscriber: Send + Sync {
     fn on_notification(&self, event: CoreNotification);
 }

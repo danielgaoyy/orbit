@@ -69,7 +69,7 @@ impl AgentOrchestrator {
         let use_worktree =
             spec.isolation == WorkspaceIsolation::Worktree || spec.worktree_branch.is_some();
 
-        let (final_path, is_worktree, created_branch) = if use_worktree {
+        let (final_path, mut is_worktree, created_branch) = if use_worktree {
             if resolve_git_scope(&src_path).await.is_none() {
                 anyhow::bail!(
                     "not_a_git_repo: `{}` is not a Git repository. Omit `--worktree` (use standard directory mode) or pick a nested Git repository inside this project.",
@@ -102,6 +102,27 @@ impl AgentOrchestrator {
             }
         }
 
+        // If creating a fresh workspace record targeting a direct 1-level child inside Orbit's
+        // managed `$ORBIT_HOME/worktrees/<dir>` (excluding `_pool`) with a linked `.git` worktree
+        // file, classify `is_worktree = true` so subsequent archival runs `teardown_and_remove_worktree`
+        // instead of orphaning multi-GB worktree checkouts on disk (without re-running setup hooks).
+        if !is_worktree {
+            let managed_wt_root =
+                crate::platform::canonicalize_clean(&self.home_dir.join("worktrees"))
+                    .unwrap_or_else(|_| self.home_dir.join("worktrees"));
+            let canon_final = crate::platform::canonicalize_clean(&final_path)
+                .unwrap_or_else(|_| final_path.clone());
+            if let Ok(rel) = canon_final.strip_prefix(&managed_wt_root) {
+                let mut comps = rel.components();
+                let is_direct_managed_child = comps.next().is_some_and(
+                    |c| matches!(c, std::path::Component::Normal(name) if name != "_pool"),
+                ) && comps.next().is_none();
+                if is_direct_managed_child && canon_final.join(".git").is_file() {
+                    is_worktree = true;
+                }
+            }
+        }
+
         let git_stat = inspect_git_status(&final_path).await;
         let branch_final = created_branch.or(git_stat.branch);
         let default_title = if is_worktree {
@@ -122,7 +143,7 @@ impl AgentOrchestrator {
                 .to_string()
         };
 
-        let has_setup = is_worktree
+        let has_setup = use_worktree
             && load_workspace_manifest_with_fallback(&final_path, Some(&src_path))
                 .worktree
                 .setup
@@ -1728,7 +1749,9 @@ impl AgentOrchestrator {
                 )?)
             })
             .await?;
-        let _ = self.broadcast_tx.send(DaemonBroadcast::TimelineLive(ev));
+        let _ = self
+            .broadcast_tx
+            .send(DaemonBroadcast::TimelineLive(ev.into()));
         Ok(())
     }
 
@@ -2339,7 +2362,7 @@ impl AgentOrchestrator {
                 if let Some(notice_ev) = notice_ev_opt {
                     let _ = self
                         .broadcast_tx
-                        .send(DaemonBroadcast::TimelineLive(notice_ev));
+                        .send(DaemonBroadcast::TimelineLive(notice_ev.into()));
                 }
             }
             self.send_conflict_steer_if_active(agent_id, msg.clone())

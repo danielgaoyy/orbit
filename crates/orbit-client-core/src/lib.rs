@@ -16,7 +16,106 @@ pub mod composer;
 pub mod contract;
 #[cfg(feature = "native")]
 pub mod desktop_ops;
+#[cfg(feature = "diagram-renderer")]
 pub mod diagram;
+#[cfg(not(feature = "diagram-renderer"))]
+pub mod diagram {
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum DiagramKind {
+        Mermaid,
+        Svg,
+        Graphviz,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum DiagramTheme {
+        Light,
+        Dark,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct RenderDiagramRequest {
+        pub kind: DiagramKind,
+        pub source: String,
+        pub theme: DiagramTheme,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct RenderDiagramView {
+        pub kind: DiagramKind,
+        pub theme: DiagramTheme,
+        pub svg: Option<String>,
+        pub width: f32,
+        pub height: f32,
+        pub error: Option<String>,
+        pub diagram_type_label: Option<String>,
+    }
+
+    fn starts_with_ascii_ci(haystack: &str, needle: &str) -> bool {
+        haystack.len() >= needle.len()
+            && haystack.as_bytes()[..needle.len()].eq_ignore_ascii_case(needle.as_bytes())
+    }
+
+    fn looks_like_standalone_svg(source: &str) -> bool {
+        let mut rest = source.trim_start_matches('\u{feff}').trim_start();
+        loop {
+            if rest.starts_with("<?") {
+                let Some(end) = rest.find("?>") else {
+                    return false;
+                };
+                rest = rest[end + 2..].trim_start();
+            } else if rest.starts_with("<!--") {
+                let Some(end) = rest.find("-->") else {
+                    return false;
+                };
+                rest = rest[end + 3..].trim_start();
+            } else if starts_with_ascii_ci(rest, "<!doctype") {
+                let Some(end) = rest.find('>') else {
+                    return false;
+                };
+                rest = rest[end + 1..].trim_start();
+            } else {
+                break;
+            }
+        }
+        if !starts_with_ascii_ci(rest, "<svg") {
+            return false;
+        }
+        matches!(
+            rest.as_bytes().get(4).copied(),
+            Some(b'>') | Some(b' ') | Some(b'\n') | Some(b'\r') | Some(b'\t')
+        )
+    }
+
+    pub fn detect_diagram_kind(language: &str, source: &str) -> Option<DiagramKind> {
+        let lang = language.trim().to_ascii_lowercase();
+        match lang.as_str() {
+            "mermaid" | "mmd" => Some(DiagramKind::Mermaid),
+            "svg" => Some(DiagramKind::Svg),
+            "dot" | "graphviz" => Some(DiagramKind::Graphviz),
+            "xml" | "html" if looks_like_standalone_svg(source) => Some(DiagramKind::Svg),
+            _ => None,
+        }
+    }
+
+    pub fn clear_diagram_render_cache() {}
+
+    pub fn render_diagram(req: &RenderDiagramRequest) -> RenderDiagramView {
+        RenderDiagramView {
+            kind: req.kind,
+            theme: req.theme,
+            svg: None,
+            width: 0.0,
+            height: 0.0,
+            error: Some("Diagram renderer feature disabled in CLI build".into()),
+            diagram_type_label: None,
+        }
+    }
+}
 pub mod export;
 #[cfg(feature = "native")]
 pub mod local_daemon;

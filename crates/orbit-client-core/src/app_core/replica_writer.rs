@@ -10,9 +10,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use orbit_protocol::{AgentSummary, TimelineEvent, WorkspaceSummary};
+use orbit_protocol::{AgentSummary, TimelineEvent, TimelinePayload, WorkspaceSummary};
 use orbit_store::{ClientThreadPref, OrbitStore, StoreError, StoredHostProfile};
-use tokio::sync::mpsc;
 
 use super::state::HostMemoryState;
 
@@ -86,48 +85,46 @@ pub(super) enum ReplicaWriteOp {
 }
 
 pub(super) struct ReplicaWriter {
-    tx: mpsc::UnboundedSender<ReplicaWriteOp>,
+    tx: Option<std::sync::mpsc::Sender<ReplicaWriteOp>>,
+    join_handle: Option<std::thread::JoinHandle<()>>,
 }
 
-impl ReplicaWriter {
-    pub(super) fn new(store: Arc<OrbitStore>, runtime: &tokio::runtime::Runtime) -> Self {
-        let (tx, mut rx) = mpsc::unbounded_channel::<ReplicaWriteOp>();
-        runtime.spawn_blocking(move || {
-            let mut batch: Vec<ReplicaWriteOp> = Vec::with_capacity(64);
-            while let Some(first) = rx.blocking_recv() {
-                let mut should_coalesce_live =
-                    matches!(first, ReplicaWriteOp::UpsertTimelineLive { .. });
-                batch.push(first);
-                while batch.len() < 128 {
-                    match rx.try_recv() {
-                        Ok(op) => {
-                            if matches!(op, ReplicaWriteOp::Flush(_)) {
-                                should_coalesce_live = false;
-                            }
-                            batch.push(op);
-                        }
-                        Err(_) => break,
+fn run_replica_writer_loop(store: Arc<OrbitStore>, rx: std::sync::mpsc::Receiver<ReplicaWriteOp>) {
+    let mut batch: Vec<ReplicaWriteOp> = Vec::with_capacity(64);
+    while let Ok(first) = rx.recv() {
+        let mut should_coalesce_live = matches!(first, ReplicaWriteOp::UpsertTimelineLive { .. });
+        batch.push(first);
+        while batch.len() < 128 {
+            match rx.try_recv() {
+                Ok(op) => {
+                    if matches!(op, ReplicaWriteOp::Flush(_)) {
+                        should_coalesce_live = false;
                     }
+                    batch.push(op);
                 }
-                // Micro-batch streaming live timeline chunks for 60ms on mobile to cut SQLite fsyncs
-                // by ~5-10x during token streaming, while bypassing immediately on Flush.
-                if should_coalesce_live && batch.len() < 128 {
-                    let deadline = std::time::Instant::now() + Duration::from_millis(60);
-                    while batch.len() < 128 {
-                        let remaining =
-                            deadline.saturating_duration_since(std::time::Instant::now());
-                        if remaining.is_zero() {
-                            break;
-                        }
-                        std::thread::sleep(remaining.min(Duration::from_millis(15)));
-                        let mut saw_flush = false;
+                Err(_) => break,
+            }
+        }
+        // Micro-batch streaming live timeline chunks for 60ms via event-driven `recv_timeout`
+        // (zero 15ms polling wakeups; wakes in 0µs on `Flush` or batch full).
+        if should_coalesce_live && batch.len() < 128 {
+            let deadline = std::time::Instant::now() + Duration::from_millis(60);
+            while batch.len() < 128 {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match rx.recv_timeout(remaining) {
+                    Ok(op) => {
+                        let mut saw_flush = matches!(op, ReplicaWriteOp::Flush(_));
+                        batch.push(op);
                         while batch.len() < 128 {
                             match rx.try_recv() {
-                                Ok(op) => {
-                                    if matches!(op, ReplicaWriteOp::Flush(_)) {
+                                Ok(next_op) => {
+                                    if matches!(next_op, ReplicaWriteOp::Flush(_)) {
                                         saw_flush = true;
                                     }
-                                    batch.push(op);
+                                    batch.push(next_op);
                                 }
                                 Err(_) => break,
                             }
@@ -136,25 +133,87 @@ impl ReplicaWriter {
                             break;
                         }
                     }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 }
-                execute_replica_batch(&store, &mut batch);
             }
-        });
-        Self { tx }
+        }
+        execute_replica_batch(&store, &mut batch);
+    }
+}
+
+impl ReplicaWriter {
+    pub(super) fn new(store: Arc<OrbitStore>, runtime: &tokio::runtime::Runtime) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel::<ReplicaWriteOp>();
+        let rx_slot = Arc::new(std::sync::Mutex::new(Some(rx)));
+        let rx_for_thread = Arc::clone(&rx_slot);
+        let store_for_thread = Arc::clone(&store);
+        let join_handle = match std::thread::Builder::new()
+            .name("orbit-replica".into())
+            .spawn(move || {
+                if let Some(rx) = rx_for_thread.lock().ok().and_then(|mut g| g.take()) {
+                    run_replica_writer_loop(store_for_thread, rx);
+                }
+            }) {
+            Ok(handle) => Some(handle),
+            Err(_) => {
+                runtime.spawn_blocking(move || {
+                    if let Some(rx) = rx_slot.lock().ok().and_then(|mut g| g.take()) {
+                        run_replica_writer_loop(store, rx);
+                    }
+                });
+                None
+            }
+        };
+        Self {
+            tx: Some(tx),
+            join_handle,
+        }
     }
 
     pub(super) fn enqueue(&self, op: ReplicaWriteOp) {
-        let _ = self.tx.send(op);
+        if let Some(ref tx) = self.tx {
+            let _ = tx.send(op);
+        }
     }
 
     /// Block until all previously enqueued replica writes have committed to SQLite.
     /// Used by synchronous test helpers (`handle_inbound_wire`) and shutdown paths — never
     /// call from an async Tokio worker thread.
     pub(super) fn flush_sync(&self) {
+        let Some(ref sender) = self.tx else {
+            return;
+        };
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        if self.tx.send(ReplicaWriteOp::Flush(tx)).is_ok() {
+        if sender.send(ReplicaWriteOp::Flush(tx)).is_ok() {
             let _ = rx.recv_timeout(Duration::from_secs(10));
         }
+    }
+
+    /// Close the writer channel (draining any remaining queued operations immediately) and join
+    /// the dedicated `"orbit-replica"` thread when outside an async Tokio worker so its captured
+    /// `Arc<OrbitStore>` and exclusive advisory lock release deterministically before `Drop` returns.
+    pub(super) fn shutdown_and_join(&mut self) {
+        drop(self.tx.take());
+        if let Some(handle) = self.join_handle.take()
+            && handle.thread().id() != std::thread::current().id()
+        {
+            if tokio::runtime::Handle::try_current().is_err() {
+                let _ = handle.join();
+            } else {
+                let _ = std::thread::Builder::new()
+                    .name("orbit-replica-join".into())
+                    .spawn(move || {
+                        let _ = handle.join();
+                    });
+            }
+        }
+    }
+}
+
+impl Drop for ReplicaWriter {
+    fn drop(&mut self) {
+        self.shutdown_and_join();
     }
 }
 
@@ -186,6 +245,83 @@ fn clear_caught_up_on_persist_error(
     {
         h.caught_up_agents.remove(agent_id);
     }
+}
+
+/// Coalesces uninterrupted per-agent streaming `AssistantMessage` (`streaming: true -> true|false`)
+/// and `AssistantThinking` chunks inside a micro-batch before touching SQLite, eliminating `O(B)`
+/// redundant `DELETE + FTS + INSERT` thrashing for the same `item_id` within a 60ms batch.
+pub(super) fn coalesce_live_replica_events(events: Vec<TimelineEvent>) -> Vec<TimelineEvent> {
+    if events.len() <= 1 {
+        return events;
+    }
+    let mut out: Vec<TimelineEvent> = Vec::with_capacity(events.len());
+    let mut last_uninterrupted_by_agent: HashMap<String, usize> = HashMap::new();
+    for ev in events {
+        let mut replaced = false;
+        if let Some(&prev_idx) = last_uninterrupted_by_agent.get(&ev.agent_id) {
+            let prev = &out[prev_idx];
+            if ev.seq >= prev.seq && ev.epoch == prev.epoch && ev.turn_id == prev.turn_id {
+                replaced = match (&prev.payload, &ev.payload) {
+                    (
+                        TimelinePayload::AssistantMessage {
+                            item_id: prev_id,
+                            text: prev_text,
+                            streaming: true,
+                        },
+                        TimelinePayload::AssistantMessage {
+                            item_id: next_id,
+                            text: next_text,
+                            streaming: next_streaming,
+                        },
+                    ) => {
+                        !prev_id.is_empty()
+                            && prev_id == next_id
+                            && (!*next_streaming || next_text.len() >= prev_text.len())
+                    }
+                    (
+                        TimelinePayload::AssistantThinking {
+                            item_id: prev_id,
+                            text: prev_text,
+                        },
+                        TimelinePayload::AssistantThinking {
+                            item_id: next_id,
+                            text: next_text,
+                        },
+                    ) => {
+                        !prev_id.is_empty()
+                            && prev_id == next_id
+                            && next_text.len() >= prev_text.len()
+                    }
+                    _ => false,
+                };
+            }
+            if replaced {
+                out[prev_idx] = ev;
+                continue;
+            }
+        }
+        let is_coalescable_head = matches!(
+            &ev.payload,
+            TimelinePayload::AssistantMessage {
+                item_id,
+                streaming: true,
+                ..
+            }
+            | TimelinePayload::AssistantThinking { item_id, .. }
+                if !item_id.is_empty()
+        );
+        let aid = ev.agent_id.clone();
+        let idx = out.len();
+        out.push(ev);
+        if is_coalescable_head {
+            last_uninterrupted_by_agent.insert(aid, idx);
+        } else {
+            // Any intervening event (`ToolCall`, `StatusChanged`, `UserPrompt`, finalized
+            // message, or empty `item_id`) acts as a strict boundary for that `agent_id`.
+            last_uninterrupted_by_agent.remove(&aid);
+        }
+    }
+    out
 }
 
 fn execute_replica_batch(store: &OrbitStore, ops: &mut Vec<ReplicaWriteOp>) {
@@ -226,6 +362,7 @@ fn execute_replica_batch(store: &OrbitStore, ops: &mut Vec<ReplicaWriteOp>) {
                         events.push(next_ev);
                     }
                 }
+                let events = coalesce_live_replica_events(events);
 
                 let res = retry_sqlite_busy(|| {
                     store.upsert_replica_timeline_events_batch_for_host(&host_id, &events)

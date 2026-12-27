@@ -11,6 +11,9 @@ use super::MediaServerState;
 
 const MAX_CACHEABLE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const DISK_CACHE_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
+#[cfg(any(target_os = "ios", target_os = "android", target_env = "ohos"))]
+const CHUNK_CACHE_BUDGET_BYTES: usize = 24 * 1024 * 1024;
+#[cfg(not(any(target_os = "ios", target_os = "android", target_env = "ohos")))]
 const CHUNK_CACHE_BUDGET_BYTES: usize = 96 * 1024 * 1024;
 const META_CACHE_TTL: Duration = Duration::from_secs(30);
 const META_CACHE_MAX_ENTRIES: usize = 1024;
@@ -33,13 +36,14 @@ pub(super) struct RemoteMediaMeta {
 
 #[derive(Default)]
 pub(super) struct RemoteMediaMetaCache {
-    entries: HashMap<String, RemoteMediaMeta>,
-    order: VecDeque<String>,
+    entries: HashMap<String, (RemoteMediaMeta, u64)>,
+    order: VecDeque<(String, u64)>,
+    next_gen: u64,
 }
 
 impl RemoteMediaMetaCache {
     pub(super) fn get_fresh(&self, key: &str) -> Option<RemoteMediaMeta> {
-        let entry = self.entries.get(key)?;
+        let (entry, _) = self.entries.get(key)?;
         if entry.cached_at.elapsed() <= META_CACHE_TTL {
             Some(entry.clone())
         } else {
@@ -48,23 +52,49 @@ impl RemoteMediaMetaCache {
     }
 
     pub(super) fn insert(&mut self, key: String, meta: RemoteMediaMeta) {
-        if self.entries.contains_key(&key) {
-            self.order.retain(|k| k != &key);
-        }
-        self.entries.insert(key.clone(), meta);
-        self.order.push_back(key);
+        self.next_gen = self.next_gen.wrapping_add(1);
+        let g = self.next_gen;
+        self.entries.insert(key.clone(), (meta, g));
+        self.order.push_back((key, g));
         while self.entries.len() > META_CACHE_MAX_ENTRIES {
-            if let Some(evict) = self.order.pop_front() {
-                self.entries.remove(&evict);
-            } else {
+            let Some((evict, evict_gen)) = self.order.pop_front() else {
                 break;
+            };
+            if self
+                .entries
+                .get(&evict)
+                .is_some_and(|(_, cur_g)| *cur_g == evict_gen)
+            {
+                self.entries.remove(&evict);
             }
         }
+        self.maybe_compact_order();
     }
 
     pub(super) fn remove(&mut self, key: &str) {
         self.entries.remove(key);
-        self.order.retain(|k| k != key);
+        self.maybe_compact_order();
+    }
+
+    pub(super) fn evict_expired(&mut self) {
+        self.entries
+            .retain(|_, (meta, _)| meta.cached_at.elapsed() <= META_CACHE_TTL);
+        self.maybe_compact_order();
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+        self.entries.shrink_to_fit();
+        self.order.clear();
+        self.order.shrink_to_fit();
+    }
+
+    fn maybe_compact_order(&mut self) {
+        if self.order.len() > self.entries.len().saturating_mul(2).saturating_add(64) {
+            let entries = &self.entries;
+            self.order
+                .retain(|(k, g)| entries.get(k).is_some_and(|(_, cur_g)| *cur_g == *g));
+        }
     }
 }
 
@@ -76,10 +106,11 @@ pub(super) struct ChunkCacheKey {
 }
 
 pub(super) struct ChunkLruCache {
-    entries: HashMap<ChunkCacheKey, Arc<Vec<u8>>>,
-    order: VecDeque<ChunkCacheKey>,
+    entries: HashMap<ChunkCacheKey, (Arc<Vec<u8>>, u64)>,
+    order: VecDeque<(ChunkCacheKey, u64)>,
     total_bytes: usize,
     budget_bytes: usize,
+    next_gen: u64,
 }
 
 impl Default for ChunkLruCache {
@@ -95,13 +126,18 @@ impl ChunkLruCache {
             order: VecDeque::new(),
             total_bytes: 0,
             budget_bytes,
+            next_gen: 0,
         }
     }
 
     pub(super) fn get(&mut self, key: &ChunkCacheKey) -> Option<Arc<Vec<u8>>> {
-        let val = self.entries.get(key)?.clone();
-        self.order.retain(|k| k != key);
-        self.order.push_back(key.clone());
+        let entry = self.entries.get_mut(key)?;
+        self.next_gen = self.next_gen.wrapping_add(1);
+        let g = self.next_gen;
+        entry.1 = g;
+        let val = Arc::clone(&entry.0);
+        self.order.push_back((key.clone(), g));
+        self.maybe_compact_order();
         Some(val)
     }
 
@@ -109,29 +145,69 @@ impl ChunkLruCache {
         if bytes.is_empty() || bytes.len() > self.budget_bytes {
             return;
         }
-        if let Some(prev) = self.entries.remove(&key) {
+        if let Some((prev, _)) = self.entries.remove(&key) {
             self.total_bytes = self.total_bytes.saturating_sub(prev.len());
-            self.order.retain(|k| k != &key);
         }
+        self.next_gen = self.next_gen.wrapping_add(1);
+        let g = self.next_gen;
         self.total_bytes = self.total_bytes.saturating_add(bytes.len());
-        self.entries.insert(key.clone(), bytes);
-        self.order.push_back(key);
-        while self.total_bytes > self.budget_bytes {
-            let Some(evict) = self.order.pop_front() else {
+        self.entries.insert(key.clone(), (bytes, g));
+        self.order.push_back((key, g));
+        self.evict_to_target(self.budget_bytes);
+        self.maybe_compact_order();
+    }
+
+    pub(super) fn trim_to_fraction(&mut self, divisor: usize) {
+        let target = self.budget_bytes / divisor.max(1);
+        self.evict_to_target(target);
+        self.order
+            .retain(|(k, g)| self.entries.get(k).is_some_and(|(_, cur_g)| *cur_g == *g));
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+        self.entries.shrink_to_fit();
+        self.order.clear();
+        self.order.shrink_to_fit();
+        self.total_bytes = 0;
+    }
+
+    #[cfg(test)]
+    pub(super) fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    fn evict_to_target(&mut self, target_bytes: usize) {
+        while self.total_bytes > target_bytes {
+            let Some((evict, evict_gen)) = self.order.pop_front() else {
                 break;
             };
-            if let Some(removed) = self.entries.remove(&evict) {
+            if self
+                .entries
+                .get(&evict)
+                .is_some_and(|(_, cur_g)| *cur_g == evict_gen)
+                && let Some((removed, _)) = self.entries.remove(&evict)
+            {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.len());
             }
+        }
+    }
+
+    fn maybe_compact_order(&mut self) {
+        if self.order.len() > self.entries.len().saturating_mul(2).saturating_add(64) {
+            let entries = &self.entries;
+            self.order
+                .retain(|(k, g)| entries.get(k).is_some_and(|(_, cur_g)| *cur_g == *g));
         }
     }
 }
 
 #[derive(Default)]
 pub(super) struct InMemoryMediaCache {
-    entries: HashMap<String, Arc<CachedMediaBlob>>,
-    order: VecDeque<String>,
+    entries: HashMap<String, (Arc<CachedMediaBlob>, u64)>,
+    order: VecDeque<(String, u64)>,
     total_bytes: usize,
+    next_gen: u64,
 }
 
 pub(super) struct CachedMediaBlob {
@@ -140,32 +216,84 @@ pub(super) struct CachedMediaBlob {
     pub(super) bytes: Vec<u8>,
 }
 
+#[cfg(any(target_os = "ios", target_os = "android", target_env = "ohos"))]
+const MEM_CACHE_BUDGET_BYTES: usize = 8 * 1024 * 1024;
+#[cfg(not(any(target_os = "ios", target_os = "android", target_env = "ohos")))]
 const MEM_CACHE_BUDGET_BYTES: usize = 32 * 1024 * 1024;
+#[cfg(any(target_os = "ios", target_os = "android", target_env = "ohos"))]
+const MEM_CACHE_MAX_ENTRY_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(not(any(target_os = "ios", target_os = "android", target_env = "ohos")))]
 const MEM_CACHE_MAX_ENTRY_BYTES: usize = 8 * 1024 * 1024;
 
 impl InMemoryMediaCache {
-    pub(super) fn get(&self, key: &str) -> Option<Arc<CachedMediaBlob>> {
-        self.entries.get(key).cloned()
+    pub(super) fn get(&mut self, key: &str) -> Option<Arc<CachedMediaBlob>> {
+        let entry = self.entries.get_mut(key)?;
+        self.next_gen = self.next_gen.wrapping_add(1);
+        let g = self.next_gen;
+        entry.1 = g;
+        let val = Arc::clone(&entry.0);
+        self.order.push_back((key.to_string(), g));
+        self.maybe_compact_order();
+        Some(val)
     }
 
     fn insert(&mut self, key: String, blob: Arc<CachedMediaBlob>) {
         if blob.bytes.len() > MEM_CACHE_MAX_ENTRY_BYTES {
             return;
         }
-        if let Some(prev) = self.entries.remove(&key) {
+        if let Some((prev, _)) = self.entries.remove(&key) {
             self.total_bytes = self.total_bytes.saturating_sub(prev.bytes.len());
-            self.order.retain(|k| k != &key);
         }
+        self.next_gen = self.next_gen.wrapping_add(1);
+        let g = self.next_gen;
         self.total_bytes = self.total_bytes.saturating_add(blob.bytes.len());
-        self.entries.insert(key.clone(), blob);
-        self.order.push_back(key);
-        while self.total_bytes > MEM_CACHE_BUDGET_BYTES {
-            let Some(evict_key) = self.order.pop_front() else {
+        self.entries.insert(key.clone(), (blob, g));
+        self.order.push_back((key, g));
+        self.evict_to_target(MEM_CACHE_BUDGET_BYTES);
+        self.maybe_compact_order();
+    }
+
+    pub(super) fn trim_to_fraction(&mut self, divisor: usize) {
+        let target = MEM_CACHE_BUDGET_BYTES / divisor.max(1);
+        self.evict_to_target(target);
+        self.order
+            .retain(|(k, g)| self.entries.get(k).is_some_and(|(_, cur_g)| *cur_g == *g));
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+        self.entries.shrink_to_fit();
+        self.order.clear();
+        self.order.shrink_to_fit();
+        self.total_bytes = 0;
+    }
+
+    #[cfg(test)]
+    pub(super) fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    fn evict_to_target(&mut self, target_bytes: usize) {
+        while self.total_bytes > target_bytes {
+            let Some((evict_key, evict_gen)) = self.order.pop_front() else {
                 break;
             };
-            if let Some(removed) = self.entries.remove(&evict_key) {
+            if self
+                .entries
+                .get(&evict_key)
+                .is_some_and(|(_, cur_g)| *cur_g == evict_gen)
+                && let Some((removed, _)) = self.entries.remove(&evict_key)
+            {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.bytes.len());
             }
+        }
+    }
+
+    fn maybe_compact_order(&mut self) {
+        if self.order.len() > self.entries.len().saturating_mul(2).saturating_add(64) {
+            let entries = &self.entries;
+            self.order
+                .retain(|(k, g)| entries.get(k).is_some_and(|(_, cur_g)| *cur_g == *g));
         }
     }
 }
@@ -255,6 +383,7 @@ impl MediaServerState {
         let Some(final_path) = self.chunk_disk_path(key) else {
             return;
         };
+        self.ensure_disk_cache_seeded(base_dir);
         if final_path.exists() {
             return;
         }
@@ -269,11 +398,12 @@ impl MediaServerState {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
         }
+        let prev_len = std::fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
         if std::fs::rename(&tmp_path, &final_path).is_err() {
             let _ = std::fs::remove_file(&tmp_path);
             return;
         }
-        evict_disk_cache_if_needed(base_dir);
+        self.record_disk_write_and_evict_if_needed(base_dir, bytes.len() as u64, prev_len);
     }
 
     pub(super) async fn read_disk_cache_meta(
@@ -305,6 +435,8 @@ impl MediaServerState {
         let Some((bin_path, meta_path)) = self.disk_cache_paths(cache_key) else {
             return;
         };
+        self.ensure_disk_cache_seeded(dir);
+        let prev_len = std::fs::metadata(&bin_path).map(|m| m.len()).unwrap_or(0);
         let suffix = Uuid::new_v4().simple().to_string();
         let tmp_bin = dir.join(format!(".{cache_key}.{suffix}.bin.tmp"));
         let tmp_meta = dir.join(format!(".{cache_key}.{suffix}.meta.tmp"));
@@ -346,7 +478,50 @@ impl MediaServerState {
             let _ = std::fs::remove_file(&tmp_meta);
             return;
         }
-        evict_disk_cache_if_needed(dir);
+        self.record_disk_write_and_evict_if_needed(dir, blob.bytes.len() as u64, prev_len);
+    }
+
+    fn ensure_disk_cache_seeded(&self, dir: &Path) {
+        use std::sync::atomic::Ordering;
+        self.disk_cache_seeded.get_or_init(|| {
+            let initial = scan_disk_cache_total_bytes(dir);
+            self.disk_cache_bytes.store(initial, Ordering::Release);
+        });
+    }
+
+    fn record_disk_write_and_evict_if_needed(
+        &self,
+        dir: &Path,
+        added_bytes: u64,
+        replaced_bytes: u64,
+    ) {
+        use std::sync::atomic::Ordering;
+        self.ensure_disk_cache_seeded(dir);
+        let est = if added_bytes >= replaced_bytes {
+            let delta = added_bytes - replaced_bytes;
+            self.disk_cache_bytes
+                .fetch_add(delta, Ordering::AcqRel)
+                .saturating_add(delta)
+        } else {
+            let delta = replaced_bytes - added_bytes;
+            let mut cur = self.disk_cache_bytes.load(Ordering::Acquire);
+            loop {
+                let next = cur.saturating_sub(delta);
+                match self.disk_cache_bytes.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break next,
+                    Err(actual) => cur = actual,
+                }
+            }
+        };
+        if est > DISK_CACHE_BUDGET_BYTES {
+            let remaining = evict_disk_cache_if_needed(dir);
+            self.disk_cache_bytes.store(remaining, Ordering::Release);
+        }
     }
 }
 
@@ -389,7 +564,32 @@ fn short_sha256_hex(raw: &str) -> String {
     hex
 }
 
-fn evict_disk_cache_if_needed(dir: &Path) {
+fn scan_disk_cache_total_bytes(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("bin")
+                && let Ok(meta) = entry.metadata()
+            {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(dir.join("chunks")) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("chk")
+                && let Ok(meta) = entry.metadata()
+            {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+fn evict_disk_cache_if_needed(dir: &Path) -> u64 {
     let mut files: Vec<(PathBuf, u64, SystemTime, bool)> = Vec::new();
     let mut total = 0u64;
     if let Ok(entries) = std::fs::read_dir(dir) {
@@ -422,7 +622,7 @@ fn evict_disk_cache_if_needed(dir: &Path) {
         }
     }
     if total <= DISK_CACHE_BUDGET_BYTES {
-        return;
+        return total;
     }
     files.sort_by_key(|(_, _, modified, _)| *modified);
     for (file_path, len, _, has_meta) in files {
@@ -436,6 +636,7 @@ fn evict_disk_cache_if_needed(dir: &Path) {
         }
         total = total.saturating_sub(len);
     }
+    total
 }
 
 fn unix_ms_now() -> i64 {

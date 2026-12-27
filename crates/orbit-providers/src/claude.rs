@@ -143,8 +143,15 @@ fn hydrate_claude_turn_open_segments(
     }
 }
 
-fn sanitize_claude_visible_text(raw: &str) -> String {
-    let mut kept: Vec<&str> = Vec::new();
+fn sanitize_claude_visible_text(raw: &str) -> std::borrow::Cow<'_, str> {
+    if !raw.contains('\r')
+        && !raw.contains("[ede_diagnostic]")
+        && !raw.contains("[Request interrupted by user")
+        && !raw.contains("Interrupted by user")
+    {
+        return std::borrow::Cow::Borrowed(raw.trim_matches('\n'));
+    }
+    let mut out = String::with_capacity(raw.len());
     for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with("[ede_diagnostic]")
@@ -154,10 +161,19 @@ fn sanitize_claude_visible_text(raw: &str) -> String {
         {
             continue;
         }
-        kept.push(line);
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(line);
     }
-    let out = kept.join("\n");
-    out.trim_matches('\n').to_string()
+    while out.ends_with('\n') {
+        out.pop();
+    }
+    if out.starts_with('\n') {
+        std::borrow::Cow::Owned(out.trim_start_matches('\n').to_string())
+    } else {
+        std::borrow::Cow::Owned(out)
+    }
 }
 
 fn build_claude_user_frame(

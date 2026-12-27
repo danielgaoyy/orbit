@@ -12,6 +12,7 @@ import {
 } from "../side-panel-scope";
 import {
   hasVisibleActiveTerminal,
+  pushBoundedTerminalChunk,
 } from "../store-helpers";
 import type { OrbitStoreContext } from "../store-runtime";
 import type {
@@ -698,19 +699,29 @@ export function createTerminalSlice(ctx: OrbitStoreContext) {
     /**
      * Append a raw binary PTY chunk into the non-reactive tail ring buffer (used by
      * `captureActiveTerminalTail` for `@terminal` composer context) without causing store re-renders.
+     * Strictly bounded to 96 chunks AND 128 KiB per terminal slot.
      */
     recordTerminalOutputChunk(hostId: string, slot: number, bytes: Uint8Array): void {
       if (bytes.byteLength === 0) return;
       const chKey = `${hostId}::${slot}`;
       let ch = terminalChannels.get(chKey);
       if (!ch) {
-        ch = { chunks: [], subs: new Set() };
+        ch = { chunks: [], subs: new Set(), totalBytes: 0, binaryActiveCount: 0 };
         terminalChannels.set(chKey, ch);
       }
-      ch.chunks.push(bytes);
-      if (ch.chunks.length > 96) {
-        ch.chunks.splice(0, ch.chunks.length - 96);
+      pushBoundedTerminalChunk(ch, bytes);
+    },
+
+    setTerminalBinaryActive(hostId: string, slot: number, active: boolean): void {
+      const chKey = `${hostId}::${slot}`;
+      let ch = terminalChannels.get(chKey);
+      if (!ch) {
+        if (!active) return;
+        ch = { chunks: [], subs: new Set(), totalBytes: 0, binaryActiveCount: 0 };
+        terminalChannels.set(chKey, ch);
       }
+      const prev = ch.binaryActiveCount ?? 0;
+      ch.binaryActiveCount = active ? prev + 1 : Math.max(0, prev - 1);
     },
   };
   return slice;

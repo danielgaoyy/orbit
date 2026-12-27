@@ -16,9 +16,54 @@ pub(super) struct IngestLoopCtx {
     pub(super) deferred_shim_seq: Arc<AtomicU64>,
     pub(super) ingest_progress: Arc<AtomicU64>,
     pub(super) last_persisted_shim_seq: u64,
+    pub(super) clean_journal_epoch: u64,
 }
 
 impl IngestLoopCtx {
+    fn pending_journal_cleanup_spec(&self) -> Option<(PathBuf, String)> {
+        let cur_epoch = orbit_providers::driver::attribution_journal_epoch();
+        if self.clean_journal_epoch == cur_epoch {
+            None
+        } else {
+            Some((
+                self.mgr.spill_dir(),
+                pending_attribution_journal_prefix(&self.ag_id, &self.shim_gen_id),
+            ))
+        }
+    }
+
+    async fn eligible_fused_cursor_seq(&mut self, seq: u64) -> Option<u64> {
+        if seq == 0 {
+            return None;
+        }
+        #[cfg(test)]
+        if self.mgr.ingest_boundary_delay.read().await.is_some() {
+            return None;
+        }
+        let observed_persisted = self
+            .persisted_shim_seq
+            .load(Ordering::Acquire)
+            .max(self.last_persisted_shim_seq);
+        self.last_persisted_shim_seq = observed_persisted;
+        if seq <= observed_persisted
+            || self.control_settlement_fence.blocks_cursor(seq)
+            || self.persist_error_latched.load(Ordering::Acquire)
+            || self.mgr.has_active_gap_rebuild(&self.ag_id)
+        {
+            return None;
+        }
+        let tracker = self.mgr.unfinalized_prompts.read().await;
+        if tracker.has_in_flight_prompt_for_agent(&self.ag_id)
+            || tracker
+                .buffered_events
+                .keys()
+                .any(|(aid, _)| aid == &self.ag_id)
+        {
+            return None;
+        }
+        Some(seq)
+    }
+
     async fn commit_shim_cursor_if_durable(&mut self, seq: u64) {
         #[cfg(test)]
         if let Some(delay) = *self.mgr.ingest_boundary_delay.read().await {
@@ -80,8 +125,9 @@ impl IngestLoopCtx {
         };
         let aid_cur = self.ag_id.clone();
         let sgen_cur = self.shim_gen_id.clone();
+        let journal_spec = self.pending_journal_cleanup_spec();
         enum CursorAdvanceOutcome {
-            Advanced,
+            Advanced(Option<u64>),
             Unchanged,
             Deferred,
         }
@@ -97,22 +143,33 @@ impl IngestLoopCtx {
                     return Ok(CursorAdvanceOutcome::Deferred);
                 }
                 if s.set_agent_shim_cursor_for_generation(&aid_cur, &sgen_cur, seq)? {
-                    Ok(CursorAdvanceOutcome::Advanced)
+                    let verified_clean_epoch =
+                        if let Some((ref spill_dir, ref prefix)) = journal_spec {
+                            let epoch_before =
+                                orbit_providers::driver::attribution_journal_epoch();
+                            let (_, remaining) = orbit_providers::driver::cleanup_confirmed_attribution_journals_with_remaining(
+                                spill_dir, prefix, seq,
+                            );
+                            let epoch_after =
+                                orbit_providers::driver::attribution_journal_epoch();
+                            (remaining == 0 && epoch_before == epoch_after).then_some(epoch_before)
+                        } else {
+                            None
+                        };
+                    Ok(CursorAdvanceOutcome::Advanced(verified_clean_epoch))
                 } else {
                     Ok(CursorAdvanceOutcome::Unchanged)
                 }
             })
             .await
         {
-            Ok(CursorAdvanceOutcome::Advanced) => {
+            Ok(CursorAdvanceOutcome::Advanced(verified_clean_epoch)) => {
                 self.persisted_shim_seq.fetch_max(seq, Ordering::Release);
                 self.last_persisted_shim_seq = seq;
+                if let Some(ep) = verified_clean_epoch {
+                    self.clean_journal_epoch = ep;
+                }
                 self.ingest_progress.fetch_add(1, Ordering::Release);
-                let spill_dir = self.mgr.spill_dir();
-                let prefix = pending_attribution_journal_prefix(&self.ag_id, &self.shim_gen_id);
-                let _ = orbit_providers::driver::cleanup_confirmed_attribution_journals(
-                    &spill_dir, &prefix, seq,
-                );
             }
             Ok(CursorAdvanceOutcome::Unchanged) => {
                 if self.mgr.current_generation(&self.ag_id).await == self.expected_gen {
@@ -188,21 +245,58 @@ impl IngestLoopCtx {
         source_seq: u64,
         err_label: &'static str,
     ) {
-        if let Err(err) = Box::pin(self.mgr.ingest_driver_event_checked_with_shim_source(
-            &self.ag_id,
-            self.expected_gen,
-            event,
-            source_seq,
-            &self.shim_gen_id,
-        ))
+        let _ = self
+            .ingest_pending_tail_event_with_cursor(event, source_seq, None, err_label)
+            .await;
+    }
+
+    async fn ingest_pending_tail_event_with_cursor(
+        &mut self,
+        event: DriverEvent,
+        source_seq: u64,
+        fused_cursor_seq: Option<u64>,
+        err_label: &'static str,
+    ) -> bool {
+        let journal_spec = if fused_cursor_seq.is_some() {
+            self.pending_journal_cleanup_spec()
+        } else {
+            None
+        };
+        match Box::pin(
+            self.mgr
+                .ingest_driver_event_checked_with_shim_source_and_cursor(
+                    &self.ag_id,
+                    self.expected_gen,
+                    event,
+                    source_seq,
+                    &self.shim_gen_id,
+                    fused_cursor_seq,
+                    journal_spec,
+                ),
+        )
         .await
         {
-            tracing::warn!(
-                agent_id = %self.ag_id,
-                %err,
-                "Failed to persist {err_label}; freezing shim cursor watermark"
-            );
-            self.persist_error_latched.store(true, Ordering::Release);
+            Ok((cursor_committed, verified_clean_epoch)) => {
+                if cursor_committed && let Some(seq) = fused_cursor_seq {
+                    self.persisted_shim_seq.fetch_max(seq, Ordering::Release);
+                    self.last_persisted_shim_seq = seq;
+                    if let Some(ep) = verified_clean_epoch {
+                        self.clean_journal_epoch = ep;
+                    }
+                    self.ingest_progress.fetch_add(1, Ordering::Release);
+                    return true;
+                }
+                false
+            }
+            Err(err) => {
+                tracing::warn!(
+                    agent_id = %self.ag_id,
+                    %err,
+                    "Failed to persist {err_label}; freezing shim cursor watermark"
+                );
+                self.persist_error_latched.store(true, Ordering::Release);
+                false
+            }
         }
     }
 }
@@ -256,6 +350,19 @@ impl AgentOrchestrator {
                                         current_shim_frame_seq = current_shim_frame_seq.max(seq);
                                         ctx.commit_frame_boundary(seq, "frame boundary").await;
                                     }
+                                    StreamPushOutcome::PassThrough {
+                                        current,
+                                        current_source_seq,
+                                    } => {
+                                        ctx.ingest_sequenced_event(
+                                            *current,
+                                            current_source_seq,
+                                            0,
+                                            "driver telemetry event",
+                                            "telemetry boundary",
+                                        )
+                                        .await;
+                                    }
                                     StreamPushOutcome::FlushAndIngest {
                                         flushed,
                                         flushed_shim_seq,
@@ -271,9 +378,14 @@ impl AgentOrchestrator {
                                             );
                                         }
                                         if let Some(prev) = flushed {
+                                            let prev_src = if flushed_source_seq > 0 {
+                                                flushed_source_seq
+                                            } else {
+                                                flushed_shim_seq
+                                            };
                                             ctx.ingest_sequenced_event(
                                                 *prev,
-                                                flushed_source_seq.max(flushed_shim_seq),
+                                                prev_src,
                                                 flushed_shim_seq,
                                                 "flushed streaming event",
                                                 "flushed boundary",
@@ -289,9 +401,14 @@ impl AgentOrchestrator {
                                                 .await;
                                             }
                                         }
+                                        let curr_src = if current_source_seq > 0 {
+                                            current_source_seq
+                                        } else {
+                                            after_current_shim_seq
+                                        };
                                         ctx.ingest_sequenced_event(
                                             *current,
-                                            current_source_seq.max(after_current_shim_seq),
+                                            curr_src,
                                             after_current_shim_seq,
                                             "driver timeline event",
                                             "current boundary",
@@ -304,17 +421,27 @@ impl AgentOrchestrator {
                                 ctx.ingest_progress.fetch_add(1, Ordering::Release);
                                 let (maybe_pending, pending_seq, pending_src_seq) =
                                     stream_buf.take();
+                                let mut cursor_committed = false;
                                 if let Some(pending) = maybe_pending
                                     && ctx.mgr.current_generation(&ctx.ag_id).await == expected_gen
                                 {
-                                    ctx.ingest_pending_tail_event(
-                                        pending,
-                                        pending_src_seq.max(pending_seq),
-                                        "final buffered driver event on EOF",
-                                    )
-                                    .await;
+                                    let fused_cursor =
+                                        ctx.eligible_fused_cursor_seq(pending_seq).await;
+                                    let eff_src = if pending_src_seq > 0 {
+                                        pending_src_seq
+                                    } else {
+                                        pending_seq
+                                    };
+                                    cursor_committed = ctx
+                                        .ingest_pending_tail_event_with_cursor(
+                                            pending,
+                                            eff_src,
+                                            fused_cursor,
+                                            "final buffered driver event on EOF",
+                                        )
+                                        .await;
                                 }
-                                if pending_seq > 0 {
+                                if pending_seq > 0 && !cursor_committed {
                                     ctx.commit_shim_cursor_if_durable(pending_seq).await;
                                 }
                                 break;
@@ -326,14 +453,22 @@ impl AgentOrchestrator {
                         if let Some(pending) = maybe_pending
                             && ctx.mgr.current_generation(&ctx.ag_id).await == expected_gen
                         {
-                            ctx.ingest_pending_tail_event(
-                                pending,
-                                pending_src_seq.max(pending_seq),
-                                "coalesced streaming event",
-                            )
-                            .await;
+                            let fused_cursor = ctx.eligible_fused_cursor_seq(pending_seq).await;
+                            let eff_src = if pending_src_seq > 0 {
+                                pending_src_seq
+                            } else {
+                                pending_seq
+                            };
+                            let cursor_committed = ctx
+                                .ingest_pending_tail_event_with_cursor(
+                                    pending,
+                                    eff_src,
+                                    fused_cursor,
+                                    "coalesced streaming event",
+                                )
+                                .await;
                             ctx.ingest_progress.fetch_add(1, Ordering::Release);
-                            if pending_seq > 0 {
+                            if pending_seq > 0 && !cursor_committed {
                                 ctx.commit_shim_cursor_if_durable(pending_seq).await;
                             }
                         }

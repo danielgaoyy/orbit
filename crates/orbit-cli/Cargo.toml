@@ -24,7 +24,7 @@ orbit-providers.workspace = true
 orbit-daemon.workspace = true
 orbit-relay.workspace = true
 orbit-relay-transport.workspace = true
-orbit-client-core.workspace = true
+orbit-client-core = { workspace = true, default-features = false, features = ["native"] }
 orbit-store.workspace = true
 clap.workspace = true
 chrono.workspace = true

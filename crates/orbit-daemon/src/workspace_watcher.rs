@@ -370,17 +370,150 @@ enum RawWatchSignal {
     Event(Event),
     /// Emitted when `notify` reports a buffer overflow (`Flag::Rescan`) or OS watcher error
     /// (e.g. Windows `ReadDirectoryChangesW` `ERROR_NOTIFY_ENUM_DIR`), requesting a clean
-    /// git + file-tree rescan for the affected root.
+    /// git + file-tree rescan for the affected root (or all watched roots when `root_key` is empty).
     Rescan {
         root_key: String,
     },
 }
 
+/// Process-shared OS watcher backend multiplexing all workspace roots onto a single
+/// `notify::RecommendedWatcher` thread (collapsing N `inotify`/`FSEvents`/`ReadDirectoryChangesW`
+/// threads and 3*N `anon_inode` FDs into 1 thread + 3 FDs, and 0 when idle) with exact per-directory
+/// reference counting so partial-failure rollbacks and unwatches never leak watches.
+#[derive(Default)]
+struct SharedOsWatcher {
+    watcher: Option<RecommendedWatcher>,
+    dir_refcounts: HashMap<PathBuf, usize>,
+}
+
+impl SharedOsWatcher {
+    fn ensure_watcher(
+        &mut self,
+        raw_tx: &mpsc::Sender<RawWatchSignal>,
+    ) -> notify::Result<&mut RecommendedWatcher> {
+        if self.watcher.is_none() {
+            let tx = raw_tx.clone();
+            let config = Config::default().with_follow_symlinks(false);
+            let created = RecommendedWatcher::new(
+                move |res: notify::Result<Event>| match res {
+                    Ok(ev) => {
+                        if ev.need_rescan() {
+                            let _ = tx.try_send(RawWatchSignal::Rescan {
+                                root_key: String::new(),
+                            });
+                        }
+                        if is_interesting_event_kind(&ev.kind) && !ev.paths.is_empty() {
+                            let _ = tx.try_send(RawWatchSignal::Event(ev));
+                        }
+                    }
+                    Err(err) => {
+                        warn!(
+                            error = %err,
+                            "Shared OS workspace file watcher reported error; scheduling git/files rescan"
+                        );
+                        let _ = tx.try_send(RawWatchSignal::Rescan {
+                            root_key: String::new(),
+                        });
+                    }
+                },
+                config,
+            )?;
+            self.watcher = Some(created);
+        }
+        self.watcher
+            .as_mut()
+            .ok_or_else(|| notify::Error::generic("shared OS watcher unavailable"))
+    }
+
+    fn attach_dirs(
+        &mut self,
+        raw_tx: &mpsc::Sender<RawWatchSignal>,
+        dirs: &[PathBuf],
+        mode: RecursiveMode,
+        strict_first: bool,
+        force_rebind_os: bool,
+    ) -> notify::Result<Vec<PathBuf>> {
+        if dirs.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.ensure_watcher(raw_tx)?;
+        let mut attached: Vec<PathBuf> = Vec::with_capacity(dirs.len());
+        for (idx, dir) in dirs.iter().enumerate() {
+            if let Some(cnt) = self.dir_refcounts.get_mut(dir) {
+                if force_rebind_os && let Some(ref mut w) = self.watcher {
+                    let _ = w.watch(dir, mode);
+                }
+                *cnt += 1;
+                attached.push(dir.clone());
+                continue;
+            }
+            let res = match self.watcher.as_mut() {
+                Some(w) => w.watch(dir, mode),
+                None => Err(notify::Error::generic("shared OS watcher unavailable")),
+            };
+            match res {
+                Ok(()) => {
+                    self.dir_refcounts.insert(dir.clone(), 1);
+                    attached.push(dir.clone());
+                }
+                Err(err) => {
+                    let fatal =
+                        (strict_first && idx == 0) || is_watch_limit_or_resource_error_any(&err);
+                    if fatal {
+                        self.detach_dirs(&attached);
+                        return Err(err);
+                    }
+                    debug!(
+                        dir = %dir.display(),
+                        error = %err,
+                        "Skipping unreadable/transient directory while attaching shared OS watch"
+                    );
+                }
+            }
+        }
+        if attached.is_empty() && self.dir_refcounts.is_empty() {
+            self.watcher = None;
+        }
+        Ok(attached)
+    }
+
+    fn detach_dirs(&mut self, dirs: &[PathBuf]) {
+        for dir in dirs {
+            let remove_os_watch = match self.dir_refcounts.get_mut(dir) {
+                Some(cnt) if *cnt > 1 => {
+                    *cnt -= 1;
+                    false
+                }
+                Some(_) => {
+                    self.dir_refcounts.remove(dir);
+                    true
+                }
+                None => false,
+            };
+            if remove_os_watch && let Some(ref mut w) = self.watcher {
+                let _ = w.unwatch(dir);
+            }
+        }
+        if self.dir_refcounts.is_empty() {
+            self.watcher = None;
+        }
+    }
+}
+
+fn is_watch_limit_or_resource_error_any(err: &notify::Error) -> bool {
+    match &err.kind {
+        notify::ErrorKind::MaxFilesWatch => true,
+        notify::ErrorKind::Io(io_err) => matches!(io_err.raw_os_error(), Some(28 | 24 | 12)),
+        _ => false,
+    }
+}
+
 struct WatcherRegistryState {
     raw_tx: mpsc::Sender<RawWatchSignal>,
-    /// Dedicated OS watcher per normalized root key so failed registration or unwatch
-    /// cleanly drops every partial inotify/FSEvents/ReadDirectoryChangesW watch without leaking.
-    root_watchers: HashMap<String, RecommendedWatcher>,
+    os_watcher: Arc<Mutex<SharedOsWatcher>>,
+    /// Exact OS directories registered per normalized root key so failed registration, unwatch,
+    /// or external root deletion cleanly detaches every watch without leaking or double-counting.
+    root_watched_dirs: HashMap<String, HashSet<PathBuf>>,
     /// `root_key -> canonical_root` (original OS casing for display & downstream invalidation)
     root_canonical_paths: HashMap<String, PathBuf>,
     /// `workspace_id -> (root_key, display_cwd)`
@@ -402,7 +535,8 @@ impl WatcherRegistryState {
     fn new(raw_tx: mpsc::Sender<RawWatchSignal>) -> Self {
         Self {
             raw_tx,
-            root_watchers: HashMap::new(),
+            os_watcher: Arc::new(Mutex::new(SharedOsWatcher::default())),
+            root_watched_dirs: HashMap::new(),
             root_canonical_paths: HashMap::new(),
             workspace_to_root: HashMap::new(),
             root_to_workspaces: HashMap::new(),
@@ -574,21 +708,26 @@ impl WorkspaceWatcherManager {
         if ws_id.is_empty() {
             return;
         }
-        let dropped_watcher = {
+        let (os_watcher, detached_dirs) = {
             let Ok(mut guard) = self.state.lock() else {
                 return;
             };
             guard.workspace_watch_gen.remove(ws_id);
-            guard
+            let dirs = guard
                 .workspace_to_root
                 .remove(ws_id)
                 .and_then(|(root_key, _)| {
                     remove_workspace_from_root_locked(&mut guard, ws_id, &root_key)
-                })
+                });
+            (Arc::clone(&guard.os_watcher), dirs)
         };
-        // Drop synchronously outside the registry mutex so Windows `ReadDirectoryChangesW`
+        // Detach OS watches synchronously outside the registry mutex so Windows `ReadDirectoryChangesW`
         // directory handles close promptly before worktree teardown begins.
-        drop(dropped_watcher);
+        if let Some(dirs) = detached_dirs
+            && let Ok(mut os_guard) = os_watcher.lock()
+        {
+            os_guard.detach_dirs(&dirs);
+        }
     }
 
     /// Enqueue watch registration for all active (non-archived) workspaces without blocking startup.
@@ -696,7 +835,7 @@ fn watch_workspace_inner(
     let display_cwd = cwd.to_string_lossy().to_string();
     let root_key = watch_root_key(&canonical_root);
 
-    let (raw_tx, prev_watcher) = {
+    let (raw_tx, os_watcher, prev_detached) = {
         let Ok(mut guard) = state.lock() else {
             return false;
         };
@@ -706,7 +845,7 @@ fn watch_workspace_inner(
             return false;
         }
 
-        let mut prev_watcher = None;
+        let mut prev_detached = None;
         // If this workspace was previously mapped to a different root, clean up the old mapping first.
         if let Some((prev_root_key, prev_cwd)) = guard.workspace_to_root.get(ws_id).cloned() {
             if prev_root_key == root_key {
@@ -718,7 +857,7 @@ fn watch_workspace_inner(
                 guard.clear_watch_gen_if_matches(ws_id, expected_gen);
                 return true;
             }
-            prev_watcher = remove_workspace_from_root_locked(&mut guard, ws_id, &prev_root_key);
+            prev_detached = remove_workspace_from_root_locked(&mut guard, ws_id, &prev_root_key);
         }
 
         if guard.root_to_workspaces.contains_key(&root_key) {
@@ -731,8 +870,13 @@ fn watch_workspace_inner(
                 .or_default()
                 .insert(ws_id.to_string());
             guard.clear_watch_gen_if_matches(ws_id, expected_gen);
+            let os_w = Arc::clone(&guard.os_watcher);
             drop(guard);
-            drop(prev_watcher);
+            if let Some(dirs) = prev_detached
+                && let Ok(mut os_guard) = os_w.lock()
+            {
+                os_guard.detach_dirs(&dirs);
+            }
             return true;
         }
 
@@ -740,8 +884,13 @@ fn watch_workspace_inner(
         guard.failed_roots.retain(|_, until| now < *until);
         if guard.failed_roots.contains_key(&root_key) {
             guard.clear_watch_gen_if_matches(ws_id, expected_gen);
+            let os_w = Arc::clone(&guard.os_watcher);
             drop(guard);
-            drop(prev_watcher);
+            if let Some(dirs) = prev_detached
+                && let Ok(mut os_guard) = os_w.lock()
+            {
+                os_guard.detach_dirs(&dirs);
+            }
             return false;
         }
 
@@ -753,67 +902,39 @@ fn watch_workspace_inner(
                 "Reached maximum watched workspace root limit; skipping watch"
             );
             guard.clear_watch_gen_if_matches(ws_id, expected_gen);
+            let os_w = Arc::clone(&guard.os_watcher);
             drop(guard);
-            drop(prev_watcher);
-            return false;
-        }
-
-        (guard.raw_tx.clone(), prev_watcher)
-    };
-    drop(prev_watcher);
-
-    let config = Config::default().with_follow_symlinks(false);
-    let root_key_cb = root_key.clone();
-    let mut root_watcher = match RecommendedWatcher::new(
-        move |res: notify::Result<Event>| match res {
-            Ok(ev) => {
-                if ev.need_rescan() {
-                    let _ = raw_tx.try_send(RawWatchSignal::Rescan {
-                        root_key: root_key_cb.clone(),
-                    });
-                }
-                if is_interesting_event_kind(&ev.kind) && !ev.paths.is_empty() {
-                    let _ = raw_tx.try_send(RawWatchSignal::Event(ev));
-                }
-            }
-            Err(err) => {
-                warn!(
-                    root = %root_key_cb,
-                    error = %err,
-                    "OS workspace file watcher reported error; scheduling git/files rescan"
-                );
-                let _ = raw_tx.try_send(RawWatchSignal::Rescan {
-                    root_key: root_key_cb.clone(),
-                });
-            }
-        },
-        config,
-    ) {
-        Ok(w) => w,
-        Err(err) => {
-            warn!(
-                workspace_id = %ws_id,
-                root = %canonical_root.display(),
-                error = %err,
-                "Failed to create OS workspace file watcher; continuing without live FS events"
-            );
-            if let Ok(mut guard) = state.lock() {
-                guard
-                    .failed_roots
-                    .insert(root_key, Instant::now() + WATCH_FAILURE_COOLDOWN);
-                guard.clear_watch_gen_if_matches(ws_id, expected_gen);
+            if let Some(dirs) = prev_detached
+                && let Ok(mut os_guard) = os_w.lock()
+            {
+                os_guard.detach_dirs(&dirs);
             }
             return false;
         }
-    };
 
-    let (watched_dirs, truncated) =
-        match register_os_watches(&mut root_watcher, &canonical_root, ws_id, max_dirs_per_root) {
-            Ok(stats) => stats,
+        (
+            guard.raw_tx.clone(),
+            Arc::clone(&guard.os_watcher),
+            prev_detached,
+        )
+    };
+    if let Some(dirs) = prev_detached
+        && let Ok(mut os_guard) = os_watcher.lock()
+    {
+        os_guard.detach_dirs(&dirs);
+    }
+
+    let (candidate_dirs, watch_mode, truncated) =
+        collect_os_watch_candidates(&canonical_root, ws_id, max_dirs_per_root);
+
+    let attached_dirs = {
+        let Ok(mut os_guard) = os_watcher.lock() else {
+            return false;
+        };
+        match os_guard.attach_dirs(&raw_tx, &candidate_dirs, watch_mode, true, false) {
+            Ok(dirs) => dirs,
             Err(err) => {
-                // Dropping `root_watcher` here immediately releases any partial OS watches
-                // registered before hitting ENOSPC / EMFILE.
-                drop(root_watcher);
+                drop(os_guard);
                 warn!(
                     workspace_id = %ws_id,
                     root = %canonical_root.display(),
@@ -828,17 +949,21 @@ fn watch_workspace_inner(
                 }
                 return false;
             }
-        };
-
+        }
+    };
     let Ok(mut guard) = state.lock() else {
-        drop(root_watcher);
+        if let Ok(mut os_guard) = os_watcher.lock() {
+            os_guard.detach_dirs(&attached_dirs);
+        }
         return false;
     };
     if let Some(exp) = expected_gen
         && guard.workspace_watch_gen.get(ws_id) != Some(&exp)
     {
         drop(guard);
-        drop(root_watcher);
+        if let Ok(mut os_guard) = os_watcher.lock() {
+            os_guard.detach_dirs(&attached_dirs);
+        }
         return false;
     }
     guard.clear_watch_gen_if_matches(ws_id, expected_gen);
@@ -853,16 +978,24 @@ fn watch_workspace_inner(
             .or_default()
             .insert(ws_id.to_string());
         drop(guard);
-        drop(root_watcher);
+        if let Ok(mut os_guard) = os_watcher.lock() {
+            os_guard.detach_dirs(&attached_dirs);
+        }
         return true;
     }
     if guard.root_to_workspaces.len() >= MAX_WATCHED_ROOTS {
         drop(guard);
-        drop(root_watcher);
+        if let Ok(mut os_guard) = os_watcher.lock() {
+            os_guard.detach_dirs(&attached_dirs);
+        }
         return false;
     }
 
-    guard.root_watchers.insert(root_key.clone(), root_watcher);
+    let attached_set: HashSet<PathBuf> = attached_dirs.into_iter().collect();
+    let watched_dirs = attached_set.len();
+    guard
+        .root_watched_dirs
+        .insert(root_key.clone(), attached_set);
     guard
         .root_canonical_paths
         .insert(root_key.clone(), canonical_root);
@@ -886,63 +1019,49 @@ fn watch_workspace_inner(
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-fn register_os_watches(
-    root_watcher: &mut RecommendedWatcher,
+fn collect_os_watch_candidates(
     canonical_root: &Path,
     _ws_id: &str,
     _max_dirs_per_root: usize,
-) -> notify::Result<(usize, bool)> {
-    root_watcher.watch(canonical_root, RecursiveMode::Recursive)?;
-    Ok((1, false))
+) -> (Vec<PathBuf>, RecursiveMode, bool) {
+    (
+        vec![canonical_root.to_path_buf()],
+        RecursiveMode::Recursive,
+        false,
+    )
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn register_os_watches(
-    root_watcher: &mut RecommendedWatcher,
+fn collect_os_watch_candidates(
     canonical_root: &Path,
     ws_id: &str,
     max_dirs_per_root: usize,
-) -> notify::Result<(usize, bool)> {
-    register_pruned_bfs_watches(root_watcher, canonical_root, ws_id, max_dirs_per_root)
+) -> (Vec<PathBuf>, RecursiveMode, bool) {
+    let (dirs, truncated) = collect_pruned_bfs_watch_dirs(canonical_root, ws_id, max_dirs_per_root);
+    (dirs, RecursiveMode::NonRecursive, truncated)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn register_pruned_bfs_watches(
-    root_watcher: &mut RecommendedWatcher,
+fn collect_pruned_bfs_watch_dirs(
     canonical_root: &Path,
     ws_id: &str,
     max_dirs_per_root: usize,
-) -> notify::Result<(usize, bool)> {
+) -> (Vec<PathBuf>, bool) {
     use std::collections::VecDeque;
 
     let cap = max_dirs_per_root.max(1);
     let mut queue: VecDeque<(PathBuf, Vec<String>)> = VecDeque::new();
     queue.push_back((canonical_root.to_path_buf(), Vec::new()));
 
-    let mut watched_dirs = 0usize;
+    let mut dirs = Vec::new();
     let mut truncated = false;
 
     while let Some((dir, rel_comps)) = queue.pop_front() {
-        if watched_dirs >= cap {
+        if dirs.len() >= cap {
             truncated = true;
             break;
         }
-        if let Err(err) = root_watcher.watch(&dir, RecursiveMode::NonRecursive) {
-            if dir == canonical_root {
-                return Err(err);
-            }
-            if is_watch_limit_or_resource_error(&err) {
-                return Err(err);
-            }
-            debug!(
-                workspace_id = %ws_id,
-                dir = %dir.display(),
-                error = %err,
-                "Skipping unreadable subdirectory while registering workspace watch"
-            );
-            continue;
-        }
-        watched_dirs += 1;
+        dirs.push(dir.clone());
 
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
@@ -972,13 +1091,13 @@ fn register_pruned_bfs_watches(
         warn!(
             workspace_id = %ws_id,
             root = %canonical_root.display(),
-            watched_dirs = watched_dirs,
+            watched_dirs = dirs.len(),
             cap = cap,
             "Workspace exceeded per-root directory watch cap; shallow directories are watched and deeper subtrees use on-demand refresh"
         );
     }
 
-    Ok((watched_dirs, truncated))
+    (dirs, truncated)
 }
 
 #[cfg(any(test, not(any(target_os = "macos", target_os = "windows"))))]
@@ -1029,7 +1148,7 @@ fn attach_dynamic_subdir_watches(
     const MAX_DYNAMIC_DIRS_PER_EVENT: usize = 64;
 
     // 1. Check remaining watch budget briefly under lock, then release BEFORE doing any filesystem I/O.
-    let remaining_budget = {
+    let (remaining_budget, raw_tx, os_watcher) = {
         let Ok(mut guard) = state.lock() else {
             return Vec::new();
         };
@@ -1045,10 +1164,14 @@ fn attach_dynamic_subdir_watches(
             guard.root_truncated.insert(root_key.to_string());
             return Vec::new();
         }
-        if !guard.root_watchers.contains_key(root_key) {
+        if !guard.root_watched_dirs.contains_key(root_key) {
             return Vec::new();
         }
-        (MAX_WATCHED_DIRS_PER_ROOT - watched_count).min(MAX_DYNAMIC_DIRS_PER_EVENT)
+        (
+            (MAX_WATCHED_DIRS_PER_ROOT - watched_count).min(MAX_DYNAMIC_DIRS_PER_EVENT),
+            guard.raw_tx.clone(),
+            Arc::clone(&guard.os_watcher),
+        )
     };
 
     // 2. Walk the newly created subtree OUTSIDE `state` mutex so watcher events and
@@ -1095,78 +1218,148 @@ fn attach_dynamic_subdir_watches(
         }
     }
 
-    // 3. Re-acquire lock solely to register inotify watches; transient ENOENT / PermissionDenied
+    // 3. Attach OS watches outside `state` lock; transient ENOENT / PermissionDenied
     //    on short-lived directories MUST NOT permanently poison `root_truncated`.
+    let mut hit_limit = false;
+    let mut newly_attached: Vec<PathBuf> = Vec::new();
+    if let Ok(mut os_guard) = os_watcher.lock() {
+        for dir in dirs_to_watch {
+            match os_guard.attach_dirs(
+                &raw_tx,
+                std::slice::from_ref(&dir),
+                RecursiveMode::NonRecursive,
+                true,
+                true,
+            ) {
+                Ok(mut added) => newly_attached.append(&mut added),
+                Err(err) if is_watch_limit_or_resource_error(&err) => {
+                    warn!(
+                        root = %root.display(),
+                        dir = %dir.display(),
+                        error = %err,
+                        "OS watch limit reached during dynamic subdir attach; marking root truncated"
+                    );
+                    hit_limit = true;
+                    break;
+                }
+                Err(err) if is_transient_missing_watch_error(&err) => {
+                    debug!(
+                        root = %root.display(),
+                        dir = %dir.display(),
+                        error = %err,
+                        "Skipping transient/unreadable directory during dynamic subdir watch"
+                    );
+                    continue;
+                }
+                Err(err) => {
+                    debug!(
+                        root = %root.display(),
+                        dir = %dir.display(),
+                        error = %err,
+                        "Skipping directory watch error during dynamic subdir attach"
+                    );
+                    continue;
+                }
+            }
+        }
+    }
+
     let Ok(mut guard) = state.lock() else {
+        if !newly_attached.is_empty()
+            && let Ok(mut os_guard) = os_watcher.lock()
+        {
+            os_guard.detach_dirs(&newly_attached);
+        }
         return discovered_files;
     };
-    if guard.root_truncated.contains(root_key) {
-        return discovered_files;
-    }
     let mut watched_count = guard
         .root_watched_dir_counts
         .get(root_key)
         .copied()
         .unwrap_or(0);
-    let Some(watcher) = guard.root_watchers.get_mut(root_key) else {
+    let Some(root_dirs) = guard.root_watched_dirs.get_mut(root_key) else {
+        drop(guard);
+        if !newly_attached.is_empty()
+            && let Ok(mut os_guard) = os_watcher.lock()
+        {
+            os_guard.detach_dirs(&newly_attached);
+        }
         return discovered_files;
     };
-
-    let mut hit_limit = false;
-    for dir in dirs_to_watch {
-        if watched_count >= MAX_WATCHED_DIRS_PER_ROOT {
+    let mut excess = Vec::new();
+    for dir in newly_attached {
+        if root_dirs.contains(&dir) {
+            // This root already holds a refcount for `dir`; release the extra refcount from
+            // `attach_dirs` while keeping the freshly rebound OS watch alive.
+            excess.push(dir);
+        } else if watched_count < MAX_WATCHED_DIRS_PER_ROOT {
+            watched_count += 1;
+            root_dirs.insert(dir);
+        } else {
             hit_limit = true;
-            break;
-        }
-        match watcher.watch(&dir, RecursiveMode::NonRecursive) {
-            Ok(()) => {
-                watched_count += 1;
-            }
-            Err(err) if is_watch_limit_or_resource_error(&err) => {
-                warn!(
-                    root = %root.display(),
-                    dir = %dir.display(),
-                    error = %err,
-                    "OS watch limit reached during dynamic subdir attach; marking root truncated"
-                );
-                hit_limit = true;
-                break;
-            }
-            Err(err) if is_transient_missing_watch_error(&err) => {
-                debug!(
-                    root = %root.display(),
-                    dir = %dir.display(),
-                    error = %err,
-                    "Skipping transient/unreadable directory during dynamic subdir watch"
-                );
-                continue;
-            }
-            Err(err) => {
-                debug!(
-                    root = %root.display(),
-                    dir = %dir.display(),
-                    error = %err,
-                    "Skipping directory watch error during dynamic subdir attach"
-                );
-                continue;
-            }
+            excess.push(dir);
         }
     }
-
+    let final_count = root_dirs.len();
     if hit_limit {
         guard.root_truncated.insert(root_key.to_string());
     }
     guard
         .root_watched_dir_counts
-        .insert(root_key.to_string(), watched_count);
+        .insert(root_key.to_string(), final_count);
+    drop(guard);
+    if !excess.is_empty()
+        && let Ok(mut os_guard) = os_watcher.lock()
+    {
+        os_guard.detach_dirs(&excess);
+    }
     discovered_files
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn detach_deleted_subdirs(
+    state: &Arc<Mutex<WatcherRegistryState>>,
+    root_key: &str,
+    deleted_path: &Path,
+) {
+    let (os_watcher, removed) = {
+        let Ok(mut guard) = state.lock() else {
+            return;
+        };
+        let Some(root_dirs) = guard.root_watched_dirs.get_mut(root_key) else {
+            return;
+        };
+        let mut gone = Vec::new();
+        root_dirs.retain(|d| {
+            if d.starts_with(deleted_path) {
+                gone.push(d.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if gone.is_empty() {
+            return;
+        }
+        let new_len = root_dirs.len();
+        guard
+            .root_watched_dir_counts
+            .insert(root_key.to_string(), new_len);
+        if new_len < MAX_WATCHED_DIRS_PER_ROOT {
+            guard.root_truncated.remove(root_key);
+        }
+        (Arc::clone(&guard.os_watcher), gone)
+    };
+    if let Ok(mut os_guard) = os_watcher.lock() {
+        os_guard.detach_dirs(&removed);
+    }
 }
 
 fn remove_workspace_from_root_locked(
     guard: &mut WatcherRegistryState,
     ws_id: &str,
     root_key: &str,
-) -> Option<RecommendedWatcher> {
+) -> Option<Vec<PathBuf>> {
     let should_unwatch = if let Some(set) = guard.root_to_workspaces.get_mut(root_key) {
         set.remove(ws_id);
         set.is_empty()
@@ -1174,16 +1367,25 @@ fn remove_workspace_from_root_locked(
         false
     };
     if should_unwatch {
-        guard.root_to_workspaces.remove(root_key);
-        guard.root_canonical_paths.remove(root_key);
-        guard.root_watched_dir_counts.remove(root_key);
-        guard.root_truncated.remove(root_key);
-        // Return the per-root watcher so the caller drops it outside the lock and releases all OS
-        // handles immediately.
-        guard.root_watchers.remove(root_key)
+        evict_root_locked(guard, root_key)
     } else {
         None
     }
+}
+
+fn evict_root_locked(guard: &mut WatcherRegistryState, root_key: &str) -> Option<Vec<PathBuf>> {
+    if let Some(ws_ids) = guard.root_to_workspaces.remove(root_key) {
+        for ws_id in ws_ids {
+            guard.workspace_to_root.remove(&ws_id);
+        }
+    }
+    guard.root_canonical_paths.remove(root_key);
+    guard.root_watched_dir_counts.remove(root_key);
+    guard.root_truncated.remove(root_key);
+    guard
+        .root_watched_dirs
+        .remove(root_key)
+        .map(|set| set.into_iter().collect())
 }
 
 fn earliest_flush_deadline(
@@ -1293,6 +1495,9 @@ fn record_rescan_root(
     if entry.changed_paths.len() < MAX_COALESCED_PATHS_PER_EVENT {
         entry.changed_paths.insert(".".to_string());
     }
+    if entry.revalidation_paths.len() < MAX_REVALIDATION_PATHS_PER_EVENT {
+        entry.revalidation_paths.insert(".".to_string());
+    }
     entry.git_changed = true;
     entry.skills_or_rules_changed = true;
     entry.last_event_at = Some(now);
@@ -1306,12 +1511,22 @@ fn ingest_raw_signal(
     let now = Instant::now();
     match signal {
         RawWatchSignal::Rescan { root_key } => {
-            let active = state
-                .lock()
-                .map(|g| g.root_to_workspaces.contains_key(&root_key))
-                .unwrap_or(false);
-            if active {
-                record_rescan_root(pending, &root_key, now);
+            if root_key.is_empty() {
+                let all_keys: Vec<String> = state
+                    .lock()
+                    .map(|g| g.root_to_workspaces.keys().cloned().collect())
+                    .unwrap_or_default();
+                for key in all_keys {
+                    record_rescan_root(pending, &key, now);
+                }
+            } else {
+                let active = state
+                    .lock()
+                    .map(|g| g.root_to_workspaces.contains_key(&root_key))
+                    .unwrap_or(false);
+                if active {
+                    record_rescan_root(pending, &root_key, now);
+                }
             }
         }
         RawWatchSignal::Event(ev) => {
@@ -1330,17 +1545,34 @@ fn ingest_raw_signal(
                 return;
             }
 
+            let is_remove = matches!(ev.kind, EventKind::Remove(_));
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            let is_remove_or_rename = matches!(
+                ev.kind,
+                EventKind::Remove(_) | EventKind::Modify(notify::event::ModifyKind::Name(_))
+            );
             #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             let is_dir_create = matches!(
                 ev.kind,
                 EventKind::Create(_) | EventKind::Modify(notify::event::ModifyKind::Name(_))
             );
 
+            let mut deleted_roots: Vec<String> = Vec::new();
             for raw_path in ev.paths {
                 let clean_path = crate::platform::strip_windows_verbatim_prefix(&raw_path);
                 for (root_key, root) in &roots {
                     if strip_watched_prefix_components(root, &clean_path, cfg!(windows)).is_none() {
                         continue;
+                    }
+                    if is_remove && !root.exists() {
+                        if !deleted_roots.contains(root_key) {
+                            deleted_roots.push(root_key.clone());
+                        }
+                        continue;
+                    }
+                    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                    if is_remove_or_rename && clean_path != *root && !clean_path.is_dir() {
+                        detach_deleted_subdirs(state, root_key, &clean_path);
                     }
                     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
                     if is_dir_create {
@@ -1352,6 +1584,10 @@ fn ingest_raw_signal(
                     }
                     record_classified_path(pending, root_key, root, &clean_path, now);
                 }
+            }
+            for dead_key in deleted_roots {
+                pending.remove(&dead_key);
+                evict_deleted_root(state, &dead_key);
             }
         }
     }
@@ -1387,6 +1623,23 @@ fn flush_pending_roots(
     }
 }
 
+fn evict_deleted_root(state: &Arc<Mutex<WatcherRegistryState>>, root_key: &str) {
+    let (os_watcher, detached) = {
+        let Ok(mut guard) = state.lock() else {
+            return;
+        };
+        (
+            Arc::clone(&guard.os_watcher),
+            evict_root_locked(&mut guard, root_key),
+        )
+    };
+    if let Some(dirs) = detached
+        && let Ok(mut os_guard) = os_watcher.lock()
+    {
+        os_guard.detach_dirs(&dirs);
+    }
+}
+
 fn emit_root_batch(
     state: &Arc<Mutex<WatcherRegistryState>>,
     root_key: &str,
@@ -1418,6 +1671,10 @@ fn emit_root_batch(
             .unwrap_or_default();
         (canon, targets)
     };
+    if !canonical_root.exists() {
+        evict_deleted_root(state, root_key);
+        return;
+    }
     let changed_paths: Vec<String> = batch.changed_paths.into_iter().collect();
     let revalidation_paths: Vec<String> = batch.revalidation_paths.into_iter().collect();
     for (idx, (workspace_id, cwd)) in targets.into_iter().enumerate() {
@@ -1710,14 +1967,54 @@ mod tests {
             saw_a_at.is_some(),
             "busy workspace ws_a must flush within max_batch_age even under continuous writes"
         );
-        assert!(
-            mgr.state.lock().expect("state").root_watchers.len() == 2,
-            "each watched root must own an independent OS watcher"
-        );
+        {
+            let guard = mgr.state.lock().expect("state");
+            assert_eq!(
+                guard.root_watched_dirs.len(),
+                2,
+                "each watched root must track its exact owned OS directory set"
+            );
+            let os_guard = guard.os_watcher.lock().expect("os_watcher");
+            assert!(
+                os_guard.watcher.is_some(),
+                "all watched roots multiplex onto one shared OS watcher"
+            );
+        }
         mgr.unwatch_workspace("ws_a");
-        assert_eq!(mgr.state.lock().expect("state").root_watchers.len(), 1);
+        assert_eq!(mgr.state.lock().expect("state").root_watched_dirs.len(), 1);
         mgr.unwatch_workspace("ws_b");
-        assert_eq!(mgr.state.lock().expect("state").root_watchers.len(), 0);
+        {
+            let guard = mgr.state.lock().expect("state");
+            assert_eq!(guard.root_watched_dirs.len(), 0);
+            let os_guard = guard.os_watcher.lock().expect("os_watcher");
+            assert!(
+                os_guard.watcher.is_none() && os_guard.dir_refcounts.is_empty(),
+                "shared OS watcher and refcounts must drop to zero when idle"
+            );
+        }
+
+        // Externally deleting a watched directory automatically evicts its watches without leaking.
+        let transient_root = temp_watch_dir("externally-deleted");
+        assert!(mgr.watch_workspace("ws_ext_del", &transient_root));
+        assert_eq!(mgr.watched_root_count(), 1);
+        std::fs::remove_dir_all(&transient_root).expect("rm transient_root");
+        raw_tx
+            .send(RawWatchSignal::Event(Event {
+                kind: EventKind::Remove(notify::event::RemoveKind::Folder),
+                paths: vec![transient_root.clone()],
+                attrs: Default::default(),
+            }))
+            .await
+            .expect("send remove");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline && mgr.watched_root_count() > 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            mgr.watched_root_count(),
+            0,
+            "externally deleted workspace directory must automatically release its watch entry"
+        );
 
         let _ = std::fs::remove_dir_all(&root_a);
         let _ = std::fs::remove_dir_all(&root_b);
@@ -1917,8 +2214,63 @@ mod tests {
         assert!(batch.git_changed);
         assert!(batch.skills_or_rules_changed);
         assert!(batch.changed_paths.iter().any(|p| p == "."));
+        assert!(batch.revalidation_paths.iter().any(|p| p == "."));
 
         mgr.unwatch_workspace("ws_rescan");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn deleted_and_recreated_subdirectory_keeps_delivering_events_without_refcount_inflation()
+    {
+        let dir = temp_watch_dir("recreate_sub");
+        let sub = dir.join("src/feature");
+        std::fs::create_dir_all(&sub).expect("mkdir sub");
+
+        let (tx, rx) = std_mpsc::channel::<WorkspaceWatchBatch>();
+        let mgr = WorkspaceWatcherManager::with_debounce(Duration::from_millis(50), move |batch| {
+            let _ = tx.send(batch);
+        });
+        assert!(mgr.watch_workspace("ws_rec", &dir));
+        let initial_dirs = mgr.watched_dir_count(&dir);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        while rx.try_recv().is_ok() {}
+
+        // Delete and recreate `src/feature` (`git switch` / `rm -rf && mkdir`), then write a file inside it.
+        std::fs::remove_dir_all(&sub).expect("rm sub");
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        std::fs::create_dir_all(&sub).expect("re-mkdir sub");
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        while rx.try_recv().is_ok() {}
+
+        std::fs::write(sub.join("mod.rs"), "pub fn v2() {}\n").expect("write recreated mod.rs");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut saw_mod = false;
+        while tokio::time::Instant::now() < deadline && !saw_mod {
+            while let Ok(batch) = rx.try_recv() {
+                if batch
+                    .changed_paths
+                    .iter()
+                    .any(|p| p == "src/feature/mod.rs")
+                {
+                    saw_mod = true;
+                }
+            }
+            if !saw_mod {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        }
+        assert!(
+            saw_mod,
+            "recreated subdirectory must rebind OS watch and deliver file changes"
+        );
+        assert_eq!(
+            mgr.watched_dir_count(&dir),
+            initial_dirs,
+            "deleting and recreating subdirectory must not inflate watched_dir_count"
+        );
+
+        mgr.unwatch_workspace("ws_rec");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

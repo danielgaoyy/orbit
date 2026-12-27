@@ -340,12 +340,98 @@ pub(super) fn reset_host_composer_draft_session_state(h: &mut HostMemoryState) {
     }
 }
 
+pub(super) type SideQuestionMarkdownState = (bool, crate::viewmodel::StreamingMarkdownCache);
+
+pub(super) enum DeferredSideQuestionWork {
+    ParseBlocks {
+        tx: tokio::sync::mpsc::UnboundedSender<SideQuestionStreamEvent>,
+        request_id: String,
+        accumulated: String,
+        md_state: Arc<Mutex<SideQuestionMarkdownState>>,
+    },
+    Finish {
+        tx: tokio::sync::mpsc::UnboundedSender<SideQuestionStreamEvent>,
+        request_id: String,
+        effective_text: String,
+        error: Option<String>,
+        cancelled: bool,
+        usage: Option<orbit_protocol::SideQuestionUsage>,
+        md_state: Arc<Mutex<SideQuestionMarkdownState>>,
+    },
+}
+
+impl DeferredSideQuestionWork {
+    pub(super) fn execute(self) {
+        match self {
+            Self::ParseBlocks {
+                tx,
+                request_id,
+                accumulated,
+                md_state,
+            } => {
+                // Serialize `Blocks` vs `Done` under the per-request mutex so concurrent cancel,
+                // watchdog timeout, or disconnect can never deliver stale `Blocks` after `Done`.
+                if let Ok(mut guard) = md_state.lock() {
+                    if guard.0 {
+                        return;
+                    }
+                    let blocks = guard
+                        .1
+                        .parse_or_update(("_btw".into(), request_id.clone()), &accumulated);
+                    if !blocks.is_empty() {
+                        let _ = tx.send(SideQuestionStreamEvent::Blocks { request_id, blocks });
+                    }
+                }
+            }
+            Self::Finish {
+                tx,
+                request_id,
+                effective_text,
+                error,
+                cancelled,
+                usage,
+                md_state,
+            } => {
+                let blocks = if effective_text.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    parse_markdown_blocks(&effective_text, false)
+                };
+                if let Ok(mut guard) = md_state.lock() {
+                    if guard.0 {
+                        return;
+                    }
+                    guard.0 = true;
+                    let _ = tx.send(SideQuestionStreamEvent::Done {
+                        request_id,
+                        full_text: effective_text,
+                        error,
+                        cancelled,
+                        usage,
+                        blocks,
+                    });
+                } else {
+                    let _ = tx.send(SideQuestionStreamEvent::Done {
+                        request_id,
+                        full_text: effective_text,
+                        error,
+                        cancelled,
+                        usage,
+                        blocks,
+                    });
+                }
+            }
+        }
+    }
+}
+
 pub(super) struct PendingSideQuestionStream {
     pub(super) tx: tokio::sync::mpsc::UnboundedSender<SideQuestionStreamEvent>,
     pub(super) accumulated: String,
     pub(super) last_blocks_at: Option<Instant>,
     pub(super) started_at: Instant,
     pub(super) last_activity_at: Instant,
+    pub(super) md_state: Arc<Mutex<SideQuestionMarkdownState>>,
 }
 
 impl PendingSideQuestionStream {
@@ -357,6 +443,10 @@ impl PendingSideQuestionStream {
             last_blocks_at: None,
             started_at: now,
             last_activity_at: now,
+            md_state: Arc::new(Mutex::new((
+                false,
+                crate::viewmodel::StreamingMarkdownCache::new(),
+            ))),
         }
     }
 
@@ -374,7 +464,13 @@ impl PendingSideQuestionStream {
         }
     }
 
-    pub(super) fn push_text_delta(&mut self, request_id: &str, text_delta: String) {
+    /// Appends `text_delta` and emits the lightweight raw `Delta` event immediately, returning
+    /// optional deferred Markdown block parsing work to execute outside `self.hosts.write()`.
+    pub(super) fn stage_text_delta(
+        &mut self,
+        request_id: &str,
+        text_delta: String,
+    ) -> Option<DeferredSideQuestionWork> {
         self.touch();
         self.accumulated.push_str(&text_delta);
         let _ = self.tx.send(SideQuestionStreamEvent::Delta {
@@ -386,13 +482,38 @@ impl PendingSideQuestionStream {
             .is_none_or(|t| t.elapsed() >= Duration::from_millis(85));
         if should_parse && !self.accumulated.trim().is_empty() {
             self.last_blocks_at = Some(Instant::now());
-            let blocks = parse_markdown_blocks(&self.accumulated, true);
-            if !blocks.is_empty() {
-                let _ = self.tx.send(SideQuestionStreamEvent::Blocks {
-                    request_id: request_id.to_string(),
-                    blocks,
-                });
-            }
+            Some(DeferredSideQuestionWork::ParseBlocks {
+                tx: self.tx.clone(),
+                request_id: request_id.to_string(),
+                accumulated: self.accumulated.clone(),
+                md_state: Arc::clone(&self.md_state),
+            })
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn prepare_finish(
+        self,
+        request_id: &str,
+        full_text: String,
+        error: Option<String>,
+        cancelled: bool,
+        usage: Option<orbit_protocol::SideQuestionUsage>,
+    ) -> DeferredSideQuestionWork {
+        let effective_text = if full_text.is_empty() {
+            self.accumulated
+        } else {
+            full_text
+        };
+        DeferredSideQuestionWork::Finish {
+            tx: self.tx,
+            request_id: request_id.to_string(),
+            effective_text,
+            error,
+            cancelled,
+            usage,
+            md_state: self.md_state,
         }
     }
 
@@ -404,24 +525,8 @@ impl PendingSideQuestionStream {
         cancelled: bool,
         usage: Option<orbit_protocol::SideQuestionUsage>,
     ) {
-        let effective_text = if full_text.is_empty() {
-            self.accumulated
-        } else {
-            full_text
-        };
-        let blocks = if effective_text.trim().is_empty() {
-            Vec::new()
-        } else {
-            parse_markdown_blocks(&effective_text, false)
-        };
-        let _ = self.tx.send(SideQuestionStreamEvent::Done {
-            request_id: request_id.to_string(),
-            full_text: effective_text,
-            error,
-            cancelled,
-            usage,
-            blocks,
-        });
+        self.prepare_finish(request_id, full_text, error, cancelled, usage)
+            .execute();
     }
 }
 
@@ -469,9 +574,11 @@ pub(super) struct CachedAgentStage {
     pub(super) turns: Vec<Arc<StageTurnView>>,
     pub(super) turn_item_starts: Vec<usize>,
     /// Distinct `turn_id`s present in each cached turn (parallel to `turns`) for O(1) truncation.
-    pub(super) turn_ids_by_turn: Vec<Vec<String>>,
+    /// Wrapped in `Arc` so 33ms tail-turn streaming deltas skip deep-cloning 200-turn ID vectors.
+    pub(super) turn_ids_by_turn: Arc<Vec<Vec<String>>>,
     /// Reverse index mapping `turn_id -> sorted cached turn indices` for O(1) fixpoint widening.
-    pub(super) turn_id_to_indices: HashMap<String, Vec<usize>>,
+    /// Wrapped in `Arc` so 33ms tail-turn streaming deltas skip deep-cloning the reverse map.
+    pub(super) turn_id_to_indices: Arc<HashMap<String, Vec<usize>>>,
     pub(super) pending_permissions: Arc<Vec<TimelineItemView>>,
     pub(super) pending_questions: Arc<Vec<TimelineItemView>>,
     pub(super) pending_plan_approval: Arc<Option<crate::stage::PendingPlanApprovalView>>,

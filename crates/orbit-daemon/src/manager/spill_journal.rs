@@ -2320,6 +2320,12 @@ pub(super) enum StreamPushOutcome {
     /// A shim frame boundary arrived while no streaming chunk was buffered; commit `seq`
     /// immediately if all preceding events persisted cleanly without unflushed turn buffers.
     ShimBoundary(u64),
+    /// Non-timeline telemetry (`TurnUsageProgress` / `ContextTelemetry`) passing through
+    /// immediately without flushing `pending` or resetting the 65ms streaming coalesce timer.
+    PassThrough {
+        current: Box<DriverEvent>,
+        current_source_seq: u64,
+    },
     FlushAndIngest {
         flushed: Option<Box<DriverEvent>>,
         /// Deferred shim frame boundary covered by `flushed` (0 if none), committed strictly
@@ -2369,7 +2375,9 @@ impl StreamingEventBuffer {
             DriverEvent::ShimFrameBoundary { seq } => {
                 if self.pending.is_some() {
                     self.pending_shim_seq = self.pending_shim_seq.max(seq);
-                    self.pending_source_seq = self.pending_source_seq.max(seq);
+                    if self.pending_source_seq == 0 {
+                        self.pending_source_seq = seq;
+                    }
                     StreamPushOutcome::Buffered
                 } else {
                     StreamPushOutcome::ShimBoundary(seq)
@@ -2475,6 +2483,143 @@ impl StreamingEventBuffer {
                     }
                 }
             }
+            DriverEvent::ProviderSubagentTimeline {
+                ref subagent_id,
+                payload:
+                    TimelinePayload::AssistantMessage {
+                        ref item_id,
+                        streaming: true,
+                        ..
+                    },
+                ref dedupe_key,
+            } if !item_id.is_empty() => {
+                let same_pending = matches!(
+                    self.pending.as_ref(),
+                    Some(DriverEvent::ProviderSubagentTimeline {
+                        subagent_id: prev_sub,
+                        payload:
+                            TimelinePayload::AssistantMessage {
+                                item_id: prev_id,
+                                streaming: true,
+                                ..
+                            },
+                        dedupe_key: prev_key,
+                    }) if prev_sub == subagent_id && prev_id == item_id && prev_key == dedupe_key
+                );
+                if same_pending || self.pending.is_none() {
+                    self.pending = Some(evt);
+                    if current_frame_seq > 0 {
+                        self.pending_source_seq = self.pending_source_seq.max(current_frame_seq);
+                    }
+                    StreamPushOutcome::Buffered
+                } else {
+                    let flushed = self.pending.replace(evt);
+                    let after_current_shim_seq = std::mem::take(&mut self.pending_shim_seq);
+                    let prev_source_seq =
+                        std::mem::replace(&mut self.pending_source_seq, current_frame_seq);
+                    StreamPushOutcome::FlushAndIngest {
+                        flushed: None,
+                        flushed_shim_seq: 0,
+                        flushed_source_seq: 0,
+                        current: Box::new(flushed.unwrap_or_else(|| unreachable!())),
+                        after_current_shim_seq,
+                        current_source_seq: prev_source_seq,
+                    }
+                }
+            }
+            DriverEvent::ProviderSubagentTimeline {
+                ref subagent_id,
+                payload: TimelinePayload::AssistantThinking { ref item_id, .. },
+                ref dedupe_key,
+            } if !item_id.is_empty() => {
+                let same_pending = matches!(
+                    self.pending.as_ref(),
+                    Some(DriverEvent::ProviderSubagentTimeline {
+                        subagent_id: prev_sub,
+                        payload: TimelinePayload::AssistantThinking {
+                            item_id: prev_id,
+                            ..
+                        },
+                        dedupe_key: prev_key,
+                    }) if prev_sub == subagent_id && prev_id == item_id && prev_key == dedupe_key
+                );
+                if same_pending || self.pending.is_none() {
+                    self.pending = Some(evt);
+                    if current_frame_seq > 0 {
+                        self.pending_source_seq = self.pending_source_seq.max(current_frame_seq);
+                    }
+                    StreamPushOutcome::Buffered
+                } else {
+                    let flushed = self.pending.replace(evt);
+                    let after_current_shim_seq = std::mem::take(&mut self.pending_shim_seq);
+                    let prev_source_seq =
+                        std::mem::replace(&mut self.pending_source_seq, current_frame_seq);
+                    StreamPushOutcome::FlushAndIngest {
+                        flushed: None,
+                        flushed_shim_seq: 0,
+                        flushed_source_seq: 0,
+                        current: Box::new(flushed.unwrap_or_else(|| unreachable!())),
+                        after_current_shim_seq,
+                        current_source_seq: prev_source_seq,
+                    }
+                }
+            }
+            DriverEvent::ProviderSubagentTimeline {
+                ref subagent_id,
+                payload:
+                    TimelinePayload::AssistantMessage {
+                        ref item_id,
+                        streaming: false,
+                        ..
+                    },
+                ref dedupe_key,
+            } if !item_id.is_empty() => {
+                let supersedes_pending = matches!(
+                    self.pending.as_ref(),
+                    Some(DriverEvent::ProviderSubagentTimeline {
+                        subagent_id: prev_sub,
+                        payload:
+                            TimelinePayload::AssistantMessage {
+                                item_id: prev_id,
+                                streaming: true,
+                                ..
+                            },
+                        dedupe_key: prev_key,
+                    }) if prev_sub == subagent_id && prev_id == item_id && prev_key == dedupe_key
+                );
+                let pending_seq = std::mem::take(&mut self.pending_shim_seq);
+                let pending_src = std::mem::take(&mut self.pending_source_seq);
+                if supersedes_pending {
+                    self.pending = None;
+                    StreamPushOutcome::FlushAndIngest {
+                        flushed: None,
+                        flushed_shim_seq: 0,
+                        flushed_source_seq: 0,
+                        current: Box::new(evt),
+                        after_current_shim_seq: pending_seq,
+                        current_source_seq: current_frame_seq.max(pending_src),
+                    }
+                } else {
+                    let flushed = self.pending.take().map(Box::new);
+                    StreamPushOutcome::FlushAndIngest {
+                        flushed,
+                        flushed_shim_seq: pending_seq,
+                        flushed_source_seq: pending_src,
+                        current: Box::new(evt),
+                        after_current_shim_seq: 0,
+                        current_source_seq: current_frame_seq,
+                    }
+                }
+            }
+            DriverEvent::TurnUsageProgress { .. } | DriverEvent::ContextTelemetry { .. } => {
+                // Non-timeline in-memory/agent-meta telemetry does not write to `timeline_events`
+                // or `provider_subagent_events` and never advances `shim_cursor`; pass it through
+                // immediately without flushing `self.pending` or resetting the 65ms coalesce timer.
+                StreamPushOutcome::PassThrough {
+                    current: Box::new(evt),
+                    current_source_seq: current_frame_seq,
+                }
+            }
             DriverEvent::TurnActivated { .. } => {
                 // Non-coalescable FIFO turn-boundary barrier (R11-01): flush any buffered
                 // prior-turn streaming chunk BEFORE switching active turn routing.
@@ -2570,6 +2715,7 @@ impl AgentOrchestrator {
             let spill_dir = self.spill_dir();
             let det_jsonl = spill_jsonl_path(&spill_dir, agent_id, message_id);
             let det_manifest = spill_manifest_path(&spill_dir, agent_id, message_id);
+            let mut allow_unmanifested_tail: Option<u64> = None;
 
             loop {
                 let aid_cp = agent_id.to_string();
@@ -2791,11 +2937,24 @@ impl AgentOrchestrator {
                             "replay checkpoint ({verified_spill_count}) exceeds turn spill expected/required count ({required_upper})"
                         );
                     }
-                    if verified_spill_count < manifest.expected_spill_count {
+                    let unmanifested_end_offset = allow_unmanifested_tail.take();
+                    let read_unmanifested_now = unmanifested_end_offset.is_some();
+                    if verified_spill_count < manifest.expected_spill_count || read_unmanifested_now
+                    {
                         loop {
                             let path_chunk = det_jsonl.clone();
                             let offset_start = verified_byte_offset;
                             let start_expected_index = verified_spill_count + 1;
+                            // Never read past `manifest_expected_count` while unlocked (`!read_unmanifested_now`)
+                            // so a concurrent `try_flush_pending_and_append` holding `unfinalized_prompts.write()`
+                            // cannot expose an in-flight partial JSONL line before `.manifest.json` updates.
+                            // When recovering an un-manifested crash tail, bound reading strictly to the
+                            // exact `meta.len()` snapshotted under `unfinalized_prompts.write()`.
+                            let target_expected_count = if read_unmanifested_now {
+                                u64::MAX
+                            } else {
+                                manifest_expected_count
+                            };
                             let (chunk, eof, read_err) = tokio::task::spawn_blocking(move || {
                                 use std::io::{BufRead, Seek, SeekFrom};
                                 let mut file = match std::fs::File::open(&path_chunk) {
@@ -2851,7 +3010,10 @@ impl AgentOrchestrator {
                                 let mut expected_index = start_expected_index;
                                 let mut hit_eof = false;
                                 let mut error_out: Option<anyhow::Error> = None;
-                                while batch.len() < 256 {
+                                while batch.len() < 256
+                                    && expected_index <= target_expected_count
+                                    && unmanifested_end_offset.is_none_or(|end| pos < end)
+                                {
                                     line.clear();
                                     let line_start = pos;
                                     match reader.read_line(&mut line) {
@@ -2964,7 +3126,11 @@ impl AgentOrchestrator {
                                         det_jsonl.display()
                                     )
                                 })?;
-                                if meta.len() > verified_byte_offset {
+                                let has_more_in_target = unmanifested_end_offset.map_or(
+                                    verified_spill_count < manifest_expected_count,
+                                    |end| verified_byte_offset < end,
+                                );
+                                if meta.len() > verified_byte_offset && has_more_in_target {
                                     continue;
                                 }
                                 if verified_spill_count < manifest.expected_spill_count {
@@ -2974,6 +3140,19 @@ impl AgentOrchestrator {
                                         manifest.expected_spill_count
                                     );
                                 }
+                                break;
+                            }
+                            if !read_unmanifested_now
+                                && verified_spill_count >= manifest_expected_count
+                            {
+                                manifest = read_manifest(&det_manifest)?;
+                                manifest_expected_count = manifest.expected_spill_count;
+                                if verified_spill_count >= manifest_expected_count {
+                                    break;
+                                }
+                            } else if let Some(end) = unmanifested_end_offset
+                                && verified_byte_offset >= end
+                            {
                                 break;
                             }
                         }
@@ -3136,10 +3315,12 @@ impl AgentOrchestrator {
                                 det_manifest.display()
                             )
                         })?;
-                        if manifest.expected_spill_count > verified_spill_count
-                            || (verified_spill_count <= manifest.expected_spill_count
-                                && meta.len() > verified_byte_offset)
+                        if manifest.expected_spill_count > verified_spill_count {
+                            still_has_work = true;
+                        } else if verified_spill_count <= manifest.expected_spill_count
+                            && meta.len() > verified_byte_offset
                         {
+                            allow_unmanifested_tail = Some(meta.len());
                             still_has_work = true;
                         } else if verified_spill_count
                             < manifest.expected_spill_count.max(db_required_count)
@@ -3331,7 +3512,9 @@ impl AgentOrchestrator {
         // release in-memory turn protections, release `persist_error_latched` if zero generation
         // gaps remain, and reclaim confirmed attribution journals!
         for ev in committed_events {
-            let _ = self.broadcast_tx.send(DaemonBroadcast::TimelineLive(ev));
+            let _ = self
+                .broadcast_tx
+                .send(DaemonBroadcast::TimelineLive(ev.into()));
         }
         self.slots.with_existing_state_mut(agent_id, |st| {
             st.gap_rebuild_staging.remove(turn_id);

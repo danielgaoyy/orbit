@@ -1770,6 +1770,7 @@ impl SettledMarkdownCache {
 }
 
 struct StreamingMarkdownCacheEntry {
+    version: (u32, u64),
     full_len: usize,
     full_hash: u64,
     settled_len: usize,
@@ -1914,6 +1915,7 @@ impl StreamingMarkdownCache {
         self.entries.insert(
             key,
             StreamingMarkdownCacheEntry {
+                version: (0, 0),
                 full_len: text.len(),
                 full_hash,
                 settled_len,
@@ -1944,6 +1946,157 @@ impl StreamingMarkdownCache {
             }
         }
     }
+
+    #[inline]
+    fn is_stale_streaming_version(
+        incoming_version: (u32, u64),
+        incoming_len: usize,
+        existing: &StreamingMarkdownCacheEntry,
+    ) -> bool {
+        incoming_version < existing.version
+            || (incoming_version == existing.version && incoming_len < existing.full_len)
+    }
+
+    fn probe_shared(
+        &mut self,
+        key: &(String, String),
+        version: (u32, u64),
+        text: &str,
+    ) -> StreamingCacheProbe {
+        self.tick = self.tick.wrapping_add(1);
+        let now_tick = self.tick;
+        let Some(existing) = self.entries.get_mut(key) else {
+            return StreamingCacheProbe::Miss;
+        };
+        existing.last_used = now_tick;
+        if existing.full_len == text.len()
+            && crate::render::fnv1a_64(text.as_bytes()) == existing.full_hash
+        {
+            if version > existing.version {
+                existing.version = version;
+            }
+            let mut out =
+                Vec::with_capacity(existing.settled_blocks.len() + existing.tail_blocks.len());
+            out.extend(existing.settled_blocks.iter().cloned());
+            out.extend(existing.tail_blocks.iter().cloned());
+            return StreamingCacheProbe::Hit(out);
+        }
+        if existing.version.0 == version.0
+            && existing.settled_len > 0
+            && text.len() >= existing.settled_len
+            && text.is_char_boundary(existing.settled_len)
+        {
+            return StreamingCacheProbe::IncrementalBase {
+                settled_len: existing.settled_len,
+                settled_hash: existing.settled_hash,
+            };
+        }
+        StreamingCacheProbe::Miss
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_incremental_if_matching(
+        &mut self,
+        key: &(String, String),
+        version: (u32, u64),
+        full_len: usize,
+        base_settled_len: usize,
+        base_settled_hash: u64,
+        new_settled_len: usize,
+        new_settled_hash: u64,
+        new_full_hash: u64,
+        newly_settled_blocks: Vec<RichBlockView>,
+        tail_blocks: Vec<RichBlockView>,
+    ) -> Option<Vec<RichBlockView>> {
+        self.tick = self.tick.wrapping_add(1);
+        let now_tick = self.tick;
+        let existing = self.entries.get_mut(key)?;
+        if existing.settled_len != base_settled_len || existing.settled_hash != base_settled_hash {
+            return None;
+        }
+        #[cfg(test)]
+        {
+            self.incremental_tail_parses += 1;
+        }
+        if Self::is_stale_streaming_version(version, full_len, existing) {
+            // A fresher streaming frame (higher `(epoch, seq)`, or longer text at equal version)
+            // already committed with the same settled prefix; return exact blocks without regressing.
+            let mut out = Vec::with_capacity(
+                existing.settled_blocks.len() + newly_settled_blocks.len() + tail_blocks.len(),
+            );
+            out.extend(existing.settled_blocks.iter().cloned());
+            out.extend(newly_settled_blocks);
+            out.extend(tail_blocks);
+            return Some(out);
+        }
+        if !newly_settled_blocks.is_empty() {
+            existing.settled_blocks.extend(newly_settled_blocks);
+            existing.settled_len = new_settled_len;
+            existing.settled_hash = new_settled_hash;
+        }
+        existing.version = version;
+        existing.tail_blocks = tail_blocks;
+        existing.full_len = full_len;
+        existing.full_hash = new_full_hash;
+        existing.last_used = now_tick;
+        let mut out =
+            Vec::with_capacity(existing.settled_blocks.len() + existing.tail_blocks.len());
+        out.extend(existing.settled_blocks.iter().cloned());
+        out.extend(existing.tail_blocks.iter().cloned());
+        Some(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_full_if_not_stale(
+        &mut self,
+        key: (String, String),
+        version: (u32, u64),
+        full_len: usize,
+        full_hash: u64,
+        settled_len: usize,
+        settled_hash: u64,
+        settled_blocks: Vec<RichBlockView>,
+        tail_blocks: Vec<RichBlockView>,
+    ) {
+        self.tick = self.tick.wrapping_add(1);
+        let now_tick = self.tick;
+        #[cfg(test)]
+        {
+            self.full_parses += 1;
+        }
+        if self
+            .entries
+            .get(&key)
+            .is_some_and(|existing| Self::is_stale_streaming_version(version, full_len, existing))
+        {
+            return;
+        }
+        if !self.entries.contains_key(&key) && self.entries.len() >= STREAMING_MARKDOWN_CACHE_CAP {
+            self.evict_oldest_half();
+        }
+        self.entries.insert(
+            key,
+            StreamingMarkdownCacheEntry {
+                version,
+                full_len,
+                full_hash,
+                settled_len,
+                settled_hash,
+                settled_blocks,
+                tail_blocks,
+                last_used: now_tick,
+            },
+        );
+    }
+}
+
+enum StreamingCacheProbe {
+    Hit(Vec<RichBlockView>),
+    IncrementalBase {
+        settled_len: usize,
+        settled_hash: u64,
+    },
+    Miss,
 }
 
 fn starts_with_unordered_markdown_list_marker(line: &str) -> bool {
@@ -2275,13 +2428,108 @@ impl MarkdownCacheAccess<'_> {
     fn parse_or_update_streaming(
         &mut self,
         slot_key: (String, String),
+        version: (u32, u64),
         text: &str,
     ) -> Vec<RichBlockView> {
         match self {
             Self::Exclusive { streaming, .. } => streaming.parse_or_update(slot_key, text),
             Self::Shared(mutex) => {
-                let mut caches = mutex.lock().unwrap_or_else(|p| p.into_inner());
-                caches.streaming.parse_or_update(slot_key, text)
+                let probe = {
+                    let mut caches = mutex.lock().unwrap_or_else(|p| p.into_inner());
+                    caches.streaming.probe_shared(&slot_key, version, text)
+                };
+                match probe {
+                    StreamingCacheProbe::Hit(blocks) => return blocks,
+                    StreamingCacheProbe::IncrementalBase {
+                        settled_len,
+                        settled_hash,
+                    } if crate::render::fnv1a_64(&text.as_bytes()[..settled_len])
+                        == settled_hash =>
+                    {
+                        // Parse newly settled paragraphs + active tail completely unlocked so
+                        // concurrent streaming sessions on the same host never serialize.
+                        let remaining = &text[settled_len..];
+                        let rel_split = find_settled_streaming_split(remaining);
+                        let new_settled_len = settled_len + rel_split;
+                        let (newly_settled_blocks, new_settled_hash) = if rel_split > 0 {
+                            let newly_settled = &remaining[..rel_split];
+                            (
+                                parse_markdown_blocks(newly_settled, false),
+                                crate::render::fnv1a_64_continue(
+                                    settled_hash,
+                                    newly_settled.as_bytes(),
+                                ),
+                            )
+                        } else {
+                            (Vec::new(), settled_hash)
+                        };
+                        let tail = &text[new_settled_len..];
+                        let tail_blocks = parse_markdown_blocks(tail, true);
+                        let new_full_hash =
+                            crate::render::fnv1a_64_continue(new_settled_hash, tail.as_bytes());
+                        let committed = {
+                            let mut caches = mutex.lock().unwrap_or_else(|p| p.into_inner());
+                            caches.streaming.commit_incremental_if_matching(
+                                &slot_key,
+                                version,
+                                text.len(),
+                                settled_len,
+                                settled_hash,
+                                new_settled_len,
+                                new_settled_hash,
+                                new_full_hash,
+                                newly_settled_blocks,
+                                tail_blocks,
+                            )
+                        };
+                        if let Some(blocks) = committed {
+                            return blocks;
+                        }
+                    }
+                    StreamingCacheProbe::IncrementalBase { .. } | StreamingCacheProbe::Miss => {}
+                }
+
+                // Full parse completely unlocked, then commit briefly under the mutex.
+                let split = find_settled_streaming_split(text);
+                let (settled_len, settled_hash, settled_blocks, tail_blocks, full_hash) =
+                    if split > 0 {
+                        let prefix = &text[..split];
+                        let tail = &text[split..];
+                        let s_hash = crate::render::fnv1a_64(prefix.as_bytes());
+                        let f_hash = crate::render::fnv1a_64_continue(s_hash, tail.as_bytes());
+                        (
+                            split,
+                            s_hash,
+                            parse_markdown_blocks(prefix, false),
+                            parse_markdown_blocks(tail, true),
+                            f_hash,
+                        )
+                    } else {
+                        (
+                            0,
+                            0,
+                            Vec::new(),
+                            parse_markdown_blocks(text, true),
+                            crate::render::fnv1a_64(text.as_bytes()),
+                        )
+                    };
+                let mut out = Vec::with_capacity(settled_blocks.len() + tail_blocks.len());
+                out.extend(settled_blocks.iter().cloned());
+                out.extend(tail_blocks.iter().cloned());
+                {
+                    let mut caches = mutex.lock().unwrap_or_else(|p| p.into_inner());
+                    caches.streaming.insert_full_if_not_stale(
+                        slot_key,
+                        version,
+                        text.len(),
+                        full_hash,
+                        settled_len,
+                        settled_hash,
+                        settled_blocks,
+                        tail_blocks,
+                    );
+                }
+                out
             }
         }
     }
@@ -2506,7 +2754,8 @@ fn render_timeline_event_view_in_session_core(
                         item_id.clone()
                     },
                 );
-                let blocks = markdown_caches.parse_or_update_streaming(slot_key, text);
+                let blocks =
+                    markdown_caches.parse_or_update_streaming(slot_key, (ev.epoch, ev.seq), text);
                 Some(TimelineItemView::AssistantMessage {
                     seq: ev.seq,
                     turn_id,
@@ -4070,5 +4319,80 @@ mod tests {
             );
         }
         assert!(cache.incremental_tail_parses > 0);
+    }
+
+    #[test]
+    fn shared_streaming_markdown_cache_parses_unlocked_and_prevents_stale_regression() {
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::app_core::StageMarkdownCaches::default(),
+        ));
+        let doc = "First paragraph.\n\n```rust\nfn work() -> usize { 7 }\n```\n\nTrailing streaming summary...";
+
+        std::thread::scope(|scope| {
+            for worker in 0..4 {
+                let shared = std::sync::Arc::clone(&shared);
+                scope.spawn(move || {
+                    let mut cache_ref = super::MarkdownCacheAccess::Shared(&shared);
+                    let key = (format!("ag_worker_{worker}"), "item_1".to_string());
+                    let mut prefix = String::new();
+                    for (idx, chunk) in doc.as_bytes().chunks(11).enumerate() {
+                        prefix.push_str(std::str::from_utf8(chunk).expect("ascii"));
+                        let blocks = cache_ref.parse_or_update_streaming(
+                            key.clone(),
+                            (1, (idx + 1) as u64),
+                            &prefix,
+                        );
+                        let expected = crate::render::parse_markdown_blocks(&prefix, true);
+                        assert_eq!(blocks, expected);
+                    }
+                });
+            }
+        });
+
+        {
+            let guard = shared.lock().expect("lock");
+            assert!(
+                guard.streaming.incremental_tail_parses > 0,
+                "shared unlocked streaming cache must hit incremental tail fast path"
+            );
+        }
+
+        // 1. Out-of-order stale frame (lower `(epoch, seq)`) returns exact blocks for its input
+        //    without overwriting the fresher frame already committed in the cache — even if the
+        //    stale frame was longer (e.g. before thinking-tag stripping at a higher `seq`).
+        let mut cache_ref = super::MarkdownCacheAccess::Shared(&shared);
+        let race_key = ("ag_race".to_string(), "item_race".to_string());
+        let newer_shorter = "Settled heading\n\nHello";
+        let older_longer = "Settled heading\n\nHello <thinking>internal</thinking>";
+        let newer_blocks =
+            cache_ref.parse_or_update_streaming(race_key.clone(), (1, 11), newer_shorter);
+        let older_blocks =
+            cache_ref.parse_or_update_streaming(race_key.clone(), (1, 10), older_longer);
+        assert_eq!(
+            older_blocks,
+            crate::render::parse_markdown_blocks(older_longer, true)
+        );
+        {
+            let guard = shared.lock().expect("lock");
+            let stored = guard.streaming.entries.get(&race_key).expect("entry");
+            assert_eq!(stored.version, (1, 11));
+            assert_eq!(stored.full_len, newer_shorter.len());
+            let mut stored_blocks = stored.settled_blocks.clone();
+            stored_blocks.extend(stored.tail_blocks.clone());
+            assert_eq!(stored_blocks, newer_blocks);
+        }
+
+        // 2. Rewind (`epoch` bump from 1 -> 2) with shorter initial text immediately replaces the
+        //    pre-rewind entry rather than pinning the longer stale entry.
+        let post_rewind = "Fresh";
+        let post_rewind_blocks =
+            cache_ref.parse_or_update_streaming(race_key.clone(), (2, 1), post_rewind);
+        let guard = shared.lock().expect("lock");
+        let stored = guard.streaming.entries.get(&race_key).expect("entry");
+        assert_eq!(stored.version, (2, 1));
+        assert_eq!(stored.full_len, post_rewind.len());
+        let mut stored_blocks = stored.settled_blocks.clone();
+        stored_blocks.extend(stored.tail_blocks.clone());
+        assert_eq!(stored_blocks, post_rewind_blocks);
     }
 }

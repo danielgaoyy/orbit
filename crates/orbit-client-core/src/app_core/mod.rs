@@ -509,7 +509,7 @@ pub struct LocalPushRegistration {
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct SidebarCacheKey {
-    revision: u64,
+    sidebar_data_revision: u64,
     sidebar_mutation_epoch: u64,
     conflict_time_bucket: u64,
     sort: crate::sidebar::SidebarProjectSort,
@@ -613,6 +613,7 @@ pub struct OrbitAppCore {
     terminal_binary_subscribers: Arc<Mutex<Vec<TerminalBinarySubscriberEntry>>>,
     terminal_binary_sub_seq: Arc<AtomicU64>,
     revision: Arc<AtomicU64>,
+    sidebar_data_revision: Arc<AtomicU64>,
     sidebar_mutation_epoch: Arc<AtomicU64>,
     sidebar_cache: Mutex<SidebarViewCache>,
     git_review_cache: Mutex<GitReviewViewCache>,
@@ -659,12 +660,10 @@ pub struct OrbitAppCore {
 
 impl Drop for OrbitAppCore {
     fn drop(&mut self) {
-        // Flush pending batched SQLite writes synchronously when dropping outside a Tokio worker
-        // so `Arc<OrbitStore>` (and any exclusive advisory lock) releases cleanly before immediate
-        // reopen or process exit.
-        if tokio::runtime::Handle::try_current().is_err() {
-            self.replica_writer.flush_sync();
-        }
+        // Close and join the batched SQLite replica writer thread when dropping outside a Tokio
+        // worker so `Arc<OrbitStore>` (and any exclusive advisory lock) releases deterministically
+        // before immediate reopen or process exit.
+        self.replica_writer.shutdown_and_join();
     }
 }
 
@@ -1236,6 +1235,7 @@ impl OrbitAppCore {
             terminal_binary_subscribers: Arc::new(Mutex::new(Vec::new())),
             terminal_binary_sub_seq: Arc::new(AtomicU64::new(1)),
             revision: Arc::new(AtomicU64::new(1)),
+            sidebar_data_revision: Arc::new(AtomicU64::new(1)),
             sidebar_mutation_epoch: Arc::new(AtomicU64::new(0)),
             sidebar_cache: Mutex::new(SidebarViewCache::default()),
             git_review_cache: Mutex::new(GitReviewViewCache::default()),
@@ -1340,13 +1340,15 @@ impl OrbitAppCore {
             });
         }
         if !core.store.is_replica_fts_backfill_done() {
-            let store_bg = Arc::clone(&core.store);
+            let weak_store = Arc::downgrade(&core.store);
             core.runtime.spawn(async move {
                 const BACKFILL_BATCH_SIZE: usize = 200;
                 const MAX_CONSECUTIVE_ERRORS: u32 = 5;
                 let mut consecutive_errors: u32 = 0;
                 loop {
-                    let store_step = Arc::clone(&store_bg);
+                    let Some(store_step) = weak_store.upgrade() else {
+                        break;
+                    };
                     let step = tokio::task::spawn_blocking(move || {
                         store_step.backfill_replica_fts_batch(BACKFILL_BATCH_SIZE)
                     })
@@ -1477,12 +1479,19 @@ impl OrbitAppCore {
     }
 
     fn emit(&self, make_event: impl FnOnce(u64) -> CoreNotification) {
+        let mut ev = make_event(0);
+        // Bump `sidebar_data_revision` strictly BEFORE `revision` (`SeqCst`) so any concurrent
+        // `fleet_sidebar()` loading `rev` first and `sidebar_data_revision` second can never stamp
+        // a post-mutation `rev` onto a pre-mutation cached sidebar view.
+        if ev.affects_sidebar() {
+            self.sidebar_data_revision.fetch_add(1, Ordering::SeqCst);
+        }
         let rev = self.revision.fetch_add(1, Ordering::SeqCst) + 1;
+        ev.set_revision(rev);
         if self.app_in_background.load(Ordering::Relaxed) {
             self.pending_bg_resync.store(true, Ordering::Relaxed);
             return;
         }
-        let ev = make_event(rev);
         let subs = self
             .subscribers
             .lock()
@@ -1508,6 +1517,7 @@ impl OrbitAppCore {
         if let Ok(mut gr) = self.git_review_cache.lock() {
             *gr = GitReviewViewCache::default();
         }
+        self.media_server.trim_for_memory_pressure(level);
         if level >= 1 {
             if let Ok(mut sb) = self.sidebar_cache.lock() {
                 *sb = SidebarViewCache::default();
@@ -1818,11 +1828,12 @@ impl OrbitAppCore {
         active_cwd: Option<&str>,
     ) -> crate::sidebar::FleetSidebarView {
         let rev = self.revision.load(Ordering::SeqCst);
-        let sidebar_mutation_epoch = self.sidebar_mutation_epoch.load(Ordering::Acquire);
+        let sidebar_data_revision = self.sidebar_data_revision.load(Ordering::SeqCst);
+        let sidebar_mutation_epoch = self.sidebar_mutation_epoch.load(Ordering::SeqCst);
         let now_ms = unix_ms_now();
         let conflict_time_bucket = now_ms / 30_000;
         let cache_key = SidebarCacheKey {
-            revision: rev,
+            sidebar_data_revision,
             sidebar_mutation_epoch,
             conflict_time_bucket,
             sort,
@@ -1835,7 +1846,9 @@ impl OrbitAppCore {
         if let Ok(mut cache) = self.sidebar_cache.lock()
             && let Some(cached) = cache.get(&cache_key)
         {
-            return (*cached).clone();
+            let mut view = (*cached).clone();
+            view.revision = rev;
+            return view;
         }
 
         struct OwnedSidebarHostData {
@@ -2056,9 +2069,9 @@ impl OrbitAppCore {
                     .then_some(&thread_manual_order),
             },
         );
-        // Only cache when state revisions did not advance while building outside locks.
-        if self.revision.load(Ordering::SeqCst) == rev
-            && self.sidebar_mutation_epoch.load(Ordering::Acquire) == sidebar_mutation_epoch
+        // Only cache when sidebar data revisions did not advance while building outside locks.
+        if self.sidebar_data_revision.load(Ordering::SeqCst) == sidebar_data_revision
+            && self.sidebar_mutation_epoch.load(Ordering::SeqCst) == sidebar_mutation_epoch
             && let Ok(mut cache) = self.sidebar_cache.lock()
         {
             cache.insert(cache_key, Arc::new(built.clone()));
@@ -2088,6 +2101,7 @@ impl OrbitAppCore {
                 "multislot_terminal".into(),
                 "side_question".into(),
                 "rewind".into(),
+                #[cfg(feature = "diagram-renderer")]
                 "native_diagrams".into(),
                 "fts5_search".into(),
                 "transcript_export".into(),

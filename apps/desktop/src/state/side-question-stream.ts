@@ -44,6 +44,9 @@ export async function runSideQuestionStream(
   let receivedNativeBlocks = false;
   let parseTimer: ReturnType<typeof setTimeout> | null = null;
   let parseRevision = 0;
+  let deltaRafId: number | null = null;
+  let dirtyThinking = false;
+  let dirtyAnswer = false;
 
   // History hydration and draft/optimistic promotion keep the live entry object.
   // Track that object, since persisted IDs can repeat on a different host.
@@ -90,6 +93,36 @@ export async function runSideQuestionStream(
     });
   };
 
+  const flushPendingTextDeltas = () => {
+    if (deltaRafId !== null && typeof window !== "undefined" && typeof window.cancelAnimationFrame === "function") {
+      window.cancelAnimationFrame(deltaRafId);
+      deltaRafId = null;
+    }
+    if (!dirtyThinking && !dirtyAnswer) return;
+    const applyThinking = dirtyThinking;
+    const applyAnswer = dirtyAnswer;
+    dirtyThinking = false;
+    dirtyAnswer = false;
+    patchEntry((e) => ({
+      ...e,
+      ...(applyThinking ? { thinking: accumThinking } : null),
+      ...(applyAnswer ? { answer: accumText, status: "streaming" as const } : null),
+    }));
+  };
+
+  const scheduleTextDeltaFlush = () => {
+    if (typeof window === "undefined" || typeof window.requestAnimationFrame !== "function") {
+      flushPendingTextDeltas();
+      return;
+    }
+    if (deltaRafId !== null) return;
+    deltaRafId = window.requestAnimationFrame(() => {
+      deltaRafId = null;
+      if (!cancelByEntry.has(activeEntry)) return;
+      flushPendingTextDeltas();
+    });
+  };
+
   const invalidatePreview = () => {
     parseRevision++;
     if (parseTimer) {
@@ -123,6 +156,7 @@ export async function runSideQuestionStream(
   let requestId: string | null = null;
   let cancelled = false;
   const finish = () => {
+    flushPendingTextDeltas();
     cancelByEntry.delete(activeEntry);
     invalidatePreview();
   };
@@ -139,6 +173,7 @@ export async function runSideQuestionStream(
     if (!cancelByEntry.has(activeEntry)) return;
     switch (ev.kind) {
       case "session_meta": {
+        flushPendingTextDeltas();
         invalidateWarm(scope);
         patchEntry((e) => ({
           ...e,
@@ -165,11 +200,13 @@ export async function runSideQuestionStream(
       }
       case "thinking_delta": {
         accumThinking += ev.text_delta;
-        patchEntry((e) => ({ ...e, thinking: accumThinking }));
+        dirtyThinking = true;
+        scheduleTextDeltaFlush();
         break;
       }
       case "step_started":
       case "step_updated": {
+        flushPendingTextDeltas();
         patchEntry((e) => ({
           ...e,
           steps: upsertSideStep(e.steps, ev.step),
@@ -177,6 +214,7 @@ export async function runSideQuestionStream(
         break;
       }
       case "write_blocked": {
+        flushPendingTextDeltas();
         patchEntry((e) => {
           const prev = e.writeBlocks ?? [];
           if (
@@ -193,12 +231,14 @@ export async function runSideQuestionStream(
       case "blocks": {
         receivedNativeBlocks = true;
         invalidatePreview();
+        flushPendingTextDeltas();
         patchEntry((e) => ({ ...e, blocks: ev.blocks }));
         break;
       }
       case "delta": {
         accumText += ev.text_delta;
-        patchEntry((e) => ({ ...e, answer: accumText, status: "streaming" }));
+        dirtyAnswer = true;
+        scheduleTextDeltaFlush();
         if (!receivedNativeBlocks && legacy) {
           scheduleLegacyMarkdownParse(accumText, true);
         }

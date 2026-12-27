@@ -475,9 +475,12 @@ pub fn parse_unified_diff_capped(
     files
 }
 
-/// Compute a line-by-line diff between two snapshots in pure Rust using `similar`.
+/// Compute a line-by-line diff between two snapshots in pure Rust using `similar`,
+/// bounded by an 80ms LCS deadline so multi-MB high-churn snapshots never stall UI workers.
 pub fn diff_two_texts(path: &str, old_text: &str, new_text: &str) -> DiffFileView {
-    let diff = TextDiff::from_lines(old_text, new_text);
+    let diff = TextDiff::configure()
+        .timeout(std::time::Duration::from_millis(80))
+        .diff_lines(old_text, new_text);
     let mut file = DiffFileView {
         path: path.to_string(),
         additions: 0,
@@ -633,7 +636,9 @@ fn compute_intraline_word_spans(
     old_line: &str,
     new_line: &str,
 ) -> (Vec<InlineDiffSpan>, Vec<InlineDiffSpan>) {
-    let diff = TextDiff::from_words(old_line, new_line);
+    let diff = TextDiff::configure()
+        .timeout(std::time::Duration::from_millis(15))
+        .diff_words(old_line, new_line);
     let mut old_spans: Vec<InlineDiffSpan> = Vec::new();
     let mut new_spans: Vec<InlineDiffSpan> = Vec::new();
     let mut old_pos = 0usize;

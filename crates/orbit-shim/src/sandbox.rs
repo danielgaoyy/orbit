@@ -672,10 +672,17 @@ pub fn probe_side_sandbox_support_uncached(
         };
 
         // 1. Probe CoW overlay capability (`bwrap >= 0.8`, kernel >= 5.11) with exact launch flags.
+        // Wrap `tmp` in `SideSandboxGuard` so `0o000` `wk/work` created by kernel `overlayfs`
+        // is repaired and removed cleanly when the probe returns.
         if let Ok(tmp) = create_side_scratch_dir(scratch_base) {
-            let src = tmp.path().join("src");
-            let up = tmp.path().join("up");
-            let wk = tmp.path().join("wk");
+            let tmp_path = tmp.path().to_path_buf();
+            let _probe_guard = SideSandboxGuard {
+                _profile: None,
+                _scratch_dir: Some(tmp),
+            };
+            let src = tmp_path.join("src");
+            let up = tmp_path.join("up");
+            let wk = tmp_path.join("wk");
             if fs::create_dir_all(&src).is_ok()
                 && fs::create_dir_all(&up).is_ok()
                 && fs::create_dir_all(&wk).is_ok()
@@ -824,11 +831,21 @@ impl SideSandboxSpec {
 }
 
 /// RAII lifetime guard holding temporary sandbox resources (macOS SBPL `.sb` profile and Linux
-/// CoW overlay upper/work scratch directory). Automatically cleans up on `Drop`.
+/// CoW overlay upper/work scratch directory). Automatically cleans up on `Drop`, repairing any
+/// `0o000` Linux kernel `overlayfs` work directories first so `remove_dir_all` never leaks on `EACCES`.
 #[derive(Default)]
 pub struct SideSandboxGuard {
     _profile: Option<tempfile::TempPath>,
     _scratch_dir: Option<tempfile::TempDir>,
+}
+
+impl Drop for SideSandboxGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self._scratch_dir.take() {
+            let path = dir.keep();
+            let _ = remove_side_scratch_dir_all(&path);
+        }
+    }
 }
 
 /// Prepared launch command wrapped (when supported) in the `/btw` OS sandbox.
@@ -1007,6 +1024,53 @@ impl SideSandboxCommand {
     }
 }
 
+/// Remove a `/btw` side-sandbox scratch directory tree, repairing any `0o000` (`d---------`)
+/// Linux kernel `overlayfs` `<workdir>/work` subdirectories before recursive removal.
+pub fn remove_side_scratch_dir_all(path: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        #[cfg(unix)]
+        Err(_) => {
+            repair_unwritable_dirs_for_removal(path);
+            match fs::remove_dir_all(path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+            }
+        }
+        #[cfg(not(unix))]
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(unix)]
+fn repair_unwritable_dirs_for_removal(root: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Ok(meta) = fs::symlink_metadata(root) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return;
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o700 != 0o700 {
+        let _ = fs::set_permissions(root, fs::Permissions::from_mode(mode | 0o700));
+    }
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() && !ft.is_symlink() {
+            repair_unwritable_dirs_for_removal(&entry.path());
+        }
+    }
+}
+
 /// Remove stale `orbit-side-*` overlay scratch directories left behind by a previously crashed
 /// daemon (best-effort, non-fatal).
 pub fn prune_stale_side_scratch_dirs(orbit_home: &Path, max_age: Duration) {
@@ -1031,7 +1095,7 @@ pub fn prune_stale_side_scratch_dirs(orbit_home: &Path, max_age: Duration) {
             .and_then(|t| now.duration_since(t).ok())
             .is_some_and(|age| age > max_age);
         if is_stale {
-            let _ = fs::remove_dir_all(&path);
+            let _ = remove_side_scratch_dir_all(&path);
         }
     }
 }
@@ -3149,5 +3213,49 @@ mod tests {
         );
         assert!(!ws.join("ws_mutated").exists());
         Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn side_sandbox_cleanup_repairs_mode_000_overlayfs_workdirs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let orbit_home = tmp.path().join("orbit_home");
+        let scratch_base = orbit_home.join("btw-scratch");
+        fs::create_dir_all(&scratch_base).expect("mkdir btw-scratch");
+
+        // 1. Verify RAII `SideSandboxGuard::drop` cleans `0o000` `<workdir>/work` without leaking.
+        let guard_dir = tempfile::Builder::new()
+            .prefix("orbit-side-")
+            .tempdir_in(&scratch_base)
+            .expect("guard scratch");
+        let guard_path = guard_dir.path().to_path_buf();
+        let work_inner = guard_path.join("slot_wk/work");
+        fs::create_dir_all(&work_inner).expect("mkdir slot_wk/work");
+        fs::write(guard_path.join("slot_up/copied.db"), b"payload").unwrap_or_else(|_| {
+            fs::create_dir_all(guard_path.join("slot_up")).expect("mkdir slot_up");
+            fs::write(guard_path.join("slot_up/copied.db"), b"payload").expect("write");
+        });
+        fs::set_permissions(&work_inner, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+        drop(SideSandboxGuard {
+            _profile: None,
+            _scratch_dir: Some(guard_dir),
+        });
+        assert!(
+            !guard_path.exists(),
+            "SideSandboxGuard::drop must repair mode 000 overlayfs workdirs and delete scratch dir"
+        );
+
+        // 2. Verify `prune_stale_side_scratch_dirs` cleans leaked `0o000` `orbit-side-*` dirs on boot.
+        let stale_path = scratch_base.join("orbit-side-leaked01");
+        let stale_work = stale_path.join("home_wk/work");
+        fs::create_dir_all(&stale_work).expect("mkdir stale work");
+        fs::set_permissions(&stale_work, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+        prune_stale_side_scratch_dirs(&orbit_home, Duration::ZERO);
+        assert!(
+            !stale_path.exists(),
+            "prune_stale_side_scratch_dirs must remove leaked mode-000 overlayfs directories"
+        );
     }
 }

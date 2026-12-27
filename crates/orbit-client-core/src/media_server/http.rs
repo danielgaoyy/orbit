@@ -411,7 +411,12 @@ async fn handle_single_request(
         compute_variant_cache_key(&ticket.host_id, &ticket.cwd, &ticket.path, &variant_tag);
 
     // 2. Remote host: check in-memory fast cache, then bounded content-addressed disk cache.
-    if let Some(blob) = server.mem_cache.lock().ok().and_then(|g| g.get(&cache_key)) {
+    if let Some(blob) = server
+        .mem_cache
+        .lock()
+        .ok()
+        .and_then(|mut g| g.get(&cache_key))
+    {
         return serve_memory_bytes(
             stream,
             method,

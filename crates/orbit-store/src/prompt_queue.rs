@@ -1160,7 +1160,7 @@ impl OrbitStore {
             ])?;
         }
         let seq = tx.last_insert_rowid() as u64;
-        search::sync_daemon_fts_upsert(&tx, seq as i64, agent_id, &payload)?;
+        search::sync_daemon_fts_insert(&tx, seq as i64, agent_id, &payload)?;
 
         if let Some(oid) = tree_oid {
             let prompt_seq_i64 = i64::try_from(seq)
@@ -1286,7 +1286,7 @@ impl OrbitStore {
             ])?;
         }
         let seq = tx.last_insert_rowid() as u64;
-        search::sync_daemon_fts_upsert(&tx, seq as i64, agent_id, &payload)?;
+        search::sync_daemon_fts_insert(&tx, seq as i64, agent_id, &payload)?;
 
         if let Some(oid) = tree_oid {
             let prompt_seq_i64 = i64::try_from(seq)
@@ -1783,7 +1783,7 @@ impl OrbitStore {
                 .map_err(StoreError::from)?;
         }
         let seq = tx.last_insert_rowid() as u64;
-        search::sync_daemon_fts_upsert(&tx, seq as i64, agent_id, &payload)?;
+        search::sync_daemon_fts_insert(&tx, seq as i64, agent_id, &payload)?;
 
         if let Some(oid) = tree_oid {
             let prompt_seq_i64 = i64::try_from(seq)

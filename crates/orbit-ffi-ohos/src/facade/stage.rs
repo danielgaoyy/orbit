@@ -171,7 +171,7 @@ impl OhosCoreFacade {
         start_turn_index: u32,
         count: u32,
     ) -> Result<String, String> {
-        compact_turns_to_json(self.inner.agent_stage_turns_slice(
+        compact_turns_to_json(self.inner.agent_stage_turns_slice_for_mobile(
             host_id,
             agent_id,
             start_turn_index as usize,
@@ -228,7 +228,7 @@ impl OhosCoreFacade {
         if let Some(json) = self.replay_delta_json(&req)? {
             return Ok(json);
         }
-        let mut delta = self.inner.agent_stage_delta_by_request(&req);
+        let mut delta = self.inner.agent_stage_delta_by_request_for_mobile(&req);
         delta
             .changed_turns
             .iter_mut()
@@ -238,7 +238,7 @@ impl OhosCoreFacade {
 
     pub fn agent_stage_prepend_delta_json(&self, req_json: &str) -> Result<String, String> {
         let req: AgentStagePrependRequest = from_json(req_json)?;
-        let mut delta = self.inner.agent_stage_prepend_delta(&req);
+        let mut delta = self.inner.agent_stage_prepend_delta_for_mobile(&req);
         delta
             .prepended_turns
             .iter_mut()

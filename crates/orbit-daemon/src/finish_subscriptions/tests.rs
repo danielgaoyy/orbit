@@ -1273,7 +1273,9 @@ async fn liveness_stall_warning_resets_on_progress_and_never_kills_child() {
                 },
             )
             .expect("append progress");
-        let _ = orch.broadcast_tx.send(DaemonBroadcast::TimelineLive(ev));
+        let _ = orch
+            .broadcast_tx
+            .send(DaemonBroadcast::TimelineLive(ev.into()));
     }
     assert!(
         delivered.lock().await.is_empty(),
@@ -1427,7 +1429,9 @@ async fn liveness_repeated_tool_failure_loop_emits_soft_advisory() {
                 },
             )
             .expect("append failed tool");
-        let _ = orch.broadcast_tx.send(DaemonBroadcast::TimelineLive(ev));
+        let _ = orch
+            .broadcast_tx
+            .send(DaemonBroadcast::TimelineLive(ev.into()));
     }
 
     for _ in 0..40 {

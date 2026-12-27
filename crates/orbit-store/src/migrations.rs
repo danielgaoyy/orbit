@@ -258,13 +258,22 @@ impl OrbitStore {
     ) -> Result<Self, StoreError> {
         let cache_size_kib = cache_size_kib.clamp(512, 64_000);
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
-        conn.execute_batch(&format!("PRAGMA cache_size = -{cache_size_kib};"))?;
+        let mmap_bytes = if db_path.is_some() {
+            crate::SQLITE_MMAP_SIZE_BYTES
+        } else {
+            0
+        };
+        conn.execute_batch(&format!(
+            "PRAGMA cache_size = -{cache_size_kib};
+             PRAGMA auto_vacuum = INCREMENTAL;
+             PRAGMA mmap_size = {mmap_bytes};"
+        ))?;
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
             PRAGMA foreign_keys = ON;
-            PRAGMA wal_autocheckpoint = 1000;
+            PRAGMA wal_autocheckpoint = 4000;
             PRAGMA journal_size_limit = 16777216;
             PRAGMA temp_store = MEMORY;
 

@@ -636,7 +636,7 @@ async fn emit_caller_warning_notice(
         let _ = runtime
             .orchestrator
             .broadcast_tx
-            .send(DaemonBroadcast::TimelineLive(saved_ev));
+            .send(DaemonBroadcast::TimelineLive(saved_ev.into()));
     }
 }
 

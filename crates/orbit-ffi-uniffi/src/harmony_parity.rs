@@ -900,7 +900,9 @@ impl OrbitMobileCore {
         req: FfiAgentStagePrependRequest,
     ) -> FfiAgentStagePrependDelta {
         let core_req: AgentStagePrependRequest = req.into();
-        self.inner.agent_stage_prepend_delta(&core_req).into()
+        self.inner
+            .agent_stage_prepend_delta_for_mobile(&core_req)
+            .into()
     }
 
     pub fn agent_stage_turns_slice(
@@ -914,7 +916,7 @@ impl OrbitMobileCore {
         let limit = usize::try_from(count).unwrap_or(usize::MAX);
         ffi_vec(
             self.inner
-                .agent_stage_turns_slice(&host_id, &agent_id, start, limit),
+                .agent_stage_turns_slice_for_mobile(&host_id, &agent_id, start, limit),
         )
     }
 

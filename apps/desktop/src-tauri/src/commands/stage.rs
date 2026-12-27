@@ -45,7 +45,7 @@ core_blocking! {
         since_revision: u64,
         since_aux_revision: Option<u64>,
         tail_turn_limit: Option<usize>
-    ) -> AgentStageDeltaView => |c| c.agent_stage_delta_with_options(
+    ) -> AgentStageDeltaView => |c| c.agent_stage_delta_for_desktop(
         &host_id,
         &agent_id,
         since_revision,
@@ -57,10 +57,10 @@ core_blocking! {
         agent_id: String,
         start_turn_index: usize,
         count: usize
-    ) -> Vec<StageTurnView> => |c| c.agent_stage_turns_slice(&host_id, &agent_id, start_turn_index, count);
+    ) -> Vec<StageTurnView> => |c| c.agent_stage_turns_slice_for_desktop(&host_id, &agent_id, start_turn_index, count);
     get_agent_stage_prepend_delta(
         req: AgentStagePrependRequest
-    ) -> AgentStagePrependDeltaView => |c| c.agent_stage_prepend_delta(&req);
+    ) -> AgentStagePrependDeltaView => |c| c.agent_stage_prepend_delta_for_desktop(&req);
     load_older_agent_timeline(host_id: String, agent_id: String, limit_events: Option<u32>) -> bool
         => |c| c.load_older_agent_timeline(&host_id, &agent_id, limit_events.unwrap_or(300));
     get_agent_timeline(host_id: String, agent_id: String) -> AgentTimelineView
@@ -102,12 +102,16 @@ core_blocking! {
         parent_agent_id: String,
         subagent_id: String,
         fallback_prompt: Option<String>
-    ) -> Vec<StageTurnView> => |c| c.provider_subagent_turns(
-        &host_id,
-        &parent_agent_id,
-        &subagent_id,
-        fallback_prompt.as_deref(),
-    );
+    ) -> Vec<StageTurnView> => |c| {
+        let mut turns = c.provider_subagent_turns(
+            &host_id,
+            &parent_agent_id,
+            &subagent_id,
+            fallback_prompt.as_deref(),
+        );
+        turns.iter_mut().for_each(StageTurnView::compact_for_desktop_ipc);
+        turns
+    };
 }
 
 core_blocking_try! {

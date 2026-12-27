@@ -437,7 +437,9 @@ impl AgentOrchestrator {
         self.pending_permissions.write().await.remove(&key);
         self.pending_permission_routes.write().await.remove(&key);
         if mutated {
-            let _ = self.broadcast_tx.send(DaemonBroadcast::TimelineLive(ev));
+            let _ = self
+                .broadcast_tx
+                .send(DaemonBroadcast::TimelineLive(ev.into()));
         }
         if let Some(updated) = updated_opt {
             let _ = self
@@ -693,7 +695,9 @@ impl AgentOrchestrator {
             .await
         {
             for ev in evs {
-                let _ = self.broadcast_tx.send(DaemonBroadcast::TimelineLive(ev));
+                let _ = self
+                    .broadcast_tx
+                    .send(DaemonBroadcast::TimelineLive(ev.into()));
             }
             if let Some(updated) = updated_opt {
                 let _ = self
@@ -1776,7 +1780,9 @@ impl AgentOrchestrator {
                 .await
             {
                 if let Some(ev) = ev_opt {
-                    let _ = self.broadcast_tx.send(DaemonBroadcast::TimelineLive(ev));
+                    let _ = self
+                        .broadcast_tx
+                        .send(DaemonBroadcast::TimelineLive(ev.into()));
                 }
                 if let Some(updated) = updated_opt {
                     let _ = self
@@ -2337,7 +2343,7 @@ impl AgentOrchestrator {
             {
                 let _ = self
                     .broadcast_tx
-                    .send(DaemonBroadcast::TimelineLive(saved_ev));
+                    .send(DaemonBroadcast::TimelineLive(saved_ev.into()));
             }
             return Some(format!("PreToolUse hook `{hook_name}` blocked: {reason}"));
         }
@@ -2463,7 +2469,7 @@ impl AgentOrchestrator {
             if let Some(saved_ev) = saved_ev_opt {
                 let _ = self
                     .broadcast_tx
-                    .send(DaemonBroadcast::TimelineLive(saved_ev));
+                    .send(DaemonBroadcast::TimelineLive(saved_ev.into()));
             }
             return Some(format!(
                 "Blocked by Orbit permission rule `{}` ({})",
@@ -2704,7 +2710,7 @@ impl AgentOrchestrator {
                     }
                     let _ = self
                         .broadcast_tx
-                        .send(DaemonBroadcast::TimelineLive(resolved_event));
+                        .send(DaemonBroadcast::TimelineLive(resolved_event.into()));
                     if let Some(updated) = post_updated {
                         let _ = self
                             .broadcast_tx
@@ -3255,7 +3261,9 @@ impl AgentOrchestrator {
                 .await
             {
                 if let Some(ev) = ev_opt {
-                    let _ = self.broadcast_tx.send(DaemonBroadcast::TimelineLive(ev));
+                    let _ = self
+                        .broadcast_tx
+                        .send(DaemonBroadcast::TimelineLive(ev.into()));
                 }
                 if let Some(updated) = updated_opt {
                     let _ = self
@@ -3470,7 +3478,7 @@ impl AgentOrchestrator {
             if let Some(saved_ev) = saved_ev_opt {
                 let _ = self
                     .broadcast_tx
-                    .send(DaemonBroadcast::TimelineLive(saved_ev));
+                    .send(DaemonBroadcast::TimelineLive(saved_ev.into()));
             }
             if let Some(updated) = updated_opt {
                 let _ = self
@@ -3940,7 +3948,7 @@ impl AgentOrchestrator {
         {
             let _ = self
                 .broadcast_tx
-                .send(DaemonBroadcast::TimelineLive(saved_ev));
+                .send(DaemonBroadcast::TimelineLive(saved_ev.into()));
         }
         *guardian_assessment = Some(Self::fail_closed_assessment(
             1.0,

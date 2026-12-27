@@ -210,3 +210,24 @@ async fn claude_fork_aborts_when_init_returns_parent_session_id() {
     let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
     let _ = std::fs::remove_file(&sock_path);
 }
+
+#[test]
+fn sanitize_claude_visible_text_borrows_clean_prose_and_filters_diagnostics() {
+    let clean = "\nHello from Claude!\n\nParagraph 2.\n";
+    match super::sanitize_claude_visible_text(clean) {
+        std::borrow::Cow::Borrowed(slice) => {
+            assert_eq!(slice, "Hello from Claude!\n\nParagraph 2.");
+        }
+        std::borrow::Cow::Owned(_) => {
+            panic!("tag-free prose must take zero-allocation Cow::Borrowed fast path")
+        }
+    }
+
+    let noisy = "\n[ede_diagnostic] trace\n\nFirst line\n\nInterrupted by user.\nSecond line\n[Request interrupted by user for tool use]\n";
+    let filtered = super::sanitize_claude_visible_text(noisy);
+    assert_eq!(filtered.as_ref(), "First line\n\nSecond line");
+
+    let crlf = "\r\nLine A\r\nLine B\r\n";
+    let crlf_clean = super::sanitize_claude_visible_text(crlf);
+    assert_eq!(crlf_clean.as_ref(), "Line A\nLine B");
+}

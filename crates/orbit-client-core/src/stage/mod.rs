@@ -339,6 +339,130 @@ pub struct StageTurnView {
     pub effective_work_duration_ms: Option<i64>,
 }
 
+/// Controls outbound projection cloning from cached `Arc<StageTurnView>` entries so FFI and Tauri
+/// bridges never allocate duplicate `folded_steps` or `terminal_reply.blocks` trees only to drop
+/// them before serialization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StageTurnCloneMode {
+    /// Clone all fields verbatim (canonical Rust API & full-inspection contract).
+    Full,
+    /// Desktop Tauri IPC mode: when `!is_compaction_command && !live_segments.is_empty()`, omits
+    /// duplicate `folded_steps` and strips `blocks` from `terminal_reply` while keeping
+    /// `terminal_reply` metadata (`seq`, `item_id`, `text`, `streaming`, `timestamp_ms`) intact.
+    DesktopSegmented,
+    /// Mobile / HarmonyOS FFI mode: when `live_segments` or `display_segments` is non-empty, omits
+    /// duplicate `folded_steps` and `terminal_reply` completely (matching `FfiStageTurn::from` and
+    /// `compact_stage_turn_for_ohos`).
+    MobileSegmented,
+}
+
+impl StageTurnView {
+    fn clone_terminal_reply_metadata_only(item: &TimelineItemView) -> TimelineItemView {
+        match item {
+            TimelineItemView::AssistantMessage {
+                seq,
+                turn_id,
+                item_id,
+                text,
+                streaming,
+                timestamp_ms,
+                ..
+            } => TimelineItemView::AssistantMessage {
+                seq: *seq,
+                turn_id: turn_id.clone(),
+                item_id: item_id.clone(),
+                text: text.clone(),
+                streaming: *streaming,
+                blocks: Vec::new(),
+                timestamp_ms: *timestamp_ms,
+            },
+            other => other.clone(),
+        }
+    }
+
+    /// Clone this turn with `turn_index` stamped, skipping deep heap allocations for redundant
+    /// legacy projections according to `mode`.
+    pub fn clone_indexed_with_mode(&self, turn_index: u32, mode: StageTurnCloneMode) -> Self {
+        let (folded_steps, terminal_reply) = match mode {
+            StageTurnCloneMode::Full => (self.folded_steps.clone(), self.terminal_reply.clone()),
+            StageTurnCloneMode::DesktopSegmented => {
+                if !self.is_compaction_command && !self.live_segments.is_empty() {
+                    (
+                        Vec::new(),
+                        self.terminal_reply
+                            .as_ref()
+                            .map(Self::clone_terminal_reply_metadata_only),
+                    )
+                } else {
+                    (self.folded_steps.clone(), self.terminal_reply.clone())
+                }
+            }
+            StageTurnCloneMode::MobileSegmented => {
+                let has_segments = !self.live_segments.is_empty()
+                    || self
+                        .display_segments
+                        .as_ref()
+                        .is_some_and(|ds| !ds.is_empty());
+                if has_segments {
+                    (Vec::new(), None)
+                } else {
+                    (self.folded_steps.clone(), self.terminal_reply.clone())
+                }
+            }
+        };
+
+        Self {
+            key: self.key.clone(),
+            turn_index,
+            anchor_seq: self.anchor_seq,
+            user_prompt: self.user_prompt.clone(),
+            agent_message: self.agent_message.clone(),
+            is_compaction_command: self.is_compaction_command,
+            folded_steps,
+            work_counts: self.work_counts.clone(),
+            work_summary_label: self.work_summary_label.clone(),
+            work_summary_live_label: self.work_summary_live_label.clone(),
+            work_summary_live_detail: self.work_summary_live_detail.clone(),
+            work_summary_includes_failure: self.work_summary_includes_failure,
+            thought_duration_ms: self.thought_duration_ms,
+            work_duration_ms: self.work_duration_ms,
+            turn_duration_ms: self.turn_duration_ms,
+            terminal_reply,
+            last_assistant_reply: self.last_assistant_reply.clone(),
+            notices: self.notices.clone(),
+            compactions: self.compactions.clone(),
+            live_segments: self.live_segments.clone(),
+            turn_diffs: self.turn_diffs.clone(),
+            has_error: self.has_error,
+            has_unrecovered_error: self.has_unrecovered_error,
+            has_active_item: self.has_active_item,
+            started_at_ms: self.started_at_ms,
+            completed_at_ms: self.completed_at_ms,
+            latest_activity_ms: self.latest_activity_ms,
+            latest_visible_progress_ms: self.latest_visible_progress_ms,
+            trailing_activity_started_at_ms: self.trailing_activity_started_at_ms,
+            fold_hint: self.fold_hint.clone(),
+            display_segments: self.display_segments.clone(),
+            has_visible_body: self.has_visible_body,
+            fork_up_to_seq: self.fork_up_to_seq,
+            footer_reply_text: self.footer_reply_text.clone(),
+            effective_work_duration_ms: self.effective_work_duration_ms,
+        }
+    }
+
+    /// In-place Desktop IPC compaction for freshly projected turns (e.g. `provider_subagent_turns`).
+    pub fn compact_for_desktop_ipc(&mut self) {
+        if !self.is_compaction_command && !self.live_segments.is_empty() {
+            self.folded_steps.clear();
+            if let Some(TimelineItemView::AssistantMessage { blocks, .. }) =
+                &mut self.terminal_reply
+            {
+                blocks.clear();
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionTouchedFileAction {

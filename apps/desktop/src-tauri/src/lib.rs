@@ -254,7 +254,17 @@ pub fn run() {
                 db_path = %db_path.display(),
                 "Starting Orbit Desktop"
             );
-            let core = OrbitAppCore::open(&db_path, false).or_else(|err| {
+            let core = OrbitAppCore::open_with_options(
+                &db_path,
+                orbit_client_core::app_core::OrbitCoreOpenOptions {
+                    auto_discover_local_daemon: false,
+                    worker_threads: Some(
+                        orbit_client_core::app_core::default_desktop_worker_threads(),
+                    ),
+                    ..Default::default()
+                },
+            )
+            .or_else(|err| {
                 tracing::error!(
                     error = %err,
                     "Failed to open desktop replica SQLite; falling back to in-memory store"

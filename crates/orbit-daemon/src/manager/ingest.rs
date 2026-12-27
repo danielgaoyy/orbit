@@ -4,6 +4,9 @@
 use super::*;
 
 pub(super) fn strip_internal_thinking_tags(raw: &str) -> String {
+    if !raw.contains('<') {
+        return raw.trim().to_string();
+    }
     let mut out = raw.to_string();
     for (open_tag, close_tag) in [("<thinking>", "</thinking>"), ("<thought>", "</thought>")] {
         loop {
@@ -74,6 +77,7 @@ impl AgentOrchestrator {
         .await;
     }
 
+    #[allow(dead_code)]
     pub(super) async fn ingest_driver_event_checked_with_shim_source(
         self: &Arc<Self>,
         agent_id: &str,
@@ -82,7 +86,7 @@ impl AgentOrchestrator {
         source_shim_seq: u64,
         source_shim_gen: &str,
     ) -> anyhow::Result<()> {
-        Box::pin(self.ingest_driver_event_inner(
+        let _ = Box::pin(self.ingest_driver_event_inner_with_cursor(
             agent_id,
             expected_gen,
             evt,
@@ -93,6 +97,37 @@ impl AgentOrchestrator {
             None,
             source_shim_seq,
             source_shim_gen,
+            None,
+            None,
+        ))
+        .await?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn ingest_driver_event_checked_with_shim_source_and_cursor(
+        self: &Arc<Self>,
+        agent_id: &str,
+        expected_gen: u64,
+        evt: DriverEvent,
+        source_shim_seq: u64,
+        source_shim_gen: &str,
+        advance_shim_cursor: Option<u64>,
+        journal_cleanup: Option<(PathBuf, String)>,
+    ) -> anyhow::Result<(bool, Option<u64>)> {
+        Box::pin(self.ingest_driver_event_inner_with_cursor(
+            agent_id,
+            expected_gen,
+            evt,
+            true,
+            false,
+            None,
+            true,
+            None,
+            source_shim_seq,
+            source_shim_gen,
+            advance_shim_cursor,
+            journal_cleanup,
         ))
         .await
     }
@@ -111,6 +146,40 @@ impl AgentOrchestrator {
         source_shim_seq: u64,
         source_shim_gen: &str,
     ) -> anyhow::Result<()> {
+        let _ = Box::pin(self.ingest_driver_event_inner_with_cursor(
+            agent_id,
+            expected_gen,
+            evt,
+            allow_buffer,
+            already_gen_validated,
+            forced_turn_id,
+            strict_persist,
+            spill_checkpoint,
+            source_shim_seq,
+            source_shim_gen,
+            None,
+            None,
+        ))
+        .await?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn ingest_driver_event_inner_with_cursor(
+        self: &Arc<Self>,
+        agent_id: &str,
+        expected_gen: u64,
+        evt: DriverEvent,
+        allow_buffer: bool,
+        already_gen_validated: bool,
+        forced_turn_id: Option<String>,
+        strict_persist: bool,
+        spill_checkpoint: Option<SpillReplayCheckpointArg>,
+        source_shim_seq: u64,
+        source_shim_gen: &str,
+        advance_shim_cursor: Option<u64>,
+        journal_cleanup: Option<(PathBuf, String)>,
+    ) -> anyhow::Result<(bool, Option<u64>)> {
         let cur_gen = self.current_generation(agent_id).await;
         if cur_gen != expected_gen
             && (!already_gen_validated
@@ -121,7 +190,7 @@ impl AgentOrchestrator {
         {
             self.advance_spill_checkpoint_if_needed(agent_id, spill_checkpoint.as_ref())
                 .await?;
-            return Ok(());
+            return Ok((false, None));
         }
         // R15-03: When replaying an older unfinalized turn A's spill log while a newer turn B is
         // currently live on the same agent, skip stale historical `StatusChanged` / `Exited` events
@@ -142,7 +211,7 @@ impl AgentOrchestrator {
         {
             self.advance_spill_checkpoint_if_needed(agent_id, spill_checkpoint.as_ref())
                 .await?;
-            return Ok(());
+            return Ok((false, None));
         }
 
         // Phase 1: Control-settlement, frame-boundary, route registration, conflict & TurnActivated events.
@@ -160,7 +229,7 @@ impl AgentOrchestrator {
             )
             .await?
         else {
-            return Ok(());
+            return Ok((false, None));
         };
 
         // Phase 2: Turn attribution, receipt promotion, and Phase B unfinalized-prompt buffering.
@@ -176,7 +245,7 @@ impl AgentOrchestrator {
             )
             .await?
         else {
-            return Ok(());
+            return Ok((false, None));
         };
 
         // Phase 3: Non-timeline usage, subagent, session metadata & delivery-status events.
@@ -190,7 +259,7 @@ impl AgentOrchestrator {
             )
             .await?
         else {
-            return Ok(());
+            return Ok((false, None));
         };
 
         // Phase 4: Timeline-producing events dispatched to crisp typed per-event handlers.
@@ -199,7 +268,7 @@ impl AgentOrchestrator {
             DriverEvent::StatusChanged(status) => {
                 let Some((p, st_effects)) = self.handle_status_changed(agent_id, status).await?
                 else {
-                    return Ok(());
+                    return Ok((false, None));
                 };
                 effects = st_effects;
                 p
@@ -293,7 +362,7 @@ impl AgentOrchestrator {
                     )
                     .await?
                 else {
-                    return Ok(());
+                    return Ok((false, None));
                 };
                 p
             }
@@ -388,6 +457,8 @@ impl AgentOrchestrator {
             source_shim_seq,
             source_shim_gen,
             effects,
+            advance_shim_cursor,
+            journal_cleanup,
         )
         .await
     }
@@ -1522,7 +1593,7 @@ impl AgentOrchestrator {
                     Ok(Some((saved, true))) => {
                         let _ = self
                             .broadcast_tx
-                            .send(DaemonBroadcast::ProviderSubagentTimelineLive(saved));
+                            .send(DaemonBroadcast::ProviderSubagentTimelineLive(saved.into()));
                     }
                     Ok(_) => {}
                     Err(err) if strict_persist => return Err(err),
@@ -1914,7 +1985,7 @@ impl AgentOrchestrator {
                         for saved_ev in saved_evs {
                             let _ = self
                                 .broadcast_tx
-                                .send(DaemonBroadcast::TimelineLive(saved_ev));
+                                .send(DaemonBroadcast::TimelineLive(saved_ev.into()));
                         }
                     }
                     Err(err) if strict_persist => return Err(err),
@@ -1932,7 +2003,6 @@ impl AgentOrchestrator {
         status: AgentStatus,
     ) -> anyhow::Result<Option<(TimelinePayload, StatusTransitionEffects)>> {
         let mut effects = StatusTransitionEffects::default();
-        self.keep_awake.notify_agent_status(agent_id, &status);
         let aid_prev = agent_id.to_string();
         let prev = self
             .try_store(move |s| s.get_agent(&aid_prev))
@@ -1945,6 +2015,29 @@ impl AgentOrchestrator {
         let was_initializing = prev
             .as_ref()
             .is_some_and(|a| matches!(a.status, AgentStatus::Initializing));
+        if matches!(status, AgentStatus::Idle) {
+            if was_initializing {
+                let suppress_startup_idle = self
+                    .slots
+                    .with_existing_state_mut(agent_id, |st| {
+                        let awaiting =
+                            std::mem::replace(&mut st.awaiting_initial_turn_start, false);
+                        st.pending_initial_prompt || awaiting
+                    })
+                    .unwrap_or(false);
+                if suppress_startup_idle {
+                    // Suppress the driver's single startup `StatusChanged(Idle)` handshake both
+                    // before and after `cmd_tx.send(SendPrompt)` so callers never observe a
+                    // transient false-`Idle` flicker before Turn 1 transitions to `Running`.
+                    return Ok(None);
+                }
+            }
+        } else {
+            self.slots.with_existing_state_mut(agent_id, |st| {
+                st.awaiting_initial_turn_start = false;
+            });
+        }
+        self.keep_awake.notify_agent_status(agent_id, &status);
         let was_foreground_busy = prev.as_ref().is_some_and(|a| a.status.is_foreground_busy());
         let was_awaiting_permission = prev
             .as_ref()
@@ -2693,7 +2786,10 @@ impl AgentOrchestrator {
         };
         let has_pending_initial_prompt = self
             .slots
-            .with_existing_state(agent_id, |st| st.pending_initial_prompt)
+            .with_existing_state_mut(agent_id, |st| {
+                let awaiting = std::mem::replace(&mut st.awaiting_initial_turn_start, false);
+                st.pending_initial_prompt || awaiting
+            })
             .unwrap_or(false);
         let aid_ex = agent_id.to_string();
         let mut resolved_status = AgentStatus::Closed;
@@ -2793,7 +2889,9 @@ impl AgentOrchestrator {
         source_shim_seq: u64,
         source_shim_gen: &str,
         effects: StatusTransitionEffects,
-    ) -> anyhow::Result<()> {
+        advance_shim_cursor: Option<u64>,
+        journal_cleanup: Option<(PathBuf, String)>,
+    ) -> anyhow::Result<(bool, Option<u64>)> {
         let is_status_change = matches!(payload, TimelinePayload::StatusChanged { .. });
         let settles_streaming_turn = matches!(
             &payload,
@@ -2823,7 +2921,7 @@ impl AgentOrchestrator {
                 });
                 self.advance_spill_checkpoint_if_needed(agent_id, spill_checkpoint.as_ref())
                     .await?;
-                return Ok(());
+                return Ok((false, None));
             }
             if settles_streaming_turn {
                 self.slots.with_existing_state_mut(agent_id, |st| {
@@ -2870,7 +2968,7 @@ impl AgentOrchestrator {
                         for fin_ev in finalized_evs {
                             let _ = self
                                 .broadcast_tx
-                                .send(DaemonBroadcast::TimelineLive(fin_ev));
+                                .send(DaemonBroadcast::TimelineLive(fin_ev.into()));
                         }
                     }
                     Err(err) if strict_persist => return Err(err),
@@ -2920,7 +3018,7 @@ impl AgentOrchestrator {
             if !is_gap_notice {
                 self.advance_spill_checkpoint_if_needed(agent_id, spill_checkpoint.as_ref())
                     .await?;
-                return Ok(());
+                return Ok((false, None));
             }
         }
         let has_pending_perms = if is_status_change && effects.should_drain_queued_prompt {
@@ -2961,144 +3059,199 @@ impl AgentOrchestrator {
         let sgen_save = source_shim_gen.to_string();
         let grace_ids_save = self.active_deferred_grace_ids();
         let host_id_save = self.host_id.clone();
-        let (saved_ev_opt, seq_bump_ag, status_meta_opt) = match self
-            .try_store(move |s| -> anyhow::Result<_> {
-                let mut saved_ev_opt = None;
-                let mut seq_bump_ag = None;
-                if conflict_fenced && let TimelinePayload::StatusChanged { ref status } = payload {
-                    let _ = s.update_agent_status_without_timeline(&aid_save, status)?;
-                } else {
-                    let append_res = if let Some(ref cp) = cp_save {
-                        s.append_timeline_event_deduped_with_replay_checkpoint_and_shim_source(
-                            &aid_save,
-                            1,
-                            tid_save.as_deref(),
-                            payload,
-                            &cp.message_id,
-                            &cp.turn_id,
-                            cp.spill_index,
-                            cp.next_byte_offset,
-                            sseq_save,
-                            &sgen_save,
-                        )?
-                    } else {
-                        Some(s.append_timeline_event_deduped_with_shim_source(
-                            &aid_save,
-                            1,
-                            tid_save.as_deref(),
-                            payload,
-                            sseq_save,
-                            &sgen_save,
-                        )?)
-                    };
-                    if let Some((saved_ev, mutated)) = append_res
-                        && mutated
+        let (saved_ev_opt, seq_bump_ag, status_meta_opt, cursor_committed, verified_clean_epoch) =
+            match self
+                .try_store(move |s| -> anyhow::Result<_> {
+                    let mut saved_ev_opt = None;
+                    let mut seq_bump_ag = None;
+                    let mut cursor_committed = false;
+                    let mut verified_clean_epoch = None;
+                    if conflict_fenced && let TimelinePayload::StatusChanged { ref status } = payload
                     {
-                        let saved_seq = saved_ev.seq;
-                        saved_ev_opt = Some(saved_ev);
-                        if !is_status_change
-                            && let Ok(Some(ag)) = s.get_agent(&aid_save)
-                            && (saved_seq < ag.latest_seq
-                                || (phase_might_change
-                                    && ag.archived_at.is_none()
-                                    && ag.status.is_foreground_busy()))
+                        let _ = s.update_agent_status_without_timeline(&aid_save, status)?;
+                    } else {
+                        let append_res = if let Some(ref cp) = cp_save {
+                            s.append_timeline_event_deduped_with_replay_checkpoint_and_shim_source(
+                                &aid_save,
+                                1,
+                                tid_save.as_deref(),
+                                payload,
+                                &cp.message_id,
+                                &cp.turn_id,
+                                cp.spill_index,
+                                cp.next_byte_offset,
+                                sseq_save,
+                                &sgen_save,
+                            )?
+                        } else {
+                            let eligible_cursor = match advance_shim_cursor {
+                                Some(cseq)
+                                    if cseq > 0
+                                        && !sgen_save.is_empty()
+                                        && !s.has_unverified_pending_prompt_dispatch(&aid_save)? =>
+                                {
+                                    Some(cseq)
+                                }
+                                _ => None,
+                            };
+                            let (ev, mutated, adv) = s
+                                .append_timeline_event_deduped_with_shim_source_and_cursor(
+                                    &aid_save,
+                                    1,
+                                    tid_save.as_deref(),
+                                    payload,
+                                    sseq_save,
+                                    &sgen_save,
+                                    eligible_cursor,
+                                )?;
+                            if adv && let Some(cseq) = eligible_cursor {
+                                cursor_committed = true;
+                                if let Some((ref spill_dir, ref prefix)) = journal_cleanup {
+                                    let epoch_before =
+                                        orbit_providers::driver::attribution_journal_epoch();
+                                    let (_, remaining) = orbit_providers::driver::cleanup_confirmed_attribution_journals_with_remaining(
+                                        spill_dir, prefix, cseq,
+                                    );
+                                    let epoch_after =
+                                        orbit_providers::driver::attribution_journal_epoch();
+                                    if remaining == 0 && epoch_before == epoch_after {
+                                        verified_clean_epoch = Some(epoch_before);
+                                    }
+                                }
+                            }
+                            Some((ev, mutated))
+                        };
+                        if let Some((saved_ev, mutated)) = append_res
+                            && mutated
                         {
-                            seq_bump_ag = Some(ag);
+                            let saved_seq = saved_ev.seq;
+                            saved_ev_opt = Some(saved_ev);
+                            // Fast-path: skip the 25-column + 4-JSON-parse `get_agent` query on routine
+                            // streaming flushes unless `phase_might_change` or an older in-place row
+                            // (`saved_seq < latest_seq`) was updated.
+                            let need_full_agent = !is_status_change
+                                && (phase_might_change
+                                    || s.get_agent_latest_seq(&aid_save)
+                                        .ok()
+                                        .flatten()
+                                        .is_some_and(|lat| saved_seq < lat));
+                            if need_full_agent
+                                && let Ok(Some(ag)) = s.get_agent(&aid_save)
+                                && (saved_seq < ag.latest_seq
+                                    || (phase_might_change
+                                        && ag.archived_at.is_none()
+                                        && ag.status.is_foreground_busy()))
+                            {
+                                seq_bump_ag = Some(ag);
+                            }
                         }
                     }
-                }
-                if !is_status_change {
-                    return Ok((saved_ev_opt, seq_bump_ag, None));
-                }
-                let Some(mut ag) = s.get_agent(&aid_save).ok().flatten() else {
-                    return Ok((saved_ev_opt, seq_bump_ag, None));
-                };
-                let mut peeked_prompt_id: Option<String> = None;
-                if effects.should_drain_queued_prompt
-                    && ag.archived_at.is_none()
-                    && !has_pending_perms
-                    && let Ok(Some(next_item)) = s.peek_next_queued_prompt(&aid_save)
-                {
-                    // Peek read-only inside the cancellable ingestion await so aborting this
-                    // task (e.g. via `stop_and_wait_driver`) can NEVER lose a queued user prompt.
-                    peeked_prompt_id = Some(next_item.queue_id);
-                }
-                let pending_async = Self::compute_pending_async_work_in_store_for_host(
-                    s,
-                    &aid_save,
-                    &ag.status,
-                    Some(&grace_ids_save),
-                    Some(&host_id_save),
-                );
-                let has_pending_async = pending_async.any();
-                let is_top_level_session = !ag.background && ag.parent_agent_id.is_none();
-                // Only emit `AttentionState::Finished` when no queued follow-up is about to run
-                // immediately, the turn is not conflict-fenced, and zero async dependencies
-                // (subagents, finish subscriptions, background tasks, timers, active goals) remain.
-                let session_settled_now = effects.should_mark_finished
-                    && !conflict_fenced
-                    && peeked_prompt_id.is_none()
-                    && !has_pending_async;
-                let defer_finish_now = effects.should_mark_finished
-                    && !conflict_fenced
-                    && peeked_prompt_id.is_none()
-                    && has_pending_async
-                    && !ag.background;
-                let mut settled_preview = None;
-                if session_settled_now {
-                    let _ = s.set_agent_attention(&aid_save, AttentionState::Finished);
-                    ag.attention = AttentionState::Finished;
-                    if is_top_level_session {
-                        settled_preview = Self::extract_turn_completed_preview_from_store(
-                            s,
-                            &aid_save,
-                            ag.task_summary.as_deref(),
-                        );
+                    if !is_status_change {
+                        return Ok((
+                            saved_ev_opt,
+                            seq_bump_ag,
+                            None,
+                            cursor_committed,
+                            verified_clean_epoch,
+                        ));
                     }
+                    let Some(mut ag) = s.get_agent(&aid_save).ok().flatten() else {
+                        return Ok((
+                            saved_ev_opt,
+                            seq_bump_ag,
+                            None,
+                            cursor_committed,
+                            verified_clean_epoch,
+                        ));
+                    };
+                    let mut peeked_prompt_id: Option<String> = None;
+                    if effects.should_drain_queued_prompt
+                        && ag.archived_at.is_none()
+                        && !has_pending_perms
+                        && let Ok(Some(next_item)) = s.peek_next_queued_prompt(&aid_save)
+                    {
+                        // Peek read-only inside the cancellable ingestion await so aborting this
+                        // task (e.g. via `stop_and_wait_driver`) can NEVER lose a queued user prompt.
+                        peeked_prompt_id = Some(next_item.queue_id);
+                    }
+                    let pending_async = Self::compute_pending_async_work_in_store_for_host(
+                        s,
+                        &aid_save,
+                        &ag.status,
+                        Some(&grace_ids_save),
+                        Some(&host_id_save),
+                    );
+                    let has_pending_async = pending_async.any();
+                    let is_top_level_session = !ag.background && ag.parent_agent_id.is_none();
+                    // Only emit `AttentionState::Finished` when no queued follow-up is about to run
+                    // immediately, the turn is not conflict-fenced, and zero async dependencies
+                    // (subagents, finish subscriptions, background tasks, timers, active goals) remain.
+                    let session_settled_now = effects.should_mark_finished
+                        && !conflict_fenced
+                        && peeked_prompt_id.is_none()
+                        && !has_pending_async;
+                    let defer_finish_now = effects.should_mark_finished
+                        && !conflict_fenced
+                        && peeked_prompt_id.is_none()
+                        && has_pending_async
+                        && !ag.background;
+                    let mut settled_preview = None;
+                    if session_settled_now {
+                        let _ = s.set_agent_attention(&aid_save, AttentionState::Finished);
+                        ag.attention = AttentionState::Finished;
+                        if is_top_level_session {
+                            settled_preview = Self::extract_turn_completed_preview_from_store(
+                                s,
+                                &aid_save,
+                                ag.task_summary.as_deref(),
+                            );
+                        }
+                    }
+                    ag.has_pending_async_work = ag.archived_at.is_none()
+                        && !matches!(ag.status, AgentStatus::Closed | AgentStatus::Error { .. })
+                        && has_pending_async;
+                    ag.waiting_on = if ag.archived_at.is_none()
+                        && !matches!(ag.status, AgentStatus::Closed | AgentStatus::Error { .. })
+                    {
+                        pending_async.waiting_on()
+                    } else {
+                        None
+                    };
+                    Ok((
+                        saved_ev_opt,
+                        seq_bump_ag,
+                        Some(StatusCommitMeta {
+                            agent: ag,
+                            peeked_prompt_id,
+                            session_settled_now,
+                            defer_finish_now,
+                            settled_preview,
+                        }),
+                        cursor_committed,
+                        verified_clean_epoch,
+                    ))
+                })
+                .await
+            {
+                Ok(tuple) => tuple,
+                Err(err) => {
+                    if !is_status_change {
+                        self.slots.with_state_mut(agent_id, |st| {
+                            st.failed_persist_turns
+                                .insert(tid_for_err.unwrap_or_default());
+                        });
+                    }
+                    if strict_persist {
+                        return Err(err);
+                    }
+                    tracing::warn!(agent_id, %err, "Failed to persist driver timeline event");
+                    return Ok((false, None));
                 }
-                ag.has_pending_async_work = ag.archived_at.is_none()
-                    && !matches!(ag.status, AgentStatus::Closed | AgentStatus::Error { .. })
-                    && has_pending_async;
-                ag.waiting_on = if ag.archived_at.is_none()
-                    && !matches!(ag.status, AgentStatus::Closed | AgentStatus::Error { .. })
-                {
-                    pending_async.waiting_on()
-                } else {
-                    None
-                };
-                Ok((
-                    saved_ev_opt,
-                    seq_bump_ag,
-                    Some(StatusCommitMeta {
-                        agent: ag,
-                        peeked_prompt_id,
-                        session_settled_now,
-                        defer_finish_now,
-                        settled_preview,
-                    }),
-                ))
-            })
-            .await
-        {
-            Ok(tuple) => tuple,
-            Err(err) => {
-                if !is_status_change {
-                    self.slots.with_state_mut(agent_id, |st| {
-                        st.failed_persist_turns
-                            .insert(tid_for_err.unwrap_or_default());
-                    });
-                }
-                if strict_persist {
-                    return Err(err);
-                }
-                tracing::warn!(agent_id, %err, "Failed to persist driver timeline event");
-                return Ok(());
-            }
-        };
+            };
         if let Some(saved_ev) = saved_ev_opt {
             let _ = self
                 .broadcast_tx
-                .send(DaemonBroadcast::TimelineLive(saved_ev));
+                .send(DaemonBroadcast::TimelineLive(saved_ev.into()));
         }
         if let Some(mut ag) = seq_bump_ag {
             if let Some(phase) = derived_live_phase
@@ -3618,7 +3771,7 @@ impl AgentOrchestrator {
                 });
             }
         }
-        Ok(())
+        Ok((cursor_committed, verified_clean_epoch))
     }
 
     /// Spawn the single shared queued-prompt auto-drain path (used after turn settlement in
@@ -3699,7 +3852,9 @@ impl AgentOrchestrator {
                         })
                         .await
                     {
-                        let _ = mgr.broadcast_tx.send(DaemonBroadcast::TimelineLive(ev));
+                        let _ = mgr
+                            .broadcast_tx
+                            .send(DaemonBroadcast::TimelineLive(ev.into()));
                     }
                     return;
                 }

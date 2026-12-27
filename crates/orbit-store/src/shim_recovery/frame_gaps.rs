@@ -941,6 +941,7 @@ impl OrbitStore {
                 } else {
                     *src_seq
                 };
+                search::delete_daemon_fts_by_seqs(&tx, &[ex_seq])?;
                 tx.execute(
                     "UPDATE timeline_events
                      SET payload_json = ?1,
@@ -956,8 +957,7 @@ impl OrbitStore {
                         ex_seq
                     ],
                 )?;
-                search::delete_daemon_fts_by_seqs(&tx, &[ex_seq])?;
-                search::sync_daemon_fts_upsert(&tx, ex_seq, agent_id, payload)?;
+                search::sync_daemon_fts_insert(&tx, ex_seq, agent_id, payload)?;
                 bumped_epoch = true;
                 committed_events.push(TimelineEvent {
                     seq: ex_seq as u64,

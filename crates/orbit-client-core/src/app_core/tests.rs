@@ -25635,3 +25635,253 @@ fn back_to_back_online_project_upserts_and_reorder_never_self_tombstone_on_inter
         vec![p_beta.project_id, p_alpha.project_id]
     );
 }
+
+#[test]
+fn sidebar_cache_hits_during_active_streaming_and_invalidates_on_settlement() {
+    let core = OrbitAppCore::open_in_memory().expect("open core");
+    let now = Utc::now();
+    {
+        let mut guard = core.hosts.write().expect("hosts");
+        let mem = HostMemoryState::new(SavedHostProfile {
+            host_id: "h_sb".into(),
+            hostname: "Host SB".into(),
+            custom_name: None,
+            ssh_alias: None,
+            route_mode: HostRouteMode::Auto,
+            remote_daemon_port: 6868,
+            custom_direct_endpoint: None,
+            daemon_pubkey_b64: String::new(),
+            direct_endpoints: Vec::new(),
+            relay_url: None,
+            pairing_secret: String::new(),
+            pairing_secret_updated_at_ms: 0,
+            mesh_participate: true,
+            state: HostConnectionState::OnlineDirect,
+        });
+        guard.insert("h_sb".into(), mem);
+    }
+    let ag = AgentSummary {
+        agent_id: "ag_stream_sb".into(),
+        workspace_id: "ws_sb".into(),
+        cwd: "/repo".into(),
+        title: "Streaming Session".into(),
+        provider: ProviderKind::ClaudeCode,
+        model: None,
+        effort: None,
+        fast_mode: false,
+        mode: SessionMode::AcceptEdits,
+        status: AgentStatus::Running {
+            turn_id: "t_sb".into(),
+        },
+        parent_agent_id: None,
+        parent_host_id: None,
+        latest_seq: 5,
+        timeline_epoch: 1,
+        created_at: now,
+        updated_at: now,
+        archived_at: None,
+        background: false,
+        auto_archive: false,
+        profile_id: None,
+        labels: HashMap::new(),
+        attention: AttentionState::None,
+        last_activity_at: Some(now),
+        last_human_prompt_at: Some(now),
+        queued_prompts: Vec::new(),
+        read_seq: 5,
+        is_pinned: false,
+        pinned_order: 0,
+        handle: None,
+        cluster_suggestion: None,
+        task_summary: None,
+        forked_from_agent_id: None,
+        forked_at_seq: None,
+        acp_agent_id: None,
+        has_pending_async_work: false,
+        waiting_on: None,
+        foreground_started_at_ms: None,
+        foreground_phase: None,
+    };
+    core.handle_inbound_wire(
+        "h_sb",
+        WireMessage::AgentsSnapshot {
+            request_id: Uuid::nil(),
+            agents: vec![ag],
+        },
+    );
+
+    let sb1 = core.fleet_sidebar(
+        crate::sidebar::SidebarProjectSort::Recent,
+        crate::sidebar::SidebarThreadFilter::All,
+        "",
+        None,
+        None,
+        None,
+    );
+    let rev_before = sb1.revision;
+    assert_eq!(core.sidebar_cache.lock().expect("lock").entries.len(), 1);
+    let sb_data_rev_before = core.sidebar_data_revision.load(Ordering::Acquire);
+
+    // 10 active streaming chunks advance global `revision` without invalidating `sidebar_data_revision`.
+    for i in 6..=15 {
+        core.handle_inbound_wire(
+            "h_sb",
+            WireMessage::TimelineLive {
+                event: Box::new(TimelineEvent {
+                    seq: i,
+                    epoch: 1,
+                    agent_id: "ag_stream_sb".into(),
+                    turn_id: Some("t_sb".into()),
+                    timestamp: now,
+                    payload: TimelinePayload::AssistantMessage {
+                        item_id: "m_sb".into(),
+                        text: format!("chunk {i}"),
+                        streaming: true,
+                    },
+                }),
+            },
+        );
+    }
+    assert_eq!(
+        core.sidebar_data_revision.load(Ordering::Acquire),
+        sb_data_rev_before,
+        "streaming chunks on foreground-busy agent must not invalidate sidebar cache"
+    );
+    let sb2 = core.fleet_sidebar(
+        crate::sidebar::SidebarProjectSort::Recent,
+        crate::sidebar::SidebarThreadFilter::All,
+        "",
+        None,
+        None,
+        None,
+    );
+    assert!(
+        sb2.revision > rev_before,
+        "cached sidebar view must still expose latest global revision"
+    );
+    assert_eq!(core.sidebar_cache.lock().expect("lock").entries.len(), 1);
+
+    // Turn settlement (`StatusChanged(Idle)`) immediately invalidates sidebar cache and flips unread.
+    core.handle_inbound_wire(
+        "h_sb",
+        WireMessage::TimelineLive {
+            event: Box::new(TimelineEvent {
+                seq: 16,
+                epoch: 1,
+                agent_id: "ag_stream_sb".into(),
+                turn_id: Some("t_sb".into()),
+                timestamp: now,
+                payload: TimelinePayload::StatusChanged {
+                    status: AgentStatus::Idle,
+                },
+            }),
+        },
+    );
+    assert!(
+        core.sidebar_data_revision.load(Ordering::Acquire) > sb_data_rev_before,
+        "turn settlement must invalidate sidebar cache"
+    );
+    let sb3 = core.fleet_sidebar(
+        crate::sidebar::SidebarProjectSort::Recent,
+        crate::sidebar::SidebarThreadFilter::All,
+        "",
+        None,
+        None,
+        None,
+    );
+    assert!(
+        sb3.projects
+            .iter()
+            .flat_map(|p| p.conversations.iter())
+            .any(|c| c.agent.agent_id == "ag_stream_sb" && c.is_unread),
+        "settled conversation must immediately reflect unread badge after streaming"
+    );
+}
+
+#[test]
+fn replica_writer_coalesces_uninterrupted_streaming_chunks_and_respects_boundaries() {
+    let now = Utc::now();
+    let mk = |seq: u64, aid: &str, payload: TimelinePayload| TimelineEvent {
+        seq,
+        epoch: 1,
+        agent_id: aid.into(),
+        turn_id: Some("t1".into()),
+        timestamp: now,
+        payload,
+    };
+    let raw = vec![
+        mk(
+            1,
+            "ag1",
+            TimelinePayload::AssistantMessage {
+                item_id: "m1".into(),
+                text: "H".into(),
+                streaming: true,
+            },
+        ),
+        mk(
+            2,
+            "ag2",
+            TimelinePayload::AssistantThinking {
+                item_id: "th1".into(),
+                text: "step 1".into(),
+            },
+        ),
+        mk(
+            3,
+            "ag1",
+            TimelinePayload::AssistantMessage {
+                item_id: "m1".into(),
+                text: "Hel".into(),
+                streaming: true,
+            },
+        ),
+        mk(
+            4,
+            "ag2",
+            TimelinePayload::AssistantThinking {
+                item_id: "th1".into(),
+                text: "step 1 + 2".into(),
+            },
+        ),
+        mk(
+            5,
+            "ag1",
+            TimelinePayload::AssistantMessage {
+                item_id: "m1".into(),
+                text: "Hello!".into(),
+                streaming: false,
+            },
+        ),
+        // Intervening boundary (`ToolCall`) on `ag1` prevents coalescing across it.
+        mk(
+            6,
+            "ag1",
+            TimelinePayload::ToolCall {
+                call_id: "c1".into(),
+                status: ToolCallStatus::Completed,
+                detail: ToolCallDetail::FileRead {
+                    path: "a.rs".into(),
+                    start_line: None,
+                    end_line: None,
+                },
+                background_task: None,
+            },
+        ),
+        mk(
+            7,
+            "ag1",
+            TimelinePayload::AssistantMessage {
+                item_id: "m1".into(),
+                text: "Hello! Post-tool".into(),
+                streaming: true,
+            },
+        ),
+    ];
+    let coalesced = super::replica_writer::coalesce_live_replica_events(raw);
+    assert_eq!(coalesced.len(), 4);
+    assert_eq!(coalesced[0].seq, 5);
+    assert_eq!(coalesced[1].seq, 4);
+    assert_eq!(coalesced[2].seq, 6);
+    assert_eq!(coalesced[3].seq, 7);
+}

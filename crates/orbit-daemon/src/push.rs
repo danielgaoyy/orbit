@@ -556,11 +556,11 @@ impl PushManager {
             loop {
                 match rx.recv().await {
                     Ok(DaemonBroadcast::TimelineLive(ev)) => {
-                        if let TimelinePayload::PermissionRequest { title, .. } = ev.payload {
+                        if let TimelinePayload::PermissionRequest { ref title, .. } = ev.payload {
                             mgr.schedule_event_dispatch(
                                 PushEventKind::PermissionRequired,
-                                Some(ev.agent_id),
-                                Some(title),
+                                Some(ev.agent_id.clone()),
+                                Some(title.clone()),
                             );
                         }
                     }

@@ -58,7 +58,8 @@ fn coalesces_same_item_streaming_assistant_and_drops_superseded_on_final() {
         }
         StreamPushOutcome::Buffered
         | StreamPushOutcome::ShimBegin(_)
-        | StreamPushOutcome::ShimBoundary(_) => {
+        | StreamPushOutcome::ShimBoundary(_)
+        | StreamPushOutcome::PassThrough { .. } => {
             panic!("final text must flush immediately")
         }
     }
@@ -122,7 +123,8 @@ fn flushes_pending_streaming_chunk_before_tool_call_or_different_item() {
         }
         StreamPushOutcome::Buffered
         | StreamPushOutcome::ShimBegin(_)
-        | StreamPushOutcome::ShimBoundary(_) => {
+        | StreamPushOutcome::ShimBoundary(_)
+        | StreamPushOutcome::PassThrough { .. } => {
             panic!("switching item kind must flush previous")
         }
     }
@@ -159,7 +161,8 @@ fn flushes_pending_streaming_chunk_before_tool_call_or_different_item() {
         }
         StreamPushOutcome::Buffered
         | StreamPushOutcome::ShimBegin(_)
-        | StreamPushOutcome::ShimBoundary(_) => {
+        | StreamPushOutcome::ShimBoundary(_)
+        | StreamPushOutcome::PassThrough { .. } => {
             panic!("non-streaming event must flush immediately")
         }
     }
@@ -861,4 +864,200 @@ async fn fork_agent_new_worktree_in_curated_workspace_stays_in_mission_workspace
 
     orch.shutdown_worktree_pool().await;
     let _ = std::fs::remove_dir_all(&tmp_root);
+}
+
+#[test]
+fn coalesces_subagent_streaming_chunks_and_passes_usage_progress_without_flushing() {
+    let mut buf = StreamingEventBuffer::default();
+    assert!(matches!(
+        buf.push(
+            DriverEvent::ProviderSubagentTimeline {
+                subagent_id: "sub_a".into(),
+                payload: TimelinePayload::AssistantMessage {
+                    item_id: "item_1".into(),
+                    text: "Part 1".into(),
+                    streaming: true,
+                },
+                dedupe_key: None,
+            },
+            10,
+        ),
+        StreamPushOutcome::Buffered
+    ));
+    assert!(matches!(
+        buf.push(DriverEvent::ShimFrameBoundary { seq: 10 }, 10),
+        StreamPushOutcome::Buffered
+    ));
+
+    // Non-timeline telemetry (`TurnUsageProgress` / `ContextTelemetry`) must pass through via
+    // `StreamPushOutcome::PassThrough` (so `ingest_loop` never resets the 65ms coalesce timer!)
+    // AND frame 11's `ShimFrameBoundary` must advance `pending_shim_seq` without inflating
+    // frame 10's buffered `pending_source_seq = 10`!
+    match buf.push(
+        DriverEvent::ContextTelemetry {
+            prompt_tokens: 4096,
+            context_window_tokens: Some(200_000),
+        },
+        11,
+    ) {
+        StreamPushOutcome::PassThrough {
+            current,
+            current_source_seq,
+        } => {
+            assert_eq!(current_source_seq, 11);
+            assert!(matches!(*current, DriverEvent::ContextTelemetry { .. }));
+        }
+        _ => panic!("ContextTelemetry must return PassThrough without flushing pending chunk"),
+    }
+    assert!(matches!(
+        buf.push(DriverEvent::ShimFrameBoundary { seq: 11 }, 11),
+        StreamPushOutcome::Buffered
+    ));
+    assert_eq!(
+        buf.pending_shim_seq, 11,
+        "cursor watermark must track frame 11"
+    );
+    assert_eq!(
+        buf.pending_source_seq, 10,
+        "buffered chunk originating source_seq must stay anchored at frame 10"
+    );
+    assert!(!buf.is_empty());
+
+    // Subsequent chunk for the same `(subagent_id, item_id, dedupe_key)` coalesces in place.
+    assert!(matches!(
+        buf.push(
+            DriverEvent::ProviderSubagentTimeline {
+                subagent_id: "sub_a".into(),
+                payload: TimelinePayload::AssistantMessage {
+                    item_id: "item_1".into(),
+                    text: "Part 1 + Part 2".into(),
+                    streaming: true,
+                },
+                dedupe_key: None,
+            },
+            12,
+        ),
+        StreamPushOutcome::Buffered
+    ));
+    assert!(matches!(
+        buf.push(DriverEvent::ShimFrameBoundary { seq: 12 }, 12),
+        StreamPushOutcome::Buffered
+    ));
+
+    // Final (`streaming: false`) message for the same `(subagent_id, item_id, dedupe_key)`
+    // supersedes the buffered chunk and inherits the buffered `after_current_shim_seq = 12`.
+    match buf.push(
+        DriverEvent::ProviderSubagentTimeline {
+            subagent_id: "sub_a".into(),
+            payload: TimelinePayload::AssistantMessage {
+                item_id: "item_1".into(),
+                text: "Part 1 + Part 2 (done)".into(),
+                streaming: false,
+            },
+            dedupe_key: None,
+        },
+        13,
+    ) {
+        StreamPushOutcome::FlushAndIngest {
+            flushed,
+            flushed_shim_seq,
+            after_current_shim_seq,
+            current_source_seq,
+            current,
+            ..
+        } => {
+            assert!(flushed.is_none());
+            assert_eq!(flushed_shim_seq, 0);
+            assert_eq!(after_current_shim_seq, 12);
+            assert_eq!(current_source_seq, 13);
+            assert!(matches!(
+                *current,
+                DriverEvent::ProviderSubagentTimeline {
+                    ref subagent_id,
+                    payload: TimelinePayload::AssistantMessage {
+                        ref text,
+                        streaming: false,
+                        ..
+                    },
+                    ..
+                } if subagent_id == "sub_a" && text == "Part 1 + Part 2 (done)"
+            ));
+        }
+        _ => panic!("final subagent message must supersede buffered chunk"),
+    }
+    assert!(buf.is_empty());
+}
+
+#[tokio::test]
+async fn shared_broadcast_memoizes_zstd_prefixed_wire_frame_once_across_sessions() {
+    let ev = TimelineEvent {
+        seq: 42,
+        epoch: 1,
+        agent_id: "ag_shared".into(),
+        turn_id: Some("t_shared".into()),
+        timestamp: Utc::now(),
+        payload: TimelinePayload::AssistantMessage {
+            item_id: "m_shared".into(),
+            text: "Shared zero-copy wire broadcast".into(),
+            streaming: true,
+        },
+    };
+    let shared = SharedBroadcast::new(ev.clone());
+    let encode_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    let c1 = std::sync::Arc::clone(&encode_calls);
+    let ws1 = shared
+        .encode_direct_with(true, 64, move |inner| {
+            c1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            orbit_protocol::WireMessage::TimelineLive {
+                event: Box::new(inner),
+            }
+        })
+        .await
+        .expect("ws1");
+
+    let c2 = std::sync::Arc::clone(&encode_calls);
+    let ws2 = shared
+        .encode_direct_with(true, 64, move |inner| {
+            c2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            orbit_protocol::WireMessage::TimelineLive {
+                event: Box::new(inner),
+            }
+        })
+        .await
+        .expect("ws2");
+
+    assert_eq!(
+        encode_calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "second session must reuse memoized zstd Bytes without re-serializing"
+    );
+
+    match (ws1, ws2) {
+        (axum::extract::ws::Message::Binary(b1), axum::extract::ws::Message::Binary(b2)) => {
+            assert_eq!(
+                b1.as_ptr(),
+                b2.as_ptr(),
+                "Bytes buffer must share backing allocation"
+            );
+            assert_eq!(b1[0], crate::server::DIRECT_BIN_ZSTD_WIRE);
+            let decoded = orbit_protocol::WireMessage::decode_zstd(&b1[1..]).expect("decode zstd");
+            match decoded {
+                orbit_protocol::WireMessage::TimelineLive { event } => {
+                    assert_eq!(event.seq, ev.seq);
+                    assert_eq!(event.agent_id, ev.agent_id);
+                    assert!(matches!(
+                        event.payload,
+                        TimelinePayload::AssistantMessage {
+                            ref text,
+                            streaming: true,
+                            ..
+                        } if text == "Shared zero-copy wire broadcast"
+                    ));
+                }
+                other => panic!("expected TimelineLive wire message, got {other:?}"),
+            }
+        }
+        other => panic!("expected binary direct zstd frames, got {other:?}"),
+    }
 }

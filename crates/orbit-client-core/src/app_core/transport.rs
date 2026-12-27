@@ -2059,17 +2059,22 @@ impl OrbitAppCore {
         let store = Arc::clone(&self.store);
         let subscribers = Arc::clone(&self.subscribers);
         let revision = Arc::clone(&self.revision);
+        let sidebar_data_revision = Arc::clone(&self.sidebar_data_revision);
         let app_in_background = Arc::clone(&self.app_in_background);
         let pending_bg_resync = Arc::clone(&self.pending_bg_resync);
         let host_id = host_id.to_owned();
         self.runtime.spawn(async move {
             let emit_ev = |make_event: Box<dyn FnOnce(u64) -> CoreNotification + Send>| {
+                let mut ev = make_event(0);
+                if ev.affects_sidebar() {
+                    sidebar_data_revision.fetch_add(1, Ordering::SeqCst);
+                }
                 let rev = revision.fetch_add(1, Ordering::SeqCst) + 1;
+                ev.set_revision(rev);
                 if app_in_background.load(Ordering::Relaxed) {
                     pending_bg_resync.store(true, Ordering::Relaxed);
                     return;
                 }
-                let ev = make_event(rev);
                 let subs = subscribers
                     .lock()
                     .map(|g| g.clone())
@@ -2759,6 +2764,7 @@ impl OrbitAppCore {
     /// passive SQLite WAL checkpoint without dropping active Noise E2EE sessions.
     pub fn on_app_background(&self) {
         self.mark_app_background();
+        self.media_server.trim_for_memory_pressure(0);
         self.flush_mobile_replica();
     }
 

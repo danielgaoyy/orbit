@@ -54,6 +54,21 @@ impl AttachmentStagingManager {
         &self.attachments_dir
     }
 
+    /// Periodically sweep expired staged files, orphaned `.tmp` chunks, and abandoned staging
+    /// subdirectories so `$ORBIT_HOME/attachments` stays bounded even when no new uploads occur.
+    pub fn spawn_background_sweeper(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let dir = self.attachments_dir.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(3600));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let dir_bg = dir.clone();
+                let _ = tokio::task::spawn_blocking(move || cleanup_expired_files(&dir_bg)).await;
+            }
+        })
+    }
+
     /// Returns true if `path` canonicalizes to a regular file strictly contained inside `attachments_dir`.
     pub fn is_staged_file(&self, path: &Path) -> bool {
         let Ok(canon_dir) = fs::canonicalize(&self.attachments_dir) else {
@@ -378,17 +393,50 @@ fn finalize_part_file(
     Ok(dest)
 }
 
+fn latest_tree_modified(path: &Path, depth: usize) -> Option<SystemTime> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    let mut newest = meta.modified().ok();
+    if depth == 0 || meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return newest;
+    }
+    let Ok(entries) = fs::read_dir(path) else {
+        return newest;
+    };
+    for entry in entries.flatten() {
+        if let Some(child_mod) = latest_tree_modified(&entry.path(), depth - 1) {
+            newest = Some(match newest {
+                Some(cur) if cur >= child_mod => cur,
+                _ => child_mod,
+            });
+        }
+    }
+    newest
+}
+
 fn cleanup_expired_files(attachments_dir: &Path) {
     let now = SystemTime::now();
     if let Ok(entries) = fs::read_dir(attachments_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_file()
-                && let Ok(meta) = entry.metadata()
-                && let Ok(modified) = meta.modified()
-                && now.duration_since(modified).unwrap_or_default() >= STAGED_FILE_TTL
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_file() {
+                if let Ok(meta) = entry.metadata()
+                    && let Ok(modified) = meta.modified()
+                    && now.duration_since(modified).unwrap_or_default() >= STAGED_FILE_TTL
+                {
+                    let _ = fs::remove_file(path);
+                }
+            } else if ft.is_dir()
+                && entry.file_name().to_str() != Some(".tmp")
+                && let Some(newest_mod) = latest_tree_modified(&path, 4)
+                && now.duration_since(newest_mod).unwrap_or_default() >= STAGED_FILE_TTL
             {
-                let _ = fs::remove_file(path);
+                let _ = fs::remove_dir_all(path);
             }
         }
     }
@@ -518,6 +566,16 @@ mod tests {
             .expect_err("26 MiB must fail");
         assert!(over_err.contains("25 MiB"));
         assert!(!home.join("attachments/.tmp/up_25m.part").exists());
+
+        // Fresh subdirectories survive sweep while fresh files also survive.
+        let fresh_subdir = home.join("attachments/fresh_bundle");
+        fs::create_dir_all(&fresh_subdir).expect("mkdir fresh_bundle");
+        fs::write(fresh_subdir.join("asset.bin"), b"ok").expect("write asset");
+        cleanup_expired_files(&home.join("attachments"));
+        assert!(
+            fresh_subdir.exists(),
+            "fresh attachment subdir must remain intact"
+        );
 
         let _ = fs::remove_dir_all(&home);
     }

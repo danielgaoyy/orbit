@@ -160,15 +160,18 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
     for (const entry of entries) {
       if (entry.status === "streaming") cancelByEntry.get(entry)?.();
     }
-    setState((s) => ({
-      ...s,
-      sideQuestionsByScope: {
-        ...s.sideQuestionsByScope,
-        [scope]: entries.map((entry) =>
-          entry.status === "streaming" ? { ...entry, status: "cancelled", error: null } : entry,
-        ),
-      },
-    }));
+    setState((s) => {
+      const current = s.sideQuestionsByScope[scope] ?? entries;
+      return {
+        ...s,
+        sideQuestionsByScope: {
+          ...s.sideQuestionsByScope,
+          [scope]: current.map((entry) =>
+            entry.status === "streaming" ? { ...entry, status: "cancelled", error: null } : entry,
+          ),
+        },
+      };
+    });
   }
 
   function sideEntryViewToEntry(v: SideQuestionEntryView): SideQuestionEntry {

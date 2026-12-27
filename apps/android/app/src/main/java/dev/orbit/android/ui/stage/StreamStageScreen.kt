@@ -426,6 +426,7 @@ fun StreamStageScreen(
     val openWorkspaceFileEffective: (String, Int?, Int?) -> Unit = remember(
         onOpenWorkspaceFile,
         currentHostId,
+        ui.selectedAgentId,
         ui.activeCwd,
         store,
     ) {
@@ -447,31 +448,39 @@ fun StreamStageScreen(
                     initialIndex = 0,
                 )
             } else if (mediaKind != null && currentHostId.isNotBlank()) {
-                val rawStreamUrl = store.resolveMediaUrl(currentHostId, ui.activeCwd, path)?.url
-                val streamUrl = if (rawStreamUrl != null && mediaKind == OrbitNativeMediaKind.VIDEO) {
-                    OrbitPromptImageCache.appendLoopbackMediaVariantQuery(rawStreamUrl, "stream=preview")
-                } else {
-                    rawStreamUrl
-                }
-                if (!streamUrl.isNullOrBlank()) {
-                    nativeMediaRequest = OrbitNativeMediaRequest(
-                        kind = mediaKind,
-                        hostId = currentHostId,
-                        cwd = ui.activeCwd,
-                        path = path,
-                        title = OrbitFormatters.shortPath(path),
-                        streamUrl = streamUrl,
-                    )
-                } else if (onOpenWorkspaceFile != null) {
-                    onOpenWorkspaceFile(path, startLine, endLine)
-                } else {
-                    inlineFilePreview = StageFilePreviewRequest(
-                        hostId = currentHostId,
-                        cwd = ui.activeCwd,
-                        path = path,
-                        startLine = startLine,
-                        endLine = endLine,
-                    )
+                val capturedHostId = currentHostId
+                val capturedAgentId = ui.selectedAgentId
+                val activeCwd = ui.activeCwd
+                store.resolveMediaUrlAsync(capturedHostId, activeCwd, path) { rawStreamUrl ->
+                    val latest = store.state.value
+                    if (latest.selectedHostId != capturedHostId || latest.selectedAgentId != capturedAgentId) {
+                        return@resolveMediaUrlAsync
+                    }
+                    val streamUrl = if (rawStreamUrl != null && mediaKind == OrbitNativeMediaKind.VIDEO) {
+                        OrbitPromptImageCache.appendLoopbackMediaVariantQuery(rawStreamUrl, "stream=preview")
+                    } else {
+                        rawStreamUrl
+                    }
+                    if (!streamUrl.isNullOrBlank()) {
+                        nativeMediaRequest = OrbitNativeMediaRequest(
+                            kind = mediaKind,
+                            hostId = capturedHostId,
+                            cwd = activeCwd,
+                            path = path,
+                            title = OrbitFormatters.shortPath(path),
+                            streamUrl = streamUrl,
+                        )
+                    } else if (onOpenWorkspaceFile != null) {
+                        onOpenWorkspaceFile(path, startLine, endLine)
+                    } else {
+                        inlineFilePreview = StageFilePreviewRequest(
+                            hostId = capturedHostId,
+                            cwd = activeCwd,
+                            path = path,
+                            startLine = startLine,
+                            endLine = endLine,
+                        )
+                    }
                 }
             } else if (onOpenWorkspaceFile != null) {
                 onOpenWorkspaceFile(path, startLine, endLine)
@@ -2464,21 +2473,22 @@ internal fun StageFileLinkPreviewDialog(
                                 )
                                 androidx.compose.material3.FilledTonalButton(
                                     onClick = {
-                                        val rawStreamUrl = store.resolveMediaUrl(request.hostId, request.cwd, request.path)?.url
-                                        val streamUrl = if (rawStreamUrl != null && mediaKind == OrbitNativeMediaKind.VIDEO) {
-                                            OrbitPromptImageCache.appendLoopbackMediaVariantQuery(rawStreamUrl, "stream=preview")
-                                        } else {
-                                            rawStreamUrl
-                                        }
-                                        if (!streamUrl.isNullOrBlank()) {
-                                            previewMediaReq = OrbitNativeMediaRequest(
-                                                kind = mediaKind,
-                                                hostId = request.hostId,
-                                                cwd = request.cwd,
-                                                path = request.path,
-                                                title = OrbitFormatters.shortPath(request.path),
-                                                streamUrl = streamUrl,
-                                            )
+                                        store.resolveMediaUrlAsync(request.hostId, request.cwd, request.path) { rawStreamUrl ->
+                                            val streamUrl = if (rawStreamUrl != null && mediaKind == OrbitNativeMediaKind.VIDEO) {
+                                                OrbitPromptImageCache.appendLoopbackMediaVariantQuery(rawStreamUrl, "stream=preview")
+                                            } else {
+                                                rawStreamUrl
+                                            }
+                                            if (!streamUrl.isNullOrBlank()) {
+                                                previewMediaReq = OrbitNativeMediaRequest(
+                                                    kind = mediaKind,
+                                                    hostId = request.hostId,
+                                                    cwd = request.cwd,
+                                                    path = request.path,
+                                                    title = OrbitFormatters.shortPath(request.path),
+                                                    streamUrl = streamUrl,
+                                                )
+                                            }
                                         }
                                     },
                                 ) {

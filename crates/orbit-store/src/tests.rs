@@ -11220,3 +11220,193 @@ fn reassign_deleted_account_slot_updates_matching_agents_and_preserves_updated_a
         .expect("codex exists");
     assert_eq!(kept_codex.account_slot_id(), Some("slot_2"));
 }
+
+#[test]
+fn single_tx_timeline_append_with_shim_cursor_and_idle_maintenance() {
+    let store = OrbitStore::open_in_memory().expect("open store");
+    let now = Utc::now();
+    store
+        .upsert_workspace(&WorkspaceSummary {
+            workspace_id: "ws_fuse".into(),
+            title: "Fuse WS".into(),
+            cwd: "/tmp/ws_fuse".into(),
+            git_branch: None,
+            is_worktree: false,
+            updated_at: now,
+            source_cwd: None,
+            base_ref: None,
+            parent_workspace_id: None,
+            archived_at: None,
+            background: false,
+            setup_status: WorkspaceSetupStatus::Idle,
+            mission_goal: None,
+            project_root: None,
+            board_revision: 0,
+            title_locked: false,
+            auto_clustered: false,
+            is_curated: false,
+        })
+        .expect("upsert ws");
+    store
+        .upsert_agent(
+            &AgentSummary {
+                agent_id: "ag_fuse".into(),
+                workspace_id: "ws_fuse".into(),
+                cwd: "/tmp/ws_fuse".into(),
+                title: "Fuse Agent".into(),
+                provider: ProviderKind::ClaudeCode,
+                model: None,
+                effort: None,
+                fast_mode: false,
+                acp_agent_id: None,
+                has_pending_async_work: false,
+                waiting_on: None,
+                foreground_started_at_ms: None,
+                foreground_phase: None,
+                mode: SessionMode::AcceptEdits,
+                status: AgentStatus::Running {
+                    turn_id: "turn_1".into(),
+                },
+                parent_agent_id: None,
+                parent_host_id: None,
+                archived_at: None,
+                background: false,
+                auto_archive: false,
+                profile_id: None,
+                labels: HashMap::new(),
+                attention: AttentionState::None,
+                last_activity_at: Some(now),
+                last_human_prompt_at: None,
+                read_seq: 0,
+                is_pinned: false,
+                pinned_order: 0,
+                handle: None,
+                cluster_suggestion: None,
+                task_summary: None,
+                forked_from_agent_id: None,
+                forked_at_seq: None,
+                queued_prompts: vec![],
+                latest_seq: 0,
+                timeline_epoch: 0,
+                created_at: now,
+                updated_at: now,
+            },
+            None,
+        )
+        .expect("upsert agent");
+    store
+        .reset_agent_shim_generation("ag_fuse", "sgen_fuse_1")
+        .expect("reset shim gen");
+
+    let (ev1, mutated1, cursor_adv1) = store
+        .append_timeline_event_deduped_with_shim_source_and_cursor(
+            "ag_fuse",
+            1,
+            Some("turn_1"),
+            TimelinePayload::AssistantMessage {
+                item_id: "msg_1".into(),
+                text: "Hello ".into(),
+                streaming: true,
+            },
+            7,
+            "sgen_fuse_1",
+            Some(7),
+        )
+        .expect("fused append 1");
+    assert!(mutated1);
+    assert!(cursor_adv1);
+    assert_eq!(
+        store.get_agent_latest_seq("ag_fuse").expect("latest_seq"),
+        Some(ev1.seq)
+    );
+    assert_eq!(
+        store.get_agent_shim_cursor("ag_fuse").expect("shim_cursor"),
+        7
+    );
+
+    // Mismatched shim generation must never advance shim_cursor while still committing the event.
+    let (ev2, mutated2, cursor_adv2) = store
+        .append_timeline_event_deduped_with_shim_source_and_cursor(
+            "ag_fuse",
+            1,
+            Some("turn_1"),
+            TimelinePayload::AssistantMessage {
+                item_id: "msg_1".into(),
+                text: "Hello world".into(),
+                streaming: false,
+            },
+            9,
+            "sgen_stale",
+            Some(9),
+        )
+        .expect("fused append stale gen");
+    assert!(mutated2);
+    assert!(!cursor_adv2);
+    assert!(ev2.seq > ev1.seq);
+    assert_eq!(
+        store.get_agent_latest_seq("ag_fuse").expect("latest_seq 2"),
+        Some(ev2.seq)
+    );
+    assert_eq!(
+        store
+            .get_agent_shim_cursor("ag_fuse")
+            .expect("shim_cursor unchanged"),
+        7
+    );
+
+    // Fault-injected `host_kv` abort triggers (R18-04) must roll back only the nested cursor
+    // savepoint while durably committing the `timeline_events` row and its `source_shim_seq`.
+    store
+        .execute_raw_sql_batch(
+            "CREATE TRIGGER blk_fuse_cur_u BEFORE UPDATE ON host_kv
+             WHEN NEW.key = 'shim_cursor:ag_fuse'
+             BEGIN SELECT RAISE(ABORT, 'block fused cursor'); END;
+             CREATE TRIGGER blk_fuse_cur_i BEFORE INSERT ON host_kv
+             WHEN NEW.key = 'shim_cursor:ag_fuse'
+             BEGIN SELECT RAISE(ABORT, 'block fused cursor'); END;",
+        )
+        .expect("install cursor block triggers");
+    let (ev3, mutated3, cursor_adv3) = store
+        .append_timeline_event_deduped_with_shim_source_and_cursor(
+            "ag_fuse",
+            1,
+            Some("turn_2"),
+            TimelinePayload::AssistantMessage {
+                item_id: "msg_2".into(),
+                text: "AAA-prefix".into(),
+                streaming: true,
+            },
+            11,
+            "sgen_fuse_1",
+            Some(11),
+        )
+        .expect("fused append survives cursor abort trigger");
+    assert!(mutated3);
+    assert!(!cursor_adv3);
+    assert!(ev3.seq > ev2.seq);
+    assert_eq!(
+        store
+            .get_agent_shim_cursor("ag_fuse")
+            .expect("shim_cursor still 7"),
+        7
+    );
+    assert!(
+        store
+            .list_open_streaming_assistant_segments_with_source("ag_fuse", None)
+            .iter()
+            .any(|s| s.text == "AAA-prefix" && s.source_shim_seq == 11),
+        "open streaming segment must commit source_shim_seq=11 despite host_kv abort trigger"
+    );
+    store
+        .execute_raw_sql_batch("DROP TRIGGER blk_fuse_cur_u; DROP TRIGGER blk_fuse_cur_i;")
+        .expect("drop cursor block triggers");
+
+    store.run_idle_maintenance(500);
+    assert_eq!(
+        store
+            .search_daemon_messages_scoped("Hello world", Some("ag_fuse"), 5)
+            .expect("fts hit")
+            .len(),
+        1
+    );
+}

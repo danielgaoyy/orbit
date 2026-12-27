@@ -159,13 +159,162 @@ pub struct ExecuteWorktreeHandoffSpec {
     pub allow_three_way_conflicts: bool,
 }
 
+/// Reference-counted broadcast payload with lazy, zero-duplicate wire frame memoization.
+///
+/// Cloning across all `tokio::sync::broadcast` subscribers (`im_channels`, `push`, `workflows`,
+/// `finish_subscriptions`, `wait_barrier`, mesh peers, and N UI WebSocket sessions) is an `O(1)`
+/// atomic increment instead of deep-cloning 30+ KB timeline payloads, and subscribed WebSocket
+/// sessions share a single JSON + Zstd encode via `OnceLock<axum::body::Bytes>`.
+pub struct SharedBroadcast<T> {
+    inner: Arc<SharedBroadcastInner<T>>,
+}
+
+struct SharedBroadcastInner<T> {
+    event: T,
+    direct_zstd: std::sync::OnceLock<axum::body::Bytes>,
+    direct_json: std::sync::OnceLock<axum::extract::ws::Utf8Bytes>,
+    e2ee_zstd: std::sync::OnceLock<axum::body::Bytes>,
+    e2ee_json: std::sync::OnceLock<axum::body::Bytes>,
+}
+
+impl<T> SharedBroadcast<T> {
+    pub fn new(event: T) -> Self {
+        Self {
+            inner: Arc::new(SharedBroadcastInner {
+                event,
+                direct_zstd: std::sync::OnceLock::new(),
+                direct_json: std::sync::OnceLock::new(),
+                e2ee_zstd: std::sync::OnceLock::new(),
+                e2ee_json: std::sync::OnceLock::new(),
+            }),
+        }
+    }
+
+    pub(crate) async fn encode_direct_with<F>(
+        &self,
+        zstd: bool,
+        est_bytes: usize,
+        build_wire: F,
+    ) -> Option<axum::extract::ws::Message>
+    where
+        T: Clone + Send + Sync + 'static,
+        F: FnOnce(T) -> orbit_protocol::WireMessage + Send + 'static,
+    {
+        use axum::extract::ws::Message as AxumWsMsg;
+        if zstd {
+            if let Some(cached) = self.inner.direct_zstd.get() {
+                return Some(AxumWsMsg::Binary(cached.clone()));
+            }
+            let raw = if est_bytes >= crate::server::session::ZSTD_BLOCKING_THRESHOLD_BYTES {
+                let ev = self.inner.event.clone();
+                tokio::task::spawn_blocking(move || {
+                    build_wire(ev).encode_zstd_prefixed(3, crate::server::DIRECT_BIN_ZSTD_WIRE)
+                })
+                .await
+                .ok()?
+                .ok()?
+            } else {
+                build_wire(self.inner.event.clone())
+                    .encode_zstd_prefixed(3, crate::server::DIRECT_BIN_ZSTD_WIRE)
+                    .ok()?
+            };
+            let bytes = axum::body::Bytes::from(raw);
+            let _ = self.inner.direct_zstd.set(bytes.clone());
+            Some(AxumWsMsg::Binary(bytes))
+        } else {
+            if let Some(cached) = self.inner.direct_json.get() {
+                return Some(AxumWsMsg::Text(cached.clone()));
+            }
+            let txt = build_wire(self.inner.event.clone()).to_json_string().ok()?;
+            let utf8 = axum::extract::ws::Utf8Bytes::from(txt);
+            let _ = self.inner.direct_json.set(utf8.clone());
+            Some(AxumWsMsg::Text(utf8))
+        }
+    }
+
+    pub(crate) async fn encode_e2ee_with<F>(
+        &self,
+        zstd: bool,
+        est_bytes: usize,
+        build_wire: F,
+    ) -> Option<Vec<u8>>
+    where
+        T: Clone + Send + Sync + 'static,
+        F: FnOnce(T) -> orbit_protocol::WireMessage + Send + 'static,
+    {
+        if zstd {
+            if let Some(cached) = self.inner.e2ee_zstd.get() {
+                return Some(cached.to_vec());
+            }
+            let raw = if est_bytes >= crate::server::session::ZSTD_BLOCKING_THRESHOLD_BYTES {
+                let ev = self.inner.event.clone();
+                tokio::task::spawn_blocking(move || build_wire(ev).encode_e2ee(true))
+                    .await
+                    .ok()?
+                    .ok()?
+            } else {
+                build_wire(self.inner.event.clone())
+                    .encode_e2ee(true)
+                    .ok()?
+            };
+            let bytes = axum::body::Bytes::from(raw);
+            let _ = self.inner.e2ee_zstd.set(bytes.clone());
+            Some(bytes.to_vec())
+        } else {
+            if let Some(cached) = self.inner.e2ee_json.get() {
+                return Some(cached.to_vec());
+            }
+            let raw = build_wire(self.inner.event.clone())
+                .encode_e2ee(false)
+                .ok()?;
+            let bytes = axum::body::Bytes::from(raw);
+            let _ = self.inner.e2ee_json.set(bytes.clone());
+            Some(bytes.to_vec())
+        }
+    }
+}
+
+impl<T> Clone for SharedBroadcast<T> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl<T: std::fmt::Debug> std::fmt::Debug for SharedBroadcast<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.inner.event, f)
+    }
+}
+
+impl<T> std::ops::Deref for SharedBroadcast<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner.event
+    }
+}
+
+impl<T> AsRef<T> for SharedBroadcast<T> {
+    fn as_ref(&self) -> &T {
+        &self.inner.event
+    }
+}
+
+impl<T> From<T> for SharedBroadcast<T> {
+    fn from(event: T) -> Self {
+        Self::new(event)
+    }
+}
+
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 pub enum DaemonBroadcast {
     AgentUpdated(AgentSummary),
     AgentDeleted(String),
     PendingPermissionsChanged(Vec<PendingPermissionSummary>),
-    TimelineLive(TimelineEvent),
+    TimelineLive(SharedBroadcast<TimelineEvent>),
     WorkspaceUpdated(WorkspaceSummary),
     WorkspaceFilesChanged {
         workspace_id: String,
@@ -183,7 +332,7 @@ pub enum DaemonBroadcast {
         registration_id: String,
     },
     ProviderSubagentUpdated(ProviderSubagentDescriptor),
-    ProviderSubagentTimelineLive(ProviderSubagentEvent),
+    ProviderSubagentTimelineLive(SharedBroadcast<ProviderSubagentEvent>),
     AgentRewound {
         origin_session_id: Uuid,
         outcome: RewindAgentOutcome,
@@ -2061,7 +2210,9 @@ impl AgentOrchestrator {
             }
             if self
                 .slots
-                .with_existing_state(agent_id, |st| st.pending_initial_prompt)
+                .with_existing_state(agent_id, |st| {
+                    st.pending_initial_prompt || st.awaiting_initial_turn_start
+                })
                 .unwrap_or(false)
             {
                 return false;
@@ -2098,6 +2249,7 @@ impl AgentOrchestrator {
         self.clear_pending_requests(agent_id).await;
         self.slots.with_existing_state_mut(agent_id, |st| {
             st.pending_initial_prompt = false;
+            st.awaiting_initial_turn_start = false;
         });
         self.keep_awake.mark_agent_idle(agent_id);
         self.subagent_scheduler.release_slot(agent_id);

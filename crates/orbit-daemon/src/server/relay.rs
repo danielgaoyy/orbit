@@ -779,6 +779,36 @@ where
                             Some(frame) => frame,
                             None => continue,
                         },
+                        SessionFrame::SharedTimelineLive { shared, zstd } => {
+                            let est = crate::server::session::estimate_timeline_payload_bytes(
+                                &shared.payload,
+                            );
+                            match shared
+                                .encode_e2ee_with(zstd, est, |ev| WireMessage::TimelineLive {
+                                    event: Box::new(ev),
+                                })
+                                .await
+                            {
+                                Some(frame) => frame,
+                                None => continue,
+                            }
+                        }
+                        SessionFrame::SharedSubagentTimelineLive { shared, zstd } => {
+                            let est = crate::server::session::estimate_timeline_payload_bytes(
+                                &shared.payload,
+                            );
+                            match shared
+                                .encode_e2ee_with(zstd, est, |ev| {
+                                    WireMessage::ProviderSubagentTimelineLive {
+                                        event: Box::new(ev),
+                                    }
+                                })
+                                .await
+                            {
+                                Some(frame) => frame,
+                                None => continue,
+                            }
+                        }
                         SessionFrame::Terminal(t) => {
                             let enc = t.encode();
                             let mut p = Vec::with_capacity(1 + enc.len());

@@ -1,7 +1,11 @@
 import { orbitIpc } from "@/lib/orbit-ipc";
 import type * as T from "@/lib/orbit-ipc";
 import { resolveSidePanelScopeKey } from "../side-panel-scope";
-import { fileCacheKey, upsertLruRecord } from "../store-helpers";
+import {
+  MAX_SESSION_TELEMETRY_ENTRIES,
+  fileCacheKey,
+  upsertLruRecord,
+} from "../store-helpers";
 import type { OrbitStoreContext } from "../store-runtime";
 import type { OrbitUiState } from "../store-types";
 
@@ -514,7 +518,15 @@ export function createAutomationsSlice(ctx: OrbitStoreContext) {
           }
           return telemetrySnapshotEqual(prev, snap)
             ? s
-            : { ...s, sessionTelemetryByScope: { ...s.sessionTelemetryByScope, [key]: snap } };
+            : {
+                ...s,
+                sessionTelemetryByScope: upsertLruRecord(
+                  s.sessionTelemetryByScope,
+                  key,
+                  snap,
+                  MAX_SESSION_TELEMETRY_ENTRIES,
+                ),
+              };
         });
         return snap;
       } catch {
@@ -540,7 +552,15 @@ export function createAutomationsSlice(ctx: OrbitStoreContext) {
           }
           return telemetrySnapshotEqual(prev, snap)
             ? s
-            : { ...s, sessionTelemetryByScope: { ...s.sessionTelemetryByScope, [key]: snap } };
+            : {
+                ...s,
+                sessionTelemetryByScope: upsertLruRecord(
+                  s.sessionTelemetryByScope,
+                  key,
+                  snap,
+                  MAX_SESSION_TELEMETRY_ENTRIES,
+                ),
+              };
         });
       } catch {
         // Ignore legacy daemons

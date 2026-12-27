@@ -181,9 +181,10 @@ extension OrbitIosStore {
         }
         lastTerminalDimensions = (clampedCols, clampedRows)
         guard let hid = selectedHostId, let core else { return }
+        let cachedTid = selectedHostDetail?.activeTerminalId ?? selectedHostDetail?.terminals.first?.terminalId
         coreWriteQueue.async { [weak self] in
             core.resizeTerminal(hostId: hid, cols: clampedCols, rows: clampedRows)
-            guard let tid = core.hostDetail(hostId: hid)?.activeTerminalId else { return }
+            guard let tid = cachedTid ?? core.hostDetail(hostId: hid)?.activeTerminalId else { return }
             let nextScreen = core.terminalScreen(hostId: hid)
             let scrollback = core.terminalScrollback(hostId: hid)
             Task { @MainActor [weak self] in

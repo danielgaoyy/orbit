@@ -97,6 +97,7 @@ import {
   threadScopeKey,
   useOrbitSelector,
 } from "@/state/orbit-store";
+import { areSidebarHostDetailsEqual } from "@/state/store-helpers";
 import { cn } from "@/lib/utils";
 
 const PROJECT_SORT_OPTIONS = [
@@ -173,7 +174,14 @@ const SidebarPersonalAgentRow = memo(function SidebarPersonalAgentRow({
 
 export const FleetSidebar = memo(function FleetSidebar() {
   const fleet = useOrbitSelector((s) => s.fleet);
-  const hostDetails = useOrbitSelector((s) => s.hostDetails);
+  const hostDetailsCacheRef = useRef<Record<string, import("@/lib/orbit-ipc").HostDetailView>>({});
+  const hostDetails = useOrbitSelector((s) => {
+    if (areSidebarHostDetailsEqual(hostDetailsCacheRef.current, s.hostDetails)) {
+      return hostDetailsCacheRef.current;
+    }
+    hostDetailsCacheRef.current = s.hostDetails;
+    return s.hostDetails;
+  });
   const sidebarView = useOrbitSelector((s) => s.sidebarView);
   const stageRunningSubagentMeta = useOrbitSelector((s) => s.stageRunningSubagentMeta);
   const selectedHostId = useOrbitSelector((s) => s.selectedHostId);
@@ -298,7 +306,6 @@ export const FleetSidebar = memo(function FleetSidebar() {
     [
       fleet.hosts,
       sidebarView,
-      hostDetails,
       archivedThreads,
       hiddenProjectKeys,
       threadCustomTitles,

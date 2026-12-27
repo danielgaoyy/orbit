@@ -980,6 +980,11 @@ export class OrbitHarmonyStore {
   private pendingComposerDraftHostId: string = '';
   private pendingComposerDraftAgentId: string = '';
   private pendingComposerDraftText: string = '';
+  private pendingSeenMarkTimerId: number = -1;
+  private pendingSeenMarkHostId: string = '';
+  private pendingSeenMarkAgentId: string = '';
+  private pendingSeenMarkSeq: number = -1;
+  private pendingWorkspaceFilesFetchScope: string = '';
   private hostDefaultPrefsByHost: Map<string, OrbitHostDefaultAgentPrefs> = new Map<string, OrbitHostDefaultAgentPrefs>();
   @Trace public hostDefaultPrefsRevision: number = 0;
 
@@ -1652,7 +1657,13 @@ export class OrbitHarmonyStore {
     if (this.isHostVisibleInSidePanel(hostId)) {
       this.panelDataRevision += 1;
     }
-    this.reloadWorkspaceFiles();
+    if (
+      this.isFilesScopeVisible(hostId, this.activeCwd) ||
+      this.showContextPickerSheet ||
+      this.pendingWorkspaceFilesFetchScope === `${hostId}::${this.activeCwd}`
+    ) {
+      this.reloadWorkspaceFiles();
+    }
     this.refreshBriefingThrottled(false);
   }
 
@@ -3416,7 +3427,85 @@ export class OrbitHarmonyStore {
     clearStyledTextCaches();
   }
 
+  private flushPendingSeenMark(): void {
+    if (this.pendingSeenMarkTimerId !== -1) {
+      clearTimeout(this.pendingSeenMarkTimerId);
+      this.pendingSeenMarkTimerId = -1;
+    }
+    const hostId = this.pendingSeenMarkHostId;
+    const agentId = this.pendingSeenMarkAgentId;
+    const seq = this.pendingSeenMarkSeq;
+    this.pendingSeenMarkHostId = '';
+    this.pendingSeenMarkAgentId = '';
+    this.pendingSeenMarkSeq = -1;
+    if (this.bridge !== null && hostId.length > 0 && agentId.length > 0 && seq >= 0) {
+      try {
+        this.bridge.markAgentSeen(hostId, agentId, seq);
+      } catch (err) {
+        orbitLogWarn('OrbitStore', 'markAgentSeen failed', err as Object);
+      }
+    }
+  }
+
+  private scheduleMarkAgentSeen(
+    hostId: string,
+    agentId: string,
+    seq: number,
+    immediate: boolean,
+    force: boolean = false
+  ): void {
+    const cleanHost = hostId.trim();
+    const cleanAgent = agentId.trim();
+    if (this.bridge === null || cleanHost.length === 0 || cleanAgent.length === 0 || seq < 0) {
+      return;
+    }
+    const scopeKey = `${cleanHost}::${cleanAgent}`;
+    const prevSeq = this.lastMarkedSeenSeqByScope.get(scopeKey) ?? -1;
+    const hasPendingForScope =
+      this.pendingSeenMarkHostId === cleanHost &&
+      this.pendingSeenMarkAgentId === cleanAgent &&
+      this.pendingSeenMarkSeq >= 0;
+    const targetSeq = hasPendingForScope ? Math.max(this.pendingSeenMarkSeq, seq) : seq;
+    if (!force && targetSeq <= prevSeq && !(immediate && hasPendingForScope)) {
+      return;
+    }
+    if (targetSeq > prevSeq) {
+      this.lastMarkedSeenSeqByScope.set(scopeKey, targetSeq);
+    }
+    if (
+      this.pendingSeenMarkHostId.length > 0 &&
+      (this.pendingSeenMarkHostId !== cleanHost || this.pendingSeenMarkAgentId !== cleanAgent)
+    ) {
+      this.flushPendingSeenMark();
+    }
+    if (immediate) {
+      if (this.pendingSeenMarkTimerId !== -1) {
+        clearTimeout(this.pendingSeenMarkTimerId);
+        this.pendingSeenMarkTimerId = -1;
+      }
+      this.pendingSeenMarkHostId = '';
+      this.pendingSeenMarkAgentId = '';
+      this.pendingSeenMarkSeq = -1;
+      try {
+        this.bridge.markAgentSeen(cleanHost, cleanAgent, targetSeq);
+      } catch (err) {
+        orbitLogWarn('OrbitStore', 'markAgentSeen failed', err as Object);
+      }
+      return;
+    }
+    this.pendingSeenMarkHostId = cleanHost;
+    this.pendingSeenMarkAgentId = cleanAgent;
+    this.pendingSeenMarkSeq = targetSeq;
+    if (this.pendingSeenMarkTimerId === -1) {
+      this.pendingSeenMarkTimerId = setTimeout((): void => {
+        this.pendingSeenMarkTimerId = -1;
+        this.flushPendingSeenMark();
+      }, 1200);
+    }
+  }
+
   public onAppPageHide(): void {
+    this.flushPendingSeenMark();
     this.appBackgroundSeq += 1;
   }
 
@@ -3619,6 +3708,7 @@ export class OrbitHarmonyStore {
       clearTimeout(this.deferredCloudSyncTimerId);
       this.deferredCloudSyncTimerId = -1;
     }
+    this.flushPendingSeenMark();
     this.flushPendingComposerDraftPublish(false);
     this.modelSelectionCache.clear();
     this.liveClock.dispose();
@@ -5667,7 +5757,13 @@ export class OrbitHarmonyStore {
           // Let `applyAuthoritativeAgentConfigToComposer` diff against the prior `this.currentAgent`
           // BEFORE updating `this.currentAgent`, so remote provider/model/effort changes apply live (P0-4).
           this.applyAuthoritativeAgentConfigToComposer(matchedAgent, false, skipComposerConfigSync);
-          this.bridge.markAgentSeen(hostId, this.selectedAgentId, matchedAgent.latest_seq);
+          this.scheduleMarkAgentSeen(
+            hostId,
+            this.selectedAgentId,
+            matchedAgent.latest_seq,
+            !matchedAgent.is_running,
+            matchedAgent.is_unread === true
+          );
           if (!matchedAgent.is_running && matchedAgent.latest_seq !== prevSeq) {
             void this.refreshContextOccupancy();
           }
@@ -5893,6 +5989,7 @@ export class OrbitHarmonyStore {
       if (canUpdateGitDiff) {
         this.gitDirty = true;
       }
+      this.pendingWorkspaceFilesFetchScope = `${this.selectedHostId}::${cwd}`;
       this.reloadWorkspaceFiles();
     }
   }
@@ -6419,7 +6516,7 @@ export class OrbitHarmonyStore {
           break;
         }
       }
-      this.bridge.markAgentSeen(hostId, agentId, matchedSeq);
+      this.scheduleMarkAgentSeen(hostId, agentId, matchedSeq, true, true);
     }
     this.syncActiveQueuedPrompts();
     this.cancelSidebarSessionPrewarm();
@@ -6545,12 +6642,12 @@ export class OrbitHarmonyStore {
         const seenScope = `${this.selectedHostId}::${delta.agent.agent_id}`;
         const nextSeenSeq = Math.max(delta.agent.latest_seq, delta.latest_seq);
         const prevSeenSeq = this.lastMarkedSeenSeqByScope.get(seenScope) ?? -1;
-        if (nextSeenSeq > prevSeenSeq) {
-          this.lastMarkedSeenSeqByScope.set(seenScope, nextSeenSeq);
-          this.bridge.markAgentSeen(
+        if (nextSeenSeq > prevSeenSeq || !delta.agent.is_running) {
+          this.scheduleMarkAgentSeen(
             this.selectedHostId,
             delta.agent.agent_id,
-            nextSeenSeq
+            nextSeenSeq,
+            !delta.agent.is_running
           );
         }
         if (!delta.agent.is_running && (agentCardChanged || nextSeenSeq > prevSeenSeq)) {
@@ -6575,12 +6672,13 @@ export class OrbitHarmonyStore {
       this.dispatchLocalNotificationPayloads(stagePayloads);
       this.drainQueuedPromptsForAgentIfIdle(this.selectedHostId, delta.agent);
     } else if (!this.isNewSessionDraft && this.selectedAgentId.length > 0) {
-      const seenScope = `${this.selectedHostId}::${this.selectedAgentId}`;
-      const prevSeenSeq = this.lastMarkedSeenSeqByScope.get(seenScope) ?? -1;
-      if (delta.latest_seq > prevSeenSeq) {
-        this.lastMarkedSeenSeqByScope.set(seenScope, delta.latest_seq);
-        this.bridge.markAgentSeen(this.selectedHostId, this.selectedAgentId, delta.latest_seq);
-      }
+      const isRunning = this.currentAgent?.is_running === true;
+      this.scheduleMarkAgentSeen(
+        this.selectedHostId,
+        this.selectedAgentId,
+        delta.latest_seq,
+        !isRunning
+      );
     }
     this.syncLiveClockState();
     const isActivelyRunning =
@@ -6884,6 +6982,18 @@ export class OrbitHarmonyStore {
     evictMapByHost(this.terminalLineInputDrafts, clean);
     evictMapByHost(this.filesSearchQueryByScope, clean);
     evictMapByHost(this.filesCurrentDirByScope, clean);
+    if (this.pendingSeenMarkHostId === clean) {
+      if (this.pendingSeenMarkTimerId !== -1) {
+        clearTimeout(this.pendingSeenMarkTimerId);
+        this.pendingSeenMarkTimerId = -1;
+      }
+      this.pendingSeenMarkHostId = '';
+      this.pendingSeenMarkAgentId = '';
+      this.pendingSeenMarkSeq = -1;
+    }
+    if (this.pendingWorkspaceFilesFetchScope.startsWith(`${clean}::`)) {
+      this.pendingWorkspaceFilesFetchScope = '';
+    }
     evictMapByHost(this.lastMarkedSeenSeqByScope, clean);
     evictMapByHost(this.serverQueueSyncStateByKey, clean);
     evictMapByHost(this.queueReorderGenByAgent, clean);
@@ -7213,6 +7323,12 @@ export class OrbitHarmonyStore {
         this.bridge.workspaceFilesJson(this.selectedHostId, this.activeCwd)
       ) as string[];
       this.workspaceFiles = files;
+      if (
+        files.length > 0 &&
+        this.pendingWorkspaceFilesFetchScope === `${this.selectedHostId}::${this.activeCwd}`
+      ) {
+        this.pendingWorkspaceFilesFetchScope = '';
+      }
     } catch (err) {
       orbitLogWarn('OrbitStore', 'reloadWorkspaceFiles failed', err as Object);
     }
@@ -7225,6 +7341,7 @@ export class OrbitHarmonyStore {
       this.selectedHostId.length > 0 &&
       this.activeCwd.length > 0
     ) {
+      this.pendingWorkspaceFilesFetchScope = `${this.selectedHostId}::${this.activeCwd}`;
       try {
         this.bridge.fetchWorkspaceFiles(this.selectedHostId, this.activeCwd);
       } catch (err) {

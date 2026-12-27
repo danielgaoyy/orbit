@@ -903,6 +903,49 @@ const HighlightedCodeLine = memo(
     codeLineIsEqual(prev.line, next.line),
 );
 
+const CODE_RENDER_CHUNK_SIZE = 64;
+
+function codeLineChunkIsEqual(
+  a: readonly CodeBlockLine[],
+  b: readonly CodeBlockLine[],
+): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (!codeLineIsEqual(a[i], b[i])) return false;
+  }
+  return true;
+}
+
+const HighlightedCodeChunk = memo(
+  function HighlightedCodeChunk({
+    chunkLines,
+    showLineNumbers,
+    isDark,
+  }: {
+    chunkLines: readonly CodeBlockLine[];
+    showLineNumbers: boolean;
+    isDark: boolean;
+  }) {
+    return (
+      <>
+        {chunkLines.map((line) => (
+          <HighlightedCodeLine
+            key={line.line_number}
+            line={line}
+            showLineNumbers={showLineNumbers}
+            isDark={isDark}
+          />
+        ))}
+      </>
+    );
+  },
+  (prev, next) =>
+    prev.isDark === next.isDark &&
+    prev.showLineNumbers === next.showLineNumbers &&
+    codeLineChunkIsEqual(prev.chunkLines, next.chunkLines),
+);
+
 export const HighlightedCodeBlock = memo(
   function HighlightedCodeBlock({
     language,
@@ -951,15 +994,25 @@ export const HighlightedCodeBlock = memo(
     const codeFontSize = useOrbitSelector((s) => s.codeFontSize);
     const codeLinePx = Math.round(20 * (codeFontSize / 13));
     const showLineNumbers = lines.length > 2;
+    const lineChunks = useMemo(() => {
+      if (lines.length <= CODE_RENDER_CHUNK_SIZE) {
+        return [lines];
+      }
+      const chunks: CodeBlockLine[][] = [];
+      for (let i = 0; i < lines.length; i += CODE_RENDER_CHUNK_SIZE) {
+        chunks.push(lines.slice(i, i + CODE_RENDER_CHUNK_SIZE));
+      }
+      return chunks;
+    }, [lines]);
     const codeBody = (
       <ScrollArea
         orientation="horizontal"
         viewportClassName="px-3.5 py-3 font-(family-name:--orbit-font-code-surface) text-(length:--orbit-code-size) leading-(--orbit-code-block-leading)"
       >
-        {lines.map((line) => (
-          <HighlightedCodeLine
-            key={line.line_number}
-            line={line}
+        {lineChunks.map((chunk, chunkIdx) => (
+          <HighlightedCodeChunk
+            key={chunkIdx}
+            chunkLines={chunk}
             showLineNumbers={showLineNumbers}
             isDark={isDark}
           />

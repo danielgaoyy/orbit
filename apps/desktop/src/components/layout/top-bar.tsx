@@ -79,6 +79,7 @@ import {
   selectSessionSubagents,
 } from "@/state/selectors/session-selectors";
 import { orbitActions, threadScopeKey, useOrbitSelector } from "@/state/orbit-store";
+import { areSidebarHostDetailsEqual } from "@/state/store-helpers";
 import { cn } from "@/lib/utils";
 
 const EMPTY_INSIGHT_SUBAGENTS: readonly SessionSubagentEntryView[] = Object.freeze([]);
@@ -413,7 +414,14 @@ export const TopBar = memo(function TopBar() {
   const selectedAgentId = useOrbitSelector((s) => s.selectedAgentId);
   const isDraft = useOrbitSelector((s) => s.isDraftNewSession);
   const workspaceDirectoryOpenNonce = useOrbitSelector((s) => s.workspaceDirectoryOpenNonce);
-  const hostDetails = useOrbitSelector((s) => s.hostDetails);
+  const hostDetailsCacheRef = useRef<Record<string, HostDetailView>>(EMPTY_HOST_DETAILS);
+  const hostDetails = useOrbitSelector((s) => {
+    if (areSidebarHostDetailsEqual(hostDetailsCacheRef.current, s.hostDetails)) {
+      return hostDetailsCacheRef.current;
+    }
+    hostDetailsCacheRef.current = s.hostDetails;
+    return s.hostDetails;
+  });
   const sidebarView = useOrbitSelector((s) => s.sidebarView);
   const archivedThreads = useOrbitSelector((s) => s.archivedThreads);
   const threadCustomTitles = useOrbitSelector((s) => s.threadCustomTitles);

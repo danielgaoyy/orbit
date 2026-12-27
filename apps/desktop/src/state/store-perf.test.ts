@@ -263,4 +263,57 @@ describe("Non-settings bug fix & DOM cleanliness guardrails", () => {
     assert.equal(decisions.subagentPermissions.length, 1);
     assert.equal(decisions.subagentPermissions[0].permission.request_id, "req-1");
   });
+
+  it("stabilizes routing/readiness/install fields and short-circuits sidebar hostDetails equality on revision heartbeats", async () => {
+    const { stabilizeHostDetail } = await server.ssrLoadModule("/src/state/slices/fleet-slice.ts");
+    const { areSidebarHostDetailsEqual, capRecordEntries } = await server.ssrLoadModule(
+      "/src/state/store-helpers.ts",
+    );
+    const prev = makeHostDetail({
+      routing_ready_provider_count: 3,
+      routing_distinct_family_count: 2,
+      provider_readiness: [
+        {
+          kind: "codex",
+          display_name: "Codex",
+          installed: true,
+          executable_path: "/usr/local/bin/codex",
+          auth_status: "authenticated",
+          install_hint: "",
+          login_hint: "",
+        },
+      ],
+      cli_install_jobs: [],
+    });
+    const heartbeat: HostDetailView = JSON.parse(JSON.stringify(prev));
+    heartbeat.revision = 99;
+    const stabilized = stabilizeHostDetail(prev, heartbeat);
+    assert.notStrictEqual(stabilized, prev);
+    assert.strictEqual(stabilized.provider_readiness, prev.provider_readiness);
+    assert.strictEqual(stabilized.cli_install_jobs, prev.cli_install_jobs);
+
+    // Sidebar/TopBar structural equality ignores pure `revision` bumps when navigation sub-fields are `===`
+    assert.equal(
+      areSidebarHostDetailsEqual({ local: prev }, { local: stabilized }),
+      true,
+    );
+
+    const agentChanged: HostDetailView = JSON.parse(JSON.stringify(stabilized));
+    agentChanged.revision = 100;
+    agentChanged.agents[0].title = "Renamed";
+    const stabilizedAgentChanged = stabilizeHostDetail(stabilized, agentChanged);
+    assert.equal(
+      areSidebarHostDetailsEqual({ local: stabilized }, { local: stabilizedAgentChanged }),
+      false,
+    );
+
+    // capRecordEntries bounds record size while preserving pinned & touched keys
+    const capped = capRecordEntries(
+      { a: 1, b: 2, c: 3, d: 4 },
+      3,
+      "d",
+      new Set(["a"]),
+    );
+    assert.deepEqual(Object.keys(capped), ["a", "c", "d"]);
+  });
 });

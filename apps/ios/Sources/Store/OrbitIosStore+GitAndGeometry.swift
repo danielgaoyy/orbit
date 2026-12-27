@@ -108,7 +108,16 @@ extension OrbitIosStore {
     // MARK: - Tool Step Descriptor & Approvals / Questions
 
     public func describeTool(_ item: FfiTimelineItem, cwd: String? = nil) -> FfiToolStepDescriptor? {
-        let effectiveCwd = (cwd?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) ? cwd! : activeCwd
+        if case let .toolCall(_, _, _, _, _, _, _, stepDescriptor, _, _) = item,
+           let precomputed = stepDescriptor {
+            return precomputed
+        }
+        let effectiveCwd: String
+        if let cwd, !cwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            effectiveCwd = cwd
+        } else {
+            effectiveCwd = activeCwd
+        }
         return core?.describeToolItem(item: item, cwd: effectiveCwd)
     }
 

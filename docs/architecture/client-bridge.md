@@ -147,7 +147,9 @@ Canonical DTOs live in `crates/orbit-client-core/src/contract.rs` (plus `sidebar
 
 ## 9. Modular Client Core & Binding Verification Workflow
 
-- `orbit-client-core` is modularized under `src/{app_core/,stage/,render/}` with unified `PendingRpcTable` + `NativeWireRpcMux` (isolating PTY binary frames), batched `ReplicaWriter`, revision-keyed `SidebarViewCache`, true-LRU diff/highlight caches, and `enforce_memory_cache_bounds`.
+- **Modular Client Core & Binding Optimizations**:
+  - `orbit-client-core` is modularized under `src/{app_core/,stage/,render/}` with unified `PendingRpcTable` + `NativeWireRpcMux` (isolating PTY binary frames), batched `ReplicaWriter`, revision-keyed `SidebarViewCache`, true-LRU diff/highlight caches, and `enforce_memory_cache_bounds`. Gating `app_core`, `media_server`, `TermRelayHandle`, `TerminalGridEmulator` (`vt100`), and `syntect` behind the default `app-core` Cargo feature excludes client rendering engines from the production `orbit` CLI binary while keeping full feature coverage across all native client bridges and WASM.
+  - `AgentStageDeltaView.tail_segment_patch` (`StageTailSegmentPatchView` driven by `known_tail_*` baseline hints on `AgentStageDeltaRequest`), process-global monotonic `StageTurnView.turn_revision`, packed `0x01RRGGBB` `FfiHighlightedToken.{fg_rgb,light_fg_rgb}`, persistent `2 MiB`-stack Apple `OrbitCoreExecutor` workers, and immutable Kotlin UniFFI `val` records (`apps/android/uniffi.toml` + `compose_compiler_config.conf`) eliminate per-token full-turn FFI clones, hex-color string parsing, per-RPC thread spawns, and unnecessary Compose recompositions.
 - `apps/desktop` code-splits Settings, Automations, Command Palette, modals, Side Panel tabs, `xterm.css`, and non-English locales (`zh-CN`/`ja`), modularizes IPC under `src/lib/ipc/{types,helpers,client}.ts`, and guards 100% Tauri handler parity via `node scripts/check-desktop-guards.mjs`.
 
 ```bash

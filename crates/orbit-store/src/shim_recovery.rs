@@ -1362,6 +1362,7 @@ impl OrbitStore {
                      WHERE seq = ?3",
                     params![payload_json, eff_tid.as_deref(), seq],
                 )?;
+                crate::search::sync_daemon_fts_insert(&tx, seq, agent_id, &final_payload)?;
                 finalized.push(TimelineEvent {
                     seq: seq as u64,
                     epoch,

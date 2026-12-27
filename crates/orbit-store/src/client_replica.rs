@@ -209,6 +209,7 @@ impl OrbitStore {
                 rows.collect::<Result<Vec<_>, _>>()?
             };
             if !superseded_rowids.is_empty() {
+                search::delete_replica_fts_by_rowids(tx, &superseded_rowids)?;
                 {
                     let mut del_stmt = tx.prepare_cached(
                         "DELETE FROM client_replica_events
@@ -222,7 +223,6 @@ impl OrbitStore {
                         key_val
                     ])?;
                 }
-                search::delete_replica_fts_by_rowids(tx, &superseded_rowids)?;
             }
         }
 
@@ -236,6 +236,9 @@ impl OrbitStore {
                 .query_row(params![resolved_host, ev.agent_id, seq_i64], |r| r.get(0))
                 .optional()?
         };
+        if let Some(rowid) = existing_rowid {
+            search::delete_replica_fts_by_rowids(tx, &[rowid])?;
+        }
         {
             let mut ins_stmt = tx.prepare_cached(
                 "INSERT INTO client_replica_events (host_id, agent_id, seq, epoch, turn_id, timestamp, payload_json, event_type, coalesce_key)
@@ -257,12 +260,8 @@ impl OrbitStore {
                 ckey.as_deref()
             ])?;
         }
-        if let Some(rowid) = existing_rowid {
-            search::sync_replica_fts_upsert(tx, rowid, &ev.payload)?;
-        } else {
-            let rowid = tx.last_insert_rowid();
-            search::sync_replica_fts_insert(tx, rowid, &ev.payload)?;
-        }
+        let rowid = existing_rowid.unwrap_or_else(|| tx.last_insert_rowid());
+        search::sync_replica_fts_insert(tx, rowid, resolved_host, &ev.agent_id, &ev.payload)?;
         Ok(())
     }
 
@@ -644,11 +643,11 @@ impl OrbitStore {
             let rows = sel.query_map(params![resolved_host, agent_id], |r| r.get::<_, i64>(0))?;
             rows.collect::<Result<Vec<_>, _>>()?
         };
+        search::delete_replica_fts_by_rowids(&tx, &old_rowids)?;
         tx.execute(
             "DELETE FROM client_replica_events WHERE host_id = ?1 AND agent_id = ?2",
             params![resolved_host, agent_id],
         )?;
-        search::delete_replica_fts_by_rowids(&tx, &old_rowids)?;
         tx.execute(
             "DELETE FROM client_replica_cursors WHERE host_id = ?1 AND agent_id = ?2",
             params![resolved_host, agent_id],
@@ -667,7 +666,7 @@ impl OrbitStore {
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 )?;
                 ins_stmt.execute(params![
-                    resolved_host,
+                    &resolved_host,
                     agent_id,
                     seq_i64,
                     ev.epoch,
@@ -679,7 +678,7 @@ impl OrbitStore {
                 ])?;
             }
             let rowid = tx.last_insert_rowid();
-            search::sync_replica_fts_insert(&tx, rowid, &ev.payload)?;
+            search::sync_replica_fts_insert(&tx, rowid, &resolved_host, agent_id, &ev.payload)?;
             if ev.seq > max_seq {
                 max_seq = ev.seq;
             }

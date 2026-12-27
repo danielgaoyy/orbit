@@ -11354,6 +11354,53 @@ fn single_tx_timeline_append_with_shim_cursor_and_idle_maintenance() {
         7
     );
 
+    // Fault-injected `host_kv` abort triggers (R18-04) must roll back only the nested cursor
+    // savepoint while durably committing the `timeline_events` row and its `source_shim_seq`.
+    store
+        .execute_raw_sql_batch(
+            "CREATE TRIGGER blk_fuse_cur_u BEFORE UPDATE ON host_kv
+             WHEN NEW.key = 'shim_cursor:ag_fuse'
+             BEGIN SELECT RAISE(ABORT, 'block fused cursor'); END;
+             CREATE TRIGGER blk_fuse_cur_i BEFORE INSERT ON host_kv
+             WHEN NEW.key = 'shim_cursor:ag_fuse'
+             BEGIN SELECT RAISE(ABORT, 'block fused cursor'); END;",
+        )
+        .expect("install cursor block triggers");
+    let (ev3, mutated3, cursor_adv3) = store
+        .append_timeline_event_deduped_with_shim_source_and_cursor(
+            "ag_fuse",
+            1,
+            Some("turn_2"),
+            TimelinePayload::AssistantMessage {
+                item_id: "msg_2".into(),
+                text: "AAA-prefix".into(),
+                streaming: true,
+            },
+            11,
+            "sgen_fuse_1",
+            Some(11),
+        )
+        .expect("fused append survives cursor abort trigger");
+    assert!(mutated3);
+    assert!(!cursor_adv3);
+    assert!(ev3.seq > ev2.seq);
+    assert_eq!(
+        store
+            .get_agent_shim_cursor("ag_fuse")
+            .expect("shim_cursor still 7"),
+        7
+    );
+    assert!(
+        store
+            .list_open_streaming_assistant_segments_with_source("ag_fuse", None)
+            .iter()
+            .any(|s| s.text == "AAA-prefix" && s.source_shim_seq == 11),
+        "open streaming segment must commit source_shim_seq=11 despite host_kv abort trigger"
+    );
+    store
+        .execute_raw_sql_batch("DROP TRIGGER blk_fuse_cur_u; DROP TRIGGER blk_fuse_cur_i;")
+        .expect("drop cursor block triggers");
+
     store.run_idle_maintenance(500);
     assert_eq!(
         store

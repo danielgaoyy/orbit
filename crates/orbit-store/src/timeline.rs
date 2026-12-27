@@ -269,7 +269,7 @@ impl OrbitStore {
         advance_cursor: Option<(u64, &str)>,
     ) -> Result<(Option<TimelineEvent>, bool, bool), StoreError> {
         let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if let Some((cp_msg_id, _, spill_index, _)) = replay_cp
             && Self::replay_checkpoint_already_committed_in_tx(
                 &tx,
@@ -290,8 +290,28 @@ impl OrbitStore {
             shim_source,
         )?;
         Self::upsert_replay_checkpoint_in_tx(&tx, agent_id, replay_cp)?;
+        // Isolate optional fused `shim_cursor` advancement in a nested SQLite SAVEPOINT so any
+        // `host_kv` write error or fault-injected trigger (`RAISE(ABORT)` / `RAISE(FAIL)`, R18-04)
+        // rolls back only the cursor sub-step without aborting the outer `timeline_events` commit.
         let cursor_advanced = if let Some((cursor_seq, cursor_gen)) = advance_cursor {
-            Self::set_agent_shim_cursor_for_generation_in_tx(&tx, agent_id, cursor_gen, cursor_seq)?
+            match tx.savepoint() {
+                Ok(mut sp) => {
+                    match Self::set_agent_shim_cursor_for_generation_in_tx(
+                        &sp, agent_id, cursor_gen, cursor_seq,
+                    ) {
+                        Ok(adv) => match sp.commit() {
+                            Ok(()) => adv,
+                            Err(_) => false,
+                        },
+                        Err(_) => {
+                            let _ = sp.rollback();
+                            let _ = sp.commit();
+                            false
+                        }
+                    }
+                }
+                Err(_) => false,
+            }
         } else {
             false
         };
@@ -853,6 +873,7 @@ impl OrbitStore {
                                 false,
                             ));
                         }
+                        search::delete_daemon_fts_by_seqs(tx, &[existing_seq])?;
                         tx.execute(
                             "UPDATE timeline_events
                              SET payload_json = ?1,
@@ -872,7 +893,6 @@ impl OrbitStore {
                                 effective_first_shim_seq as i64
                             ],
                         )?;
-                        search::delete_daemon_fts_by_seqs(tx, &[existing_seq])?;
                         search::sync_daemon_fts_insert(tx, existing_seq, agent_id, &payload)?;
                         sync_provider_bg_task_for_tool_call_in_tx(
                             tx,
@@ -1041,14 +1061,14 @@ impl OrbitStore {
                     })
                     .map(|row| row.seq)
                     .collect();
+                if !fts_superseded_seqs.is_empty() {
+                    search::delete_daemon_fts_by_seqs(tx, &fts_superseded_seqs)?;
+                }
                 {
                     let mut del_stmt = tx.prepare_cached(
                         "DELETE FROM timeline_events WHERE agent_id = ?1 AND seq > ?2 AND coalesce_key = ?3",
                     )?;
                     del_stmt.execute(params![agent_id, boundary_seq, key_val])?;
-                }
-                if !fts_superseded_seqs.is_empty() {
-                    search::delete_daemon_fts_by_seqs(tx, &fts_superseded_seqs)?;
                 }
             }
         }
@@ -2182,7 +2202,7 @@ impl OrbitStore {
                 ])?;
             }
             let new_seq_i64 = tx.last_insert_rowid();
-            search::sync_daemon_fts_upsert(&tx, new_seq_i64, target_agent_id, &row.payload)?;
+            search::sync_daemon_fts_insert(&tx, new_seq_i64, target_agent_id, &row.payload)?;
             new_latest_seq_i64 = new_seq_i64;
             copied_count += 1;
         }

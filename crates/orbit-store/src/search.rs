@@ -76,10 +76,11 @@ pub struct FtsBackfillProgress {
     pub done: bool,
 }
 
-fn fts_table_needs_contentless_upgrade(
+fn fts_table_has_external_content_view(
     conn: &Connection,
     table_name: &str,
-) -> Result<bool, StoreError> {
+    expected_view: &str,
+) -> Result<Option<bool>, StoreError> {
     let sql_opt: Option<String> = conn
         .query_row(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
@@ -87,40 +88,166 @@ fn fts_table_needs_contentless_upgrade(
             |r| r.get(0),
         )
         .optional()?;
-    Ok(sql_opt.is_some_and(|sql| !sql.to_ascii_lowercase().contains("contentless_delete")))
+    Ok(sql_opt.map(|sql| sql.to_ascii_lowercase().contains(expected_view)))
 }
 
-/// Idempotent SQLite v6 schema migration creating contentless-delete `client_timeline_fts` and
-/// `timeline_events_fts` (`content='', contentless_delete=1`, eliminating duplicate `*_fts_content`
-/// tables while preserving `PRAGMA user_version = 6`) plus bounded initial backfill.
+fn sqlite_master_object_exists(
+    conn: &Connection,
+    obj_type: &str,
+    name: &str,
+) -> Result<bool, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = ?1 AND name = ?2 LIMIT 1",
+            params![obj_type, name],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false))
+}
+
+fn fts_schema_already_current(conn: &Connection) -> Result<bool, StoreError> {
+    let user_ver: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap_or(0);
+    if user_ver < 6 {
+        return Ok(false);
+    }
+    Ok(
+        fts_table_has_external_content_view(
+            conn,
+            "client_timeline_fts",
+            "client_timeline_fts_src",
+        )? == Some(true)
+            && fts_table_has_external_content_view(
+                conn,
+                "timeline_events_fts",
+                "timeline_events_fts_src",
+            )? == Some(true)
+            && sqlite_master_object_exists(conn, "view", "client_timeline_fts_src")?
+            && sqlite_master_object_exists(conn, "view", "timeline_events_fts_src")?
+            && sqlite_master_object_exists(conn, "index", "idx_replica_agents_agent_id")?,
+    )
+}
+
+const FTS_VIEWS_SQL: &str = "
+    CREATE VIEW IF NOT EXISTS client_timeline_fts_src AS
+    SELECT
+        rowid AS rowid,
+        host_id,
+        agent_id,
+        CASE
+            WHEN event_type IN ('user_prompt', 'assistant_message')
+                THEN COALESCE(json_extract(payload_json, '$.text'), '')
+            WHEN event_type = 'notice'
+                THEN COALESCE(json_extract(payload_json, '$.message'), '')
+            WHEN event_type = 'agent_message'
+                THEN TRIM(
+                    COALESCE(json_extract(payload_json, '$.source_title'), '') || ' ' ||
+                    COALESCE(json_extract(payload_json, '$.event'), '') || ' ' ||
+                    COALESCE(json_extract(payload_json, '$.text'), '')
+                )
+            ELSE COALESCE(payload_json, '')
+        END AS body,
+        '' AS cjk_tokens
+    FROM client_replica_events
+    WHERE COALESCE(event_type, '') NOT IN (
+        'assistant_thinking',
+        'permission_request',
+        'permission_resolved',
+        'agent_message_delivery_updated',
+        'status_changed'
+    )
+    AND NOT (
+        event_type = 'assistant_message'
+        AND COALESCE(json_extract(payload_json, '$.streaming'), 0) != 0
+    );
+
+    CREATE VIEW IF NOT EXISTS timeline_events_fts_src AS
+    SELECT
+        seq AS rowid,
+        agent_id,
+        CASE
+            WHEN event_type IN ('user_prompt', 'assistant_message')
+                THEN COALESCE(json_extract(payload_json, '$.text'), '')
+            WHEN event_type = 'notice'
+                THEN COALESCE(json_extract(payload_json, '$.message'), '')
+            WHEN event_type = 'agent_message'
+                THEN TRIM(
+                    COALESCE(json_extract(payload_json, '$.source_title'), '') || ' ' ||
+                    COALESCE(json_extract(payload_json, '$.event'), '') || ' ' ||
+                    COALESCE(json_extract(payload_json, '$.text'), '')
+                )
+            ELSE COALESCE(payload_json, '')
+        END AS body,
+        '' AS cjk_tokens
+    FROM timeline_events
+    WHERE COALESCE(event_type, '') NOT IN (
+        'assistant_thinking',
+        'permission_request',
+        'permission_resolved',
+        'agent_message_delivery_updated',
+        'status_changed'
+    )
+    AND NOT (
+        event_type = 'assistant_message'
+        AND COALESCE(json_extract(payload_json, '$.streaming'), 0) != 0
+    );
+";
+
+/// Idempotent SQLite v6 schema migration creating zero-duplicate external-content
+/// `client_timeline_fts` and `timeline_events_fts` (`content='*_fts_src', content_rowid='rowid'`,
+/// eliminating `*_fts_content` shadow tables while remaining 100% compatible with SQLite 3.9+
+/// and preserving `PRAGMA user_version = 6`) plus bounded initial backfill.
 pub(crate) fn migrate_fts5_schema(conn: &mut Connection) -> Result<(), StoreError> {
+    if fts_schema_already_current(conn)? {
+        return Ok(());
+    }
     let (need_replica_initial, need_daemon_initial) = {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let upgrade_replica = fts_table_needs_contentless_upgrade(&tx, "client_timeline_fts")?;
-        let upgrade_daemon = fts_table_needs_contentless_upgrade(&tx, "timeline_events_fts")?;
+        let upgrade_replica = fts_table_has_external_content_view(
+            &tx,
+            "client_timeline_fts",
+            "client_timeline_fts_src",
+        )? == Some(false);
+        let upgrade_daemon = fts_table_has_external_content_view(
+            &tx,
+            "timeline_events_fts",
+            "timeline_events_fts_src",
+        )? == Some(false);
 
         if upgrade_replica {
-            tx.execute_batch("DROP TABLE IF EXISTS client_timeline_fts;")?;
+            tx.execute_batch(
+                "DROP TABLE IF EXISTS client_timeline_fts;
+                 DROP VIEW IF EXISTS client_timeline_fts_src;",
+            )?;
         }
         if upgrade_daemon {
-            tx.execute_batch("DROP TABLE IF EXISTS timeline_events_fts;")?;
+            tx.execute_batch(
+                "DROP TABLE IF EXISTS timeline_events_fts;
+                 DROP VIEW IF EXISTS timeline_events_fts_src;",
+            )?;
         }
 
+        tx.execute_batch(FTS_VIEWS_SQL)?;
         tx.execute_batch(
             "
             CREATE VIRTUAL TABLE IF NOT EXISTS client_timeline_fts USING fts5(
+                host_id UNINDEXED,
+                agent_id UNINDEXED,
                 body,
                 cjk_tokens,
-                content='',
-                contentless_delete=1,
+                content='client_timeline_fts_src',
+                content_rowid='rowid',
                 tokenize='unicode61 remove_diacritics 2'
             );
 
             CREATE VIRTUAL TABLE IF NOT EXISTS timeline_events_fts USING fts5(
+                agent_id UNINDEXED,
                 body,
                 cjk_tokens,
-                content='',
-                contentless_delete=1,
+                content='timeline_events_fts_src',
+                content_rowid='rowid',
                 tokenize='unicode61 remove_diacritics 2'
             );
 
@@ -828,39 +955,37 @@ pub(crate) fn resolve_replica_host_id(
     .unwrap_or_default()
 }
 
-/// Insert a freshly created (known-unused `rowid`) replica timeline row into `client_timeline_fts`
-/// without paying an extra `DELETE FROM client_timeline_fts WHERE rowid = ?1` probe.
+/// Insert a freshly created (or pre-cleared) replica timeline row into `client_timeline_fts`.
+/// Guards against duplicate insertion via `client_timeline_fts_docsize` (`INTEGER PRIMARY KEY`).
 pub(crate) fn sync_replica_fts_insert(
     tx: &Transaction<'_>,
     rowid: i64,
+    host_id: &str,
+    agent_id: &str,
     payload: &TimelinePayload,
 ) -> Result<(), StoreError> {
     let Some((_role, body)) = extract_indexable_content(payload) else {
         return Ok(());
     };
+    let already_indexed = tx
+        .prepare_cached("SELECT 1 FROM client_timeline_fts_docsize WHERE id = ?1 LIMIT 1")?
+        .query_row(params![rowid], |_| Ok(true))
+        .optional()?
+        .unwrap_or(false);
+    if already_indexed {
+        return Ok(());
+    }
     let cjk_tokens = build_cjk_tokens(&body);
     let mut ins_stmt = tx.prepare_cached(
-        "INSERT OR REPLACE INTO client_timeline_fts (rowid, body, cjk_tokens)
-         VALUES (?1, ?2, ?3)",
+        "INSERT INTO client_timeline_fts (rowid, host_id, agent_id, body, cjk_tokens)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
     )?;
-    ins_stmt.execute(params![rowid, body, cjk_tokens])?;
+    ins_stmt.execute(params![rowid, host_id, agent_id, body, cjk_tokens])?;
     Ok(())
 }
 
-/// Synchronize an overwritten (`ON CONFLICT DO UPDATE`) replica timeline row in `client_timeline_fts`,
-/// deleting any prior FTS5 entry even when the new payload is unindexable (e.g. `streaming: true`).
-pub(crate) fn sync_replica_fts_upsert(
-    tx: &Transaction<'_>,
-    rowid: i64,
-    payload: &TimelinePayload,
-) -> Result<(), StoreError> {
-    {
-        let mut del_stmt = tx.prepare_cached("DELETE FROM client_timeline_fts WHERE rowid = ?1")?;
-        del_stmt.execute(params![rowid])?;
-    }
-    sync_replica_fts_insert(tx, rowid, payload)
-}
-
+/// Remove indexed postings for `rowids` from external-content `client_timeline_fts`.
+/// MUST be invoked BEFORE the corresponding `client_replica_events` rows are updated or deleted.
 pub(crate) fn delete_replica_fts_by_rowids(
     tx: &Transaction<'_>,
     rowids: &[i64],
@@ -868,9 +993,32 @@ pub(crate) fn delete_replica_fts_by_rowids(
     if rowids.is_empty() {
         return Ok(());
     }
-    let mut del_stmt = tx.prepare_cached("DELETE FROM client_timeline_fts WHERE rowid = ?1")?;
+    let mut sel_stmt = tx.prepare_cached(
+        "SELECT e.host_id, e.agent_id, e.payload_json
+         FROM client_replica_events e
+         INNER JOIN client_timeline_fts_docsize d ON d.id = e.rowid
+         WHERE e.rowid = ?1",
+    )?;
+    let mut del_stmt = tx.prepare_cached(
+        "INSERT INTO client_timeline_fts (client_timeline_fts, rowid, host_id, agent_id, body, cjk_tokens)
+         VALUES ('delete', ?1, ?2, ?3, ?4, ?5)",
+    )?;
     for &rid in rowids {
-        del_stmt.execute(params![rid])?;
+        if let Some((hid, aid, payload_json)) = sel_stmt
+            .query_row(params![rid], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .optional()?
+            && let Ok(old_payload) = serde_json::from_str::<TimelinePayload>(&payload_json)
+            && let Some((_role, old_body)) = extract_indexable_content(&old_payload)
+        {
+            let old_cjk = build_cjk_tokens(&old_body);
+            del_stmt.execute(params![rid, hid, aid, old_body, old_cjk])?;
+        }
     }
     Ok(())
 }
@@ -900,6 +1048,7 @@ pub(crate) fn delete_replica_fts_and_events_for_host(
         let rows = stmt.query_map(params![host_id], |r| r.get::<_, i64>(0))?;
         rows.collect::<Result<Vec<_>, _>>()?
     };
+    delete_replica_fts_by_rowids(tx, &rowids)?;
     tx.execute(
         "DELETE FROM client_replica_events WHERE host_id = ?1",
         params![host_id],
@@ -908,43 +1057,39 @@ pub(crate) fn delete_replica_fts_and_events_for_host(
         "DELETE FROM client_replica_cursors WHERE host_id = ?1",
         params![host_id],
     )?;
-    delete_replica_fts_by_rowids(tx, &rowids)?;
     Ok(())
 }
 
-/// Insert a freshly created (or already-cleared) daemon timeline row into `timeline_events_fts`
-/// without paying an extra `DELETE FROM timeline_events_fts WHERE rowid = ?1` probe.
+/// Insert a freshly created (or pre-cleared) daemon timeline row into `timeline_events_fts`.
+/// Guards against duplicate insertion via `timeline_events_fts_docsize` (`INTEGER PRIMARY KEY`).
 pub(crate) fn sync_daemon_fts_insert(
-    tx: &Transaction<'_>,
-    seq: i64,
-    _agent_id: &str,
-    payload: &TimelinePayload,
-) -> Result<(), StoreError> {
-    let Some((_role, body)) = extract_indexable_content(payload) else {
-        return Ok(());
-    };
-    let cjk_tokens = build_cjk_tokens(&body);
-    let mut ins_stmt = tx.prepare_cached(
-        "INSERT OR REPLACE INTO timeline_events_fts (rowid, body, cjk_tokens)
-         VALUES (?1, ?2, ?3)",
-    )?;
-    ins_stmt.execute(params![seq, body, cjk_tokens])?;
-    Ok(())
-}
-
-pub(crate) fn sync_daemon_fts_upsert(
     tx: &Transaction<'_>,
     seq: i64,
     agent_id: &str,
     payload: &TimelinePayload,
 ) -> Result<(), StoreError> {
-    {
-        let mut del_stmt = tx.prepare_cached("DELETE FROM timeline_events_fts WHERE rowid = ?1")?;
-        del_stmt.execute(params![seq])?;
+    let Some((_role, body)) = extract_indexable_content(payload) else {
+        return Ok(());
+    };
+    let already_indexed = tx
+        .prepare_cached("SELECT 1 FROM timeline_events_fts_docsize WHERE id = ?1 LIMIT 1")?
+        .query_row(params![seq], |_| Ok(true))
+        .optional()?
+        .unwrap_or(false);
+    if already_indexed {
+        return Ok(());
     }
-    sync_daemon_fts_insert(tx, seq, agent_id, payload)
+    let cjk_tokens = build_cjk_tokens(&body);
+    let mut ins_stmt = tx.prepare_cached(
+        "INSERT INTO timeline_events_fts (rowid, agent_id, body, cjk_tokens)
+         VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    ins_stmt.execute(params![seq, agent_id, body, cjk_tokens])?;
+    Ok(())
 }
 
+/// Remove indexed postings for `seqs` from external-content `timeline_events_fts`.
+/// MUST be invoked BEFORE the corresponding `timeline_events` rows are updated or deleted.
 pub(crate) fn delete_daemon_fts_by_seqs(
     tx: &Transaction<'_>,
     seqs: &[i64],
@@ -952,9 +1097,28 @@ pub(crate) fn delete_daemon_fts_by_seqs(
     if seqs.is_empty() {
         return Ok(());
     }
-    let mut del_stmt = tx.prepare_cached("DELETE FROM timeline_events_fts WHERE rowid = ?1")?;
+    let mut sel_stmt = tx.prepare_cached(
+        "SELECT e.agent_id, e.payload_json
+         FROM timeline_events e
+         INNER JOIN timeline_events_fts_docsize d ON d.id = e.seq
+         WHERE e.seq = ?1",
+    )?;
+    let mut del_stmt = tx.prepare_cached(
+        "INSERT INTO timeline_events_fts (timeline_events_fts, rowid, agent_id, body, cjk_tokens)
+         VALUES ('delete', ?1, ?2, ?3, ?4)",
+    )?;
     for &seq in seqs {
-        del_stmt.execute(params![seq])?;
+        if let Some((aid, payload_json)) = sel_stmt
+            .query_row(params![seq], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .optional()?
+            && let Ok(old_payload) = serde_json::from_str::<TimelinePayload>(&payload_json)
+            && let Some((_role, old_body)) = extract_indexable_content(&old_payload)
+        {
+            let old_cjk = build_cjk_tokens(&old_body);
+            del_stmt.execute(params![seq, aid, old_body, old_cjk])?;
+        }
     }
     Ok(())
 }
@@ -986,13 +1150,15 @@ pub(crate) fn delete_daemon_fts_from_seq(
 }
 
 pub(crate) fn clear_daemon_fts(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute_batch(FTS_VIEWS_SQL)?;
     conn.execute_batch(
         "DROP TABLE IF EXISTS timeline_events_fts;
          CREATE VIRTUAL TABLE timeline_events_fts USING fts5(
+             agent_id UNINDEXED,
              body,
              cjk_tokens,
-             content='',
-             contentless_delete=1,
+             content='timeline_events_fts_src',
+             content_rowid='rowid',
              tokenize='unicode61 remove_diacritics 2'
          );",
     )?;
@@ -1058,11 +1224,15 @@ fn write_kv_if_absent(
 
 struct RawReplicaBackfillRow {
     rowid: i64,
+    host_id: String,
+    agent_id: String,
     payload_json: String,
 }
 
 struct PreparedReplicaFtsRow {
     rowid: i64,
+    host_id: String,
+    agent_id: String,
     body: String,
     cjk_tokens: String,
 }
@@ -1076,17 +1246,21 @@ fn fetch_replica_backfill_batch(
         .unwrap_or(0);
     let mut stmt = conn.prepare(
         "SELECT e.rowid,
+                e.host_id,
+                e.agent_id,
                 e.payload_json
          FROM client_replica_events e
          WHERE e.rowid > ?1
-           AND NOT EXISTS (SELECT 1 FROM client_timeline_fts f WHERE f.rowid = e.rowid)
+           AND NOT EXISTS (SELECT 1 FROM client_timeline_fts_docsize d WHERE d.id = e.rowid)
          ORDER BY e.rowid ASC
          LIMIT ?2",
     )?;
     let mapped = stmt.query_map(params![last_rowid, batch], |r| {
         Ok(RawReplicaBackfillRow {
             rowid: r.get::<_, i64>(0)?,
-            payload_json: r.get::<_, String>(1)?,
+            host_id: r.get::<_, String>(1)?,
+            agent_id: r.get::<_, String>(2)?,
+            payload_json: r.get::<_, String>(3)?,
         })
     })?;
     let rows = mapped.collect::<Result<Vec<_>, _>>()?;
@@ -1104,6 +1278,8 @@ fn prepare_replica_backfill_entries(
             let cjk_tokens = build_cjk_tokens(&body);
             prepared.push(PreparedReplicaFtsRow {
                 rowid: row.rowid,
+                host_id: row.host_id,
+                agent_id: row.agent_id,
                 body,
                 cjk_tokens,
             });
@@ -1123,10 +1299,10 @@ fn commit_replica_backfill_batch(
     let mut indexed = 0usize;
     {
         let mut exists_stmt =
-            tx.prepare_cached("SELECT 1 FROM client_timeline_fts WHERE rowid = ?1 LIMIT 1")?;
+            tx.prepare_cached("SELECT 1 FROM client_timeline_fts_docsize WHERE id = ?1 LIMIT 1")?;
         let mut ins_stmt = tx.prepare_cached(
-            "INSERT INTO client_timeline_fts (rowid, body, cjk_tokens)
-             VALUES (?1, ?2, ?3)",
+            "INSERT INTO client_timeline_fts (rowid, host_id, agent_id, body, cjk_tokens)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
         )?;
         for entry in prepared {
             let already_indexed = exists_stmt
@@ -1136,7 +1312,13 @@ fn commit_replica_backfill_batch(
             if already_indexed {
                 continue;
             }
-            ins_stmt.execute(params![entry.rowid, entry.body, entry.cjk_tokens])?;
+            ins_stmt.execute(params![
+                entry.rowid,
+                entry.host_id,
+                entry.agent_id,
+                entry.body,
+                entry.cjk_tokens
+            ])?;
             indexed += 1;
         }
     }
@@ -1189,11 +1371,13 @@ fn backfill_replica_fts_batch_on_conn(
 
 struct RawDaemonBackfillRow {
     seq: i64,
+    agent_id: String,
     payload_json: String,
 }
 
 struct PreparedDaemonFtsRow {
     seq: i64,
+    agent_id: String,
     body: String,
     cjk_tokens: String,
 }
@@ -1206,17 +1390,18 @@ fn fetch_daemon_backfill_batch(
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(0);
     let mut stmt = conn.prepare(
-        "SELECT e.seq, e.payload_json
+        "SELECT e.seq, e.agent_id, e.payload_json
          FROM timeline_events e
          WHERE e.seq > ?1
-           AND NOT EXISTS (SELECT 1 FROM timeline_events_fts f WHERE f.rowid = e.seq)
+           AND NOT EXISTS (SELECT 1 FROM timeline_events_fts_docsize d WHERE d.id = e.seq)
          ORDER BY e.seq ASC
          LIMIT ?2",
     )?;
     let mapped = stmt.query_map(params![last_rowid, batch], |r| {
         Ok(RawDaemonBackfillRow {
             seq: r.get::<_, i64>(0)?,
-            payload_json: r.get::<_, String>(1)?,
+            agent_id: r.get::<_, String>(1)?,
+            payload_json: r.get::<_, String>(2)?,
         })
     })?;
     let rows = mapped.collect::<Result<Vec<_>, _>>()?;
@@ -1232,6 +1417,7 @@ fn prepare_daemon_backfill_entries(rows: Vec<RawDaemonBackfillRow>) -> Vec<Prepa
             let cjk_tokens = build_cjk_tokens(&body);
             prepared.push(PreparedDaemonFtsRow {
                 seq: row.seq,
+                agent_id: row.agent_id,
                 body,
                 cjk_tokens,
             });
@@ -1251,10 +1437,10 @@ fn commit_daemon_backfill_batch(
     let mut indexed = 0usize;
     {
         let mut exists_stmt =
-            tx.prepare_cached("SELECT 1 FROM timeline_events_fts WHERE rowid = ?1 LIMIT 1")?;
+            tx.prepare_cached("SELECT 1 FROM timeline_events_fts_docsize WHERE id = ?1 LIMIT 1")?;
         let mut ins_stmt = tx.prepare_cached(
-            "INSERT INTO timeline_events_fts (rowid, body, cjk_tokens)
-             VALUES (?1, ?2, ?3)",
+            "INSERT INTO timeline_events_fts (rowid, agent_id, body, cjk_tokens)
+             VALUES (?1, ?2, ?3, ?4)",
         )?;
         for entry in prepared {
             let already_indexed = exists_stmt
@@ -1264,7 +1450,12 @@ fn commit_daemon_backfill_batch(
             if already_indexed {
                 continue;
             }
-            ins_stmt.execute(params![entry.seq, entry.body, entry.cjk_tokens])?;
+            ins_stmt.execute(params![
+                entry.seq,
+                entry.agent_id,
+                entry.body,
+                entry.cjk_tokens
+            ])?;
             indexed += 1;
         }
     }
@@ -1443,7 +1634,7 @@ impl OrbitStore {
                     e.seq AS seq,
                     e.turn_id AS turn_id,
                     e.payload_json AS payload_json,
-                    bm25(client_timeline_fts, 1.0, 0.5) AS rank,
+                    bm25(client_timeline_fts, 0.0, 0.0, 1.0, 0.5) AS rank,
                     e.timestamp AS timestamp
                 FROM client_timeline_fts
                 INNER JOIN client_replica_events e ON e.rowid = client_timeline_fts.rowid
@@ -1546,7 +1737,7 @@ impl OrbitStore {
                 e.seq AS seq,
                 e.turn_id AS turn_id,
                 e.payload_json AS payload_json,
-                bm25(client_timeline_fts, 1.0, 0.5) AS rank,
+                bm25(client_timeline_fts, 0.0, 0.0, 1.0, 0.5) AS rank,
                 e.timestamp AS timestamp
              FROM client_timeline_fts
              INNER JOIN client_replica_events e ON e.rowid = client_timeline_fts.rowid
@@ -1654,7 +1845,7 @@ impl OrbitStore {
                     e.seq AS seq,
                     e.turn_id AS turn_id,
                     e.payload_json AS payload_json,
-                    bm25(timeline_events_fts, 1.0, 0.5) AS rank,
+                    bm25(timeline_events_fts, 0.0, 1.0, 0.5) AS rank,
                     e.timestamp AS timestamp,
                     a.title AS agent_title,
                     a.cwd AS cwd
@@ -1710,7 +1901,7 @@ impl OrbitStore {
                         e.seq AS seq,
                         e.turn_id AS turn_id,
                         e.payload_json AS payload_json,
-                        bm25(timeline_events_fts, 1.0, 0.5) AS rank,
+                        bm25(timeline_events_fts, 0.0, 1.0, 0.5) AS rank,
                         e.timestamp AS timestamp,
                         a.title AS agent_title,
                         a.cwd AS cwd
@@ -3288,7 +3479,7 @@ mod tests {
             );
         }
 
-        // Reopen: `migrate_fts5_schema` upgrades to contentless_delete=1, keeps user_version=6, and backfills!
+        // Reopen: `migrate_fts5_schema` upgrades to zero-shadow external-content FTS5, keeps user_version=6, and backfills!
         let store = OrbitStore::open(&db_path).expect("reopen upgrade");
         {
             let conn = store.conn.lock().expect("lock");
@@ -3307,7 +3498,38 @@ mod tests {
                 .unwrap_or(false);
             assert!(
                 !has_shadow_after,
-                "contentless_delete=1 FTS5 must NOT allocate duplicate _fts_content shadow table"
+                "external-content FTS5 must NOT allocate duplicate _fts_content shadow table"
+            );
+            let direct_cnt: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM timeline_events_fts WHERE agent_id = 'ag_upg' AND timeline_events_fts MATCH '\"legacy_contentful_shadow_upgrade_token\"'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("direct agent_id + MATCH query");
+            assert_eq!(direct_cnt, 1);
+            let direct_body: String = conn
+                .query_row(
+                    "SELECT body FROM timeline_events_fts WHERE agent_id = 'ag_upg' AND rowid = 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("direct body lookup via external content view");
+            assert_eq!(direct_body, "legacy_contentful_shadow_upgrade_token");
+        }
+        // Re-running `migrate_fts5_schema` on an already-migrated DB must fast-path without mutating `PRAGMA schema_version`.
+        {
+            let mut conn = store.conn.lock().expect("lock");
+            let schema_ver_before: i64 = conn
+                .query_row("PRAGMA schema_version", [], |r| r.get(0))
+                .expect("schema_version before");
+            migrate_fts5_schema(&mut conn).expect("idempotent fast-path");
+            let schema_ver_after: i64 = conn
+                .query_row("PRAGMA schema_version", [], |r| r.get(0))
+                .expect("schema_version after");
+            assert_eq!(
+                schema_ver_after, schema_ver_before,
+                "migrate_fts5_schema on an already-migrated DB must not bump PRAGMA schema_version"
             );
         }
         let hits = store

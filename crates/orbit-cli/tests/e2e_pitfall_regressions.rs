@@ -927,7 +927,7 @@ async fn pitfall_06_late_assistant_finalization_cross_turn_dedup_over_ws() {
     let _ = rt
         .orchestrator
         .broadcast_tx
-        .send(DaemonBroadcast::TimelineLive(ev_u1));
+        .send(DaemonBroadcast::TimelineLive(ev_u1.into()));
 
     let ev_m1_partial = rt
         .store
@@ -946,7 +946,7 @@ async fn pitfall_06_late_assistant_finalization_cross_turn_dedup_over_ws() {
     let _ = rt
         .orchestrator
         .broadcast_tx
-        .send(DaemonBroadcast::TimelineLive(ev_m1_partial));
+        .send(DaemonBroadcast::TimelineLive(ev_m1_partial.into()));
 
     wait_stage_text(
         &core1,
@@ -974,7 +974,7 @@ async fn pitfall_06_late_assistant_finalization_cross_turn_dedup_over_ws() {
     let _ = rt
         .orchestrator
         .broadcast_tx
-        .send(DaemonBroadcast::TimelineLive(ev_u2));
+        .send(DaemonBroadcast::TimelineLive(ev_u2.into()));
 
     let (ev_m1_final, mutated) = rt
         .store
@@ -994,7 +994,7 @@ async fn pitfall_06_late_assistant_finalization_cross_turn_dedup_over_ws() {
     let _ = rt
         .orchestrator
         .broadcast_tx
-        .send(DaemonBroadcast::TimelineLive(ev_m1_final));
+        .send(DaemonBroadcast::TimelineLive(ev_m1_final.into()));
 
     let ev_m2_final = rt
         .store
@@ -1012,7 +1012,7 @@ async fn pitfall_06_late_assistant_finalization_cross_turn_dedup_over_ws() {
     let _ = rt
         .orchestrator
         .broadcast_tx
-        .send(DaemonBroadcast::TimelineLive(ev_m2_final));
+        .send(DaemonBroadcast::TimelineLive(ev_m2_final.into()));
 
     assert_wait_sync(
         Duration::from_secs(8),
@@ -4081,7 +4081,7 @@ async fn pitfall_19_archive_while_spawning_no_ghost_subagent_and_no_close_echo()
         let _ = rt
             .orchestrator
             .broadcast_tx
-            .send(DaemonBroadcast::TimelineLive(ev));
+            .send(DaemonBroadcast::TimelineLive(ev.into()));
     }
 
     let _ = orbit_daemon::tools::execute_tool(

@@ -1028,6 +1028,32 @@ async fn handle_direct_socket(socket: WebSocket, runtime: Arc<DaemonRuntime>, au
                             Some(encoded) => encoded,
                             None => continue,
                         },
+                        SessionFrame::SharedTimelineLive { shared, zstd } => {
+                            let est = self::session::estimate_timeline_payload_bytes(&shared.payload);
+                            match shared
+                                .encode_direct_with(zstd, est, |ev| WireMessage::TimelineLive {
+                                    event: Box::new(ev),
+                                })
+                                .await
+                            {
+                                Some(encoded) => encoded,
+                                None => continue,
+                            }
+                        }
+                        SessionFrame::SharedSubagentTimelineLive { shared, zstd } => {
+                            let est = self::session::estimate_timeline_payload_bytes(&shared.payload);
+                            match shared
+                                .encode_direct_with(zstd, est, |ev| {
+                                    WireMessage::ProviderSubagentTimelineLive {
+                                        event: Box::new(ev),
+                                    }
+                                })
+                                .await
+                            {
+                                Some(encoded) => encoded,
+                                None => continue,
+                            }
+                        }
                         SessionFrame::Terminal(t) => AxumWsMsg::Binary(t.encode().into()),
                         SessionFrame::Media(m) => {
                             let enc = m.encode();

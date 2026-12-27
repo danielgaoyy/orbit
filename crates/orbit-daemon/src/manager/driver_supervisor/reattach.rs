@@ -1239,7 +1239,9 @@ impl AgentOrchestrator {
                 )
                 .await?;
             for ev in healed_notices {
-                let _ = self.broadcast_tx.send(DaemonBroadcast::TimelineLive(ev));
+                let _ = self
+                    .broadcast_tx
+                    .send(DaemonBroadcast::TimelineLive(ev.into()));
             }
             if !pre_flagged_ambig.is_empty() {
                 for (item_id, prov) in &mut open_segment_provenance {
@@ -1470,7 +1472,9 @@ impl AgentOrchestrator {
                         )
                         .await?;
                     for ev in committed_events {
-                        let _ = self.broadcast_tx.send(DaemonBroadcast::TimelineLive(ev));
+                        let _ = self
+                            .broadcast_tx
+                            .send(DaemonBroadcast::TimelineLive(ev.into()));
                     }
                 }
             }
@@ -1631,7 +1635,9 @@ impl AgentOrchestrator {
                     })
                     .await
                 {
-                    let _ = self.broadcast_tx.send(DaemonBroadcast::TimelineLive(ev));
+                    let _ = self
+                        .broadcast_tx
+                        .send(DaemonBroadcast::TimelineLive(ev.into()));
                 }
             }
             let has_gap_or_rebuild =

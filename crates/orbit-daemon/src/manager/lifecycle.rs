@@ -999,7 +999,7 @@ impl AgentOrchestrator {
                                     {
                                         let _ = self
                                             .broadcast_tx
-                                            .send(DaemonBroadcast::TimelineLive(ev));
+                                            .send(DaemonBroadcast::TimelineLive(ev.into()));
                                     }
                                 }
                                 info!(agent_id = %ag.agent_id, "Reattached surviving agent shim across daemon restart");
@@ -1866,7 +1866,9 @@ impl AgentOrchestrator {
                 })
                 .await?;
             let prompt_seq = ev.seq;
-            let _ = self.broadcast_tx.send(DaemonBroadcast::TimelineLive(ev));
+            let _ = self
+                .broadcast_tx
+                .send(DaemonBroadcast::TimelineLive(ev.into()));
             (Some((tid, prompt_seq)), final_ag)
         } else {
             let aid_p = agent_id.clone();
@@ -2286,7 +2288,9 @@ impl AgentOrchestrator {
             .await
         {
             if let Some(ev) = ev_opt {
-                let _ = self.broadcast_tx.send(DaemonBroadcast::TimelineLive(ev));
+                let _ = self
+                    .broadcast_tx
+                    .send(DaemonBroadcast::TimelineLive(ev.into()));
             }
             if let Some(ag) = ag_opt {
                 let parent_id = ag.parent_agent_id.clone();
@@ -2342,7 +2346,9 @@ impl AgentOrchestrator {
             .await
         {
             if let Some(ev) = ev_opt {
-                let _ = self.broadcast_tx.send(DaemonBroadcast::TimelineLive(ev));
+                let _ = self
+                    .broadcast_tx
+                    .send(DaemonBroadcast::TimelineLive(ev.into()));
             }
             if let Some(ag) = ag_opt {
                 let parent_id = ag.parent_agent_id.clone();
@@ -2926,7 +2932,9 @@ impl AgentOrchestrator {
             }),
         ) = (initial_prompt_text, preflight_executable, prompt_event)
         {
-            let _ = self.broadcast_tx.send(DaemonBroadcast::TimelineLive(ev));
+            let _ = self
+                .broadcast_tx
+                .send(DaemonBroadcast::TimelineLive(ev.into()));
             self.keep_awake
                 .notify_agent_status(&new_agent_id, &AgentStatus::Initializing);
             let launch_gen = self.bump_generation(&new_agent_id).await;
@@ -3218,7 +3226,9 @@ impl AgentOrchestrator {
             })
             .await
         {
-            let _ = self.broadcast_tx.send(DaemonBroadcast::TimelineLive(ev));
+            let _ = self
+                .broadcast_tx
+                .send(DaemonBroadcast::TimelineLive(ev.into()));
             if let Some(mut updated) = updated_opt {
                 let parent_id = updated.parent_agent_id.clone();
                 let (pending, waiting_on) = self.cached_async_work_snapshot(&updated);
@@ -4129,7 +4139,9 @@ impl AgentOrchestrator {
             })
             .await?;
         if let Some(ev) = ev_opt {
-            let _ = self.broadcast_tx.send(DaemonBroadcast::TimelineLive(ev));
+            let _ = self
+                .broadcast_tx
+                .send(DaemonBroadcast::TimelineLive(ev.into()));
         }
         if let Some(updated) = updated_opt {
             let _ = self
@@ -4673,7 +4685,7 @@ impl AgentOrchestrator {
         for fin_ev in finalized_msgs {
             let _ = self
                 .broadcast_tx
-                .send(DaemonBroadcast::TimelineLive(fin_ev));
+                .send(DaemonBroadcast::TimelineLive(fin_ev.into()));
         }
         let had_settled_subs = !settled_subs.is_empty();
         if had_settled_subs {
@@ -4681,7 +4693,9 @@ impl AgentOrchestrator {
                 .await;
         }
         if let Some(ev) = divider_ev {
-            let _ = self.broadcast_tx.send(DaemonBroadcast::TimelineLive(ev));
+            let _ = self
+                .broadcast_tx
+                .send(DaemonBroadcast::TimelineLive(ev.into()));
         }
         if let Some(ref updated) = updated_agent {
             let _ = self

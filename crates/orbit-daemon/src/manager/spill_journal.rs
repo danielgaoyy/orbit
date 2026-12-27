@@ -2320,6 +2320,12 @@ pub(super) enum StreamPushOutcome {
     /// A shim frame boundary arrived while no streaming chunk was buffered; commit `seq`
     /// immediately if all preceding events persisted cleanly without unflushed turn buffers.
     ShimBoundary(u64),
+    /// Non-timeline telemetry (`TurnUsageProgress` / `ContextTelemetry`) passing through
+    /// immediately without flushing `pending` or resetting the 65ms streaming coalesce timer.
+    PassThrough {
+        current: Box<DriverEvent>,
+        current_source_seq: u64,
+    },
     FlushAndIngest {
         flushed: Option<Box<DriverEvent>>,
         /// Deferred shim frame boundary covered by `flushed` (0 if none), committed strictly
@@ -2369,7 +2375,9 @@ impl StreamingEventBuffer {
             DriverEvent::ShimFrameBoundary { seq } => {
                 if self.pending.is_some() {
                     self.pending_shim_seq = self.pending_shim_seq.max(seq);
-                    self.pending_source_seq = self.pending_source_seq.max(seq);
+                    if self.pending_source_seq == 0 {
+                        self.pending_source_seq = seq;
+                    }
                     StreamPushOutcome::Buffered
                 } else {
                     StreamPushOutcome::ShimBoundary(seq)
@@ -2473,6 +2481,143 @@ impl StreamingEventBuffer {
                         after_current_shim_seq: 0,
                         current_source_seq: current_frame_seq,
                     }
+                }
+            }
+            DriverEvent::ProviderSubagentTimeline {
+                ref subagent_id,
+                payload:
+                    TimelinePayload::AssistantMessage {
+                        ref item_id,
+                        streaming: true,
+                        ..
+                    },
+                ref dedupe_key,
+            } if !item_id.is_empty() => {
+                let same_pending = matches!(
+                    self.pending.as_ref(),
+                    Some(DriverEvent::ProviderSubagentTimeline {
+                        subagent_id: prev_sub,
+                        payload:
+                            TimelinePayload::AssistantMessage {
+                                item_id: prev_id,
+                                streaming: true,
+                                ..
+                            },
+                        dedupe_key: prev_key,
+                    }) if prev_sub == subagent_id && prev_id == item_id && prev_key == dedupe_key
+                );
+                if same_pending || self.pending.is_none() {
+                    self.pending = Some(evt);
+                    if current_frame_seq > 0 {
+                        self.pending_source_seq = self.pending_source_seq.max(current_frame_seq);
+                    }
+                    StreamPushOutcome::Buffered
+                } else {
+                    let flushed = self.pending.replace(evt);
+                    let after_current_shim_seq = std::mem::take(&mut self.pending_shim_seq);
+                    let prev_source_seq =
+                        std::mem::replace(&mut self.pending_source_seq, current_frame_seq);
+                    StreamPushOutcome::FlushAndIngest {
+                        flushed: None,
+                        flushed_shim_seq: 0,
+                        flushed_source_seq: 0,
+                        current: Box::new(flushed.unwrap_or_else(|| unreachable!())),
+                        after_current_shim_seq,
+                        current_source_seq: prev_source_seq,
+                    }
+                }
+            }
+            DriverEvent::ProviderSubagentTimeline {
+                ref subagent_id,
+                payload: TimelinePayload::AssistantThinking { ref item_id, .. },
+                ref dedupe_key,
+            } if !item_id.is_empty() => {
+                let same_pending = matches!(
+                    self.pending.as_ref(),
+                    Some(DriverEvent::ProviderSubagentTimeline {
+                        subagent_id: prev_sub,
+                        payload: TimelinePayload::AssistantThinking {
+                            item_id: prev_id,
+                            ..
+                        },
+                        dedupe_key: prev_key,
+                    }) if prev_sub == subagent_id && prev_id == item_id && prev_key == dedupe_key
+                );
+                if same_pending || self.pending.is_none() {
+                    self.pending = Some(evt);
+                    if current_frame_seq > 0 {
+                        self.pending_source_seq = self.pending_source_seq.max(current_frame_seq);
+                    }
+                    StreamPushOutcome::Buffered
+                } else {
+                    let flushed = self.pending.replace(evt);
+                    let after_current_shim_seq = std::mem::take(&mut self.pending_shim_seq);
+                    let prev_source_seq =
+                        std::mem::replace(&mut self.pending_source_seq, current_frame_seq);
+                    StreamPushOutcome::FlushAndIngest {
+                        flushed: None,
+                        flushed_shim_seq: 0,
+                        flushed_source_seq: 0,
+                        current: Box::new(flushed.unwrap_or_else(|| unreachable!())),
+                        after_current_shim_seq,
+                        current_source_seq: prev_source_seq,
+                    }
+                }
+            }
+            DriverEvent::ProviderSubagentTimeline {
+                ref subagent_id,
+                payload:
+                    TimelinePayload::AssistantMessage {
+                        ref item_id,
+                        streaming: false,
+                        ..
+                    },
+                ref dedupe_key,
+            } if !item_id.is_empty() => {
+                let supersedes_pending = matches!(
+                    self.pending.as_ref(),
+                    Some(DriverEvent::ProviderSubagentTimeline {
+                        subagent_id: prev_sub,
+                        payload:
+                            TimelinePayload::AssistantMessage {
+                                item_id: prev_id,
+                                streaming: true,
+                                ..
+                            },
+                        dedupe_key: prev_key,
+                    }) if prev_sub == subagent_id && prev_id == item_id && prev_key == dedupe_key
+                );
+                let pending_seq = std::mem::take(&mut self.pending_shim_seq);
+                let pending_src = std::mem::take(&mut self.pending_source_seq);
+                if supersedes_pending {
+                    self.pending = None;
+                    StreamPushOutcome::FlushAndIngest {
+                        flushed: None,
+                        flushed_shim_seq: 0,
+                        flushed_source_seq: 0,
+                        current: Box::new(evt),
+                        after_current_shim_seq: pending_seq,
+                        current_source_seq: current_frame_seq.max(pending_src),
+                    }
+                } else {
+                    let flushed = self.pending.take().map(Box::new);
+                    StreamPushOutcome::FlushAndIngest {
+                        flushed,
+                        flushed_shim_seq: pending_seq,
+                        flushed_source_seq: pending_src,
+                        current: Box::new(evt),
+                        after_current_shim_seq: 0,
+                        current_source_seq: current_frame_seq,
+                    }
+                }
+            }
+            DriverEvent::TurnUsageProgress { .. } | DriverEvent::ContextTelemetry { .. } => {
+                // Non-timeline in-memory/agent-meta telemetry does not write to `timeline_events`
+                // or `provider_subagent_events` and never advances `shim_cursor`; pass it through
+                // immediately without flushing `self.pending` or resetting the 65ms coalesce timer.
+                StreamPushOutcome::PassThrough {
+                    current: Box::new(evt),
+                    current_source_seq: current_frame_seq,
                 }
             }
             DriverEvent::TurnActivated { .. } => {
@@ -3331,7 +3476,9 @@ impl AgentOrchestrator {
         // release in-memory turn protections, release `persist_error_latched` if zero generation
         // gaps remain, and reclaim confirmed attribution journals!
         for ev in committed_events {
-            let _ = self.broadcast_tx.send(DaemonBroadcast::TimelineLive(ev));
+            let _ = self
+                .broadcast_tx
+                .send(DaemonBroadcast::TimelineLive(ev.into()));
         }
         self.slots.with_existing_state_mut(agent_id, |st| {
             st.gap_rebuild_staging.remove(turn_id);

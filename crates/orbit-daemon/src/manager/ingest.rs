@@ -4,6 +4,9 @@
 use super::*;
 
 pub(super) fn strip_internal_thinking_tags(raw: &str) -> String {
+    if !raw.contains('<') {
+        return raw.trim().to_string();
+    }
     let mut out = raw.to_string();
     for (open_tag, close_tag) in [("<thinking>", "</thinking>"), ("<thought>", "</thought>")] {
         loop {
@@ -1590,7 +1593,7 @@ impl AgentOrchestrator {
                     Ok(Some((saved, true))) => {
                         let _ = self
                             .broadcast_tx
-                            .send(DaemonBroadcast::ProviderSubagentTimelineLive(saved));
+                            .send(DaemonBroadcast::ProviderSubagentTimelineLive(saved.into()));
                     }
                     Ok(_) => {}
                     Err(err) if strict_persist => return Err(err),
@@ -1982,7 +1985,7 @@ impl AgentOrchestrator {
                         for saved_ev in saved_evs {
                             let _ = self
                                 .broadcast_tx
-                                .send(DaemonBroadcast::TimelineLive(saved_ev));
+                                .send(DaemonBroadcast::TimelineLive(saved_ev.into()));
                         }
                     }
                     Err(err) if strict_persist => return Err(err),
@@ -2940,7 +2943,7 @@ impl AgentOrchestrator {
                         for fin_ev in finalized_evs {
                             let _ = self
                                 .broadcast_tx
-                                .send(DaemonBroadcast::TimelineLive(fin_ev));
+                                .send(DaemonBroadcast::TimelineLive(fin_ev.into()));
                         }
                     }
                     Err(err) if strict_persist => return Err(err),
@@ -3223,7 +3226,7 @@ impl AgentOrchestrator {
         if let Some(saved_ev) = saved_ev_opt {
             let _ = self
                 .broadcast_tx
-                .send(DaemonBroadcast::TimelineLive(saved_ev));
+                .send(DaemonBroadcast::TimelineLive(saved_ev.into()));
         }
         if let Some(mut ag) = seq_bump_ag {
             if let Some(phase) = derived_live_phase
@@ -3824,7 +3827,9 @@ impl AgentOrchestrator {
                         })
                         .await
                     {
-                        let _ = mgr.broadcast_tx.send(DaemonBroadcast::TimelineLive(ev));
+                        let _ = mgr
+                            .broadcast_tx
+                            .send(DaemonBroadcast::TimelineLive(ev.into()));
                     }
                     return;
                 }

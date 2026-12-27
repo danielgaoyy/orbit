@@ -4148,6 +4148,13 @@ impl WireMessage {
         zstd_codec::encode_wire_message(self, level, None)
     }
 
+    /// Encode message as Zstd-compressed JSON bytes prefixed with a 1-byte wire tag in-place
+    /// (zero secondary buffer allocation or `memcpy`).
+    #[cfg(all(feature = "zstd-compression", not(target_arch = "wasm32")))]
+    pub fn encode_zstd_prefixed(&self, level: i32, prefix: u8) -> Result<Vec<u8>, ProtocolError> {
+        zstd_codec::encode_wire_message(self, level, Some(prefix))
+    }
+
     /// Decode a Zstd-compressed WireMessage (with a 40 MiB anti-bomb cap).
     #[cfg(all(feature = "zstd-compression", not(target_arch = "wasm32")))]
     pub fn decode_zstd(compressed: &[u8]) -> Result<Self, ProtocolError> {

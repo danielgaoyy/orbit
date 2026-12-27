@@ -958,7 +958,7 @@ pub(super) async fn await_agents_barrier(
                     if is_progress_timeline_event(&ev.payload) {
                         last_activity_at = Instant::now();
                     }
-                    let prev_seq = last_seen_seqs.entry(ev.agent_id).or_insert(0);
+                    let prev_seq = last_seen_seqs.entry(ev.agent_id.clone()).or_insert(0);
                     if ev.seq > *prev_seq {
                         *prev_seq = ev.seq;
                     }

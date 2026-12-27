@@ -4279,7 +4279,7 @@ async fn wait_barrier_reports_still_running_telemetry_and_extends_on_live_activi
             let _ = rt_bg
                 .orchestrator
                 .broadcast_tx
-                .send(DaemonBroadcast::TimelineLive(ev));
+                .send(DaemonBroadcast::TimelineLive(ev.into()));
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
         let done_ev = rt_bg
@@ -4298,7 +4298,7 @@ async fn wait_barrier_reports_still_running_telemetry_and_extends_on_live_activi
         let _ = rt_bg
             .orchestrator
             .broadcast_tx
-            .send(DaemonBroadcast::TimelineLive(done_ev));
+            .send(DaemonBroadcast::TimelineLive(done_ev.into()));
         if let Ok(Some(mut ag)) = rt_bg.store.get_agent("ag_c") {
             ag.status = AgentStatus::Idle;
             let _ = rt_bg.store.upsert_agent(&ag, None);

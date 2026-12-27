@@ -634,6 +634,21 @@ impl AgentOrchestrator {
                                                     .await;
                                             }
                                         }
+                                        StreamPushOutcome::PassThrough {
+                                            current,
+                                            current_source_seq,
+                                        } => {
+                                            let _ = Box::pin(
+                                                self.ingest_driver_event_checked_with_shim_source(
+                                                    agent_id,
+                                                    offline_gen,
+                                                    *current,
+                                                    current_source_seq,
+                                                    row_gen,
+                                                ),
+                                            )
+                                            .await;
+                                        }
                                         StreamPushOutcome::FlushAndIngest {
                                             flushed,
                                             flushed_shim_seq,
@@ -651,12 +666,17 @@ impl AgentOrchestrator {
                                                                 DriverEvent::StatusChanged(_)
                                                             ));
                                                 if !skip_prev {
+                                                    let prev_src = if flushed_source_seq > 0 {
+                                                        flushed_source_seq
+                                                    } else {
+                                                        flushed_shim_seq
+                                                    };
                                                     let _ = Box::pin(
                                                     self.ingest_driver_event_checked_with_shim_source(
                                                         agent_id,
                                                         offline_gen,
                                                         *prev,
-                                                        flushed_source_seq.max(flushed_shim_seq),
+                                                        prev_src,
                                                         row_gen,
                                                     ),
                                                 )
@@ -673,12 +693,17 @@ impl AgentOrchestrator {
                                                             DriverEvent::StatusChanged(_)
                                                         ));
                                             if !skip_curr {
+                                                let curr_src = if current_source_seq > 0 {
+                                                    current_source_seq
+                                                } else {
+                                                    after_current_shim_seq
+                                                };
                                                 let _ = Box::pin(
                                                 self.ingest_driver_event_checked_with_shim_source(
                                                     agent_id,
                                                     offline_gen,
                                                     *current,
-                                                    current_source_seq.max(after_current_shim_seq),
+                                                    curr_src,
                                                     row_gen,
                                                 ),
                                             )
@@ -701,12 +726,13 @@ impl AgentOrchestrator {
                                 || (another_driver_live
                                     && matches!(pending, DriverEvent::StatusChanged(_)));
                             if !skip_pending {
+                                let eff_src = if psrc > 0 { psrc } else { pseq };
                                 let _ =
                                     Box::pin(self.ingest_driver_event_checked_with_shim_source(
                                         agent_id,
                                         offline_gen,
                                         pending,
-                                        psrc.max(pseq),
+                                        eff_src,
                                         row_gen,
                                     ))
                                     .await;
@@ -770,7 +796,7 @@ impl AgentOrchestrator {
                             .await?;
                         let _ = self
                             .broadcast_tx
-                            .send(DaemonBroadcast::TimelineLive(saved_up));
+                            .send(DaemonBroadcast::TimelineLive(saved_up.into()));
                         if let Some(ag_upd) = updated_ag {
                             let _ = self
                                 .broadcast_tx

@@ -3054,7 +3054,9 @@ impl GoalMonitorEngine {
                 message: message.to_string(),
             },
         ) {
-            let _ = self.broadcast_tx.send(DaemonBroadcast::TimelineLive(ev));
+            let _ = self
+                .broadcast_tx
+                .send(DaemonBroadcast::TimelineLive(ev.into()));
         }
     }
 }

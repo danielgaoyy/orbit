@@ -17,7 +17,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::DaemonRuntime;
-use crate::manager::{AgentOrchestrator, DaemonBroadcast, PtyBroadcast};
+use crate::manager::{AgentOrchestrator, DaemonBroadcast, PtyBroadcast, SharedBroadcast};
 use crate::server::auth::{SessionAuth, wait_for_session_revocation};
 use crate::server::policy::{
     PolicyEnforcement, enforce_wire_security_policy, is_agent_id_visible_to_session_async,
@@ -122,21 +122,43 @@ pub(crate) fn should_offload_zstd_encode(msg: &WireMessage) -> bool {
     est >= ZSTD_BLOCKING_THRESHOLD_BYTES
 }
 
+/// Fast, zero-allocation estimate of serialized JSON size for a `TimelinePayload`.
+pub(crate) fn estimate_timeline_payload_bytes(payload: &orbit_protocol::TimelinePayload) -> usize {
+    use orbit_protocol::{TimelinePayload, ToolCallDetail};
+    match payload {
+        TimelinePayload::UserPrompt { text, .. }
+        | TimelinePayload::AssistantMessage { text, .. }
+        | TimelinePayload::AssistantThinking { text, .. }
+        | TimelinePayload::AgentMessage { text, .. } => text.len(),
+        TimelinePayload::Notice { message, .. } => message.len(),
+        TimelinePayload::ToolCall { detail, .. } => match detail {
+            ToolCallDetail::Shell {
+                command,
+                output_preview,
+                ..
+            } => command.len() + output_preview.as_ref().map_or(0, String::len),
+            ToolCallDetail::FileEdit {
+                path, unified_diff, ..
+            } => path.len() + unified_diff.as_ref().map_or(0, String::len),
+            ToolCallDetail::Generic { arguments_json, .. } => arguments_json.len(),
+            _ => 256,
+        },
+        _ => 256,
+    }
+}
+
 /// Encode a direct WebSocket `WireMessage` frame, offloading zstd compression >64 KiB off Tokio workers.
 pub(crate) async fn encode_wire_frame_direct(msg: WireMessage, zstd: bool) -> Option<AxumWsMsg> {
     if zstd {
-        let compressed = if should_offload_zstd_encode(&msg) {
-            tokio::task::spawn_blocking(move || msg.encode_zstd(3))
+        let prefixed = if should_offload_zstd_encode(&msg) {
+            tokio::task::spawn_blocking(move || msg.encode_zstd_prefixed(3, DIRECT_BIN_ZSTD_WIRE))
                 .await
                 .ok()?
                 .ok()?
         } else {
-            msg.encode_zstd(3).ok()?
+            msg.encode_zstd_prefixed(3, DIRECT_BIN_ZSTD_WIRE).ok()?
         };
-        let mut b = Vec::with_capacity(1 + compressed.len());
-        b.push(DIRECT_BIN_ZSTD_WIRE);
-        b.extend_from_slice(&compressed);
-        Some(AxumWsMsg::Binary(b.into()))
+        Some(AxumWsMsg::Binary(prefixed.into()))
     } else {
         let txt = msg.to_json_string().ok()?;
         Some(AxumWsMsg::Text(txt.into()))
@@ -556,7 +578,18 @@ pub(crate) use {
 
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum SessionFrame {
-    Wire { msg: WireMessage, zstd: bool },
+    Wire {
+        msg: WireMessage,
+        zstd: bool,
+    },
+    SharedTimelineLive {
+        shared: SharedBroadcast<orbit_protocol::TimelineEvent>,
+        zstd: bool,
+    },
+    SharedSubagentTimelineLive {
+        shared: SharedBroadcast<orbit_protocol::ProviderSubagentEvent>,
+        zstd: bool,
+    },
     Terminal(TerminalBinaryFrame),
     Media(MediaBinaryFrame),
 }
@@ -1192,8 +1225,14 @@ async fn run_client_session_loop(
                     break;
                 }
                 match frame {
-                    SessionFrame::Terminal(_) if auth.is_mesh_token() => {}
-                    SessionFrame::Media(_) => {}
+                    SessionFrame::Terminal(_)
+                    | SessionFrame::Media(_)
+                    | SessionFrame::SharedTimelineLive { .. }
+                    | SessionFrame::SharedSubagentTimelineLive { .. }
+                        if auth.is_mesh_token() => {}
+                    SessionFrame::Media(_)
+                    | SessionFrame::SharedTimelineLive { .. }
+                    | SessionFrame::SharedSubagentTimelineLive { .. } => {}
                     SessionFrame::Terminal(tframe) => {
                         match tframe {
                             TerminalBinaryFrame::Input { slot, data } => {
@@ -1469,13 +1508,23 @@ async fn run_client_session_loop(
                             .remove(&agent_id);
                         (!is_mesh || was_sub).then_some(WireMessage::AgentDeleted { agent_id })
                     }
-                    DaemonBroadcast::TimelineLive(event) => subscribed_agents
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .contains(&event.agent_id)
-                        .then_some(WireMessage::TimelineLive {
-                            event: Box::new(event),
-                        }),
+                    DaemonBroadcast::TimelineLive(event) => {
+                        if subscribed_agents
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .contains(&event.agent_id)
+                            && out_tx
+                                .send(SessionFrame::SharedTimelineLive {
+                                    shared: event,
+                                    zstd: use_zstd,
+                                })
+                                .await
+                                .is_err()
+                        {
+                            break;
+                        }
+                        None
+                    }
                     DaemonBroadcast::WorkspaceUpdated(workspace) => {
                         (!is_mesh).then_some(WireMessage::WorkspaceUpdated {
                             workspace: Box::new(workspace),
@@ -1531,12 +1580,24 @@ async fn run_client_session_loop(
                             })
                         }
                     }
-                    DaemonBroadcast::ProviderSubagentTimelineLive(event) => (!is_mesh
-                        && subscribed_provider_subagents
-                            .contains(&(event.parent_agent_id.clone(), event.subagent_id.clone())))
-                    .then_some(WireMessage::ProviderSubagentTimelineLive {
-                        event: Box::new(event),
-                    }),
+                    DaemonBroadcast::ProviderSubagentTimelineLive(event) => {
+                        if !is_mesh
+                            && subscribed_provider_subagents.contains(&(
+                                event.parent_agent_id.clone(),
+                                event.subagent_id.clone(),
+                            ))
+                            && out_tx
+                                .send(SessionFrame::SharedSubagentTimelineLive {
+                                    shared: event,
+                                    zstd: use_zstd,
+                                })
+                                .await
+                                .is_err()
+                        {
+                            break;
+                        }
+                        None
+                    }
                     DaemonBroadcast::AgentRewound {
                         origin_session_id,
                         outcome,

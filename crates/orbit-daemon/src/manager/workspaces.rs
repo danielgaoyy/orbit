@@ -1749,7 +1749,9 @@ impl AgentOrchestrator {
                 )?)
             })
             .await?;
-        let _ = self.broadcast_tx.send(DaemonBroadcast::TimelineLive(ev));
+        let _ = self
+            .broadcast_tx
+            .send(DaemonBroadcast::TimelineLive(ev.into()));
         Ok(())
     }
 
@@ -2360,7 +2362,7 @@ impl AgentOrchestrator {
                 if let Some(notice_ev) = notice_ev_opt {
                     let _ = self
                         .broadcast_tx
-                        .send(DaemonBroadcast::TimelineLive(notice_ev));
+                        .send(DaemonBroadcast::TimelineLive(notice_ev.into()));
                 }
             }
             self.send_conflict_steer_if_active(agent_id, msg.clone())

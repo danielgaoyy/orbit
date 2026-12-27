@@ -85,7 +85,7 @@ impl ClaudeActorState {
                                 .evt_tx
                                 .send(DriverEvent::AssistantText {
                                     item_id: effective_mid,
-                                    text: cleaned,
+                                    text: cleaned.into_owned(),
                                     streaming: true,
                                 })
                                 .await;
@@ -122,12 +122,13 @@ impl ClaudeActorState {
                         self.reattach_guard.resolve_replay_item_id(&raw_item_id);
                     let cleaned = sanitize_claude_visible_text(full_txt);
                     if !cleaned.is_empty() {
-                        self.last_assistant_text = Some(cleaned.clone());
+                        let cleaned_owned = cleaned.into_owned();
+                        self.last_assistant_text = Some(cleaned_owned.clone());
                         let _ = self
                             .evt_tx
                             .send(DriverEvent::AssistantText {
                                 item_id: effective_mid,
-                                text: cleaned,
+                                text: cleaned_owned,
                                 streaming: is_reconcile,
                             })
                             .await;
@@ -289,16 +290,17 @@ impl ClaudeActorState {
                 {
                     let cleaned = sanitize_claude_visible_text(txt);
                     if !cleaned.is_empty() {
+                        let cleaned_owned = cleaned.into_owned();
                         let raw_item_id = format!("{mid}_{i}");
                         let (effective_mid, is_reconcile) =
                             self.reattach_guard.resolve_replay_item_id(&raw_item_id);
                         self.emitted_text_in_turn = true;
-                        self.last_assistant_text = Some(cleaned.clone());
+                        self.last_assistant_text = Some(cleaned_owned.clone());
                         let _ = self
                             .evt_tx
                             .send(DriverEvent::AssistantText {
                                 item_id: effective_mid,
-                                text: cleaned,
+                                text: cleaned_owned,
                                 streaming: is_reconcile,
                             })
                             .await;

@@ -350,6 +350,19 @@ impl AgentOrchestrator {
                                         current_shim_frame_seq = current_shim_frame_seq.max(seq);
                                         ctx.commit_frame_boundary(seq, "frame boundary").await;
                                     }
+                                    StreamPushOutcome::PassThrough {
+                                        current,
+                                        current_source_seq,
+                                    } => {
+                                        ctx.ingest_sequenced_event(
+                                            *current,
+                                            current_source_seq,
+                                            0,
+                                            "driver telemetry event",
+                                            "telemetry boundary",
+                                        )
+                                        .await;
+                                    }
                                     StreamPushOutcome::FlushAndIngest {
                                         flushed,
                                         flushed_shim_seq,
@@ -365,9 +378,14 @@ impl AgentOrchestrator {
                                             );
                                         }
                                         if let Some(prev) = flushed {
+                                            let prev_src = if flushed_source_seq > 0 {
+                                                flushed_source_seq
+                                            } else {
+                                                flushed_shim_seq
+                                            };
                                             ctx.ingest_sequenced_event(
                                                 *prev,
-                                                flushed_source_seq.max(flushed_shim_seq),
+                                                prev_src,
                                                 flushed_shim_seq,
                                                 "flushed streaming event",
                                                 "flushed boundary",
@@ -383,9 +401,14 @@ impl AgentOrchestrator {
                                                 .await;
                                             }
                                         }
+                                        let curr_src = if current_source_seq > 0 {
+                                            current_source_seq
+                                        } else {
+                                            after_current_shim_seq
+                                        };
                                         ctx.ingest_sequenced_event(
                                             *current,
-                                            current_source_seq.max(after_current_shim_seq),
+                                            curr_src,
                                             after_current_shim_seq,
                                             "driver timeline event",
                                             "current boundary",
@@ -404,10 +427,15 @@ impl AgentOrchestrator {
                                 {
                                     let fused_cursor =
                                         ctx.eligible_fused_cursor_seq(pending_seq).await;
+                                    let eff_src = if pending_src_seq > 0 {
+                                        pending_src_seq
+                                    } else {
+                                        pending_seq
+                                    };
                                     cursor_committed = ctx
                                         .ingest_pending_tail_event_with_cursor(
                                             pending,
-                                            pending_src_seq.max(pending_seq),
+                                            eff_src,
                                             fused_cursor,
                                             "final buffered driver event on EOF",
                                         )
@@ -426,10 +454,15 @@ impl AgentOrchestrator {
                             && ctx.mgr.current_generation(&ctx.ag_id).await == expected_gen
                         {
                             let fused_cursor = ctx.eligible_fused_cursor_seq(pending_seq).await;
+                            let eff_src = if pending_src_seq > 0 {
+                                pending_src_seq
+                            } else {
+                                pending_seq
+                            };
                             let cursor_committed = ctx
                                 .ingest_pending_tail_event_with_cursor(
                                     pending,
-                                    pending_src_seq.max(pending_seq),
+                                    eff_src,
                                     fused_cursor,
                                     "coalesced streaming event",
                                 )

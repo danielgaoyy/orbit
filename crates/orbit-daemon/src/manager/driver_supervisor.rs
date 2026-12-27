@@ -543,7 +543,7 @@ impl AgentOrchestrator {
             healed_ag.waiting_on = waiting_on;
             let _ = self
                 .broadcast_tx
-                .send(DaemonBroadcast::TimelineLive(healed_ev));
+                .send(DaemonBroadcast::TimelineLive(healed_ev.into()));
             let _ = self
                 .broadcast_tx
                 .send(DaemonBroadcast::AgentUpdated(healed_ag));

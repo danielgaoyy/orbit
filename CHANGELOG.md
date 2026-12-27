@@ -10,6 +10,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.16.16] - 2026-12-27
+
+### Changed
+- **Full-Stack Memory, CPU, SQLite FTS5, Noise E2EE, Cross-Client UI & Binary Size Overhaul (`orbit-daemon`, `orbit-providers`, `orbit-shim`, `orbit-store`, `orbit-crypto`, `orbit-protocol`, `orbit-relay`, `orbit-client-core`, `orbit-ffi-uniffi`, `orbit-ffi-ohos`, `orbit-cli`, `apps/desktop`, `apps/android`, `apps/ios`)**: ([#383](https://github.com/danielgaoyy/orbit/pull/383))
+  - **Daemon Thread, FD & Background CPU Reduction**: replaced per-workspace `notify::RecommendedWatcher` spawns (`39+` OS threads & `120+` inotify/anon FDs) with a single multiplexed `WorkspaceWatcherHub`, gated Antigravity idle background history reconciliation behind active session counts and directory mtime deltas, coalesced high-frequency provider subagent progress frames (`80ms`), memoized zero-copy `SharedBroadcast` WebSocket encodings across fan-out subscribers, and added zero-allocation `Cow<str>` JSON text fast paths for Claude Code stream ingestion.
+  - **Zero-Shadow SQLite 3.9+ External-Content FTS5 & Single-Tx Streaming Commits**: migrated `timeline_events_fts` and `client_timeline_fts` to zero-storage view-backed external-content FTS5 (`*_fts_src`, eliminating duplicate `*_fts_content` shadow tables while preserving SQLite `3.9+` compatibility and `PRAGMA user_version = 6`), fused streaming `timeline_events` appends with savepoint-isolated `shim_cursor` advancement into a single `IMMEDIATE` WAL transaction, and added 30-minute idle WAL checkpoint / `PRAGMA optimize` / bounded incremental vacuum maintenance.
+  - **Headless `orbit-client-core`, FFI & Cross-Client UI Throughput**: decoupled `SidebarViewCache` invalidation from streaming-only revisions, added event-driven 60ms `ReplicaWriter` micro-batch coalescing with deterministic thread join on `OrbitAppCore::drop`, capped active RAM media cache under memory pressure, unlocked 3-phase versioned `(epoch, seq)` streaming markdown parsing, bounded `syntect` (`2048 B/line`) and `similar::TextDiff` (`80ms`/`15ms`) budgets, eliminated duplicate `StageTurn.timeline` vectors on segmented Desktop/Mobile bridges, attached/disposed xterm `WebglAddon` dynamically per active visible tab with 128 KiB tail retention, switched Desktop stage history pagination and incremental delta pulls to event-driven signals, and moved mobile image URL resolution and throttled `HostChanged` / `markAgentSeen` work off UI stutter paths.
+  - **In-Place Noise E2EE, Batched Relay & `-15.5%` Static Binary Slimming**: eliminated `131 KiB/conn` scratch buffers in `orbit-crypto` via pre-validated in-place chunk sealing/opening, added `< 192 B` raw JSON fast-path framing on `encode_e2ee(true)`, batched 32-frame WebSocket flushes with 2 MiB worker stacks in `orbit-relay`, gated `diagram-renderer` (`resvg`/`tiny-skia`) out of standalone `orbit-cli`, and enabled `codegen-units = 1` on `[profile.release]` (shrinking the Linux `x86_64` `orbit` binary by `~9.0 MB` / `-15.5%`).
+
+### Fixed
+- **OverlayFS `/btw` Scratch Leak Cleanup & Turn-Spill / Startup-Status Races (`orbit-shim`, `orbit-providers`, `orbit-daemon`)**: cleaned up ephemeral `orbit-side-*` overlayfs scratch directories on `Drop` and daemon startup, bounded unlocked Phase C2 `.jsonl` turn-spill replay reads by the published `.manifest.json` count, and suppressed transient startup `Idle` flickers before an `Initializing` session's first prompt dispatches ([#383](https://github.com/danielgaoyy/orbit/pull/383)).
+
+---
+
 ## [0.16.15] - 2026-12-25
 
 ### Fixed

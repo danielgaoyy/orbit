@@ -1148,7 +1148,7 @@ pub(crate) fn code_highlight_cache_contains(lang: &str, code: &str) -> bool {
 pub const MAX_WORKSPACE_HIGHLIGHT_LINES: usize = 250;
 /// Maximum byte length of a single line passed to `syntect` regex grammar parsing.
 /// Longer lines (e.g. minified JS/JSON bundles) gracefully fall back to a plain-text span in O(1) time.
-pub const MAX_HIGHLIGHT_LINE_BYTES: usize = 4_096;
+pub const MAX_HIGHLIGHT_LINE_BYTES: usize = 2_048;
 /// Strict per-line regex budget for `syntect` inside bounded preview highlighting so 4 KiB
 /// minified/long-identifier lines never trigger 10–100 ms regex backtracking.
 pub const MAX_SYNTECT_REGEX_LINE_BYTES: usize = 1_024;

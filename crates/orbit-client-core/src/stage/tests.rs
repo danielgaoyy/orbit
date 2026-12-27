@@ -5093,3 +5093,89 @@ fn primary_conversation_hides_peer_messages_inline_and_coalesces_adjacent_work()
         "hidden peer_message must not create an outline rail anchor"
     );
 }
+
+#[test]
+fn stage_turn_clone_modes_strip_redundant_projections_without_losing_metadata() {
+    let items = vec![
+        TimelineItemView::UserPrompt {
+            seq: 1,
+            turn_id: Some("t1".into()),
+            message_id: "p1".into(),
+            text: "Explain the build".into(),
+            display_text: "Explain the build".into(),
+            slash_directive: None,
+            badges: Vec::new(),
+            inferred_badges: Vec::new(),
+            blocks: Vec::new(),
+            timestamp_ms: Some(1_000),
+        },
+        make_tool(
+            2,
+            ToolCallStatus::Completed,
+            "Ran cargo check",
+            ToolCallDetail::Shell {
+                command: "cargo check".into(),
+                cwd: Some("/repo".into()),
+                exit_code: Some(0),
+                output_preview: Some("Finished".into()),
+            },
+            Vec::new(),
+            2_000,
+        ),
+        TimelineItemView::AssistantMessage {
+            seq: 3,
+            turn_id: Some("t1".into()),
+            item_id: "a1".into(),
+            text: "Build succeeded.".into(),
+            streaming: false,
+            blocks: crate::render::parse_markdown_blocks("Build **succeeded**.", false),
+            timestamp_ms: Some(3_500),
+        },
+    ];
+
+    let (turns, _, _, _) = process_timeline_for_stage(&items, Some("/repo"));
+    assert_eq!(turns.len(), 1);
+    let base = &turns[0];
+    assert_eq!(base.folded_steps.len(), 1);
+    assert!(base.terminal_reply.is_some());
+
+    let full = base.clone_indexed_with_mode(7, StageTurnCloneMode::Full);
+    assert_eq!(full.turn_index, 7);
+    assert_eq!(full.folded_steps.len(), 1);
+    assert!(matches!(
+        full.terminal_reply.as_ref(),
+        Some(TimelineItemView::AssistantMessage { blocks, .. }) if !blocks.is_empty()
+    ));
+
+    let desktop = base.clone_indexed_with_mode(7, StageTurnCloneMode::DesktopSegmented);
+    assert_eq!(desktop.turn_index, 7);
+    assert!(
+        desktop.folded_steps.is_empty(),
+        "DesktopSegmented must omit duplicate folded_steps"
+    );
+    match desktop.terminal_reply.as_ref() {
+        Some(TimelineItemView::AssistantMessage {
+            seq,
+            text,
+            blocks,
+            timestamp_ms,
+            ..
+        }) => {
+            assert_eq!(*seq, 3);
+            assert_eq!(text, "Build succeeded.");
+            assert_eq!(*timestamp_ms, Some(3_500));
+            assert!(
+                blocks.is_empty(),
+                "DesktopSegmented must strip duplicate RichBlockView AST from terminal_reply"
+            );
+        }
+        other => panic!("expected metadata-only terminal_reply, got {other:?}"),
+    }
+    assert_eq!(desktop.live_segments.len(), 2);
+
+    let mobile = base.clone_indexed_with_mode(7, StageTurnCloneMode::MobileSegmented);
+    assert_eq!(mobile.turn_index, 7);
+    assert!(mobile.folded_steps.is_empty());
+    assert!(mobile.terminal_reply.is_none());
+    assert_eq!(mobile.live_segments.len(), 2);
+}

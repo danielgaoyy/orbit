@@ -23,17 +23,17 @@ impl CachedAgentStage {
     }
 
     // A reused turn can shift when older history arrives. Stamp the outgoing copy only.
-    fn indexed_turns(&self, range: std::ops::Range<usize>) -> Vec<StageTurnView> {
+    fn indexed_turns_with_mode(
+        &self,
+        range: std::ops::Range<usize>,
+        mode: stage::StageTurnCloneMode,
+    ) -> Vec<StageTurnView> {
         self.turns
             .iter()
             .enumerate()
             .take(range.end)
             .skip(range.start)
-            .map(|(idx, turn)| {
-                let mut view = (**turn).clone();
-                view.turn_index = idx as u32;
-                view
-            })
+            .map(|(idx, turn)| turn.clone_indexed_with_mode(idx as u32, mode))
             .collect()
     }
 
@@ -89,10 +89,27 @@ impl OrbitAppCore {
     }
 
     pub fn agent_stage(&self, host_id: &str, agent_id: &str) -> stage::AgentStageView {
+        self.agent_stage_with_mode(host_id, agent_id, stage::StageTurnCloneMode::Full)
+    }
+
+    pub fn agent_stage_for_mobile(&self, host_id: &str, agent_id: &str) -> stage::AgentStageView {
+        self.agent_stage_with_mode(
+            host_id,
+            agent_id,
+            stage::StageTurnCloneMode::MobileSegmented,
+        )
+    }
+
+    fn agent_stage_with_mode(
+        &self,
+        host_id: &str,
+        agent_id: &str,
+        mode: stage::StageTurnCloneMode,
+    ) -> stage::AgentStageView {
         self.ensure_stage_fresh_and_read(host_id, agent_id, |agent, cached| match cached {
             Some(c) => {
                 let active_turn_key = c.active_turn_key(agent);
-                let mut turns = c.indexed_turns(0..c.turns.len());
+                let mut turns = c.indexed_turns_with_mode(0..c.turns.len(), mode);
                 Self::apply_foreground_trailing_anchor(
                     &mut turns,
                     active_turn_key.as_deref(),
@@ -135,6 +152,22 @@ impl OrbitAppCore {
         self.agent_stage_delta_with_options(host_id, agent_id, since_revision, None, None)
     }
 
+    pub fn agent_stage_delta_for_mobile(
+        &self,
+        host_id: &str,
+        agent_id: &str,
+        since_revision: u64,
+    ) -> stage::AgentStageDeltaView {
+        self.read_stage_delta(
+            host_id,
+            agent_id,
+            since_revision,
+            None,
+            DeltaWindow::Absolute { tail_limit: None },
+            stage::StageTurnCloneMode::MobileSegmented,
+        )
+    }
+
     pub fn agent_stage_delta_with_aux(
         &self,
         host_id: &str,
@@ -148,6 +181,23 @@ impl OrbitAppCore {
             since_revision,
             since_aux_revision,
             None,
+        )
+    }
+
+    pub fn agent_stage_delta_with_aux_for_mobile(
+        &self,
+        host_id: &str,
+        agent_id: &str,
+        since_revision: u64,
+        since_aux_revision: Option<u64>,
+    ) -> stage::AgentStageDeltaView {
+        self.read_stage_delta(
+            host_id,
+            agent_id,
+            since_revision,
+            since_aux_revision,
+            DeltaWindow::Absolute { tail_limit: None },
+            stage::StageTurnCloneMode::MobileSegmented,
         )
     }
 
@@ -167,6 +217,27 @@ impl OrbitAppCore {
             DeltaWindow::Absolute {
                 tail_limit: tail_turn_limit.filter(|&n| n > 0),
             },
+            stage::StageTurnCloneMode::Full,
+        )
+    }
+
+    pub fn agent_stage_delta_for_desktop(
+        &self,
+        host_id: &str,
+        agent_id: &str,
+        since_revision: u64,
+        since_aux_revision: Option<u64>,
+        tail_turn_limit: Option<usize>,
+    ) -> stage::AgentStageDeltaView {
+        self.read_stage_delta(
+            host_id,
+            agent_id,
+            since_revision,
+            since_aux_revision,
+            DeltaWindow::Absolute {
+                tail_limit: tail_turn_limit.filter(|&n| n > 0),
+            },
+            stage::StageTurnCloneMode::DesktopSegmented,
         )
     }
 
@@ -174,13 +245,29 @@ impl OrbitAppCore {
         &self,
         req: &crate::contract::AgentStageDeltaRequest,
     ) -> stage::AgentStageDeltaView {
-        self.agent_stage_delta_windowed(
+        self.agent_stage_delta_windowed_with_mode(
             &req.host_id,
             &req.agent_id,
             req.since_revision,
             req.since_aux_revision,
             req.turn_limit,
             req.since_window_start_turn_index,
+            stage::StageTurnCloneMode::Full,
+        )
+    }
+
+    pub fn agent_stage_delta_by_request_for_mobile(
+        &self,
+        req: &crate::contract::AgentStageDeltaRequest,
+    ) -> stage::AgentStageDeltaView {
+        self.agent_stage_delta_windowed_with_mode(
+            &req.host_id,
+            &req.agent_id,
+            req.since_revision,
+            req.since_aux_revision,
+            req.turn_limit,
+            req.since_window_start_turn_index,
+            stage::StageTurnCloneMode::MobileSegmented,
         )
     }
 
@@ -193,12 +280,36 @@ impl OrbitAppCore {
         turn_limit: Option<u32>,
         since_window_start_turn_index: Option<u32>,
     ) -> stage::AgentStageDeltaView {
+        self.agent_stage_delta_windowed_with_mode(
+            host_id,
+            agent_id,
+            since_revision,
+            since_aux_revision,
+            turn_limit,
+            since_window_start_turn_index,
+            stage::StageTurnCloneMode::Full,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn agent_stage_delta_windowed_with_mode(
+        &self,
+        host_id: &str,
+        agent_id: &str,
+        since_revision: u64,
+        since_aux_revision: Option<u64>,
+        turn_limit: Option<u32>,
+        since_window_start_turn_index: Option<u32>,
+        mode: stage::StageTurnCloneMode,
+    ) -> stage::AgentStageDeltaView {
         let Some(limit) = turn_limit.filter(|&n| n > 0) else {
-            return self.agent_stage_delta_with_aux(
+            return self.read_stage_delta(
                 host_id,
                 agent_id,
                 since_revision,
                 since_aux_revision,
+                DeltaWindow::Absolute { tail_limit: None },
+                mode,
             );
         };
         self.read_stage_delta(
@@ -210,6 +321,7 @@ impl OrbitAppCore {
                 limit: limit as usize,
                 previous_start: since_window_start_turn_index.map(|n| n as usize),
             },
+            mode,
         )
     }
 
@@ -220,6 +332,7 @@ impl OrbitAppCore {
         since_revision: u64,
         since_aux_revision: Option<u64>,
         window: DeltaWindow,
+        mode: stage::StageTurnCloneMode,
     ) -> stage::AgentStageDeltaView {
         let mut delta = self.ensure_stage_fresh_and_read(host_id, agent_id, |agent, cached| {
             let Some(c) = cached else {
@@ -287,7 +400,7 @@ impl OrbitAppCore {
             };
             let aux_unchanged = !reset && since_aux_revision == Some(c.aux_revision);
             let active_turn_key = c.active_turn_key(agent);
-            let mut changed_turns = c.indexed_turns(changed_from..total);
+            let mut changed_turns = c.indexed_turns_with_mode(changed_from..total, mode);
             Self::apply_foreground_trailing_anchor(
                 &mut changed_turns,
                 active_turn_key.as_deref(),
@@ -343,6 +456,55 @@ impl OrbitAppCore {
         start_turn_index: usize,
         count: usize,
     ) -> Vec<stage::StageTurnView> {
+        self.agent_stage_turns_slice_with_mode(
+            host_id,
+            agent_id,
+            start_turn_index,
+            count,
+            stage::StageTurnCloneMode::Full,
+        )
+    }
+
+    pub fn agent_stage_turns_slice_for_desktop(
+        &self,
+        host_id: &str,
+        agent_id: &str,
+        start_turn_index: usize,
+        count: usize,
+    ) -> Vec<stage::StageTurnView> {
+        self.agent_stage_turns_slice_with_mode(
+            host_id,
+            agent_id,
+            start_turn_index,
+            count,
+            stage::StageTurnCloneMode::DesktopSegmented,
+        )
+    }
+
+    pub fn agent_stage_turns_slice_for_mobile(
+        &self,
+        host_id: &str,
+        agent_id: &str,
+        start_turn_index: usize,
+        count: usize,
+    ) -> Vec<stage::StageTurnView> {
+        self.agent_stage_turns_slice_with_mode(
+            host_id,
+            agent_id,
+            start_turn_index,
+            count,
+            stage::StageTurnCloneMode::MobileSegmented,
+        )
+    }
+
+    fn agent_stage_turns_slice_with_mode(
+        &self,
+        host_id: &str,
+        agent_id: &str,
+        start_turn_index: usize,
+        count: usize,
+        mode: stage::StageTurnCloneMode,
+    ) -> Vec<stage::StageTurnView> {
         if count == 0 {
             return Vec::new();
         }
@@ -350,7 +512,10 @@ impl OrbitAppCore {
             let Some(c) = cached else {
                 return Vec::new();
             };
-            c.indexed_turns(start_turn_index..start_turn_index.saturating_add(count))
+            c.indexed_turns_with_mode(
+                start_turn_index..start_turn_index.saturating_add(count),
+                mode,
+            )
         })
     }
 
@@ -361,6 +526,28 @@ impl OrbitAppCore {
     pub fn agent_stage_prepend_delta(
         &self,
         req: &crate::contract::AgentStagePrependRequest,
+    ) -> stage::AgentStagePrependDeltaView {
+        self.agent_stage_prepend_delta_with_mode(req, stage::StageTurnCloneMode::Full)
+    }
+
+    pub fn agent_stage_prepend_delta_for_desktop(
+        &self,
+        req: &crate::contract::AgentStagePrependRequest,
+    ) -> stage::AgentStagePrependDeltaView {
+        self.agent_stage_prepend_delta_with_mode(req, stage::StageTurnCloneMode::DesktopSegmented)
+    }
+
+    pub fn agent_stage_prepend_delta_for_mobile(
+        &self,
+        req: &crate::contract::AgentStagePrependRequest,
+    ) -> stage::AgentStagePrependDeltaView {
+        self.agent_stage_prepend_delta_with_mode(req, stage::StageTurnCloneMode::MobileSegmented)
+    }
+
+    fn agent_stage_prepend_delta_with_mode(
+        &self,
+        req: &crate::contract::AgentStagePrependRequest,
+        mode: stage::StageTurnCloneMode,
     ) -> stage::AgentStagePrependDeltaView {
         let host_id = req.host_id.as_str();
         let agent_id = req.agent_id.as_str();
@@ -469,7 +656,7 @@ impl OrbitAppCore {
                 return fallback(active_turn_key);
             }
 
-            let mut prepended_turns = c.indexed_turns(0..head_slice_end);
+            let mut prepended_turns = c.indexed_turns_with_mode(0..head_slice_end, mode);
             let tail_replace_from = if replace_head_count == 0 {
                 c.first_changed_turn(req.since_revision)
             } else {
@@ -492,7 +679,7 @@ impl OrbitAppCore {
                     total
                 }
             };
-            let mut tail_changed_turns = c.indexed_turns(tail_replace_from..total);
+            let mut tail_changed_turns = c.indexed_turns_with_mode(tail_replace_from..total, mode);
             if head_slice_end == total {
                 Self::apply_foreground_trailing_anchor(
                     &mut prepended_turns,

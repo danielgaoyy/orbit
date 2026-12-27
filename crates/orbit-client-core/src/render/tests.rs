@@ -1603,3 +1603,23 @@ fn streaming_multiline_directives_and_intraword_stars_never_leak_or_false_italic
         }
     }
 }
+
+#[test]
+fn diff_two_texts_timeout_and_oversized_line_highlight_stay_bounded() {
+    let long_minified_line = format!("const payload = \"{}\";", "a".repeat(3_000));
+    let lines = highlight_code_lines_capped("js", &long_minified_line, 50);
+    assert_eq!(lines.len(), 1);
+    assert_eq!(
+        lines[0].tokens.len(),
+        1,
+        ">2 KiB single-line minified JS must bypass syntect regex tokenization in O(1)"
+    );
+    assert_eq!(lines[0].tokens[0].text, long_minified_line);
+
+    let old_doc: String = (0..2_000).map(|i| format!("old_line_{i}\n")).collect();
+    let new_doc: String = (0..2_000).map(|i| format!("new_line_{i}\n")).collect();
+    let view = diff_two_texts("src/huge.rs", &old_doc, &new_doc);
+    assert_eq!(view.additions, 2_000);
+    assert_eq!(view.deletions, 2_000);
+    assert!(view.lines.len() <= MAX_RENDERED_DIFF_LINES_PER_FILE + 1);
+}

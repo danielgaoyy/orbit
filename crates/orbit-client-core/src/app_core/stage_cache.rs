@@ -800,8 +800,8 @@ impl OrbitAppCore {
                     event_to_item_idx,
                     turns: next_turns,
                     turn_item_starts: next_turn_item_starts,
-                    turn_ids_by_turn,
-                    turn_id_to_indices,
+                    turn_ids_by_turn: Arc::new(turn_ids_by_turn),
+                    turn_id_to_indices: Arc::new(turn_id_to_indices),
                     pending_permissions: Arc::new(pending_permissions),
                     pending_questions: Arc::new(pending_questions),
                     pending_plan_approval: Arc::new(pending_plan_approval),
@@ -1544,8 +1544,8 @@ mod tests {
             .expect("stage cache present");
         let (rebuilt_ids_by_turn, rebuilt_id_to_indices) =
             turns::build_turn_id_lookup(&cached.turns);
-        assert_eq!(cached.turn_ids_by_turn, rebuilt_ids_by_turn);
-        assert_eq!(cached.turn_id_to_indices, rebuilt_id_to_indices);
+        assert_eq!(*cached.turn_ids_by_turn, rebuilt_ids_by_turn);
+        assert_eq!(*cached.turn_id_to_indices, rebuilt_id_to_indices);
 
         let full_rebuilt =
             stage::process_timeline_turns_slice_borrowed(&cached.items, 0, 0, Some("/tmp"), false);

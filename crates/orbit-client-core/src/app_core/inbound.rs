@@ -153,6 +153,8 @@ impl OrbitAppCore {
         let mut mesh_auth_failed_peers: Vec<String> = Vec::new();
         let mut mesh_online_peers: Vec<String> = Vec::new();
         let mut schedule_vault_refresh = false;
+        let mut bump_sidebar_data_rev = false;
+        let mut deferred_side_question_work: Vec<DeferredSideQuestionWork> = Vec::new();
         let mut replica_ops: Vec<ReplicaWriteOp> = Vec::new();
         let mut ancestor_seeds_to_dirty: Vec<(String, String)> = Vec::new();
         let mut push_ancestor_seed = |parent_host: Option<&str>, parent_id: &str| {
@@ -1597,6 +1599,9 @@ impl OrbitAppCore {
                         && live_seq > ag.latest_seq
                     {
                         ag.latest_seq = live_seq;
+                        if ag.archived_at.is_some() || !ag.status.is_foreground_busy() {
+                            bump_sidebar_data_rev = true;
+                        }
                     }
                     if state.evicted_timelines.contains(&agent_id)
                         && !state.timelines.contains_key(&agent_id)
@@ -2235,8 +2240,10 @@ impl OrbitAppCore {
                     let req_id_str = request_id.to_string();
                     match *event {
                         P::TextDelta { text_delta } => {
-                            if let Some(st) = state.pending_side_questions.get_mut(&request_id) {
-                                st.push_text_delta(&req_id_str, text_delta);
+                            if let Some(st) = state.pending_side_questions.get_mut(&request_id)
+                                && let Some(work) = st.stage_text_delta(&req_id_str, text_delta)
+                            {
+                                deferred_side_question_work.push(work);
                             }
                         }
                         P::Done {
@@ -2246,7 +2253,13 @@ impl OrbitAppCore {
                             usage,
                         } => {
                             if let Some(st) = state.pending_side_questions.remove(&request_id) {
-                                st.finish(&req_id_str, full_text, error, cancelled, usage);
+                                deferred_side_question_work.push(st.prepare_finish(
+                                    &req_id_str,
+                                    full_text,
+                                    error,
+                                    cancelled,
+                                    usage,
+                                ));
                             }
                         }
                         other => {
@@ -2311,8 +2324,10 @@ impl OrbitAppCore {
                     request_id,
                     text_delta,
                 } => {
-                    if let Some(st) = state.pending_side_questions.get_mut(&request_id) {
-                        st.push_text_delta(&request_id.to_string(), text_delta);
+                    if let Some(st) = state.pending_side_questions.get_mut(&request_id)
+                        && let Some(work) = st.stage_text_delta(&request_id.to_string(), text_delta)
+                    {
+                        deferred_side_question_work.push(work);
                     }
                 }
                 WireMessage::SideQuestionDone {
@@ -2321,7 +2336,13 @@ impl OrbitAppCore {
                     error,
                 } => {
                     if let Some(st) = state.pending_side_questions.remove(&request_id) {
-                        st.finish(&request_id.to_string(), full_text, error, false, None);
+                        deferred_side_question_work.push(st.prepare_finish(
+                            &request_id.to_string(),
+                            full_text,
+                            error,
+                            false,
+                            None,
+                        ));
                     }
                 }
                 WireMessage::TerminalsSnapshot { terminals, .. } => {
@@ -3006,6 +3027,13 @@ impl OrbitAppCore {
                 let keep = state.active_timeline_agent_id.clone().unwrap_or_default();
                 state.enforce_memory_cache_bounds(&keep);
             }
+        }
+
+        if bump_sidebar_data_rev {
+            self.sidebar_data_revision.fetch_add(1, Ordering::SeqCst);
+        }
+        for work in deferred_side_question_work {
+            work.execute();
         }
 
         if schedule_vault_refresh {

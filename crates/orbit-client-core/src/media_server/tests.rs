@@ -406,3 +406,63 @@ async fn loopback_media_http_supports_keep_alive_across_multiple_requests() {
 
     let _ = tokio::fs::remove_dir_all(&dir).await;
 }
+
+#[test]
+fn chunk_lru_generation_eviction_and_memory_pressure_trimming() {
+    let server = Arc::new(MediaServerState::new(None));
+    let k0 = ChunkCacheKey {
+        cache_key: "vid".into(),
+        etag: "e1".into(),
+        chunk_idx: 0,
+    };
+    let k1 = ChunkCacheKey {
+        cache_key: "vid".into(),
+        etag: "e1".into(),
+        chunk_idx: 1,
+    };
+    let k2 = ChunkCacheKey {
+        cache_key: "vid".into(),
+        etag: "e1".into(),
+        chunk_idx: 2,
+    };
+
+    let mut lru = ChunkLruCache::with_budget(200);
+    lru.insert(k0.clone(), Arc::new(vec![1u8; 100]));
+    lru.insert(k1.clone(), Arc::new(vec![2u8; 100]));
+    // Touch k0 so k1 becomes least-recently-used via generation bump.
+    assert!(lru.get(&k0).is_some());
+    lru.insert(k2.clone(), Arc::new(vec![3u8; 100]));
+    assert!(
+        lru.get(&k0).is_some(),
+        "recently accessed k0 must stay cached"
+    );
+    assert!(lru.get(&k1).is_none(), "stale k1 must be evicted first");
+    assert!(lru.get(&k2).is_some(), "newly inserted k2 must stay cached");
+
+    server.cache_complete_media(
+        "img_a".into(),
+        "image/png".into(),
+        "e1".into(),
+        vec![9u8; 4096],
+    );
+    {
+        let mut chunks = server.chunk_cache.lock().expect("chunks lock");
+        chunks.insert(k0, Arc::new(vec![7u8; 64 * 1024]));
+        assert_eq!(chunks.total_bytes(), 64 * 1024);
+    }
+    assert_eq!(
+        server.mem_cache.lock().expect("mem lock").total_bytes(),
+        4096
+    );
+
+    server.trim_for_memory_pressure(1);
+    assert_eq!(
+        server
+            .chunk_cache
+            .lock()
+            .expect("chunks lock")
+            .total_bytes(),
+        0
+    );
+    assert_eq!(server.mem_cache.lock().expect("mem lock").total_bytes(), 0);
+}

@@ -1797,6 +1797,8 @@ impl OrbitAppCore {
                 });
             }
         }
+        drop(prefs_guard);
+        drop(hosts_guard);
 
         let inputs: Vec<crate::personal_agent::BriefingHostInput<'_>> = owned_hosts
             .iter()

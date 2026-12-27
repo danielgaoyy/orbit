@@ -140,20 +140,82 @@ impl OrbitAppCore {
         let rev = self.revision.load(Ordering::SeqCst);
         // Hydrate from local SQLite replica OUTSIDE `self.hosts` locks.
         self.prehydrate_timeline_outside_lock(host_id, agent_id);
-        let Ok(mut guard) = self.hosts.write() else {
-            return AgentTimelineDeltaView {
-                revision: rev,
-                host_id: host_id.to_string(),
-                agent: None,
-                latest_seq: since_seq,
-                upserted_items: Vec::new(),
-                resolved_permissions: HashMap::new(),
-                resolved_questions: HashMap::new(),
-                reset: false,
+        // Snapshot under `self.hosts.read()` on the common `!rewound` fast path; if `rewound_agents`
+        // contains `agent_id`, re-acquire `self.hosts.write()` and atomically both remove the flag
+        // and re-snapshot `events` under that same write guard so a concurrent reset between
+        // `read()` drop and `write()` acquisition can never be swallowed (zero TOCTOU gap).
+        type TimelineDeltaSnapshot = (
+            Option<AgentCardView>,
+            Option<String>,
+            stage::AgentMessageRenderContext,
+            Vec<Arc<TimelineEvent>>,
+            u64,
+            bool,
+            Arc<Mutex<StageMarkdownCaches>>,
+        );
+        let extract_snapshot = |guard: &HashMap<String, HostMemoryState>,
+                                host_state: &HostMemoryState| {
+            let has_running_subagents = agent_has_running_subagents(guard, host_id, agent_id);
+            let agent_card = {
+                let prefs_guard = self.thread_prefs.read().ok();
+                let has_armed_cond =
+                    collect_agents_with_armed_timers(host_state).contains(agent_id);
+                let has_active_goal =
+                    collect_agents_with_active_goals(host_state).contains(agent_id);
+                host_state.agents.get(agent_id).map(|a| {
+                    let pref = prefs_guard
+                        .as_ref()
+                        .and_then(|p| p.get(&(host_id.to_string(), a.agent_id.clone())));
+                    let mut card = agent_to_card_view_with_async_state(
+                        a,
+                        pref,
+                        has_running_subagents,
+                        has_armed_cond,
+                        has_active_goal,
+                    );
+                    annotate_agent_card_queue_state(&mut card, host_state);
+                    card
+                })
             };
+            let agent_cwd = agent_card.as_ref().map(|a| a.cwd.clone());
+            let agent_message_context = stage::AgentMessageRenderContext::from_summary_iter(
+                host_state.agents.get(agent_id),
+                host_state.agents.values(),
+            );
+            let timeline = host_state.timelines.get(agent_id);
+            let events = timeline
+                .map(|timeline| timeline.events.clone())
+                .unwrap_or_default();
+            let actual_max_seq = timeline.map_or(0, |timeline| timeline.max_seq);
+            let has_rewound_flag = host_state.rewound_agents.contains(agent_id);
+            let markdown_caches = Arc::clone(&host_state.markdown_caches);
+            (
+                agent_card,
+                agent_cwd,
+                agent_message_context,
+                events,
+                actual_max_seq,
+                has_rewound_flag,
+                markdown_caches,
+            )
         };
-        let has_running_subagents = agent_has_running_subagents(&guard, host_id, agent_id);
-        let Some(host_state) = guard.get_mut(host_id) else {
+
+        let read_snap: Option<TimelineDeltaSnapshot> = {
+            let Ok(guard) = self.hosts.read() else {
+                return AgentTimelineDeltaView {
+                    revision: rev,
+                    host_id: host_id.to_string(),
+                    agent: None,
+                    latest_seq: since_seq,
+                    upserted_items: Vec::new(),
+                    resolved_permissions: HashMap::new(),
+                    resolved_questions: HashMap::new(),
+                    reset: false,
+                };
+            };
+            guard.get(host_id).map(|hs| extract_snapshot(&guard, hs))
+        };
+        let Some(initial_snap) = read_snap else {
             return AgentTimelineDeltaView {
                 revision: rev,
                 host_id: host_id.to_string(),
@@ -166,36 +228,48 @@ impl OrbitAppCore {
             };
         };
 
-        let agent_card = {
-            let prefs_guard = self.thread_prefs.read().ok();
-            let has_armed_cond = collect_agents_with_armed_timers(host_state).contains(agent_id);
-            let has_active_goal = collect_agents_with_active_goals(host_state).contains(agent_id);
-            host_state.agents.get(agent_id).map(|a| {
-                let pref = prefs_guard
-                    .as_ref()
-                    .and_then(|p| p.get(&(host_id.to_string(), a.agent_id.clone())));
-                let mut card = agent_to_card_view_with_async_state(
-                    a,
-                    pref,
-                    has_running_subagents,
-                    has_armed_cond,
-                    has_active_goal,
-                );
-                annotate_agent_card_queue_state(&mut card, host_state);
-                card
-            })
+        let (
+            agent_card,
+            agent_cwd,
+            agent_message_context,
+            events,
+            actual_max_seq,
+            was_rewound,
+            markdown_caches,
+        ) = if initial_snap.5 {
+            let Ok(mut guard) = self.hosts.write() else {
+                return AgentTimelineDeltaView {
+                    revision: rev,
+                    host_id: host_id.to_string(),
+                    agent: None,
+                    latest_seq: since_seq,
+                    upserted_items: Vec::new(),
+                    resolved_permissions: HashMap::new(),
+                    resolved_questions: HashMap::new(),
+                    reset: false,
+                };
+            };
+            let removed = guard
+                .get_mut(host_id)
+                .is_some_and(|hs| hs.rewound_agents.remove(agent_id));
+            let Some(host_state) = guard.get(host_id) else {
+                return AgentTimelineDeltaView {
+                    revision: rev,
+                    host_id: host_id.to_string(),
+                    agent: None,
+                    latest_seq: since_seq,
+                    upserted_items: Vec::new(),
+                    resolved_permissions: HashMap::new(),
+                    resolved_questions: HashMap::new(),
+                    reset: false,
+                };
+            };
+            let mut snap = extract_snapshot(&guard, host_state);
+            snap.5 = removed;
+            snap
+        } else {
+            initial_snap
         };
-        let agent_cwd = agent_card.as_ref().map(|a| a.cwd.clone());
-        let agent_message_context = stage::AgentMessageRenderContext::from_summary_iter(
-            host_state.agents.get(agent_id),
-            host_state.agents.values(),
-        );
-        let timeline = host_state.timelines.get(agent_id);
-        let events = timeline
-            .map(|timeline| timeline.events.clone())
-            .unwrap_or_default();
-        let actual_max_seq = timeline.map_or(0, |timeline| timeline.max_seq);
-        let was_rewound = host_state.rewound_agents.remove(agent_id);
         let needs_reset = was_rewound || (since_seq > 0 && actual_max_seq < since_seq);
         let effective_since_seq = if needs_reset { 0 } else { since_seq };
 
@@ -245,8 +319,6 @@ impl OrbitAppCore {
 
         let mut upserted_items = Vec::new();
         let highlight_floor = events.len().saturating_sub(48);
-        let markdown_caches = Arc::clone(&host_state.markdown_caches);
-        drop(guard);
         for (ev_idx, ev) in events.iter().enumerate() {
             let is_local_notice =
                 ev.seq == 0 && matches!(ev.payload, TimelinePayload::Notice { .. });

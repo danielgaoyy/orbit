@@ -15,6 +15,7 @@ mod tests;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -66,6 +67,10 @@ pub(crate) struct MediaServerState {
     lanes: Arc<MediaLanePool>,
     /// Monotonic local stream identifier used to cancel orphaned remote reads on seek/close.
     next_stream_id: AtomicU64,
+    /// Lazily seeded approximate disk cache byte counter so 256 KiB chunk writes only trigger full
+    /// `read_dir` + `metadata()` eviction scans when crossing the 512 MiB ceiling.
+    disk_cache_bytes: AtomicU64,
+    disk_cache_seeded: OnceLock<()>,
 }
 
 impl MediaServerState {
@@ -80,6 +85,32 @@ impl MediaServerState {
             meta_cache: Mutex::new(RemoteMediaMetaCache::default()),
             lanes: Arc::new(MediaLanePool::default()),
             next_stream_id: AtomicU64::new(1),
+            disk_cache_bytes: AtomicU64::new(0),
+            disk_cache_seeded: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn trim_for_memory_pressure(&self, level: u8) {
+        if level >= 1 {
+            if let Ok(mut chunks) = self.chunk_cache.lock() {
+                chunks.clear();
+            }
+            if let Ok(mut mem) = self.mem_cache.lock() {
+                mem.clear();
+            }
+            if let Ok(mut meta) = self.meta_cache.lock() {
+                meta.clear();
+            }
+        } else {
+            if let Ok(mut chunks) = self.chunk_cache.lock() {
+                chunks.trim_to_fraction(4);
+            }
+            if let Ok(mut mem) = self.mem_cache.lock() {
+                mem.trim_to_fraction(2);
+            }
+            if let Ok(mut meta) = self.meta_cache.lock() {
+                meta.evict_expired();
+            }
         }
     }
 

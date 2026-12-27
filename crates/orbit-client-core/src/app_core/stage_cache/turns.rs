@@ -196,18 +196,6 @@ pub(super) fn reproject_changed_turns(
     };
     cached.turns.truncate(replace_from_turn_idx);
     cached.turn_item_starts.truncate(replace_from_turn_idx);
-    for removed_ids in cached.turn_ids_by_turn.drain(replace_from_turn_idx..) {
-        for id in removed_ids {
-            if let Some(indices) = cached.turn_id_to_indices.get_mut(&id) {
-                while indices.last().is_some_and(|&i| i >= replace_from_turn_idx) {
-                    indices.pop();
-                }
-                if indices.is_empty() {
-                    cached.turn_id_to_indices.remove(&id);
-                }
-            }
-        }
-    }
 
     let sliced = stage::process_timeline_turns_slice_borrowed(
         &cached.items,
@@ -216,19 +204,43 @@ pub(super) fn reproject_changed_turns(
         cwd,
         split_finish_reports,
     );
-    let base_new_idx = cached.turns.len();
-    for (offset, turn) in sliced.turns.into_iter().enumerate() {
-        let idx = base_new_idx + offset;
-        let ids = collect_turn_ids_for_stage_turn(&turn);
-        for id in &ids {
-            cached
-                .turn_id_to_indices
-                .entry(id.clone())
-                .or_default()
-                .push(idx);
+    // Fast-path for 33ms single-tail-turn streaming deltas: when replacing only the active tail
+    // turn with 1 turn carrying the exact same `turn_id` set, `turn_ids_by_turn` and
+    // `turn_id_to_indices` are 100% invariant — skip `Arc::make_mut` deep-cloning entirely!
+    let single_tail_turn_ids_unchanged = sliced.turns.len() == 1
+        && replace_from_turn_idx + 1 == cached.turn_ids_by_turn.len()
+        && collect_turn_ids_for_stage_turn(&sliced.turns[0])
+            == cached.turn_ids_by_turn[replace_from_turn_idx];
+
+    if single_tail_turn_ids_unchanged {
+        for turn in sliced.turns {
+            cached.turns.push(Arc::new(turn));
         }
-        cached.turn_ids_by_turn.push(ids);
-        cached.turns.push(Arc::new(turn));
+    } else {
+        let turn_ids_by_turn = Arc::make_mut(&mut cached.turn_ids_by_turn);
+        let turn_id_to_indices = Arc::make_mut(&mut cached.turn_id_to_indices);
+        for removed_ids in turn_ids_by_turn.drain(replace_from_turn_idx..) {
+            for id in removed_ids {
+                if let Some(indices) = turn_id_to_indices.get_mut(&id) {
+                    while indices.last().is_some_and(|&i| i >= replace_from_turn_idx) {
+                        indices.pop();
+                    }
+                    if indices.is_empty() {
+                        turn_id_to_indices.remove(&id);
+                    }
+                }
+            }
+        }
+        let base_new_idx = cached.turns.len();
+        for (offset, turn) in sliced.turns.into_iter().enumerate() {
+            let idx = base_new_idx + offset;
+            let ids = collect_turn_ids_for_stage_turn(&turn);
+            for id in &ids {
+                turn_id_to_indices.entry(id.clone()).or_default().push(idx);
+            }
+            turn_ids_by_turn.push(ids);
+            cached.turns.push(Arc::new(turn));
+        }
     }
     cached.turn_item_starts.extend(sliced.turn_item_starts);
     replace_from_turn_idx

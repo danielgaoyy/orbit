@@ -166,7 +166,12 @@ impl MediaServerState {
 
         // Remote host: hit RAM/disk cache first for instant 0-RTT download.
         let cache_key = compute_cache_key(host_id, cwd, trimmed);
-        if let Some(blob) = self.mem_cache.lock().ok().and_then(|g| g.get(&cache_key)) {
+        if let Some(blob) = self
+            .mem_cache
+            .lock()
+            .ok()
+            .and_then(|mut g| g.get(&cache_key))
+        {
             tokio::fs::write(tmp_path, &blob.bytes)
                 .await
                 .map_err(|e| format!("failed to write cached media: {e}"))?;

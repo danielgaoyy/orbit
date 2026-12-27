@@ -1448,6 +1448,7 @@ while True:
         with open(log_path, "a", encoding="utf-8") as f:
             f.write(json.dumps({"id": req_id, "text": text}) + "\n")
         if "PROMPT_A_R19_POW" in text:
+            wait_file("emit_pow")
             emit({
                 "jsonrpc": "2.0",
                 "method": "session/update",
@@ -1855,6 +1856,7 @@ while True:
         )
         .await
         .expect("send A 01a");
+        std::fs::write(ctrl.join("emit_pow"), "1").expect("emit_pow 01a");
         for _ in 0..150 {
             if count_peer_prompts(&ctrl).0 == 1
                 && matches!(

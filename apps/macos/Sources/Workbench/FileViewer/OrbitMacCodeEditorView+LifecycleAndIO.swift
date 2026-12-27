@@ -56,8 +56,8 @@ extension OrbitMacCodeEditorView {
         showReloadDiscardConfirm = false
         diagnostics = []
         isDiagnosticsDrawerOpen = false
-        documentBox.highlightedLines = []
-        documentBox.highlightedByLineNumber = [:]
+        documentBox.highlightedLineSlots = []
+        documentBox.hasPendingLineCountShift = false
         documentBox.completedHighlightChunks = []
         documentBox.inFlightHighlightChunks = []
         documentBox.cachedGitMarkersKey = ""
@@ -254,7 +254,8 @@ extension OrbitMacCodeEditorView {
         }
         clearFimGhost()
 
-        documentBox.highlightedByLineNumber.removeAll(keepingCapacity: true)
+        documentBox.highlightedLineSlots = Array(repeating: nil, count: starts.count)
+        documentBox.hasPendingLineCountShift = false
         documentBox.completedHighlightChunks.removeAll()
         documentBox.inFlightHighlightChunks.removeAll()
         progressiveChunksTask?.cancel()
@@ -267,7 +268,9 @@ extension OrbitMacCodeEditorView {
             var maxPreHighlightedLine = 0
             for line in file.highlightedLines {
                 let ln = Int(line.lineNumber)
-                documentBox.highlightedByLineNumber[ln] = line
+                if ln >= 1 && ln <= documentBox.highlightedLineSlots.count {
+                    documentBox.highlightedLineSlots[ln - 1] = line
+                }
                 if ln > maxPreHighlightedLine { maxPreHighlightedLine = ln }
             }
             let chunkSize = OrbitCodeEditorLogic.syntaxHighlightChunkSize
@@ -277,7 +280,6 @@ extension OrbitMacCodeEditorView {
                     documentBox.completedHighlightChunks.insert(c)
                 }
             }
-            documentBox.highlightedLines = file.highlightedLines
             if shouldHighlightCodeNow {
                 highlightRevision &+= 1
                 let totalLines = starts.count
@@ -325,8 +327,12 @@ extension OrbitMacCodeEditorView {
 
         if isDirty {
             guard totalLines > OrbitCodeEditorLogic.largeFileLineThreshold else { return }
-            let missingVisible = !documentBox.highlightedByLineNumber.keys.contains(visibleLines.lowerBound)
-                || !documentBox.highlightedByLineNumber.keys.contains(min(totalLines, visibleLines.upperBound))
+            let loIdx = max(0, visibleLines.lowerBound - 1)
+            let hiIdx = max(0, min(totalLines, visibleLines.upperBound) - 1)
+            let slots = documentBox.highlightedLineSlots
+            let missingVisible = loIdx >= slots.count
+                || hiIdx >= slots.count
+                || (loIdx <= hiIdx && slots[loIdx...hiIdx].contains(where: { $0 == nil }))
             if missingVisible {
                 scheduleSyntaxHighlight(immediate: false)
             }
@@ -438,16 +444,23 @@ extension OrbitMacCodeEditorView {
             return
         }
 
+        if documentBox.highlightedLineSlots.count < totalLines {
+            documentBox.highlightedLineSlots.append(
+                contentsOf: repeatElement(nil, count: totalLines - documentBox.highlightedLineSlots.count)
+            )
+        }
         let offset = UInt32(startLine - 1)
         for line in highlighted.lines {
             let shiftedNum = offset + line.lineNumber
-            let shiftedLine = FfiHighlightedLine(lineNumber: shiftedNum, tokens: line.tokens)
-            documentBox.highlightedByLineNumber[Int(shiftedNum)] = shiftedLine
+            let slotIdx = Int(shiftedNum) - 1
+            if slotIdx >= 0 && slotIdx < documentBox.highlightedLineSlots.count {
+                documentBox.highlightedLineSlots[slotIdx] = FfiHighlightedLine(
+                    lineNumber: shiftedNum,
+                    tokens: line.tokens
+                )
+            }
         }
         documentBox.completedHighlightChunks.insert(chunkIndex)
-        documentBox.highlightedLines = documentBox.highlightedByLineNumber.keys.sorted().compactMap {
-            documentBox.highlightedByLineNumber[$0]
-        }
 
         // Only trigger a SwiftUI/AppKit repaint when the chunk overlaps visible lines + overscan.
         let overscan = OrbitCodeEditorLogic.highlightViewportOverscanLines
@@ -630,30 +643,38 @@ extension OrbitMacCodeEditorView {
         symbolOutlineQuery = ""
         isSymbolOutlineOpen = true
         symbolOutlineFieldFocused = true
+        symbolOutlineIsFromLsp = false
 
         let snapshotText = documentBox.text
         let targetPath = normalizedRelPath
         let lang = resolvedLanguageIdentifier()
-        symbolOutlineItems = OrbitCodeEditorSymbolOutlineLogic.extractFallbackSymbols(
-            from: snapshotText,
-            path: targetPath,
-            language: lang
-        )
-        symbolOutlineIsFromLsp = false
-
         isLoadingSymbols = true
         symbolOutlineTask?.cancel()
         let activeDocPath = path
         let sc = scope
         symbolOutlineTask = Task { @MainActor in
             defer { isLoadingSymbols = false }
+            let fallbackSymbols = await OrbitCoreExecutor.shared.run(lane: .utility) {
+                OrbitCodeEditorSymbolOutlineLogic.extractFallbackSymbols(
+                    from: snapshotText,
+                    path: targetPath,
+                    language: lang
+                )
+            }
+            guard !Task.isCancelled, documentBox.activePath == activeDocPath else { return }
+            if !symbolOutlineIsFromLsp {
+                symbolOutlineItems = fallbackSymbols
+            }
             guard let json = await store.queryLspDocumentSymbolsJson(
                 path: targetPath,
                 hostId: sc.hostId,
                 cwd: sc.effectiveCwd
             ) else { return }
             guard !Task.isCancelled, documentBox.activePath == activeDocPath else { return }
-            let lspSymbols = OrbitCodeEditorSymbolOutlineLogic.parseLspSymbols(fromJson: json, currentPath: targetPath)
+            let lspSymbols = await OrbitCoreExecutor.shared.run(lane: .utility) {
+                OrbitCodeEditorSymbolOutlineLogic.parseLspSymbols(fromJson: json, currentPath: targetPath)
+            }
+            guard !Task.isCancelled, documentBox.activePath == activeDocPath else { return }
             if !lspSymbols.isEmpty {
                 symbolOutlineItems = lspSymbols
                 symbolOutlineIsFromLsp = true
@@ -683,9 +704,14 @@ extension OrbitMacCodeEditorView {
         if !isEditingMode {
             isEditingMode = true
         }
+        let prevCount = documentBox.lineStartOffsets.count
+        let nextStarts = OrbitCodeEditorLogic.computeLineStartOffsets(in: nextText as NSString)
+        if nextStarts.count != prevCount {
+            documentBox.hasPendingLineCountShift = true
+        }
         documentBox.preserveUndoOnNextReplace = true
         documentBox.text = nextText
-        documentBox.lineStartOffsets = OrbitCodeEditorLogic.computeLineStartOffsets(in: nextText as NSString)
+        documentBox.lineStartOffsets = nextStarts
         externalDocumentVersion &+= 1
     }
 
@@ -813,27 +839,40 @@ extension OrbitMacCodeEditorView {
                   documentBox.activePath == targetPath,
                   documentBox.syntaxHighlightGeneration == gen else { return }
 
+            let liveLineCount = max(1, documentBox.lineStartOffsets.count)
+            if documentBox.hasPendingLineCountShift || documentBox.highlightedLineSlots.count != liveLineCount {
+                documentBox.hasPendingLineCountShift = false
+                documentBox.highlightedLineSlots = Array(repeating: nil, count: liveLineCount)
+            }
             if useIncrementalWindow {
-                for staleKey in documentBox.highlightedByLineNumber.keys where staleKey > totalLines || targetWindow.contains(staleKey) {
-                    documentBox.highlightedByLineNumber.removeValue(forKey: staleKey)
+                let clearLo = max(0, targetWindow.lowerBound - 1)
+                let clearHi = min(documentBox.highlightedLineSlots.count, targetWindow.upperBound)
+                if clearLo < clearHi {
+                    for slotIdx in clearLo..<clearHi {
+                        documentBox.highlightedLineSlots[slotIdx] = nil
+                    }
                 }
                 let lineOffset = UInt32(targetWindow.lowerBound - 1)
                 for line in highlighted.lines {
                     let shiftedNum = lineOffset + line.lineNumber
-                    documentBox.highlightedByLineNumber[Int(shiftedNum)] = FfiHighlightedLine(
-                        lineNumber: shiftedNum,
-                        tokens: line.tokens
-                    )
-                }
-                documentBox.highlightedLines = documentBox.highlightedByLineNumber.keys.sorted().compactMap {
-                    documentBox.highlightedByLineNumber[$0]
+                    let slotIdx = Int(shiftedNum) - 1
+                    if slotIdx >= 0 && slotIdx < documentBox.highlightedLineSlots.count {
+                        documentBox.highlightedLineSlots[slotIdx] = FfiHighlightedLine(
+                            lineNumber: shiftedNum,
+                            tokens: line.tokens
+                        )
+                    }
                 }
             } else {
-                documentBox.highlightedByLineNumber.removeAll(keepingCapacity: true)
-                for line in highlighted.lines {
-                    documentBox.highlightedByLineNumber[Int(line.lineNumber)] = line
+                for slotIdx in documentBox.highlightedLineSlots.indices {
+                    documentBox.highlightedLineSlots[slotIdx] = nil
                 }
-                documentBox.highlightedLines = highlighted.lines
+                for line in highlighted.lines {
+                    let slotIdx = Int(line.lineNumber) - 1
+                    if slotIdx >= 0 && slotIdx < documentBox.highlightedLineSlots.count {
+                        documentBox.highlightedLineSlots[slotIdx] = line
+                    }
+                }
             }
             highlightRevision &+= 1
         }

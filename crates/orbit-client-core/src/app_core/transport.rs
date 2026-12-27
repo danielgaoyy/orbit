@@ -497,7 +497,8 @@ impl OrbitAppCore {
             let has_outbox = self
                 .store
                 .has_pending_outbox(host_id)
-                .is_ok_and(|pending| pending);
+                .is_ok_and(|pending| pending)
+                || h.in_flight_outbox_enqueues > 0;
             if !has_outbox {
                 h.pending_delete_guards.clear();
                 h.pending_archive_guards.clear();
@@ -1554,7 +1555,8 @@ impl OrbitAppCore {
             let has_outbox = self
                 .store
                 .has_pending_outbox(host_id)
-                .is_ok_and(|pending| pending);
+                .is_ok_and(|pending| pending)
+                || h.in_flight_outbox_enqueues > 0;
             if !has_outbox {
                 h.pending_delete_guards.clear();
                 h.pending_archive_guards.clear();

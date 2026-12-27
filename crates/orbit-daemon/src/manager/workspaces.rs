@@ -98,6 +98,9 @@ impl AgentOrchestrator {
                 .try_store(move |s| s.find_workspace_by_cwd(&cwd_lookup))
                 .await
             {
+                if let Some(watcher) = self.workspace_watcher.read().await.clone() {
+                    watcher.watch_workspace_async(&existing.workspace_id, Path::new(&existing.cwd));
+                }
                 return Ok((existing, None));
             }
         }
@@ -836,6 +839,37 @@ impl AgentOrchestrator {
             watcher.watch_workspace_async(&ws.workspace_id, Path::new(&ws.cwd));
         }
         Ok(ws)
+    }
+
+    /// Reconcile OS filesystem watching for `workspace_id` based on whether the workspace remains
+    /// unarchived and currently hosts at least one non-archived, non-`Closed` agent.
+    pub(crate) async fn reconcile_workspace_watch(&self, workspace_id: &str) {
+        if workspace_id.trim().is_empty() {
+            return;
+        }
+        let Some(watcher) = self.workspace_watcher.read().await.clone() else {
+            return;
+        };
+        let ws_id = workspace_id.to_string();
+        let watch_target = self
+            .with_store(move |s| {
+                let ws = s.get_workspace(&ws_id).ok().flatten()?;
+                if ws.archived_at.is_some() {
+                    return None;
+                }
+                let has_active_agent = s
+                    .list_agents_filtered(Some(&ws_id), false, true, None)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .any(|a| !matches!(a.status, AgentStatus::Closed));
+                has_active_agent.then_some(ws.cwd)
+            })
+            .await
+            .unwrap_or(None);
+        match watch_target {
+            Some(cwd) => watcher.watch_workspace_async(workspace_id, Path::new(&cwd)),
+            None => watcher.unwatch_workspace(workspace_id),
+        }
     }
 
     // --- Workspace Scripts & Services ---
@@ -1603,6 +1637,8 @@ impl AgentOrchestrator {
                 "Conflicting peer moved out of workspace",
             )
             .await;
+            self.reconcile_workspace_watch(&agent.workspace_id).await;
+            self.reconcile_workspace_watch(&updated.workspace_id).await;
         }
         Ok(updated)
     }

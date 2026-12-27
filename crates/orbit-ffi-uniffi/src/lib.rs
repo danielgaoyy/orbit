@@ -62,6 +62,14 @@ include!("records/usage_sync_push.rs");
 include!("records/accounts.rs");
 include!("helpers.rs");
 
+/// Marks the calling persistent `>= 2 MiB`-stack worker thread (e.g. an Apple `OrbitCoreExecutor`
+/// lane thread) so `OrbitAppCore::run_mobile_rpc` executes directly in-place with zero per-call
+/// OS thread creation.
+#[uniffi::export]
+pub fn orbit_mark_current_thread_large_stack() {
+    orbit_client_core::app_core::mark_current_thread_has_large_stack();
+}
+
 #[derive(uniffi::Object)]
 pub struct OrbitMobileCore {
     pub(crate) inner: Arc<OrbitAppCore>,

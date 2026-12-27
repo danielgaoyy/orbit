@@ -1775,6 +1775,7 @@ impl AgentOrchestrator {
         let _ = self
             .broadcast_tx
             .send(DaemonBroadcast::AgentUpdated(summary.clone()));
+        self.reconcile_workspace_watch(&summary.workspace_id).await;
         if let Some(ref pid) = summary.parent_agent_id {
             self.refresh_ancestors_async_work_flag(pid).await;
         }
@@ -2934,6 +2935,8 @@ impl AgentOrchestrator {
         let _ = self
             .broadcast_tx
             .send(DaemonBroadcast::AgentUpdated(final_summary.clone()));
+        self.reconcile_workspace_watch(&final_summary.workspace_id)
+            .await;
 
         if let (
             Some(prompt_text),
@@ -5560,6 +5563,7 @@ impl AgentOrchestrator {
                     "Conflicting peer archived",
                 )
                 .await;
+                self.reconcile_workspace_watch(&archived_ws_id).await;
             }
             Ok(())
         })
@@ -5577,6 +5581,7 @@ impl AgentOrchestrator {
         let _ = self
             .broadcast_tx
             .send(DaemonBroadcast::AgentUpdated(updated.clone()));
+        self.reconcile_workspace_watch(&updated.workspace_id).await;
         Ok(updated)
     }
 
@@ -5639,6 +5644,7 @@ impl AgentOrchestrator {
             }
             self.auto_resolve_stale_workspace_conflicts(&ws_id, "Conflicting peer closed")
                 .await;
+            self.reconcile_workspace_watch(&ws_id).await;
         }
         Ok(())
     }
@@ -5758,6 +5764,9 @@ impl AgentOrchestrator {
         let _ = self
             .broadcast_tx
             .send(DaemonBroadcast::AgentDeleted(agent_id.to_string()));
+        if let Some(ref ws_id) = prev_ws_id {
+            self.reconcile_workspace_watch(ws_id).await;
+        }
         Ok(())
     }
 
@@ -6086,6 +6095,8 @@ impl AgentOrchestrator {
         let _ = self
             .broadcast_tx
             .send(DaemonBroadcast::AgentUpdated(rewound.agent));
+        self.reconcile_workspace_watch(&outcome.agent.workspace_id)
+            .await;
 
         Ok(outcome)
     }

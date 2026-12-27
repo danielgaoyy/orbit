@@ -286,11 +286,15 @@ const HOST_DETAIL_DEEP_EQUAL_FIELDS = [
   "goal_runs",
   "monitor_watches",
   "workflow_runs",
+  "task_routing_policy",
+  "effective_task_routes",
   "account_slots",
   "account_capabilities",
   "account_failover_policy",
   "active_failovers",
   "active_account_logins",
+  "provider_readiness",
+  "cli_install_jobs",
 ] as const satisfies readonly (keyof HostDetailView)[];
 
 const HOST_DETAIL_RECORD_FIELDS = [
@@ -336,6 +340,8 @@ export function stabilizeHostDetail(
     prev.last_created_agent_id === next.last_created_agent_id &&
     prev.active_terminal_id === next.active_terminal_id &&
     prev.active_terminal_slot === next.active_terminal_slot &&
+    prev.routing_ready_provider_count === next.routing_ready_provider_count &&
+    prev.routing_distinct_family_count === next.routing_distinct_family_count &&
     host === prev.host &&
     out.workspaces === prev.workspaces &&
     out.agents === prev.agents &&
@@ -1345,8 +1351,9 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
           }
         }
         const replacedMap = detail.replaced_optimistic_agents ?? {};
+        const replacedEntries = Object.entries(replacedMap);
         const resolveReplacedAgentId = (id: string | null): string | null => {
-          if (!id) return null;
+          if (!id || replacedEntries.length === 0) return id;
           let cur = id;
           for (let i = 0; i < 4 && replacedMap[cur]; i += 1) {
             cur = replacedMap[cur];
@@ -1354,12 +1361,14 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
           return cur;
         };
         const remapScopedRecord = <T>(rec: Record<string, T>): Record<string, T> => {
+          if (replacedEntries.length === 0) return rec;
           let changed = false;
-          const nextRec = { ...rec };
-          for (const [optId, realId] of Object.entries(replacedMap)) {
+          let nextRec: Record<string, T> | null = null;
+          for (const [optId, realId] of replacedEntries) {
             const oldKey = `${hostId}::${optId}`;
             const newKey = `${hostId}::${realId}`;
-            if (oldKey in nextRec) {
+            if (oldKey in rec) {
+              if (nextRec === null) nextRec = { ...rec };
               if (!(newKey in nextRec)) {
                 nextRec[newKey] = nextRec[oldKey];
               }
@@ -1367,7 +1376,7 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
               changed = true;
             }
           }
-          return changed ? nextRec : rec;
+          return changed && nextRec !== null ? nextRec : rec;
         };
 
         let nextAgentId = s.selectedHostId === hostId ? resolveReplacedAgentId(s.selectedAgentId) : s.selectedAgentId;

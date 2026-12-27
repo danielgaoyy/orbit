@@ -16,30 +16,43 @@ extension OrbitIosStore {
                 guard let self else { return }
                 defer { self.finishSidebarUpstreamRead() }
                 guard self.fleetFetchEpoch == epoch, !self.isDemoChatMode, self.core === core else { return }
-                if !self.hasCompletedInitialFleetLoad {
+                let wasInitialLoad = !self.hasCompletedInitialFleetLoad
+                if wasInitialLoad {
                     self.hasCompletedInitialFleetLoad = true
                 }
+                var fleetDidChange = wasInitialLoad
                 let removedHosts = Set(self.hosts.map(\.hostId))
                     .union(self.hostDetailsByHostId.keys).subtracting(snap.hosts.map(\.hostId))
-                if self.hosts != snap.hosts { self.hosts = snap.hosts }
+                if !removedHosts.isEmpty { fleetDidChange = true }
+                if self.hosts != snap.hosts {
+                    self.hosts = snap.hosts
+                    fleetDidChange = true
+                }
                 for host in snap.hosts {
                     self.trackHostDraftSyncConnectivity(hostId: host.hostId, card: host)
                 }
                 for hostId in removedHosts { self.purgeHostCaches(hostId) }
-                if self.projects != snap.projects { self.projects = snap.projects }
+                if self.projects != snap.projects {
+                    self.projects = snap.projects
+                    fleetDidChange = true
+                }
                 if self.projectReorderRollback == nil, self.projectReorderGeneration == reorderGeneration,
                    self.projectOrder != snap.projectOrder {
                     self.projectOrder = snap.projectOrder
+                    fleetDidChange = true
                 }
                 if self.totalPendingApprovals != snap.totalPendingApprovals {
                     self.totalPendingApprovals = snap.totalPendingApprovals
+                    fleetDidChange = true
                 }
 
                 var hydratedHostIds = Set<String>()
                 if self.selectedHostId == nil, let firstHost = snap.hosts.first {
                     self.selectHost(firstHost.hostId)
                     hydratedHostIds.insert(firstHost.hostId)
+                    fleetDidChange = true
                 } else if let hid = self.selectedHostId, !snap.hosts.contains(where: { $0.hostId == hid }) {
+                    fleetDidChange = true
                     if let nextId = snap.hosts.first?.hostId {
                         self.selectHost(nextId)
                         hydratedHostIds.insert(nextId)
@@ -57,14 +70,17 @@ extension OrbitIosStore {
                     self.didConsumeInitialSelection = true
                     self.selectHost(hid)
                     hydratedHostIds.insert(hid)
+                    fleetDidChange = true
                 }
                 for host in snap.hosts where self.hostDetailsByHostId[host.hostId] == nil && !hydratedHostIds.contains(host.hostId) {
                     self.reloadHostDetail(host.hostId)
                 }
-                self.refreshSidebar()
-                self.refreshGlobalPendingDecisions()
-                self.syncLiveActivityFromFleetState()
-                self.scheduleRefreshResolvedModelSelection()
+                if fleetDidChange {
+                    self.refreshSidebar()
+                    self.refreshGlobalPendingDecisions()
+                    self.syncLiveActivityFromFleetState()
+                    self.scheduleRefreshResolvedModelSelection()
+                }
             }
         }
     }
@@ -351,12 +367,18 @@ extension OrbitIosStore {
         let selectionEpoch = hostSelectionEpoch
         coreReadQueue.async { [weak self] in
             let detail = core.hostDetail(hostId: hostId)
-            var previous = previousDetail
-            var previousCurrent = prevCurrent
-            previous?.revision = detail?.revision ?? 0
-            previousCurrent?.revision = detail?.revision ?? 0
-            let didChange = previous != detail
-            let currentDidChange = previousCurrent != detail
+            let didChange: Bool
+            if let previousDetail, let detail {
+                didChange = !OrbitFleetStore.hostDetailEqualsIgnoringRevision(previousDetail, detail)
+            } else {
+                didChange = previousDetail != detail
+            }
+            let currentDidChange: Bool
+            if let prevCurrent, let detail {
+                currentDidChange = !OrbitFleetStore.hostDetailEqualsIgnoringRevision(prevCurrent, detail)
+            } else {
+                currentDidChange = prevCurrent != detail
+            }
             let activeScheduleCount = detail?.schedules.reduce(0) { count, schedule in
                 count + (schedule.status == .active ? 1 : 0)
             } ?? 0
@@ -468,6 +490,42 @@ extension OrbitIosStore {
             "agents": detail.agents.count
         ])
         #endif
+        let needsSelectedHostBootstrap: Bool = {
+            guard selectedHostId == hostId else { return false }
+            if activeCwd == "~" || activeCwd.isEmpty { return true }
+            if autoSelectLatestAgentOnLoad && selectedAgentId == nil && !detail.agents.isEmpty { return true }
+            if selectedModel == nil && selectedEffort == nil { return true }
+            if isDraftNewSession {
+                if !detail.host.availableProviders.isEmpty,
+                   !detail.host.availableProviders.contains(selectedProvider) {
+                    return true
+                }
+                if !hasUserCustomizedDraftModel,
+                   !hasSyncedLiveCatalogDefault,
+                   detail.providerCatalogs.contains(where: { $0.provider == selectedProvider && !$0.models.isEmpty }) {
+                    return true
+                }
+            } else if pendingLaunchPadDiff && selectedAgentId != nil {
+                return true
+            }
+            if terminalScreen == nil && !detail.terminals.isEmpty && activeSheet?.isPty == true {
+                return true
+            }
+            return false
+        }()
+        if !didChange,
+           !currentDidChange,
+           !needsSelectedHostBootstrap,
+           detail.replacedOptimisticAgents.isEmpty,
+           pendingRestoreAgentId == nil {
+            #if DEBUG
+            if debugSelectAgentId == nil {
+                return
+            }
+            #else
+            return
+            #endif
+        }
         if didChange {
             let oldEvents = hostDetailsByHostId[hostId]?.workspaceEvents ?? [:]
             for workspaceId in Set(oldEvents.keys).union(detail.workspaceEvents.keys)

@@ -304,6 +304,7 @@ fn stage_request() -> crate::contract::AgentStageDeltaRequest {
         since_aux_revision: None,
         turn_limit: Some(24),
         since_window_start_turn_index: None,
+        ..Default::default()
     }
 }
 
@@ -2161,5 +2162,173 @@ fn ensure_stage_fresh_and_read_anti_livelock_and_delta_fast_path() {
         final_stage.latest_seq >= max_seen_seq && final_stage.latest_seq > 3,
         "streaming reader must make forward progress without livelock (max_seen={max_seen_seq}, final={})",
         final_stage.latest_seq
+    );
+}
+
+#[test]
+fn agent_stage_delta_emits_tail_segment_patch_and_reconstructs_full_segments() {
+    let core = core_with_stage_turns(1);
+    let host = "h_win";
+    let agent = "ag_win";
+    let now = Utc::now();
+
+    // Build a multi-segment turn: initial assistant message -> completed tool call -> streaming assistant tail.
+    let seed_events = [
+        (
+            3u64,
+            TimelinePayload::ToolCall {
+                call_id: "c_tail_1".into(),
+                status: ToolCallStatus::Completed,
+                detail: ToolCallDetail::Generic {
+                    tool_name: "read_file".into(),
+                    arguments_json: "{\"path\":\"README.md\"}".into(),
+                },
+                background_task: None,
+            },
+        ),
+        (
+            4u64,
+            TimelinePayload::AssistantMessage {
+                item_id: "m_tail_2".into(),
+                text: "Writing part 1".into(),
+                streaming: true,
+            },
+        ),
+    ];
+    for (seq, payload) in seed_events {
+        core.handle_inbound_wire(
+            host,
+            WireMessage::TimelineLive {
+                event: Box::new(TimelineEvent {
+                    seq,
+                    epoch: 1,
+                    agent_id: agent.into(),
+                    turn_id: Some("t0".into()),
+                    timestamp: now,
+                    payload,
+                }),
+            },
+        );
+    }
+
+    let d0 = core.agent_stage_delta(host, agent, 0);
+    assert_eq!(d0.changed_turns.len(), 1);
+    assert!(d0.tail_segment_patch.is_none());
+    let base_turn = d0.changed_turns[0].clone();
+    assert!(
+        base_turn.live_segments.len() >= 3,
+        "expected >= 3 live segments, got {}",
+        base_turn.live_segments.len()
+    );
+    let base_turn_rev = base_turn.turn_revision;
+    assert!(base_turn_rev > 0);
+
+    // Stream a delta on the final assistant message `m_tail_2`.
+    core.handle_inbound_wire(
+        host,
+        WireMessage::TimelineLive {
+            event: Box::new(TimelineEvent {
+                seq: 5,
+                epoch: 1,
+                agent_id: agent.into(),
+                turn_id: Some("t0".into()),
+                timestamp: now,
+                payload: TimelinePayload::AssistantMessage {
+                    item_id: "m_tail_2".into(),
+                    text: "Writing part 1 and part 2".into(),
+                    streaming: true,
+                },
+            }),
+        },
+    );
+
+    let patched = core.agent_stage_delta_by_request(&crate::contract::AgentStageDeltaRequest {
+        host_id: host.into(),
+        agent_id: agent.into(),
+        since_revision: d0.revision,
+        since_aux_revision: Some(d0.aux_revision),
+        turn_limit: Some(24),
+        since_window_start_turn_index: Some(d0.window_start_turn_index),
+        known_tail_turn_key: Some(base_turn.key.clone()),
+        known_tail_live_segment_count: Some(base_turn.live_segments.len() as u32),
+        known_tail_display_segment_count: base_turn
+            .display_segments
+            .as_ref()
+            .map(|segs| segs.len() as u32),
+    });
+
+    let patch = patched
+        .tail_segment_patch
+        .as_ref()
+        .expect("expected tail_segment_patch when tail hints match");
+    assert_eq!(patch.turn_key, base_turn.key);
+    assert!(
+        patch.keep_live_prefix >= 2,
+        "settled prefix segments must be elided from FFI delta"
+    );
+    let delta_turn = &patched.changed_turns[0];
+    assert!(
+        delta_turn.turn_revision > base_turn_rev,
+        "turn_revision must advance monotonically on tail mutation"
+    );
+    assert_eq!(
+        (patch.keep_live_prefix as usize) + delta_turn.live_segments.len(),
+        base_turn.live_segments.len(),
+        "keep_live_prefix + suffix must reconstruct full live_segments count"
+    );
+
+    // Reconstruct full live_segments and compare against an unhinted full-turn delta.
+    let mut reconstructed_live =
+        base_turn.live_segments[..patch.keep_live_prefix as usize].to_vec();
+    reconstructed_live.extend_from_slice(&delta_turn.live_segments);
+
+    let unhinted = core.agent_stage_delta(host, agent, d0.revision);
+    assert!(unhinted.tail_segment_patch.is_none());
+    assert_eq!(reconstructed_live, unhinted.changed_turns[0].live_segments);
+
+    // Mismatched known_tail_live_segment_count must safely fall back to full turn segments.
+    let mismatched = core.agent_stage_delta_by_request(&crate::contract::AgentStageDeltaRequest {
+        host_id: host.into(),
+        agent_id: agent.into(),
+        since_revision: d0.revision,
+        since_aux_revision: Some(d0.aux_revision),
+        turn_limit: Some(24),
+        since_window_start_turn_index: Some(d0.window_start_turn_index),
+        known_tail_turn_key: Some(base_turn.key.clone()),
+        known_tail_live_segment_count: Some(999),
+        known_tail_display_segment_count: None,
+    });
+    assert!(mismatched.tail_segment_patch.is_none());
+    assert_eq!(
+        mismatched.changed_turns[0].live_segments,
+        unhinted.changed_turns[0].live_segments
+    );
+
+    // Evicting `stage_cache` (`on_memory_pressure`) and mutating the turn MUST assign a strictly
+    // higher `turn_revision` (process-global monotonic counter), never colliding with pre-eviction `1`.
+    let pre_evict_turn_rev = unhinted.changed_turns[0].turn_revision;
+    core.on_memory_pressure(2);
+    core.handle_inbound_wire(
+        host,
+        WireMessage::TimelineLive {
+            event: Box::new(TimelineEvent {
+                seq: 6,
+                epoch: 1,
+                agent_id: agent.into(),
+                turn_id: Some("t0".into()),
+                timestamp: now,
+                payload: TimelinePayload::AssistantMessage {
+                    item_id: "m_tail_2".into(),
+                    text: "Writing part 1, part 2, and post-eviction part 3".into(),
+                    streaming: false,
+                },
+            }),
+        },
+    );
+    let post_evict = core.agent_stage_delta(host, agent, 0);
+    assert!(
+        post_evict.changed_turns[0].turn_revision > pre_evict_turn_rev,
+        "rebuilt turn_revision ({}) after cache eviction must never collide with pre-eviction ({pre_evict_turn_rev})",
+        post_evict.changed_turns[0].turn_revision
     );
 }

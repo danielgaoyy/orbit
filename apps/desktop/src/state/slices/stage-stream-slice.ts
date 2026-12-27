@@ -76,7 +76,9 @@ import {
 } from "@/lib/codemirror-helpers";
 import {
   MAX_ATTACHMENT_BYTES,
+  MAX_WORKSPACE_FILES_CACHE_ENTRIES,
   basenameFromPath,
+  capRecordEntries,
   composerScopeKey,
   isLikelyTextFile,
   isOfflineUploadError,
@@ -1506,12 +1508,21 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
           if (prev && prev.length === files.length && prev.every((v, i) => v === files[i])) {
             return s;
           }
+          const pinnedKeys =
+            s.selectedHostId && s.selectedWorkspaceCwd
+              ? new Set([`${s.selectedHostId}::${s.selectedWorkspaceCwd}`])
+              : undefined;
           return {
             ...s,
-            workspaceFilesCache: {
-              ...s.workspaceFilesCache,
-              [cacheKey]: files,
-            },
+            workspaceFilesCache: capRecordEntries(
+              {
+                ...s.workspaceFilesCache,
+                [cacheKey]: files,
+              },
+              MAX_WORKSPACE_FILES_CACHE_ENTRIES,
+              cacheKey,
+              pinnedKeys,
+            ),
           };
         });
       })();

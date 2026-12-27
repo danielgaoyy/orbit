@@ -104,6 +104,7 @@ struct OrbitCodeTableView: UIViewRepresentable {
         private var pendingWidthSyncScheduled = false
         private var highlightDebounceWorkItem: DispatchWorkItem? = nil
         private var inkColorCache: [String: UIColor] = [:]
+        private var inkRgbColorCache: [UInt32: UIColor] = [:]
 
         private let unwrappedChunkCache = NSCache<NSNumber, UnwrappedChunkData>()
 
@@ -123,6 +124,7 @@ struct OrbitCodeTableView: UIViewRepresentable {
             highlightDebounceWorkItem = nil
             unwrappedChunkCache.removeAllObjects()
             inkColorCache.removeAll()
+            inkRgbColorCache.removeAll()
         }
 
         static func makeFontMetrics(for dynamicTypeSize: DynamicTypeSize) -> CodeFontMetrics {
@@ -243,6 +245,7 @@ struct OrbitCodeTableView: UIViewRepresentable {
             }
             if paletteChanged {
                 inkColorCache.removeAll(keepingCapacity: true)
+                inkRgbColorCache.removeAll(keepingCapacity: true)
             }
 
             container.updateDesiredContentWidth(computedContentWidth)
@@ -532,18 +535,29 @@ struct OrbitCodeTableView: UIViewRepresentable {
                             truncated = true
                             break
                         }
-                        let preferredHex: String
-                        if !isDark, let lightHex = tok.lightFgHex, !lightHex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            preferredHex = lightHex
+                        let preferredRgb: UInt32 = (!isDark && tok.lightFgRgb != 0) ? tok.lightFgRgb : tok.fgRgb
+                        let color: UIColor
+                        if preferredRgb != 0 {
+                            color = cachedReadableInkColor(
+                                packedRgb: preferredRgb,
+                                isDark: isDark,
+                                primaryFallback: primaryInk,
+                                secondaryFallback: secondaryInk
+                            )
                         } else {
-                            preferredHex = tok.fgHex
+                            let preferredHex: String
+                            if !isDark, let lightHex = tok.lightFgHex, !lightHex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                preferredHex = lightHex
+                            } else {
+                                preferredHex = tok.fgHex
+                            }
+                            color = cachedReadableInkColor(
+                                hex: preferredHex,
+                                isDark: isDark,
+                                primaryFallback: primaryInk,
+                                secondaryFallback: secondaryInk
+                            )
                         }
-                        let color = cachedReadableInkColor(
-                            hex: preferredHex,
-                            isDark: isDark,
-                            primaryFallback: primaryInk,
-                            secondaryFallback: secondaryInk
-                        )
                         let font: UIFont
                         if tok.bold && tok.italic {
                             font = metrics.codeBoldItalicFont
@@ -632,6 +646,33 @@ struct OrbitCodeTableView: UIViewRepresentable {
         }
 
         private func cachedReadableInkColor(
+            packedRgb: UInt32,
+            isDark: Bool,
+            primaryFallback: UIColor,
+            secondaryFallback: UIColor
+        ) -> UIColor {
+            if let hit = inkRgbColorCache[packedRgb] {
+                return hit
+            }
+            let resolved = Self.readableInkColorFromRgb(
+                UInt64(packedRgb & 0x00FF_FFFF),
+                isDark: isDark,
+                primaryFallback: primaryInkOrFallback(primaryFallback),
+                secondaryFallback: secondaryFallback
+            )
+            if inkRgbColorCache.count >= 256 {
+                inkRgbColorCache.removeAll(keepingCapacity: true)
+            }
+            inkRgbColorCache[packedRgb] = resolved
+            return resolved
+        }
+
+        @inline(__always)
+        private func primaryInkOrFallback(_ color: UIColor) -> UIColor {
+            color
+        }
+
+        private func cachedReadableInkColor(
             hex: String,
             isDark: Bool,
             primaryFallback: UIColor,
@@ -676,6 +717,20 @@ struct OrbitCodeTableView: UIViewRepresentable {
             guard clean.count == 6, let rgb = UInt64(clean, radix: 16) else {
                 return primaryFallback
             }
+            return readableInkColorFromRgb(
+                rgb,
+                isDark: isDark,
+                primaryFallback: primaryFallback,
+                secondaryFallback: secondaryFallback
+            )
+        }
+
+        private static func readableInkColorFromRgb(
+            _ rgb: UInt64,
+            isDark: Bool,
+            primaryFallback: UIColor,
+            secondaryFallback: UIColor
+        ) -> UIColor {
             let r = CGFloat((rgb >> 16) & 0xFF) / 255.0
             let g = CGFloat((rgb >> 8) & 0xFF) / 255.0
             let b = CGFloat(rgb & 0xFF) / 255.0

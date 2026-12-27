@@ -1,6 +1,15 @@
 //! Stage turn projection when rebuilding the cache.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use super::*;
+
+static NEXT_STAGE_TURN_REVISION: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_stage_turn_revision() -> u64 {
+    NEXT_STAGE_TURN_REVISION.fetch_add(1, Ordering::Relaxed)
+}
 
 pub(super) fn project_rebuilt_turns(
     items: &[Arc<TimelineItemView>],
@@ -49,7 +58,10 @@ pub(super) fn project_rebuilt_turns(
             );
             let mut merged_turns =
                 Vec::with_capacity(head_sliced.turns.len() + prev.turns.len().saturating_sub(1));
-            merged_turns.extend(head_sliced.turns.into_iter().map(Arc::new));
+            merged_turns.extend(head_sliced.turns.into_iter().map(|mut t| {
+                t.turn_revision = next_stage_turn_revision();
+                Arc::new(t)
+            }));
             merged_turns.extend(prev.turns[1..].iter().cloned());
 
             let mut merged_starts = Vec::with_capacity(
@@ -67,7 +79,14 @@ pub(super) fn project_rebuilt_turns(
                 split_finish_reports,
             );
             (
-                sliced.turns.into_iter().map(Arc::new).collect(),
+                sliced
+                    .turns
+                    .into_iter()
+                    .map(|mut t| {
+                        t.turn_revision = next_stage_turn_revision();
+                        Arc::new(t)
+                    })
+                    .collect(),
                 sliced.turn_item_starts,
             )
         }
@@ -75,7 +94,14 @@ pub(super) fn project_rebuilt_turns(
         let sliced =
             stage::process_timeline_turns_slice_borrowed(items, 0, 0, cwd, split_finish_reports);
         (
-            sliced.turns.into_iter().map(Arc::new).collect(),
+            sliced
+                .turns
+                .into_iter()
+                .map(|mut t| {
+                    t.turn_revision = next_stage_turn_revision();
+                    Arc::new(t)
+                })
+                .collect(),
             sliced.turn_item_starts,
         )
     }
@@ -213,7 +239,8 @@ pub(super) fn reproject_changed_turns(
             == cached.turn_ids_by_turn[replace_from_turn_idx];
 
     if single_tail_turn_ids_unchanged {
-        for turn in sliced.turns {
+        for mut turn in sliced.turns {
+            turn.turn_revision = next_stage_turn_revision();
             cached.turns.push(Arc::new(turn));
         }
     } else {
@@ -232,7 +259,8 @@ pub(super) fn reproject_changed_turns(
             }
         }
         let base_new_idx = cached.turns.len();
-        for (offset, turn) in sliced.turns.into_iter().enumerate() {
+        for (offset, mut turn) in sliced.turns.into_iter().enumerate() {
+            turn.turn_revision = next_stage_turn_revision();
             let idx = base_new_idx + offset;
             let ids = collect_turn_ids_for_stage_turn(&turn);
             for id in &ids {
@@ -244,4 +272,119 @@ pub(super) fn reproject_changed_turns(
     }
     cached.turn_item_starts.extend(sliced.turn_item_starts);
     replace_from_turn_idx
+}
+
+fn segment_equals_fast(
+    lhs: &stage::TurnLiveSegmentView,
+    rhs: &stage::TurnLiveSegmentView,
+    dirty_min_seq: u64,
+) -> bool {
+    if let (
+        stage::TurnLiveSegmentView::StepGroup {
+            key: lk,
+            first_seq: lfs,
+            items: litems,
+            summary: lsum,
+            thought_duration_ms: ltd,
+            work_duration_ms: lwd,
+            started_at_ms: lsa,
+            latest_activity_ms: lla,
+            has_following_content: lhfc,
+            has_running_step: lhrs,
+            work_ordinal: lwo,
+            fold_hint: lfh,
+        },
+        stage::TurnLiveSegmentView::StepGroup {
+            key: rk,
+            first_seq: rfs,
+            items: ritems,
+            summary: rsum,
+            thought_duration_ms: rtd,
+            work_duration_ms: rwd,
+            started_at_ms: rsa,
+            latest_activity_ms: rla,
+            has_following_content: rhfc,
+            has_running_step: rhrs,
+            work_ordinal: rwo,
+            fold_hint: rfh,
+        },
+    ) = (lhs, rhs)
+    {
+        if lk != rk
+            || lfs != rfs
+            || litems.len() != ritems.len()
+            || lhfc != rhfc
+            || lhrs != rhrs
+            || lwo != rwo
+            || lfh != rfh
+            || ltd != rtd
+            || lwd != rwd
+            || lsa != rsa
+            || lla != rla
+            || lsum != rsum
+        {
+            return false;
+        }
+        // O(items) sequence fast-path: if every item in this settled step group strictly precedes
+        // `dirty_min_seq`, none of its underlying `Arc<TimelineItemView>` payloads were re-rendered.
+        if dirty_min_seq > 0
+            && litems
+                .iter()
+                .zip(ritems.iter())
+                .all(|(a, b)| a.seq() > 0 && a.seq() == b.seq() && a.seq() < dirty_min_seq)
+        {
+            return true;
+        }
+        return litems == ritems;
+    }
+    lhs == rhs
+}
+
+pub(super) fn compute_tail_segment_delta_record(
+    revision: u64,
+    old_tail: &stage::StageTurnView,
+    new_tail: &stage::StageTurnView,
+    dirty_min_seq: u64,
+) -> Option<TailSegmentDeltaRecord> {
+    if old_tail.key.is_empty()
+        || old_tail.key != new_tail.key
+        || old_tail.display_segments.is_some() != new_tail.display_segments.is_some()
+    {
+        return None;
+    }
+    let keep_live_prefix = old_tail
+        .live_segments
+        .iter()
+        .zip(new_tail.live_segments.iter())
+        .take_while(|(a, b)| segment_equals_fast(a, b, dirty_min_seq))
+        .count();
+    if keep_live_prefix == 0 {
+        return None;
+    }
+    let keep_display_prefix = match (&old_tail.display_segments, &new_tail.display_segments) {
+        (None, None) => None,
+        (Some(old_ds), Some(new_ds)) => {
+            let k = old_ds
+                .iter()
+                .zip(new_ds.iter())
+                .take_while(|(a, b)| segment_equals_fast(a, b, dirty_min_seq))
+                .count();
+            if k == 0 {
+                return None;
+            }
+            Some(k)
+        }
+        _ => return None,
+    };
+    let opening_items_unchanged = old_tail.user_prompt == new_tail.user_prompt
+        && old_tail.agent_message == new_tail.agent_message;
+    Some(TailSegmentDeltaRecord {
+        revision,
+        turn_key: new_tail.key.clone(),
+        prev_live_count: old_tail.live_segments.len(),
+        prev_display_count: old_tail.display_segments.as_ref().map(Vec::len),
+        keep_live_prefix,
+        keep_display_prefix,
+        opening_items_unchanged,
+    })
 }

@@ -21373,6 +21373,336 @@ final class OrbitMacTests: XCTestCase {
             "Resting reading column width must restore when Stage widens"
         )
     }
+
+    @MainActor
+    func testWave2Batch1StageTurnSlotIsolationStreamingCodePrefixAndWrappedGutter() {
+        let stageStore = OrbitStageStore(scope: OrbitSessionScopeKey(hostId: "h1", agentId: "ag-w2-b1"))
+        let emptyInsights = FfiSessionInsights(touchedFiles: [], backgroundTasks: [], subagents: [], detectedLocalUrls: [])
+        let zeroCounts = FfiTurnWorkCounts(
+            editedFileCount: 0, createdFileCount: 0, commandCount: 0, readFileCount: 0,
+            searchCount: 0, subagentCount: 0, mcpServerCount: 0, otherToolCount: 0,
+            thoughtCount: 0, narrationCount: 0, actionSteps: 0, totalSteps: 0,
+            failedCount: 0, deniedCount: 0, unrecoveredFailureCount: 0, additions: 0, deletions: 0
+        )
+
+        func makeStreamingTurn(
+            key: String,
+            idx: UInt32,
+            seq: UInt64,
+            replyText: String,
+            compactions: [FfiTurnCompactionItem] = []
+        ) -> FfiStageTurn {
+            let replyItem = FfiTimelineItem.assistantMessage(
+                seq: seq,
+                itemId: "msg-\(key)",
+                text: replyText,
+                streaming: true,
+                blocks: [.paragraph(spans: [FfiInlineSpan(
+                    text: replyText,
+                    bold: false, italic: false, strikethrough: false, inlineCode: false,
+                    linkUrl: nil, mathMl: nil, mathUnicode: nil, mathComplex: false
+                )])],
+                timestampMs: nil
+            )
+            let seg = FfiTurnLiveSegment.assistantMessage(key: "seg-\(key)", item: replyItem)
+            return FfiStageTurn(
+                key: key,
+                turnIndex: idx,
+                anchorSeq: seq,
+                userPrompt: nil,
+                agentMessage: nil,
+                isCompactionCommand: false,
+                foldedSteps: [],
+                workCounts: zeroCounts,
+                workSummaryLabel: "",
+                workSummaryLiveLabel: "",
+                workSummaryLiveDetail: nil,
+                workSummaryIncludesFailure: false,
+                thoughtDurationMs: nil,
+                workDurationMs: nil,
+                turnDurationMs: nil,
+                terminalReply: nil,
+                lastAssistantReply: replyItem,
+                notices: [],
+                compactions: compactions,
+                liveSegments: [seg],
+                turnDiffs: [],
+                hasError: false,
+                hasUnrecoveredError: false,
+                hasActiveItem: true,
+                startedAtMs: 1_700_000_000_000,
+                completedAtMs: nil,
+                latestActivityMs: 1_700_000_001_000,
+                latestVisibleProgressMs: 1_700_000_001_000,
+                foldHint: nil,
+                displaySegments: [seg],
+                hasVisibleBody: true,
+                forkUpToSeq: nil,
+                footerReplyText: replyText,
+                effectiveWorkDurationMs: nil,
+                trailingActivityStartedAtMs: nil
+            )
+        }
+
+        // 1. Hydrate 2 turns (turn 0 with compaction seq 42, turn 1 actively streaming).
+        let t0 = makeStreamingTurn(
+            key: "t-0",
+            idx: 0,
+            seq: 10,
+            replyText: "Settled historical reply",
+            compactions: [FfiTurnCompactionItem(seq: 42, label: "Compacted")]
+        )
+        let t1 = makeStreamingTurn(key: "t-1", idx: 1, seq: 50, replyText: "Hello")
+        XCTAssertTrue(stageStore.applyDelta(FfiAgentStageDelta(
+            revision: 1,
+            hostId: "h1",
+            agent: nil,
+            replaceFromTurnIndex: 0,
+            changedTurns: [t0, t1],
+            totalTurnCount: 2,
+            pendingPermissions: [],
+            pendingQuestions: [],
+            sessionTurnDiffs: [],
+            insights: emptyInsights,
+            latestSeq: 50,
+            reset: false,
+            auxRevision: 1,
+            auxUnchanged: false,
+            windowStartTurnIndex: 0,
+            hasOlderTurns: false,
+            oldestLoadedSeq: 10,
+            hasOlderHistory: false,
+            activeTurnKey: "t-1",
+            pendingPlanApproval: nil
+        ), isFullRead: true))
+        XCTAssertEqual(stageStore.turnSlots.count, 2)
+        XCTAssertEqual(stageStore.latestCompactionSeq, 42)
+
+        // Observe outer Stage container properties + historical slot[0] vs active tail slot[1].
+        let outerInvalidated = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let historicalSlotInvalidated = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let activeTailSlotInvalidated = OSAllocatedUnfairLock<Bool>(initialState: false)
+        withObservationTracking {
+            _ = stageStore.turnSlots
+            _ = stageStore.turnLayoutChromeVersion
+            _ = stageStore.subagentPresenceVersion
+        } onChange: {
+            outerInvalidated.withLock { $0 = true }
+        }
+        let slot0 = stageStore.turnSlots[0]
+        let slot1 = stageStore.turnSlots[1]
+        withObservationTracking {
+            _ = slot0.turn
+        } onChange: {
+            historicalSlotInvalidated.withLock { $0 = true }
+        }
+        withObservationTracking {
+            _ = slot1.turn
+        } onChange: {
+            activeTailSlotInvalidated.withLock { $0 = true }
+        }
+
+        // Apply a 32ms streaming tail token delta on `t-1` (`replaceFromTurnIndex: 1`).
+        let t1Next = makeStreamingTurn(key: "t-1", idx: 1, seq: 51, replyText: "Hello world streaming!")
+        XCTAssertTrue(stageStore.applyDelta(FfiAgentStageDelta(
+            revision: 2,
+            hostId: "h1",
+            agent: nil,
+            replaceFromTurnIndex: 1,
+            changedTurns: [t1Next],
+            totalTurnCount: 2,
+            pendingPermissions: [],
+            pendingQuestions: [],
+            sessionTurnDiffs: [],
+            insights: emptyInsights,
+            latestSeq: 51,
+            reset: false,
+            auxRevision: 1,
+            auxUnchanged: true,
+            windowStartTurnIndex: 0,
+            hasOlderTurns: false,
+            oldestLoadedSeq: 10,
+            hasOlderHistory: false,
+            activeTurnKey: "t-1",
+            pendingPlanApproval: nil
+        ), isFullRead: false))
+
+        XCTAssertFalse(outerInvalidated.withLock { $0 }, "Outer Stage container must NOT re-evaluate on 32ms tail streaming token deltas")
+        XCTAssertFalse(historicalSlotInvalidated.withLock { $0 }, "Historical turn slots must NOT re-evaluate on 32ms tail streaming token deltas")
+        XCTAssertTrue(activeTailSlotInvalidated.withLock { $0 }, "Active streaming tail slot must receive the update immediately")
+
+        // 2. Streaming pacer fold offset + stable expansion key across `@budget` suffix + NSAttributedString prefix cache.
+        let sampleCode = (1...20).map { "let v\($0) = \($0)" }.joined(separator: "\n")
+        let foldEnd = OrbitStreamingPacerLogic.charOffsetAfterVisibleLines(12, in: sampleCode)
+        XCTAssertNotNil(foldEnd)
+        XCTAssertEqual(
+            OrbitMacStageCodeBlockView.stableExpansionKey(contentHash: "deadbeef@128", language: "swift", rawCode: "let v1 = 1"),
+            OrbitMacStageCodeBlockView.stableExpansionKey(contentHash: "deadbeef", language: "swift", rawCode: sampleCode),
+            "Mid-stream code block expansion key must remain invariant across paced @budget slices and final settlement"
+        )
+
+        let streamLines: [FfiHighlightedLine] = (1...6).map { i in
+            FfiHighlightedLine(
+                lineNumber: UInt32(i),
+                tokens: [
+                    FfiHighlightedToken(text: "let ", fgHex: "#C678DD", bold: true, italic: false, lightFgHex: nil),
+                    FfiHighlightedToken(text: "x\(i) = \(i)", fgHex: "#E2E8F0", bold: false, italic: false, lightFgHex: nil),
+                ]
+            )
+        }
+        var lastStreamingNS = NSAttributedString()
+        for prefixCount in 2...streamLines.count {
+            let sub = Array(streamLines.prefix(prefixCount))
+            lastStreamingNS = OrbitStageMarkdownCache.buildHighlightedCodeNSAttributedString(
+                lines: sub,
+                rawFallback: "",
+                codeFontSize: 13,
+                lineSpacing: 5.0,
+                defaultInkColor: .labelColor,
+                isDark: true,
+                highlightQuery: "",
+                useStreamingPrefixCache: true
+            )
+        }
+        let fullReferenceNS = OrbitStageMarkdownCache.buildHighlightedCodeNSAttributedString(
+            lines: streamLines,
+            rawFallback: "",
+            codeFontSize: 13,
+            lineSpacing: 5.0,
+            defaultInkColor: .labelColor,
+            isDark: true,
+            highlightQuery: "",
+            useStreamingPrefixCache: false
+        )
+        XCTAssertEqual(lastStreamingNS.string, fullReferenceNS.string)
+
+        // 3. Single-NSTextView wrapped code gutter style shifts textContainerOrigin cleanly without mutating copyable string.
+        let storage = NSTextStorage(string: "alpha\nbeta")
+        let lm = NSLayoutManager()
+        storage.addLayoutManager(lm)
+        let tc = NSTextContainer(containerSize: NSSize(width: 400, height: CGFloat.greatestFiniteMagnitude))
+        lm.addTextContainer(tc)
+        let tv = OrbitInlineLinkTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 60), textContainer: tc)
+        tv.wrappedLineNumberGutter = OrbitWrappedCodeGutterStyle(
+            gutterWidth: 34,
+            fontSize: 13,
+            lineSpacing: 5.0,
+            inkColor: .secondaryLabelColor
+        )
+        XCTAssertEqual(tv.textContainerOrigin.x, 34, accuracy: 0.01)
+        XCTAssertEqual(tv.textStorage?.string, "alpha\nbeta")
+    }
+
+    @MainActor
+    func testWave2WorkbenchLazyDiffCacheSideQuestionEvictionAndStreamWindowing() throws {
+        // 1. Lazy diff row spec defers NSAttributedString construction until resolved and caches >= 2,000 lines without 512-entry thrashing.
+        let renderCache = OrbitReviewDiffRenderCache()
+        let lazyRows: [OrbitNativeDiffTableRow] = (0..<1_600).map { idx in
+            let line = FfiDiffLine(
+                kind: .added,
+                oldLine: nil,
+                newLine: UInt32(idx + 1),
+                content: "let computedValue\(idx) = fastTransform(\(idx))"
+            )
+            let spec = OrbitNativeDiffLazyStyleSpec(
+                renderCache: renderCache,
+                fileCacheKey: "perf-file",
+                cacheLineIndex: idx,
+                fileExtension: "swift",
+                stylePrefix: "",
+                intralineSpans: [],
+                findMatches: [],
+                activeFindMatchId: nil,
+                codeFontSize: 12,
+                palette: .raycastObsidian
+            )
+            return .codeLine(
+                id: "u::Perf.swift::\(idx)",
+                anchorId: "u::Perf.swift::\(idx)",
+                lineIndex: idx,
+                line: line,
+                prefix: "+",
+                attributed: nil,
+                lazyStyle: spec,
+                isSelectedForComment: false,
+                isActiveFindMatch: false,
+                isExpandedContext: false
+            )
+        }
+        XCTAssertEqual(
+            renderCache.cachedNSLineCount,
+            0,
+            "Constructing 1,600 lazy diff rows must allocate 0 NSAttributedString instances before cell display"
+        )
+        for idx in 0..<1_600 {
+            if case let .codeLine(_, _, _, line, _, prestyled, lazyStyle, _, _, _) = lazyRows[idx] {
+                let resolved = OrbitNativeDiffTableRow.resolveCodeAttributed(
+                    line: line,
+                    prestyled: prestyled,
+                    lazyStyle: lazyStyle
+                )
+                XCTAssertFalse(resolved.string.isEmpty)
+            }
+        }
+        XCTAssertEqual(
+            renderCache.cachedNSLineCount,
+            1_600,
+            "4,096-entry diff render cache must retain all 1,600 lines without 512-entry thrashing"
+        )
+
+        // 2. Closing a `/btw` tab reclaims all in-memory UI & workbench dictionaries for that threadKey.
+        let store = OrbitMacAppStore()
+        let storageKey = store.sideQuestionStorageKey(hostId: "h1", agentId: "ag1", threadKey: "btw-temp-1")
+        store.ui.sideQuestionsByThreadKey[storageKey] = [
+            OrbitSideQuestionMessage(id: "entry-1-q", isUser: true, text: "Why?", entryId: "entry-1"),
+            OrbitSideQuestionMessage(id: "entry-1", isUser: false, text: "Because.", entryId: "entry-1"),
+        ]
+        store.ui.sideQuestionStepsByEntryId["entry-1"] = [
+            OrbitSideQuestionTraceStep(id: "s1", kind: "thinking", label: "Thinking", detail: "...", isRunning: false, isError: false),
+        ]
+        store.ui.sideQuestionWriteBlockedByEntryId["entry-1"] = "edit_file: blocked"
+        store.workbench.sideQuestionDraftByThreadKey[storageKey] = "draft text"
+        store.workbench.pendingSideQuestionContextByThreadKey[storageKey] = "snippet"
+
+        store.evictClosedSideQuestionTabState(hostId: "h1", agentId: "ag1", threadKey: "btw-temp-1")
+        XCTAssertNil(store.ui.sideQuestionsByThreadKey[storageKey])
+        XCTAssertNil(store.ui.sideQuestionStepsByEntryId["entry-1"])
+        XCTAssertNil(store.ui.sideQuestionWriteBlockedByEntryId["entry-1"])
+        XCTAssertNil(store.workbench.sideQuestionDraftByThreadKey[storageKey])
+        XCTAssertNil(store.workbench.pendingSideQuestionContextByThreadKey[storageKey])
+
+        // 3. Shared stream turn windowing collapses only already-measured distant turns to exact anchor height.
+        let keys = (0..<40).map { "turn-\($0)" }
+        let registry = OrbitMacStageTurnAnchorRegistry()
+        registry.update(turnKey: "turn-2", frame: CGRect(x: 0, y: 80, width: 520, height: 146))
+        let mounted = OrbitMacStreamTurnWindowing.mountedIndexRange(
+            orderedTurnKeys: keys,
+            visibleWindow: OrbitVisibleTurnWindow(firstKey: "turn-32", lastKey: "turn-39"),
+            isNearBottom: true,
+            scrollToTurnKey: nil
+        )
+        XCTAssertNotNil(mounted)
+        XCTAssertEqual(
+            OrbitMacStreamTurnWindowing.collapsedHeight(
+                forIndex: 2,
+                turnKey: "turn-2",
+                isLastTurn: false,
+                mountedRange: mounted,
+                anchorRegistry: registry
+            ),
+            146
+        )
+        XCTAssertNil(
+            OrbitMacStreamTurnWindowing.collapsedHeight(
+                forIndex: 3,
+                turnKey: "turn-3",
+                isLastTurn: false,
+                mountedRange: mounted,
+                anchorRegistry: registry
+            ),
+            "Unmeasured off-screen turns must never collapse to synthetic guessed heights"
+        )
+    }
 }
 
 private final class OrbitMockLinkURLProtocol: URLProtocol {

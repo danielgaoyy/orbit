@@ -21,6 +21,7 @@ final class OrbitStageCrossBlockSelectionCoordinator {
     private weak var scrollView: NSScrollView?
     private weak var observedWindow: NSWindow?
     private let participants = NSHashTable<OrbitInlineLinkTextView>.weakObjects()
+    private var participantsGeneration: UInt64 = 0
 
     private weak var anchorView: OrbitInlineLinkTextView?
     private var anchorRange: NSRange = NSRange(location: 0, length: 0)
@@ -80,6 +81,9 @@ final class OrbitStageCrossBlockSelectionCoordinator {
     // MARK: - Participant Registry
 
     func register(_ textView: OrbitInlineLinkTextView) {
+        if !participants.contains(textView) {
+            participantsGeneration &+= 1
+        }
         participants.add(textView)
         installWindowObserversIfNeeded()
     }
@@ -90,6 +94,9 @@ final class OrbitStageCrossBlockSelectionCoordinator {
         var stack: [NSView] = [rootView]
         while let current = stack.popLast() {
             if let tv = current as? OrbitInlineLinkTextView {
+                if !participants.contains(tv) {
+                    participantsGeneration &+= 1
+                }
                 participants.add(tv)
                 tv.attachResolvedCoordinatorIfNeeded(self)
                 continue
@@ -101,6 +108,9 @@ final class OrbitStageCrossBlockSelectionCoordinator {
     }
 
     func unregister(_ textView: OrbitInlineLinkTextView) {
+        if participants.contains(textView) {
+            participantsGeneration &+= 1
+        }
         participants.remove(textView)
         if anchorView === textView {
             anchorView = nil
@@ -345,7 +355,9 @@ final class OrbitStageCrossBlockSelectionCoordinator {
         }
 
         installWindowObserversIfNeeded()
-        reconcileMountedParticipants(in: docView)
+        if !participants.contains(clickedView) {
+            reconcileMountedParticipants(in: docView)
+        }
         window.makeFirstResponder(clickedView)
 
         let localStartPt = clickedView.convert(event.locationInWindow, from: nil)
@@ -378,6 +390,20 @@ final class OrbitStageCrossBlockSelectionCoordinator {
         var periodicRunning = false
         isDragging = true
 
+        // Snapshot reading-order participant geometry once per drag session so 120Hz–240Hz
+        // `.leftMouseDragged` events avoid O(M log M) view-hierarchy coordinate transforms.
+        // Invalidated automatically on participant mount/unmount (`participantsGeneration`),
+        // autoscroll viewport shifts, `docView` resize, or streaming text-length changes.
+        var dragSnapshot: (
+            ordered: [(view: OrbitInlineLinkTextView, frame: CGRect)],
+            anchorIdx: Int,
+            lengths: [Int],
+            docSize: NSSize,
+            participantsGen: UInt64
+        )? = nil
+        var previousAppliedRanges: [NSRange]? = nil
+        var didClearNonSnapshotParticipants = false
+
         defer {
             isDragging = false
             if periodicRunning {
@@ -385,10 +411,52 @@ final class OrbitStageCrossBlockSelectionCoordinator {
             }
         }
 
-        func updateSelectionForWindowPoint(_ windowPt: NSPoint) {
-            guard let activeAnchor = anchorView else { return }
+        func resolveDragSnapshot() -> (
+            ordered: [(view: OrbitInlineLinkTextView, frame: CGRect)],
+            anchorIdx: Int,
+            lengths: [Int]
+        )? {
+            guard let activeAnchor = anchorView else { return nil }
+            let currentDocSize = docView.frame.size
+            if var snap = dragSnapshot,
+               snap.participantsGen == participantsGeneration,
+               abs(snap.docSize.width - currentDocSize.width) < 0.5,
+               abs(snap.docSize.height - currentDocSize.height) < 0.5,
+               snap.anchorIdx < snap.ordered.count,
+               snap.ordered[snap.anchorIdx].view === activeAnchor,
+               (activeAnchor.textStorage?.length ?? 0) == snap.lengths[snap.anchorIdx] {
+                // Refresh live textStorage lengths in O(M) integers (zero geometry transforms) so
+                // same-line streaming character appends stay selectable up to the newest glyph.
+                var lengthsMutated = false
+                for i in snap.ordered.indices {
+                    let liveLen = snap.ordered[i].view.textStorage?.length ?? 0
+                    if snap.lengths[i] != liveLen {
+                        snap.lengths[i] = liveLen
+                        lengthsMutated = true
+                    }
+                }
+                if lengthsMutated {
+                    dragSnapshot = snap
+                    previousAppliedRanges = nil
+                }
+                return (snap.ordered, snap.anchorIdx, snap.lengths)
+            }
             let ordered = sortedParticipants()
-            guard let anchorIdx = ordered.firstIndex(where: { $0.view === activeAnchor }) else { return }
+            guard let anchorIdx = ordered.firstIndex(where: { $0.view === activeAnchor }) else {
+                dragSnapshot = nil
+                return nil
+            }
+            let lengths = ordered.map { $0.view.textStorage?.length ?? 0 }
+            dragSnapshot = (ordered, anchorIdx, lengths, currentDocSize, participantsGeneration)
+            previousAppliedRanges = nil
+            didClearNonSnapshotParticipants = false
+            return (ordered, anchorIdx, lengths)
+        }
+
+        func updateSelectionForWindowPoint(_ windowPt: NSPoint) {
+            guard let snap = resolveDragSnapshot() else { return }
+            let ordered = snap.ordered
+            let anchorIdx = snap.anchorIdx
 
             let docPt = docView.convert(windowPt, from: nil)
             let resolved = resolveFocusEndpoint(
@@ -401,13 +469,46 @@ final class OrbitStageCrossBlockSelectionCoordinator {
             )
             focusView = ordered[resolved.viewIndex].view
             focusRange = resolved.charRange
-            applyCrossBlockSelection(
-                ordered: ordered,
-                anchorIndex: anchorIdx,
+
+            let ranges = Self.computeParticipantRanges(
+                anchorViewIndex: anchorIdx,
                 anchorRange: anchorRange,
-                focusIndex: resolved.viewIndex,
-                focusRange: resolved.charRange
+                focusViewIndex: resolved.viewIndex,
+                focusRange: resolved.charRange,
+                lengths: snap.lengths
             )
+            if ranges == previousAppliedRanges {
+                return
+            }
+            let activeSpanCount = ranges.reduce(into: 0) { count, range in
+                if range.length > 0 { count += 1 }
+            }
+            let isMultiBlock = activeSpanCount >= 2
+
+            if !didClearNonSnapshotParticipants {
+                let activeViews = Set(ordered.map { ObjectIdentifier($0.view) })
+                for other in participants.allObjects where !activeViews.contains(ObjectIdentifier(other)) {
+                    if other.selectedRange().length > 0 {
+                        other.setSelectedRange(NSRange(location: 0, length: 0))
+                    }
+                    if other.isPartOfActiveCrossBlockSelection {
+                        other.isPartOfActiveCrossBlockSelection = false
+                    }
+                }
+                didClearNonSnapshotParticipants = true
+            }
+
+            for (idx, entry) in ordered.enumerated() {
+                let targetRange = ranges[idx]
+                let shouldHighlightAsCrossBlock = isMultiBlock && targetRange.length > 0
+                if entry.view.isPartOfActiveCrossBlockSelection != shouldHighlightAsCrossBlock {
+                    entry.view.isPartOfActiveCrossBlockSelection = shouldHighlightAsCrossBlock
+                }
+                if previousAppliedRanges?[idx] != targetRange && entry.view.selectedRange() != targetRange {
+                    entry.view.setSelectedRange(targetRange)
+                }
+            }
+            previousAppliedRanges = ranges
         }
 
         func edgeAutoscrollDelta(for windowPt: NSPoint) -> CGFloat {
@@ -448,6 +549,7 @@ final class OrbitStageCrossBlockSelectionCoordinator {
             if abs(nextY - visible.origin.y) > 0.1 {
                 clipView.scroll(to: NSPoint(x: visible.origin.x, y: nextY))
                 scrollView.reflectScrolledClipView(clipView)
+                dragSnapshot = nil
             }
         }
 

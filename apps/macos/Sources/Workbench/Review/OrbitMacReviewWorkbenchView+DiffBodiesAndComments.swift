@@ -233,12 +233,12 @@ extension OrbitMacReviewWorkbenchView {
                         for (rOffset, ctxLine) in revealedLines.enumerated() {
                             let stableLineKey = Int(ctxLine.newLine ?? UInt32(rOffset))
                             let syntheticIdx = -(gap.hunkIndex * 100_000 + stableLineKey + 1)
-                            let styled = renderCache.styledNSAttributedLine(
+                            let lazySpec = OrbitNativeDiffLazyStyleSpec(
+                                renderCache: renderCache,
                                 fileCacheKey: "\(cacheKey)::ctx::\(gap.hunkIndex)",
-                                lineIndex: stableLineKey,
-                                line: ctxLine,
+                                cacheLineIndex: stableLineKey,
                                 fileExtension: fileExt,
-                                prefix: "",
+                                stylePrefix: "",
                                 intralineSpans: [],
                                 findMatches: [],
                                 activeFindMatchId: nil,
@@ -251,7 +251,8 @@ extension OrbitMacReviewWorkbenchView {
                                 lineIndex: syntheticIdx,
                                 line: ctxLine,
                                 prefix: " ",
-                                attributed: styled,
+                                attributed: nil,
+                                lazyStyle: lazySpec,
                                 isSelectedForComment: false,
                                 isActiveFindMatch: false,
                                 isExpandedContext: true
@@ -305,12 +306,12 @@ extension OrbitMacReviewWorkbenchView {
                     let isActiveMatchRow = activeFindMatchId != nil
                         && lineMatches.contains(where: { $0.id == activeFindMatchId })
 
-                    let styled = renderCache.styledNSAttributedLine(
+                    let lazySpec = OrbitNativeDiffLazyStyleSpec(
+                        renderCache: renderCache,
                         fileCacheKey: cacheKey,
-                        lineIndex: idx,
-                        line: line,
+                        cacheLineIndex: idx,
                         fileExtension: fileExt,
-                        prefix: "",
+                        stylePrefix: "",
                         intralineSpans: intralineByLineIndex[idx] ?? [],
                         findMatches: lineMatches,
                         activeFindMatchId: activeFindMatchId,
@@ -324,7 +325,8 @@ extension OrbitMacReviewWorkbenchView {
                         lineIndex: idx,
                         line: line,
                         prefix: prefixChar(for: line.kind),
-                        attributed: styled,
+                        attributed: nil,
+                        lazyStyle: lazySpec,
                         isSelectedForComment: isSelectedForComment,
                         isActiveFindMatch: isActiveMatchRow,
                         isExpandedContext: false
@@ -359,6 +361,7 @@ extension OrbitMacReviewWorkbenchView {
         let reloadToken: Int = {
             var h = Hasher()
             h.combine(cacheKey)
+            h.combine(OrbitReviewDiffRenderCache.paletteIdentityHash(for: palette))
             h.combine(renderCacheRevision)
             h.combine(builtRows.count)
             h.combine(activeCommentAnchor?.path)

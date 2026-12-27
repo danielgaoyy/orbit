@@ -152,23 +152,23 @@ private fun computeTokenDigest(lines: List<FfiHighlightedLine>): Int {
     val firstTokens = lines.first().tokens
     hash = hash * 31 + firstTokens.size
     firstTokens.firstOrNull()?.let { tok ->
-        hash = hash * 31 + tok.fgHex.hashCode()
-        hash = hash * 31 + (tok.lightFgHex?.hashCode() ?: 0)
+        hash = hash * 31 + if (tok.fgRgb != 0u) tok.fgRgb.toInt() else tok.fgHex.hashCode()
+        hash = hash * 31 + if (tok.lightFgRgb != 0u) tok.lightFgRgb.toInt() else (tok.lightFgHex?.hashCode() ?: 0)
         hash = hash * 31 + tok.text.length
     }
     val lastTokens = lines.last().tokens
     hash = hash * 31 + lastTokens.size
     lastTokens.lastOrNull()?.let { tok ->
-        hash = hash * 31 + tok.fgHex.hashCode()
-        hash = hash * 31 + (tok.lightFgHex?.hashCode() ?: 0)
+        hash = hash * 31 + if (tok.fgRgb != 0u) tok.fgRgb.toInt() else tok.fgHex.hashCode()
+        hash = hash * 31 + if (tok.lightFgRgb != 0u) tok.lightFgRgb.toInt() else (tok.lightFgHex?.hashCode() ?: 0)
         hash = hash * 31 + tok.text.hashCode()
     }
     if (lines.size > 2) {
         val midTokens = lines[lines.size ushr 1].tokens
         hash = hash * 31 + midTokens.size
         midTokens.firstOrNull()?.let { tok ->
-            hash = hash * 31 + tok.fgHex.hashCode()
-            hash = hash * 31 + (tok.lightFgHex?.hashCode() ?: 0)
+            hash = hash * 31 + if (tok.fgRgb != 0u) tok.fgRgb.toInt() else tok.fgHex.hashCode()
+            hash = hash * 31 + if (tok.lightFgRgb != 0u) tok.lightFgRgb.toInt() else (tok.lightFgHex?.hashCode() ?: 0)
         }
     }
     return hash
@@ -339,19 +339,32 @@ internal object OrbitStyledTextCache {
     }
 }
 
+internal fun packedRgbToComposeColor(rgb: UInt): Color =
+    Color(0xFF000000L or (rgb.toLong() and 0x00FFFFFFL))
+
 internal fun resolveHighlightTokenColor(
     token: FfiHighlightedToken,
     fallbackFg: Color,
     isDark: Boolean,
 ): Color {
     if (isDark) {
+        if (token.fgRgb != 0u) {
+            return packedRgbToComposeColor(token.fgRgb)
+        }
         return OrbitStyledTextCache.parseHexColorCached(token.fgHex, fallbackFg)
+    }
+    if (token.lightFgRgb != 0u) {
+        return packedRgbToComposeColor(token.lightFgRgb)
     }
     val lightHex = token.lightFgHex?.takeIf { it.isNotBlank() }
     if (lightHex != null) {
         return OrbitStyledTextCache.parseHexColorCached(lightHex, fallbackFg)
     }
-    val darkColor = OrbitStyledTextCache.parseHexColorCached(token.fgHex, fallbackFg)
+    val darkColor = if (token.fgRgb != 0u) {
+        packedRgbToComposeColor(token.fgRgb)
+    } else {
+        OrbitStyledTextCache.parseHexColorCached(token.fgHex, fallbackFg)
+    }
     val luma = 0.299f * darkColor.red + 0.587f * darkColor.green + 0.114f * darkColor.blue
     return when {
         luma > 0.72f -> fallbackFg

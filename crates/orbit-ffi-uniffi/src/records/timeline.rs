@@ -30,6 +30,12 @@ pub struct FfiHighlightedToken {
     pub italic: bool,
     #[uniffi(default = None)]
     pub light_fg_hex: Option<String>,
+    /// Packed `0x01RRGGBB` foreground color (`0` when absent or synthetic-hex fallback).
+    #[uniffi(default = 0)]
+    pub fg_rgb: u32,
+    /// Packed `0x01RRGGBB` light-theme foreground color (`0` when absent).
+    #[uniffi(default = 0)]
+    pub light_fg_rgb: u32,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]

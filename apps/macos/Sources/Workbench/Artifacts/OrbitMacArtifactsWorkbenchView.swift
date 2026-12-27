@@ -884,8 +884,15 @@ struct OrbitMacArtifactsWorkbenchView: View {
     private func highlightedLineText(_ line: FfiHighlightedLine, isDark: Bool, fallback: Color) -> Text {
         if line.tokens.isEmpty { return Text(" ") }
         return line.tokens.reduce(Text("")) { acc, token in
-            let hex = isDark ? token.fgHex : (token.lightFgHex ?? token.fgHex)
-            var t = Text(token.text).foregroundColor(hex.isEmpty ? fallback : Color(hex: hex))
+            let rgb = isDark ? token.fgRgb : (token.lightFgRgb != 0 ? token.lightFgRgb : token.fgRgb)
+            let tokenColor: Color
+            if rgb != 0, let fast = OrbitSyntaxHighlightRenderer.packedRgbSwiftUIColor(rgb) {
+                tokenColor = fast
+            } else {
+                let hex = isDark ? token.fgHex : (token.lightFgHex ?? token.fgHex)
+                tokenColor = hex.isEmpty ? fallback : Color(hex: hex)
+            }
+            var t = Text(token.text).foregroundColor(tokenColor)
             if token.bold { t = t.bold() }
             if token.italic { t = t.italic() }
             return acc + t

@@ -742,7 +742,7 @@ fn start_cloudflare_tunnel_service(
     }
 
     let mut cmd = if quick {
-        let mut cmd = std::process::Command::new(std::env::current_exe()?);
+        let mut cmd = std::process::Command::new(crate::service::resolve_self_exe()?);
         cmd.arg("--home")
             .arg(home_dir)
             .args(["relay", "watch-quick-tunnel", "--cloudflared"])

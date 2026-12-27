@@ -563,6 +563,17 @@ pub(super) struct StageDirtyState {
     pub(super) aux_dirty: bool,
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct TailSegmentDeltaRecord {
+    pub(super) revision: u64,
+    pub(super) turn_key: String,
+    pub(super) prev_live_count: usize,
+    pub(super) prev_display_count: Option<usize>,
+    pub(super) keep_live_prefix: usize,
+    pub(super) keep_display_prefix: Option<usize>,
+    pub(super) opening_items_unchanged: bool,
+}
+
 #[derive(Clone)]
 pub(super) struct CachedAgentStage {
     pub(super) rendered_by_event: Vec<Option<Arc<TimelineItemView>>>,
@@ -590,6 +601,7 @@ pub(super) struct CachedAgentStage {
     pub(super) history_floor_revision: u64,
     pub(super) tail_content_revision: u64,
     pub(super) delta_history: VecDeque<(u64, usize)>,
+    pub(super) tail_segment_history: VecDeque<TailSegmentDeltaRecord>,
     pub(super) latest_seq: u64,
     /// Snapshot `stage_input_epoch` from which this stage was projected.
     /// Used to guarantee monotonic forward progress under concurrent streaming deltas.
@@ -619,23 +631,7 @@ pub(super) const MAX_GLOBAL_CACHED_TIMELINES: usize = 16;
 #[cfg(not(any(target_os = "ios", target_os = "android", target_env = "ohos")))]
 pub(super) const MAX_GLOBAL_CACHED_TIMELINES: usize = 24;
 
-#[derive(Default)]
-pub(crate) struct StageMarkdownCaches {
-    pub(crate) settled: crate::viewmodel::SettledMarkdownCache,
-    pub(crate) streaming: crate::viewmodel::StreamingMarkdownCache,
-}
-
-impl StageMarkdownCaches {
-    pub(crate) fn clear(&mut self) {
-        self.settled.clear();
-        self.streaming.clear();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.settled.is_empty() && self.streaming.is_empty()
-    }
-}
+pub(crate) use crate::viewmodel::StageMarkdownCaches;
 
 pub(super) type PendingArtifactListEntry = (
     bool,
@@ -1034,6 +1030,11 @@ pub(super) struct HostMemoryState {
     pub(super) pending_delete_guards: HashMap<String, PendingAgentDeleteGuard>,
     pub(super) pending_archive_guards: HashMap<String, PendingAgentArchiveGuard>,
     pub(super) pending_workspace_archive_guards: HashMap<String, PendingWorkspaceArchiveGuard>,
+    /// Count of mutations that inserted a `pending_*_guard` under `hosts.write()` and are currently
+    /// persisting their matching `WireMessage` into SQLite `outbox` via `dispatch_wire_queued`,
+    /// preventing concurrent reconnect/disconnect teardown from observing `has_outbox == false` in
+    /// the intervening window and prematurely wiping active guards.
+    pub(super) in_flight_outbox_enqueues: usize,
     pub(super) pending_project_upserts: HashMap<String, PendingProjectUpsertGuard>,
     pub(super) pending_project_deletes: HashMap<String, PendingProjectDeleteGuard>,
     pub(super) pending_project_order: Option<PendingProjectOrderGuard>,
@@ -1127,6 +1128,7 @@ pub(super) struct HostMemoryState {
     pub(super) quotas: Vec<ProviderQuotaSnapshot>,
     pub(super) last_quota_refresh_sent_at: Option<std::time::Instant>,
     pub(super) provider_catalogs: Vec<ProviderModelCatalog>,
+    pub(super) cached_effective_provider_catalogs: Option<Arc<Vec<ProviderModelCatalog>>>,
     pub(super) terminals: Vec<TerminalSummary>,
     pub(super) active_terminal_id: Option<String>,
     pub(super) active_terminal_slot: u8,
@@ -1422,6 +1424,7 @@ impl HostMemoryState {
             pending_delete_guards: HashMap::new(),
             pending_archive_guards: HashMap::new(),
             pending_workspace_archive_guards: HashMap::new(),
+            in_flight_outbox_enqueues: 0,
             pending_project_upserts: HashMap::new(),
             pending_project_deletes: HashMap::new(),
             pending_project_order: None,
@@ -1500,6 +1503,7 @@ impl HostMemoryState {
             quotas: Vec::new(),
             last_quota_refresh_sent_at: None,
             provider_catalogs: Vec::new(),
+            cached_effective_provider_catalogs: None,
             terminals: Vec::new(),
             active_terminal_id: None,
             active_terminal_slot: 1,

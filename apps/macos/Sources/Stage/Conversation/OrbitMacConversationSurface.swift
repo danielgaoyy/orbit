@@ -177,6 +177,8 @@ struct OrbitMacStreamConversationSurface<StreamContent: View, EmptyOverlay: View
                                     prependCommitVersion: 0,
                                     canPaginateTop: false,
                                     isLoadingOlderTurns: false,
+                                    isTurnWindowingActive: orderedTurnKeys.count > OrbitMacStreamTurnWindowing.windowThresholdCount,
+                                    shouldPreExpandWindowAtBottom: orderedTurnKeys.count > OrbitMacStreamTurnWindowing.windowThresholdCount,
                                     scrollToBottomNonce: controller.scrollToBottomNonce,
                                     scrollToTurnKey: controller.scrollToTurnKey,
                                     scrollToTurnNonce: controller.scrollToTurnNonce,
@@ -257,6 +259,91 @@ struct OrbitMacStreamConversationSurface<StreamContent: View, EmptyOverlay: View
             controller.visibleTurnWindow = nil
             controller.activeVisibleTurnKey = orderedTurnKeys.last
         }
+    }
+}
+
+/// Shared off-screen placeholder helper for `OrbitMacStreamConversationSurface` callers (`/btw` and
+/// Provider-Native Subagent transcripts). Collapses already-measured distant turns outside the live
+/// scroll window to exact `anchorRegistry` heights so scroll offsets never shift by even `0.1pt`.
+enum OrbitMacStreamTurnWindowing {
+    static let windowThresholdCount = 24
+    static let overscanTurns = 6
+    static let pinnedTailTurns = 8
+
+    static func mountedIndexRange(
+        orderedTurnKeys: [String],
+        visibleWindow: OrbitVisibleTurnWindow?,
+        isNearBottom: Bool,
+        scrollToTurnKey: String?
+    ) -> ClosedRange<Int>? {
+        let total = orderedTurnKeys.count
+        guard total > windowThresholdCount else { return nil }
+        guard let window = visibleWindow else {
+            return isNearBottom
+                ? max(0, total - (pinnedTailTurns + overscanTurns))...(total - 1)
+                : nil
+        }
+        let firstKey = window.mountedFirstKey ?? window.firstKey
+        let lastKey = window.mountedLastKey ?? window.lastKey
+        guard let loIdx = orderedTurnKeys.firstIndex(of: firstKey),
+              let hiIdx = orderedTurnKeys.firstIndex(of: lastKey) else {
+            return nil
+        }
+        var lo = max(0, min(loIdx, hiIdx) - overscanTurns)
+        var hi = min(total - 1, max(loIdx, hiIdx) + overscanTurns)
+        if isNearBottom {
+            lo = min(lo, max(0, total - pinnedTailTurns))
+            hi = total - 1
+        }
+        if let target = scrollToTurnKey, let targetIdx = orderedTurnKeys.firstIndex(of: target) {
+            lo = min(lo, max(0, targetIdx - 2))
+            hi = max(hi, min(total - 1, targetIdx + 2))
+        }
+        return lo...max(lo, hi)
+    }
+
+    @MainActor
+    static func collapsedHeight(
+        forIndex index: Int,
+        turnKey: String,
+        isLastTurn: Bool,
+        mountedRange: ClosedRange<Int>?,
+        anchorRegistry: OrbitMacStageTurnAnchorRegistry
+    ) -> CGFloat? {
+        guard !isLastTurn, let mountedRange, !mountedRange.contains(index) else {
+            return nil
+        }
+        guard let measured = anchorRegistry.frame(for: turnKey)?.height, measured > 12 else {
+            return nil
+        }
+        return measured
+    }
+}
+
+struct OrbitMacStreamOffscreenTurnPlaceholder: View, Equatable {
+    let turnKey: String
+    let height: CGFloat
+    let topGap: CGFloat
+    let anchorRegistry: OrbitMacStageTurnAnchorRegistry
+
+    static func == (lhs: OrbitMacStreamOffscreenTurnPlaceholder, rhs: OrbitMacStreamOffscreenTurnPlaceholder) -> Bool {
+        lhs.turnKey == rhs.turnKey
+            && abs(lhs.height - rhs.height) <= 0.25
+            && lhs.topGap == rhs.topGap
+            && lhs.anchorRegistry === rhs.anchorRegistry
+    }
+
+    var body: some View {
+        Color.clear
+            .frame(maxWidth: .infinity)
+            .frame(height: height)
+            .background(
+                OrbitMacTurnFrameReporter(
+                    turnKey: turnKey,
+                    anchorRegistry: anchorRegistry
+                )
+            )
+            .padding(.top, topGap)
     }
 }
 

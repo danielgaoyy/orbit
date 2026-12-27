@@ -233,7 +233,7 @@ impl OrbitStore {
             "SELECT {} FROM agents {where_sql} ORDER BY updated_at DESC",
             AGENT_SELECT_COLS
         );
-        let mut stmt = conn.prepare(&sql)?;
+        let mut stmt = conn.prepare_cached(&sql)?;
         let mut rows = stmt
             .query_map(rusqlite::params_from_iter(bound), map_agent_row)?
             .collect::<Result<Vec<_>, _>>()?;
@@ -273,32 +273,83 @@ impl OrbitStore {
     }
 
     /// Collect all non-archived local descendant `Subagent`s of `root_agent_id` (cycle-safe, max depth 8).
+    ///
+    /// Executes a single `WITH RECURSIVE` SQLite CTE instead of N+1 per-level `list_agents_filtered`
+    /// queries + global prompt-queue / foreground-timer scans.
     pub fn list_local_descendant_subagents(
         &self,
         root_agent_id: &str,
     ) -> Result<Vec<AgentSummary>, StoreError> {
-        let mut visited = std::collections::HashSet::new();
+        let conn = self.read_conn()?;
+        let sql = format!(
+            "WITH RECURSIVE sub_tree(id, depth) AS (
+                VALUES (?1, 0)
+                UNION
+                SELECT a.agent_id, st.depth + 1
+                FROM agents a
+                JOIN sub_tree st ON a.parent_agent_id = st.id
+                WHERE st.depth < 8
+                  AND a.archived_at IS NULL
+                  AND (a.parent_host_id IS NULL OR a.parent_host_id = '')
+            )
+            SELECT {AGENT_SELECT_COLS}
+            FROM agents
+            JOIN sub_tree st ON agents.agent_id = st.id
+            WHERE st.depth > 0
+            ORDER BY st.depth ASC, agents.updated_at DESC"
+        );
+        let mut stmt = conn.prepare_cached(&sql)?;
+        let candidates = stmt
+            .query_map(params![root_agent_id], map_agent_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Enforce strict Rust-level `is_subagent()` + parent-chain membership (so non-subagent
+        // children such as detached conversations never allow their subtrees through) and cycle safety.
+        let mut valid_parents = std::collections::HashSet::with_capacity(candidates.len() + 1);
+        valid_parents.insert(root_agent_id.to_string());
+        let mut visited = std::collections::HashSet::with_capacity(candidates.len() + 1);
         visited.insert(root_agent_id.to_string());
-        let mut frontier = vec![root_agent_id.to_string()];
-        let mut out = Vec::new();
-        for _ in 0..8 {
-            if frontier.is_empty() {
-                break;
+        let mut out = Vec::with_capacity(candidates.len());
+        for child in candidates {
+            let parent_ok = child
+                .parent_agent_id
+                .as_deref()
+                .is_some_and(|pid| valid_parents.contains(pid));
+            if !parent_ok || !visited.insert(child.agent_id.clone()) {
+                continue;
             }
-            let mut next_frontier = Vec::new();
-            for pid in frontier {
-                let children = self.list_agents_filtered(None, false, true, Some(&pid))?;
-                for child in children {
-                    if !visited.insert(child.agent_id.clone()) {
-                        continue;
-                    }
-                    if child.parent_host_id.is_none() && child.is_subagent() {
-                        next_frontier.push(child.agent_id.clone());
-                        out.push(child);
+            if child.parent_host_id.is_none() && child.is_subagent() {
+                valid_parents.insert(child.agent_id.clone());
+                out.push(child);
+            }
+        }
+        if !out.is_empty() {
+            if let Ok(mut grouped) = crate::load_all_queued_prompts_grouped(&conn)
+                && !grouped.is_empty()
+            {
+                for ag in &mut out {
+                    if let Some(items) = grouped.remove(&ag.agent_id) {
+                        ag.queued_prompts = items;
                     }
                 }
             }
-            frontier = next_frontier;
+            if let Ok(fg_map) = crate::load_all_foreground_started_at_ms_grouped(&conn) {
+                for ag in &mut out {
+                    if ag.status.is_foreground_busy() {
+                        ag.foreground_started_at_ms =
+                            fg_map.get(&ag.agent_id).copied().or_else(|| {
+                                crate::load_foreground_started_at_ms_conn(
+                                    &conn,
+                                    &ag.agent_id,
+                                    &ag.status,
+                                )
+                            });
+                    }
+                }
+            }
         }
         Ok(out)
     }
@@ -943,6 +994,10 @@ impl OrbitStore {
         // Provider timelines can precede their descriptor and have no cascading foreign key.
         tx.execute(
             "DELETE FROM provider_subagent_events WHERE parent_agent_id = ?1",
+            params![agent_id],
+        )?;
+        tx.execute(
+            "DELETE FROM provider_subagents WHERE parent_agent_id = ?1",
             params![agent_id],
         )?;
         tx.execute(

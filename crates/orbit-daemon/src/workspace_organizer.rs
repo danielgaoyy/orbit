@@ -1599,6 +1599,8 @@ async fn organize_project_workspaces_inner(
                 mgr.invalidate_roster_fingerprint(&agent.agent_id).await;
                 final_ws_id = target_ws.workspace_id.clone();
                 grouped_agents += 1;
+                mgr.reconcile_workspace_watch(&prev_ws_id).await;
+                mgr.reconcile_workspace_watch(&final_ws_id).await;
 
                 if let Ok(ev) = mgr.store().append_workspace_event(
                     &target_ws.workspace_id,

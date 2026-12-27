@@ -44,7 +44,9 @@ import {
 import {
   MAX_FILE_CACHE_BYTES,
   MAX_FILE_CACHE_ENTRIES,
+  MAX_GIT_REVIEW_CACHE_ENTRIES,
   basenameFromPath,
+  capRecordEntries,
   estimateFileCacheEntryBytes,
   fileCacheKey,
   hasVisibleActiveTerminal,
@@ -2297,9 +2299,18 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
           const selectedKey = `${hostId}::${s.selectedWorkspaceCwd}`;
           nextGitReviews[selectedKey] = mergeGitReviewSnapshot(s.gitReviews[selectedKey], gr);
         }
+        const pinnedKeys = new Set<string>();
+        if (s.selectedHostId && s.selectedWorkspaceCwd) {
+          pinnedKeys.add(`${s.selectedHostId}::${s.selectedWorkspaceCwd}`);
+        }
         return {
           ...s,
-          gitReviews: nextGitReviews,
+          gitReviews: capRecordEntries(
+            nextGitReviews,
+            MAX_GIT_REVIEW_CACHE_ENTRIES,
+            rKey,
+            pinnedKeys,
+          ),
         };
       });
     },

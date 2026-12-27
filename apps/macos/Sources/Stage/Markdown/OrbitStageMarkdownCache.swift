@@ -285,8 +285,12 @@ enum OrbitStageMarkdownCache {
                 fp.mixUInt64(UInt64(line.tokens.count))
                 for tok in line.tokens {
                     fp.mixString(tok.text)
-                    fp.mixString(tok.fgHex)
-                    fp.mixOptString(tok.lightFgHex)
+                    if tok.fgRgb != 0 || tok.lightFgRgb != 0 {
+                        fp.mixUInt64((UInt64(tok.fgRgb) << 32) | UInt64(tok.lightFgRgb))
+                    } else {
+                        fp.mixString(tok.fgHex)
+                        fp.mixOptString(tok.lightFgHex)
+                    }
                     fp.mixByte((tok.bold ? 1 : 0) | (tok.italic ? 2 : 0))
                 }
             }
@@ -551,6 +555,40 @@ enum OrbitStageMarkdownCache {
     private static var streamingCodePrefixRing: [StreamingCodePrefixSlot] = []
     private static var streamingWrappedCodePrefixRing: [StreamingWrappedCodePrefixSlot] = []
 
+    private struct StreamingNSCodePrefixSlot {
+        var firstLineHash: Int = 0
+        var fontSizeTenths: Int = 0
+        var lineSpacingTenths: Int = 0
+        var isDark: Bool = false
+        var lastAccessTick: UInt64 = 0
+        var settledLines: [FfiHighlightedLine] = []
+        var prefixAttributed: NSMutableAttributedString = NSMutableAttributedString()
+
+        func matchesPrefix(
+            of lines: [FfiHighlightedLine],
+            settledCount: Int,
+            firstLineHash: Int,
+            fontSizeTenths: Int,
+            lineSpacingTenths: Int,
+            isDark: Bool
+        ) -> Bool {
+            guard self.firstLineHash == firstLineHash,
+                  self.fontSizeTenths == fontSizeTenths,
+                  self.lineSpacingTenths == lineSpacingTenths,
+                  self.isDark == isDark else {
+                return false
+            }
+            let cachedCount = settledLines.count
+            guard cachedCount <= settledCount else { return false }
+            guard cachedCount > 0 else { return true }
+            return settledLines[cachedCount - 1] == lines[cachedCount - 1]
+                && settledLines[0] == lines[0]
+                && lines.prefix(cachedCount).elementsEqual(settledLines)
+        }
+    }
+
+    private static var streamingNSCodePrefixRing: [StreamingNSCodePrefixSlot] = []
+
     // Multi-scope 8-entry LRU cache so Main Stage and Subagent/Peer panes never thrash each other.
     private static var subagentMatchersByKey: [Int: OrbitSubagentNameMatcher] = [:]
     private static var subagentMatcherOrder: [Int] = []
@@ -568,6 +606,7 @@ enum OrbitStageMarkdownCache {
         gutterCache.removeAllObjects()
         tailSpansSlot = nil
         tailInteractiveSpansSlot = nil
+        streamingNSCodePrefixRing.removeAll()
         tailProseRunSlot = nil
         tailPlainSlot = nil
         tailCodeSlot = nil
@@ -846,10 +885,17 @@ enum OrbitStageMarkdownCache {
                     let font = (token.bold || token.italic)
                         ? resolveFont(bold: token.bold, italic: token.italic)
                         : baseFont
-                    let hex = isDark ? token.fgHex : (token.lightFgHex ?? token.fgHex)
+                    let packed = isDark ? token.fgRgb : (token.lightFgRgb != 0 ? token.lightFgRgb : token.fgRgb)
+                    let fgColor: NSColor
+                    if packed != 0, let fast = OrbitSyntaxHighlightRenderer.packedRgbNSColor(packed) {
+                        fgColor = fast
+                    } else {
+                        let hex = isDark ? token.fgHex : (token.lightFgHex ?? token.fgHex)
+                        fgColor = parseHex(hex)
+                    }
                     var tokenAttrs: [NSAttributedString.Key: Any] = [
                         .font: font,
-                        .foregroundColor: parseHex(hex),
+                        .foregroundColor: fgColor,
                         .paragraphStyle: para,
                     ]
                     if baselineOffset > 0.01 {
@@ -969,7 +1015,8 @@ enum OrbitStageMarkdownCache {
         lineSpacing: CGFloat,
         defaultInkColor: NSColor,
         isDark: Bool,
-        highlightQuery: String
+        highlightQuery: String,
+        useStreamingPrefixCache: Bool = false
     ) -> NSAttributedString {
         let baseFont = monospacedFont(size: codeFontSize, bold: false, italic: false)
         let metrics = OrbitTextLineMetrics.resolve(for: baseFont, desiredLineSpacing: lineSpacing)
@@ -985,6 +1032,98 @@ enum OrbitStageMarkdownCache {
         if metrics.baselineOffset > 0.01 {
             newlineAttrs[.baselineOffset] = metrics.baselineOffset
         }
+        let newlineAttr = NSAttributedString(string: "\n", attributes: newlineAttrs)
+
+        func appendNSLineTokens(_ line: FfiHighlightedLine, into target: NSMutableAttributedString) {
+            guard !line.tokens.isEmpty else { return }
+            for token in line.tokens {
+                let font = (token.bold || token.italic)
+                    ? monospacedFont(size: codeFontSize, bold: token.bold, italic: token.italic)
+                    : baseFont
+                var tokenAttrs: [NSAttributedString.Key: Any] = [
+                    .font: font,
+                    .foregroundColor: NSColor.orbitTokenColor(token, isDark: isDark, fallback: defaultInkColor),
+                    .paragraphStyle: para,
+                ]
+                if metrics.baselineOffset > 0.01 {
+                    tokenAttrs[.baselineOffset] = metrics.baselineOffset
+                }
+                target.append(NSAttributedString(string: token.text, attributes: tokenAttrs))
+            }
+        }
+
+        let needle = highlightQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if useStreamingPrefixCache && needle.isEmpty && lines.count > 1 {
+            let fontTenths = Int((codeFontSize * 10).rounded())
+            let spacingTenths = Int((lineSpacing * 10).rounded())
+            let settledCount = lines.count - 1
+            let firstHash = lines[0].hashValue
+            streamingPrefixAccessClock &+= 1
+            let tick = streamingPrefixAccessClock
+
+            let slotIdx: Int
+            if let hitIdx = streamingNSCodePrefixRing.firstIndex(where: {
+                $0.matchesPrefix(
+                    of: lines,
+                    settledCount: settledCount,
+                    firstLineHash: firstHash,
+                    fontSizeTenths: fontTenths,
+                    lineSpacingTenths: spacingTenths,
+                    isDark: isDark
+                )
+            }) {
+                slotIdx = hitIdx
+            } else if streamingNSCodePrefixRing.count < maxStreamingCodePrefixSlots {
+                streamingNSCodePrefixRing.append(
+                    StreamingNSCodePrefixSlot(
+                        firstLineHash: firstHash,
+                        fontSizeTenths: fontTenths,
+                        lineSpacingTenths: spacingTenths,
+                        isDark: isDark,
+                        lastAccessTick: tick
+                    )
+                )
+                slotIdx = streamingNSCodePrefixRing.count - 1
+            } else {
+                let lruIdx = streamingNSCodePrefixRing.enumerated()
+                    .min(by: { $0.element.lastAccessTick < $1.element.lastAccessTick })?
+                    .offset ?? 0
+                streamingNSCodePrefixRing[lruIdx] = StreamingNSCodePrefixSlot(
+                    firstLineHash: firstHash,
+                    fontSizeTenths: fontTenths,
+                    lineSpacingTenths: spacingTenths,
+                    isDark: isDark,
+                    lastAccessTick: tick
+                )
+                slotIdx = lruIdx
+            }
+
+            streamingNSCodePrefixRing[slotIdx].lastAccessTick = tick
+            let startIdx = streamingNSCodePrefixRing[slotIdx].settledLines.count
+            if startIdx < settledCount {
+                let prefixMut = streamingNSCodePrefixRing[slotIdx].prefixAttributed
+                prefixMut.beginEditing()
+                for idx in startIdx..<settledCount {
+                    if idx > 0 {
+                        prefixMut.append(newlineAttr)
+                    }
+                    appendNSLineTokens(lines[idx], into: prefixMut)
+                    streamingNSCodePrefixRing[slotIdx].settledLines.append(lines[idx])
+                }
+                prefixMut.endEditing()
+            }
+
+            let combined = NSMutableAttributedString(
+                attributedString: streamingNSCodePrefixRing[slotIdx].prefixAttributed
+            )
+            combined.beginEditing()
+            if settledCount > 0 {
+                combined.append(newlineAttr)
+            }
+            appendNSLineTokens(lines[settledCount], into: combined)
+            combined.endEditing()
+            return combined
+        }
 
         let mutable = NSMutableAttributedString()
         mutable.beginEditing()
@@ -993,33 +1132,14 @@ enum OrbitStageMarkdownCache {
             fallbackAttrs[.foregroundColor] = defaultInkColor
             mutable.append(NSAttributedString(string: rawFallback, attributes: fallbackAttrs))
         } else {
-            let newlineAttr = NSAttributedString(string: "\n", attributes: newlineAttrs)
             for (idx, line) in lines.enumerated() {
                 if idx > 0 {
                     mutable.append(newlineAttr)
                 }
-                if line.tokens.isEmpty {
-                    continue
-                }
-                for token in line.tokens {
-                    let font = (token.bold || token.italic)
-                        ? monospacedFont(size: codeFontSize, bold: token.bold, italic: token.italic)
-                        : baseFont
-                    let hex = isDark ? token.fgHex : (token.lightFgHex ?? token.fgHex)
-                    var tokenAttrs: [NSAttributedString.Key: Any] = [
-                        .font: font,
-                        .foregroundColor: NSColor.orbitHex(hex),
-                        .paragraphStyle: para,
-                    ]
-                    if metrics.baselineOffset > 0.01 {
-                        tokenAttrs[.baselineOffset] = metrics.baselineOffset
-                    }
-                    mutable.append(NSAttributedString(string: token.text, attributes: tokenAttrs))
-                }
+                appendNSLineTokens(line, into: mutable)
             }
         }
 
-        let needle = highlightQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         if !needle.isEmpty, mutable.length > 0 {
             let fullStr = mutable.string as NSString
             var searchRange = NSRange(location: 0, length: fullStr.length)

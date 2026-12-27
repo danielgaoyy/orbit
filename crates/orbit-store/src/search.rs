@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 
 use chrono::Utc;
-use orbit_protocol::{TimelinePayload, ToolCallDetail};
+use orbit_protocol::{TimelinePayload, ToolCallDetail, ToolCallStatus};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
@@ -449,13 +449,31 @@ pub(crate) fn build_cjk_tokens(body: &str) -> String {
     out
 }
 
-/// Extract the searchable role and normalized body text from a `TimelinePayload`.
+/// Extract the searchable role and normalized body text from a `TimelinePayload` for new FTS5
+/// insertions and backfills.
 ///
-/// Indexes user prompts, assistant replies, agent messages/summaries, notices, questions/answers,
-/// and high-signal tool call details (shell commands/output previews, edited file paths, search
-/// queries, and subagent prompts). Control/status events and raw thinking scratchpads are skipped.
+/// Indexes user prompts, settled assistant replies, agent messages/summaries, notices,
+/// questions/answers, and settled high-signal tool call details (shell commands/output previews,
+/// edited file paths, search queries, and subagent prompts). Transient `ToolCallStatus::Running`
+/// payloads, streaming assistant drafts, control/status events, and raw thinking scratchpads are
+/// skipped so every tool call indexes once on completion instead of insert + delete + re-insert.
 pub(crate) fn extract_indexable_content(
     payload: &TimelinePayload,
+) -> Option<(&'static str, String)> {
+    extract_indexable_content_inner(payload, false)
+}
+
+/// Variant used when deleting or rendering snippets for rows already present in `*_fts_docsize`,
+/// preserving backward compatibility with pre-`v0.16.17` databases that indexed `Running` tool calls.
+fn extract_indexable_content_for_existing_fts(
+    payload: &TimelinePayload,
+) -> Option<(&'static str, String)> {
+    extract_indexable_content_inner(payload, true)
+}
+
+fn extract_indexable_content_inner(
+    payload: &TimelinePayload,
+    include_running_tools: bool,
 ) -> Option<(&'static str, String)> {
     match payload {
         TimelinePayload::UserPrompt { text, .. } => {
@@ -522,7 +540,10 @@ pub(crate) fn extract_indexable_content(
             let clean = normalize_whitespace_limited(&combined, MAX_INDEXED_BODY_BYTES);
             (!clean.is_empty()).then_some(("user", clean))
         }
-        TimelinePayload::ToolCall { detail, .. } => {
+        TimelinePayload::ToolCall { status, detail, .. } => {
+            if !include_running_tools && matches!(status, ToolCallStatus::Running) {
+                return None;
+            }
             let mut combined = String::new();
             match detail {
                 ToolCallDetail::Shell {
@@ -1014,7 +1035,8 @@ pub(crate) fn delete_replica_fts_by_rowids(
             })
             .optional()?
             && let Ok(old_payload) = serde_json::from_str::<TimelinePayload>(&payload_json)
-            && let Some((_role, old_body)) = extract_indexable_content(&old_payload)
+            && let Some((_role, old_body)) =
+                extract_indexable_content_for_existing_fts(&old_payload)
         {
             let old_cjk = build_cjk_tokens(&old_body);
             del_stmt.execute(params![rid, hid, aid, old_body, old_cjk])?;
@@ -1114,7 +1136,8 @@ pub(crate) fn delete_daemon_fts_by_seqs(
             })
             .optional()?
             && let Ok(old_payload) = serde_json::from_str::<TimelinePayload>(&payload_json)
-            && let Some((_role, old_body)) = extract_indexable_content(&old_payload)
+            && let Some((_role, old_body)) =
+                extract_indexable_content_for_existing_fts(&old_payload)
         {
             let old_cjk = build_cjk_tokens(&old_body);
             del_stmt.execute(params![seq, aid, old_body, old_cjk])?;
@@ -1687,7 +1710,7 @@ impl OrbitStore {
             let (host_id, agent_id, seq, turn_id, payload_json, rank, timestamp_rfc3339) = row?;
             let (role, body) = serde_json::from_str::<TimelinePayload>(&payload_json)
                 .ok()
-                .and_then(|p| extract_indexable_content(&p))
+                .and_then(|p| extract_indexable_content_for_existing_fts(&p))
                 .map(|(r, b)| (r.to_string(), b))
                 .unwrap_or_else(|| ("assistant".to_string(), String::new()));
             let snippet = build_highlighted_snippet(&body, query, 150);
@@ -1772,7 +1795,7 @@ impl OrbitStore {
             let (host_id, agent_id, seq, turn_id, payload_json, rank, timestamp_rfc3339) = row?;
             let (role, body) = serde_json::from_str::<TimelinePayload>(&payload_json)
                 .ok()
-                .and_then(|p| extract_indexable_content(&p))
+                .and_then(|p| extract_indexable_content_for_existing_fts(&p))
                 .map(|(r, b)| (r.to_string(), b))
                 .unwrap_or_else(|| ("assistant".to_string(), String::new()));
             let snippet = build_highlighted_snippet(&body, query, 150);
@@ -1877,7 +1900,7 @@ impl OrbitStore {
                     row?;
                 let (role, body) = serde_json::from_str::<TimelinePayload>(&payload_json)
                     .ok()
-                    .and_then(|p| extract_indexable_content(&p))
+                    .and_then(|p| extract_indexable_content_for_existing_fts(&p))
                     .map(|(r, b)| (r.to_string(), b))
                     .unwrap_or_else(|| ("assistant".to_string(), String::new()));
                 let snippet = build_highlighted_snippet(&body, query, 150);
@@ -1949,7 +1972,7 @@ impl OrbitStore {
                     row?;
                 let (role, body) = serde_json::from_str::<TimelinePayload>(&payload_json)
                     .ok()
-                    .and_then(|p| extract_indexable_content(&p))
+                    .and_then(|p| extract_indexable_content_for_existing_fts(&p))
                     .map(|(r, b)| (r.to_string(), b))
                     .unwrap_or_else(|| ("assistant".to_string(), String::new()));
                 let snippet = build_highlighted_snippet(&body, query, 150);

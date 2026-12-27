@@ -225,6 +225,13 @@ enum OrbitInlineCodePillLayout {
     }
 }
 
+struct OrbitWrappedCodeGutterStyle: Equatable {
+    let gutterWidth: CGFloat
+    let fontSize: CGFloat
+    let lineSpacing: CGFloat
+    let inkColor: NSColor
+}
+
 /// Read-only, non-scrolling AppKit `NSTextView` delivering Linear-grade hyperlink interaction,
 /// unified multi-paragraph prose rendering, rounded code pills, blockquote rails, and seamless
 /// Stage-wide cross-block drag selection + smart copy via `OrbitStageCrossBlockSelectionCoordinator`.
@@ -233,6 +240,26 @@ final class OrbitInlineLinkTextView: NSTextView {
     var isMeasuringLayout: Bool = false
     var selectionRole: OrbitStageSelectableRole = .prose
     var allowsHorizontalUnboundedWidth: Bool = false
+    var wrappedLineNumberGutter: OrbitWrappedCodeGutterStyle? = nil {
+        didSet {
+            guard oldValue != wrappedLineNumberGutter else { return }
+            measuredSizeCache.removeAll(keepingCapacity: true)
+            cachedNaturalUnwrappedSize = nil
+            lastLeadingLayoutRange = nil
+            if !isMeasuringLayout, bounds.width > 1.0, let container = textContainer {
+                let gutterWidth = wrappedLineNumberGutter?.gutterWidth ?? 0
+                let bodyWidth = max(1, bounds.width - gutterWidth)
+                let targetWidth = allowsHorizontalUnboundedWidth ? max(bodyWidth, 1_000_000) : bodyWidth
+                if abs(container.containerSize.width - targetWidth) > 0.5 {
+                    container.containerSize = NSSize(width: targetWidth, height: CGFloat.greatestFiniteMagnitude)
+                }
+            }
+            rebuildLineStartOffsetsIfNeeded()
+            invalidateIntrinsicContentSize()
+            needsDisplay = true
+        }
+    }
+    private var lineStartCharOffsets: [Int] = []
     var isPartOfActiveCrossBlockSelection: Bool = false {
         didSet {
             if let lm = layoutManager as? OrbitInlinePillLayoutManager {
@@ -553,8 +580,128 @@ final class OrbitInlineLinkTextView: NSTextView {
             hasInteractiveLinks = nextHasLinks
             syncHoverTrackingArea()
         }
+        rebuildLineStartOffsetsIfNeeded()
         invalidateIntrinsicContentSize()
         needsDisplay = true
+    }
+
+    private func rebuildLineStartOffsetsIfNeeded() {
+        guard wrappedLineNumberGutter != nil, let storage = textStorage else {
+            if !lineStartCharOffsets.isEmpty {
+                lineStartCharOffsets.removeAll(keepingCapacity: true)
+            }
+            return
+        }
+        let ns = storage.string as NSString
+        let len = ns.length
+        lineStartCharOffsets.removeAll(keepingCapacity: true)
+        lineStartCharOffsets.append(0)
+        guard len > 0 else { return }
+        var searchLoc = 0
+        while searchLoc < len {
+            let found = ns.range(
+                of: "\n",
+                options: .literal,
+                range: NSRange(location: searchLoc, length: len - searchLoc)
+            )
+            guard found.location != NSNotFound else { break }
+            let nextStart = found.location + found.length
+            lineStartCharOffsets.append(nextStart)
+            searchLoc = nextStart
+        }
+    }
+
+    override var textContainerOrigin: NSPoint {
+        if let gutter = wrappedLineNumberGutter {
+            return NSPoint(x: gutter.gutterWidth, y: 0)
+        }
+        return super.textContainerOrigin
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard let gutter = wrappedLineNumberGutter,
+              dirtyRect.minX < gutter.gutterWidth,
+              let lm = layoutManager,
+              let tc = textContainer,
+              let storage = textStorage else {
+            return
+        }
+        if lineStartCharOffsets.isEmpty {
+            rebuildLineStartOffsetsIfNeeded()
+        }
+        guard !lineStartCharOffsets.isEmpty else { return }
+
+        let font = OrbitStageMarkdownCache.monospacedFont(size: gutter.fontSize, bold: false, italic: false)
+        let metrics = OrbitTextLineMetrics.resolve(for: font, desiredLineSpacing: gutter.lineSpacing)
+        let para = NSMutableParagraphStyle()
+        para.alignment = .right
+        para.lineSpacing = 0
+        para.minimumLineHeight = metrics.minimumLineHeight
+        var attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: gutter.inkColor,
+            .paragraphStyle: para,
+        ]
+        if metrics.baselineOffset > 0.01 {
+            attrs[.baselineOffset] = metrics.baselineOffset
+        }
+
+        let drawWidth = max(8, gutter.gutterWidth - 12)
+        let len = storage.length
+        if len == 0 {
+            let lineH = max(metrics.defaultLineHeight, metrics.minimumLineHeight)
+            ("1" as NSString).draw(in: NSRect(x: 0, y: 0, width: drawWidth, height: lineH), withAttributes: attrs)
+            return
+        }
+
+        lm.ensureLayout(for: tc)
+        let containerDirty = NSRect(
+            x: 0,
+            y: max(0, dirtyRect.minY - 4),
+            width: max(1, tc.containerSize.width),
+            height: dirtyRect.height + 8
+        )
+        let visibleGlyphs = lm.glyphRange(forBoundingRect: containerDirty, in: tc)
+        let visibleChars = visibleGlyphs.length > 0
+            ? lm.characterRange(forGlyphRange: visibleGlyphs, actualGlyphRange: nil)
+            : NSRange(location: 0, length: len)
+
+        var lo = 0
+        var hi = lineStartCharOffsets.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if lineStartCharOffsets[mid] <= visibleChars.location {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        let startLineIdx = max(0, lo - 1)
+        let maxVisibleChar = NSMaxRange(visibleChars)
+
+        for lineIdx in startLineIdx..<lineStartCharOffsets.count {
+            let charStart = lineStartCharOffsets[lineIdx]
+            if charStart > maxVisibleChar && charStart < len {
+                break
+            }
+            let lineRect: NSRect
+            if charStart < len {
+                let glyphIdx = lm.glyphIndexForCharacter(at: charStart)
+                guard glyphIdx < lm.numberOfGlyphs else { continue }
+                lineRect = lm.lineFragmentRect(forGlyphAt: glyphIdx, effectiveRange: nil)
+            } else if lm.extraLineFragmentTextContainer != nil, lm.extraLineFragmentRect.height > 0.5 {
+                lineRect = lm.extraLineFragmentRect
+            } else {
+                continue
+            }
+            if lineRect.maxY < dirtyRect.minY - 4 { continue }
+            if lineRect.minY > dirtyRect.maxY + 4 { break }
+            ("\(lineIdx + 1)" as NSString).draw(
+                in: NSRect(x: 0, y: lineRect.minY, width: drawWidth, height: lineRect.height),
+                withAttributes: attrs
+            )
+        }
     }
 
     /// Measures tight glyph bounds for `targetWidth` with:
@@ -600,13 +747,15 @@ final class OrbitInlineLinkTextView: NSTextView {
         }
         let keepMeasuredContainerWidth = isLiveResize
             || OrbitMacResizePerformanceState.shared.isSplitOrLiveResizeActive(for: window)
+        let gutterWidth = wrappedLineNumberGutter?.gutterWidth ?? 0
         isMeasuringLayout = true
         defer {
             // During active split transitions or live resizes, `setFrameSize` immediately adopts
             // `targetContainerWidth` on the same frame — resetting `containerSize` back to stale
             // `bounds.width` here would discard the glyph layout we just computed and double work!
-            if !keepMeasuredContainerWidth && bounds.width > 1.0 && abs(tc.containerSize.width - bounds.width) > 0.5 {
-                tc.containerSize = NSSize(width: bounds.width, height: CGFloat.greatestFiniteMagnitude)
+            let settledBodyWidth = max(1, bounds.width - gutterWidth)
+            if !keepMeasuredContainerWidth && bounds.width > 1.0 && abs(tc.containerSize.width - settledBodyWidth) > 0.5 {
+                tc.containerSize = NSSize(width: settledBodyWidth, height: CGFloat.greatestFiniteMagnitude)
             }
             isMeasuringLayout = false
         }
@@ -620,21 +769,37 @@ final class OrbitInlineLinkTextView: NSTextView {
         guard glyphCount > 0 else {
             return CGSize(width: 1, height: minHeight)
         }
+        let usedFallback = lm.usedRect(for: tc)
         var maxLineX: CGFloat = 0
         var maxLineY: CGFloat = 0
         var lineCount = 0
-        var glyphIdx = 0
-        var effectiveRange = NSRange(location: 0, length: 0)
-        while glyphIdx < glyphCount {
-            let used = lm.lineFragmentUsedRect(forGlyphAt: glyphIdx, effectiveRange: &effectiveRange)
-            maxLineX = max(maxLineX, used.maxX)
-            maxLineY = max(maxLineY, used.maxY)
-            lineCount += 1
-            let next = NSMaxRange(effectiveRange)
-            if next <= glyphIdx { break }
-            glyphIdx = next
+        // Fast O(1) bounding-box path for large multi-line blocks (`> 256` glyphs) where TextKit's
+        // cached `usedRect(for:)` avoids walking hundreds of line fragments on `@MainActor` at 120Hz.
+        if glyphCount > 256 {
+            var firstRange = NSRange(location: 0, length: 0)
+            let firstUsed = lm.lineFragmentUsedRect(forGlyphAt: 0, effectiveRange: &firstRange)
+            if NSMaxRange(firstRange) >= glyphCount {
+                lineCount = 1
+                maxLineX = firstUsed.maxX
+                maxLineY = firstUsed.maxY
+            } else {
+                lineCount = 2
+                maxLineX = usedFallback.maxX
+                maxLineY = usedFallback.maxY
+            }
+        } else {
+            var glyphIdx = 0
+            var effectiveRange = NSRange(location: 0, length: 0)
+            while glyphIdx < glyphCount {
+                let used = lm.lineFragmentUsedRect(forGlyphAt: glyphIdx, effectiveRange: &effectiveRange)
+                maxLineX = max(maxLineX, used.maxX)
+                maxLineY = max(maxLineY, used.maxY)
+                lineCount += 1
+                let next = NSMaxRange(effectiveRange)
+                if next <= glyphIdx { break }
+                glyphIdx = next
+            }
         }
-        let usedFallback = lm.usedRect(for: tc)
         let rawWidth = ceil(maxLineX) + 4
         let rawHeight = max(minHeight, ceil(max(maxLineY, usedFallback.maxY)))
         let measured = CGSize(
@@ -710,7 +875,9 @@ final class OrbitInlineLinkTextView: NSTextView {
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
         guard !isMeasuringLayout, newSize.width > 1.0, let container = textContainer else { return }
-        let targetWidth = allowsHorizontalUnboundedWidth ? max(newSize.width, 1_000_000) : newSize.width
+        let gutterWidth = wrappedLineNumberGutter?.gutterWidth ?? 0
+        let bodyWidth = max(1, newSize.width - gutterWidth)
+        let targetWidth = allowsHorizontalUnboundedWidth ? max(bodyWidth, 1_000_000) : bodyWidth
         if !allowsHorizontalUnboundedWidth,
            preservesLeadingContainerWidth,
            let range = lastLeadingLayoutRange,
@@ -934,6 +1101,7 @@ struct OrbitMacInteractiveInlineTextView: NSViewRepresentable {
     var selectionRole: OrbitStageSelectableRole = .prose
     var allowsHorizontalUnboundedWidth: Bool = false
     var fillsProposedWidth: Bool = false
+    var wrappedLineNumberGutter: OrbitWrappedCodeGutterStyle? = nil
     let onOpenURL: (URL) -> Void
 
     func makeNSView(context: Context) -> OrbitInlineLinkTextView {
@@ -969,7 +1137,8 @@ struct OrbitMacInteractiveInlineTextView: NSViewRepresentable {
         tv.linkTextAttributes = [.cursor: NSCursor.pointingHand]
         tv.selectionRole = selectionRole
         tv.allowsHorizontalUnboundedWidth = allowsHorizontalUnboundedWidth
-        tv.preservesLeadingContainerWidth = (textAlignment == .leading)
+        tv.wrappedLineNumberGutter = wrappedLineNumberGutter
+        tv.preservesLeadingContainerWidth = (textAlignment == .leading && wrappedLineNumberGutter == nil)
         tv.onOpenURL = onOpenURL
         tv.applyAttributedContent(attributed, signature: signature, isDark: isDark)
         return tv
@@ -978,7 +1147,8 @@ struct OrbitMacInteractiveInlineTextView: NSViewRepresentable {
     func updateNSView(_ nsView: OrbitInlineLinkTextView, context: Context) {
         nsView.selectionRole = selectionRole
         nsView.allowsHorizontalUnboundedWidth = allowsHorizontalUnboundedWidth
-        nsView.preservesLeadingContainerWidth = (textAlignment == .leading)
+        nsView.wrappedLineNumberGutter = wrappedLineNumberGutter
+        nsView.preservesLeadingContainerWidth = (textAlignment == .leading && wrappedLineNumberGutter == nil)
         nsView.onOpenURL = onOpenURL
         nsView.applyAttributedContent(attributed, signature: signature, isDark: isDark)
     }
@@ -988,20 +1158,25 @@ struct OrbitMacInteractiveInlineTextView: NSViewRepresentable {
         nsView: OrbitInlineLinkTextView,
         context: Context
     ) -> CGSize? {
+        let gutterWidth = wrappedLineNumberGutter?.gutterWidth ?? 0
         if allowsHorizontalUnboundedWidth {
-            return nsView.measureTightSize(forWidth: 1_000_000, minHeight: minLineHeight)
+            let tight = nsView.measureTightSize(forWidth: 1_000_000, minHeight: minLineHeight)
+            return CGSize(width: tight.width + gutterWidth, height: tight.height)
         }
         if let w = proposal.width, w.isFinite {
-            if w <= 1.0 {
-                return CGSize(width: 1, height: minLineHeight)
+            if w <= 1.0 + gutterWidth {
+                return CGSize(width: max(1, w), height: minLineHeight)
             }
-            let tight = nsView.measureTightSize(forWidth: w, minHeight: minLineHeight)
+            let tight = nsView.measureTightSize(forWidth: max(1, w - gutterWidth), minHeight: minLineHeight)
             return CGSize(
-                width: (fillsProposedWidth || textAlignment != .leading) ? w : tight.width,
+                width: (fillsProposedWidth || textAlignment != .leading || gutterWidth > 0)
+                    ? w
+                    : min(w, tight.width + gutterWidth),
                 height: tight.height
             )
         }
-        return nsView.measureTightSize(forWidth: 10_000, minHeight: minLineHeight)
+        let tight = nsView.measureTightSize(forWidth: 10_000, minHeight: minLineHeight)
+        return CGSize(width: tight.width + gutterWidth, height: tight.height)
     }
 }
 
@@ -1047,10 +1222,16 @@ struct OrbitMacRichInlineTextView: View, Equatable {
         let mathMl: String?
     }
 
+    private static func hasPotentialDollarMathPair(_ text: String) -> Bool {
+        guard let first = text.firstIndex(of: "$") else { return false }
+        let rest = text[text.index(after: first)...]
+        return rest.contains("$")
+    }
+
     private var mightContainInlineMath: Bool {
         spans.contains { span in
             if span.mathMl?.isEmpty == false { return true }
-            return !span.inlineCode && span.linkUrl == nil && span.text.contains("$")
+            return !span.inlineCode && span.linkUrl == nil && Self.hasPotentialDollarMathPair(span.text)
         }
     }
 
@@ -1192,7 +1373,7 @@ struct OrbitMacRichInlineTextView: View, Equatable {
                 }
                 continue
             }
-            if !span.inlineCode && span.linkUrl == nil && span.text.contains("$") {
+            if !span.inlineCode && span.linkUrl == nil && Self.hasPotentialDollarMathPair(span.text) {
                 let parts = Self.splitInlineDollarMath(span.text)
                 for part in parts where part.isMath {
                     if !OrbitMathLatexRenderer.canRenderNativelyAsAttributedString(part.text) {
@@ -1270,7 +1451,9 @@ struct OrbitMacRichInlineTextView: View, Equatable {
     }
 
     static func splitInlineDollarMath(_ text: String) -> [(text: String, isMath: Bool)] {
-        guard let regex = inlineDollarRegex else { return [(text, false)] }
+        guard hasPotentialDollarMathPair(text), let regex = inlineDollarRegex else {
+            return [(text, false)]
+        }
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
         let matches = regex.matches(in: text, options: [], range: range)
         guard !matches.isEmpty else { return [(text, false)] }

@@ -14,9 +14,9 @@ final class OrbitCodeEditorDocumentBox {
     var syntaxHighlightGeneration: UInt64 = 0
     var preserveUndoOnNextReplace: Bool = false
 
-    // Non-observable syntax highlight caches (prevents offscreen chunks from invalidating SwiftUI body).
-    var highlightedLines: [FfiHighlightedLine] = []
-    var highlightedByLineNumber: [Int: FfiHighlightedLine] = [:]
+    // Non-observable 0-based direct-indexed syntax highlight slots (`O(1)` lookup, zero `keys.sorted()`).
+    var highlightedLineSlots: [FfiHighlightedLine?] = []
+    var hasPendingLineCountShift: Bool = false
     var completedHighlightChunks: Set<Int> = []
     var inFlightHighlightChunks: Set<Int> = []
 

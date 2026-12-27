@@ -29,19 +29,41 @@ impl OrbitAppCore {
         &self,
         req: &crate::contract::ModelSelectionRequest,
     ) -> crate::catalog::ResolvedModelSelectionView {
-        let live_catalogs = req
-            .host_id
-            .as_deref()
-            .and_then(|hid| {
-                self.hosts
-                    .read()
-                    .ok()
-                    .and_then(|g| g.get(hid).map(|h| h.provider_catalogs.clone()))
-            })
-            .unwrap_or_default();
-        let effective = crate::catalog::effective_provider_catalogs(&live_catalogs);
+        if let Some(hid) = req.host_id.as_deref()
+            && let Ok(guard) = self.hosts.read()
+            && let Some(host_state) = guard.get(hid)
+        {
+            let cached = host_state.cached_effective_provider_catalogs.clone();
+            if let Some(eff) = cached {
+                drop(guard);
+                return crate::catalog::resolve_model_selection(
+                    &eff,
+                    req.provider,
+                    req.desired_model.as_deref(),
+                    req.desired_effort,
+                );
+            }
+            if host_state.provider_catalogs.is_empty() {
+                drop(guard);
+                return crate::catalog::resolve_model_selection(
+                    crate::app_core::default_effective_provider_catalogs(),
+                    req.provider,
+                    req.desired_model.as_deref(),
+                    req.desired_effort,
+                );
+            }
+            let live_catalogs = host_state.provider_catalogs.clone();
+            drop(guard);
+            let effective = crate::catalog::effective_provider_catalogs(&live_catalogs);
+            return crate::catalog::resolve_model_selection(
+                &effective,
+                req.provider,
+                req.desired_model.as_deref(),
+                req.desired_effort,
+            );
+        }
         crate::catalog::resolve_model_selection(
-            &effective,
+            crate::app_core::default_effective_provider_catalogs(),
             req.provider,
             req.desired_model.as_deref(),
             req.desired_effort,
@@ -1020,6 +1042,7 @@ impl OrbitAppCore {
         let req_id = Uuid::new_v4();
         let archived_now = Utc::now();
         let mut cross_host_children: Vec<(String, String, Uuid)> = Vec::new();
+        let mut guarded_hosts: Vec<String> = Vec::new();
         if let Ok(mut guard) = self.hosts.write() {
             if let Some(h) = guard.get_mut(host_id) {
                 if agent_id.starts_with("opt_") {
@@ -1033,6 +1056,8 @@ impl OrbitAppCore {
                     h.stage_cache.remove(agent_id);
                     h.stage_dirty.remove(agent_id);
                 } else {
+                    h.in_flight_outbox_enqueues += 1;
+                    guarded_hosts.push(host_id.to_string());
                     h.pending_archive_guards.insert(
                         agent_id.to_string(),
                         PendingAgentArchiveGuard {
@@ -1064,6 +1089,8 @@ impl OrbitAppCore {
             {
                 let child_req_id = Uuid::new_v4();
                 if let Some(ch) = guard.get_mut(&child_host) {
+                    ch.in_flight_outbox_enqueues += 1;
+                    guarded_hosts.push(child_host.clone());
                     ch.pending_archive_guards.insert(
                         child_id.clone(),
                         PendingAgentArchiveGuard {
@@ -1076,6 +1103,7 @@ impl OrbitAppCore {
                 cross_host_children.push((child_host, child_id, child_req_id));
             }
         }
+        let _outbox_guard = InFlightOutboxEnqueueGuard::new(self, guarded_hosts);
         if !agent_id.starts_with("opt_") {
             self.dispatch_wire_queued(
                 host_id,
@@ -1096,6 +1124,7 @@ impl OrbitAppCore {
                 },
             );
         }
+        drop(_outbox_guard);
         self.emit(|revision| CoreNotification::FleetChanged { revision });
         self.emit(|revision| CoreNotification::HostChanged {
             revision,
@@ -1136,10 +1165,13 @@ impl OrbitAppCore {
         let req_id = Uuid::new_v4();
         let archived_now = Utc::now();
         let mut cross_host_children: Vec<(String, String, Uuid)> = Vec::new();
+        let mut guarded_hosts: Vec<String> = Vec::new();
         if let Ok(mut guard) = self.hosts.write() {
             if let Some(h) = guard.get_mut(host_id) {
                 h.pending_archive_guards.remove(agent_id);
                 if !agent_id.starts_with("opt_") {
+                    h.in_flight_outbox_enqueues += 1;
+                    guarded_hosts.push(host_id.to_string());
                     h.pending_delete_guards.insert(
                         agent_id.to_string(),
                         PendingAgentDeleteGuard {
@@ -1169,6 +1201,8 @@ impl OrbitAppCore {
             {
                 let child_req_id = Uuid::new_v4();
                 if let Some(ch) = guard.get_mut(&child_host) {
+                    ch.in_flight_outbox_enqueues += 1;
+                    guarded_hosts.push(child_host.clone());
                     ch.pending_archive_guards.insert(
                         child_id.clone(),
                         PendingAgentArchiveGuard {
@@ -1181,16 +1215,7 @@ impl OrbitAppCore {
                 cross_host_children.push((child_host, child_id, child_req_id));
             }
         }
-        if let Ok(mut prefs) = self.thread_prefs.write() {
-            prefs.remove(&(host_id.to_string(), agent_id.to_string()));
-        }
-        let _ = self.store.delete_client_thread_pref(host_id, agent_id);
-        self.replica_writer.enqueue(ReplicaWriteOp::DeleteAgent {
-            host_id: host_id.to_string(),
-            agent_id: agent_id.to_string(),
-        });
-        #[cfg(test)]
-        self.replica_writer.flush_sync();
+        let _outbox_guard = InFlightOutboxEnqueueGuard::new(self, guarded_hosts);
         if !agent_id.starts_with("opt_") {
             self.dispatch_wire_queued(
                 host_id,
@@ -1211,6 +1236,17 @@ impl OrbitAppCore {
                 },
             );
         }
+        drop(_outbox_guard);
+        if let Ok(mut prefs) = self.thread_prefs.write() {
+            prefs.remove(&(host_id.to_string(), agent_id.to_string()));
+        }
+        let _ = self.store.delete_client_thread_pref(host_id, agent_id);
+        self.replica_writer.enqueue(ReplicaWriteOp::DeleteAgent {
+            host_id: host_id.to_string(),
+            agent_id: agent_id.to_string(),
+        });
+        #[cfg(test)]
+        self.replica_writer.flush_sync();
         self.emit(|revision| CoreNotification::FleetChanged { revision });
         self.emit(|revision| CoreNotification::HostChanged {
             revision,

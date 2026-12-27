@@ -1009,8 +1009,8 @@ extension OrbitMacAppStore {
         guard !Task.isCancelled, session != nil, briefingRefreshGeneration == gen else { return }
         if personalAgentBriefing != fetched {
             personalAgentBriefing = fetched
+            syncDerivedActiveState()
         }
-        syncDerivedActiveState()
         if openIfDiscovered,
            workspacePanel == .personalAgentOverview,
            let ref = fetched.personalAgent {

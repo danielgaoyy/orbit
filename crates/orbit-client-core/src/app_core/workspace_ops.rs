@@ -649,9 +649,12 @@ impl OrbitAppCore {
         let req_id = Uuid::new_v4();
         let now = chrono::Utc::now();
         let mut mutated = false;
+        let mut guarded_hosts: Vec<String> = Vec::new();
         if let Ok(mut guard) = self.hosts.write()
             && let Some(h) = guard.get_mut(host_id)
         {
+            h.in_flight_outbox_enqueues += 1;
+            guarded_hosts.push(host_id.to_string());
             h.pending_workspace_archive_guards.insert(
                 workspace_id.to_string(),
                 PendingWorkspaceArchiveGuard {
@@ -678,6 +681,7 @@ impl OrbitAppCore {
                 }
             }
         }
+        let _outbox_guard = InFlightOutboxEnqueueGuard::new(self, guarded_hosts);
         self.dispatch_wire_queued(
             host_id,
             WireMessage::ArchiveWorkspace {
@@ -686,6 +690,7 @@ impl OrbitAppCore {
                 keep_agents_unclassified,
             },
         );
+        drop(_outbox_guard);
         if mutated {
             self.emit_fleet_and_host_changed(host_id);
         }

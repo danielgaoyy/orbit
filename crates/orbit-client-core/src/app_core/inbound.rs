@@ -2582,6 +2582,9 @@ impl OrbitAppCore {
                     request_id,
                     catalogs,
                 } => {
+                    state.cached_effective_provider_catalogs = Some(Arc::new(
+                        crate::catalog::effective_provider_catalogs(&catalogs),
+                    ));
                     state.provider_catalogs = catalogs.clone();
                     notify_host = true;
                     state.pending_rpcs.resolve_with(request_id, || catalogs);

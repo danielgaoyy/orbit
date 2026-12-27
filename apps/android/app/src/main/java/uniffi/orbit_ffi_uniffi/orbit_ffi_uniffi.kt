@@ -733,6 +733,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_func_format_effort_label(
     ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_func_orbit_mark_current_thread_large_stack(
+    ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_func_parse_markdown_preview(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_func_resolve_supported_effort_for_model(
@@ -2039,6 +2041,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_func_format_effort_label(`effort`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_func_orbit_mark_current_thread_large_stack(uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
     external fun uniffi_orbit_ffi_uniffi_fn_func_parse_markdown_preview(`markdown`: RustBuffer.ByValue,`streaming`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_func_resolve_supported_effort_for_model(`spec`: RustBuffer.ByValue,`desired`: RustBuffer.ByValue,`catalogDefault`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -2178,6 +2182,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_format_effort_label() and 0xFFFF) != 50207) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_orbit_mark_current_thread_large_stack() and 0xFFFF) != 5872) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_parse_markdown_preview() and 0xFFFF) != 53723) {
@@ -9915,81 +9922,81 @@ public object FfiConverterTypeSideQuestionListener: FfiConverter<SideQuestionLis
 
 
 data class AgentSummary (
-    var `agentId`: kotlin.String
+    val `agentId`: kotlin.String
     , 
-    var `workspaceId`: kotlin.String
+    val `workspaceId`: kotlin.String
     , 
-    var `cwd`: kotlin.String
+    val `cwd`: kotlin.String
     , 
-    var `title`: kotlin.String
+    val `title`: kotlin.String
     , 
-    var `provider`: ProviderKind
+    val `provider`: ProviderKind
     , 
-    var `model`: kotlin.String?
+    val `model`: kotlin.String?
     , 
-    var `effort`: ReasoningEffort?
+    val `effort`: ReasoningEffort?
     , 
-    var `fastMode`: kotlin.Boolean
+    val `fastMode`: kotlin.Boolean
     , 
-    var `mode`: SessionMode
+    val `mode`: SessionMode
     , 
-    var `status`: AgentStatus
+    val `status`: AgentStatus
     , 
-    var `parentAgentId`: kotlin.String?
+    val `parentAgentId`: kotlin.String?
     , 
-    var `parentHostId`: kotlin.String?
+    val `parentHostId`: kotlin.String?
     , 
-    var `latestSeq`: kotlin.ULong
+    val `latestSeq`: kotlin.ULong
     , 
-    var `timelineEpoch`: kotlin.ULong
+    val `timelineEpoch`: kotlin.ULong
     , 
-    var `createdAt`: Rfc3339Timestamp
+    val `createdAt`: Rfc3339Timestamp
     , 
-    var `updatedAt`: Rfc3339Timestamp
+    val `updatedAt`: Rfc3339Timestamp
     , 
-    var `archivedAt`: Rfc3339Timestamp?
+    val `archivedAt`: Rfc3339Timestamp?
     , 
-    var `background`: kotlin.Boolean
+    val `background`: kotlin.Boolean
     , 
-    var `autoArchive`: kotlin.Boolean
+    val `autoArchive`: kotlin.Boolean
     , 
-    var `profileId`: kotlin.String?
+    val `profileId`: kotlin.String?
     , 
-    var `labels`: Map<kotlin.String, kotlin.String>
+    val `labels`: Map<kotlin.String, kotlin.String>
     , 
-    var `attention`: AttentionState
+    val `attention`: AttentionState
     , 
-    var `lastActivityAt`: Rfc3339Timestamp?
+    val `lastActivityAt`: Rfc3339Timestamp?
     , 
-    var `lastHumanPromptAt`: Rfc3339Timestamp?
+    val `lastHumanPromptAt`: Rfc3339Timestamp?
     , 
-    var `queuedPrompts`: List<QueuedPromptView>
+    val `queuedPrompts`: List<QueuedPromptView>
     , 
-    var `readSeq`: kotlin.ULong
+    val `readSeq`: kotlin.ULong
     , 
-    var `isPinned`: kotlin.Boolean
+    val `isPinned`: kotlin.Boolean
     , 
-    var `pinnedOrder`: kotlin.Long
+    val `pinnedOrder`: kotlin.Long
     , 
-    var `handle`: kotlin.String?
+    val `handle`: kotlin.String?
     , 
-    var `clusterSuggestion`: WorkspaceClusterSuggestion?
+    val `clusterSuggestion`: WorkspaceClusterSuggestion?
     , 
-    var `taskSummary`: kotlin.String?
+    val `taskSummary`: kotlin.String?
     , 
-    var `forkedFromAgentId`: kotlin.String?
+    val `forkedFromAgentId`: kotlin.String?
     , 
-    var `forkedAtSeq`: kotlin.ULong?
+    val `forkedAtSeq`: kotlin.ULong?
     , 
-    var `acpAgentId`: kotlin.String?
+    val `acpAgentId`: kotlin.String?
     , 
-    var `hasPendingAsyncWork`: kotlin.Boolean
+    val `hasPendingAsyncWork`: kotlin.Boolean
     , 
-    var `waitingOn`: AgentWaitingSummary?
+    val `waitingOn`: AgentWaitingSummary?
     , 
-    var `foregroundStartedAtMs`: kotlin.Long?
+    val `foregroundStartedAtMs`: kotlin.Long?
     , 
-    var `foregroundPhase`: ForegroundTurnPhase?
+    val `foregroundPhase`: ForegroundTurnPhase?
     
 ){
     
@@ -10133,13 +10140,13 @@ public object FfiConverterTypeAgentSummary: FfiConverterRustBuffer<AgentSummary>
 
 
 data class AgentWaitingSummary (
-    var `timers`: kotlin.UInt
+    val `timers`: kotlin.UInt
     , 
-    var `subagents`: kotlin.UInt
+    val `subagents`: kotlin.UInt
     , 
-    var `backgroundTasks`: kotlin.UInt
+    val `backgroundTasks`: kotlin.UInt
     , 
-    var `goals`: kotlin.UInt
+    val `goals`: kotlin.UInt
     
 ){
     
@@ -10181,11 +10188,11 @@ public object FfiConverterTypeAgentWaitingSummary: FfiConverterRustBuffer<AgentW
 
 
 data class BatchPermissionSkipReason (
-    var `agentId`: kotlin.String
+    val `agentId`: kotlin.String
     , 
-    var `permissionRequestId`: kotlin.String
+    val `permissionRequestId`: kotlin.String
     , 
-    var `reason`: kotlin.String
+    val `reason`: kotlin.String
     
 ){
     
@@ -10224,31 +10231,31 @@ public object FfiConverterTypeBatchPermissionSkipReason: FfiConverterRustBuffer<
 
 
 data class ConnectedHostSummary (
-    var `registrationId`: kotlin.String
+    val `registrationId`: kotlin.String
     , 
-    var `hostId`: kotlin.String?
+    val `hostId`: kotlin.String?
     , 
-    var `label`: kotlin.String
+    val `label`: kotlin.String
     , 
-    var `daemonPubkeyB64`: kotlin.String
+    val `daemonPubkeyB64`: kotlin.String
     , 
-    var `directEndpoints`: List<kotlin.String>
+    val `directEndpoints`: List<kotlin.String>
     , 
-    var `relayUrl`: kotlin.String?
+    val `relayUrl`: kotlin.String?
     , 
-    var `enabled`: kotlin.Boolean
+    val `enabled`: kotlin.Boolean
     , 
-    var `status`: ConnectedHostStatus
+    val `status`: ConnectedHostStatus
     , 
-    var `lastError`: kotlin.String?
+    val `lastError`: kotlin.String?
     , 
-    var `availableProviders`: List<ProviderKind>
+    val `availableProviders`: List<ProviderKind>
     , 
-    var `hostname`: kotlin.String?
+    val `hostname`: kotlin.String?
     , 
-    var `daemonVersion`: kotlin.String?
+    val `daemonVersion`: kotlin.String?
     , 
-    var `updatedAt`: Rfc3339Timestamp
+    val `updatedAt`: Rfc3339Timestamp
     
 ){
     
@@ -10317,29 +10324,29 @@ public object FfiConverterTypeConnectedHostSummary: FfiConverterRustBuffer<Conne
 
 
 data class ConversationSearchHit (
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `hostName`: kotlin.String
+    val `hostName`: kotlin.String
     , 
-    var `agentId`: kotlin.String
+    val `agentId`: kotlin.String
     , 
-    var `seq`: kotlin.ULong
+    val `seq`: kotlin.ULong
     , 
-    var `turnId`: kotlin.String?
+    val `turnId`: kotlin.String?
     , 
-    var `role`: kotlin.String
+    val `role`: kotlin.String
     , 
-    var `title`: kotlin.String
+    val `title`: kotlin.String
     , 
-    var `projectName`: kotlin.String
+    val `projectName`: kotlin.String
     , 
-    var `snippet`: kotlin.String
+    val `snippet`: kotlin.String
     , 
-    var `updatedAtRfc3339`: kotlin.String
+    val `updatedAtRfc3339`: kotlin.String
     , 
-    var `isRemote`: kotlin.Boolean
+    val `isRemote`: kotlin.Boolean
     , 
-    var `isUnloaded`: kotlin.Boolean
+    val `isUnloaded`: kotlin.Boolean
     
 ){
     
@@ -10405,23 +10412,23 @@ public object FfiConverterTypeConversationSearchHit: FfiConverterRustBuffer<Conv
 
 
 data class DagStepSpec (
-    var `stepId`: kotlin.String
+    val `stepId`: kotlin.String
     , 
-    var `name`: kotlin.String
+    val `name`: kotlin.String
     , 
-    var `dependsOn`: List<kotlin.String>
+    val `dependsOn`: List<kotlin.String>
     , 
-    var `promptTemplate`: kotlin.String
+    val `promptTemplate`: kotlin.String
     , 
-    var `provider`: ProviderKind?
+    val `provider`: ProviderKind?
     , 
-    var `model`: kotlin.String?
+    val `model`: kotlin.String?
     , 
-    var `isolatedWorktree`: kotlin.Boolean
+    val `isolatedWorktree`: kotlin.Boolean
     , 
-    var `retryCount`: kotlin.UInt
+    val `retryCount`: kotlin.UInt
     , 
-    var `timeoutSecs`: kotlin.ULong
+    val `timeoutSecs`: kotlin.ULong
     
 ){
     
@@ -10478,17 +10485,17 @@ public object FfiConverterTypeDagStepSpec: FfiConverterRustBuffer<DagStepSpec> {
 
 
 data class FfiAccountFailoverPolicy (
-    var `mode`: FfiAccountFailoverMode
+    val `mode`: FfiAccountFailoverMode
     , 
-    var `optInConfirmed`: kotlin.Boolean
+    val `optInConfirmed`: kotlin.Boolean
     , 
-    var `maxBurstRetries`: kotlin.UByte
+    val `maxBurstRetries`: kotlin.UByte
     , 
-    var `spareProbeIntervalSecs`: kotlin.ULong
+    val `spareProbeIntervalSecs`: kotlin.ULong
     , 
-    var `newSessionStrategy`: FfiAccountSelectionStrategy
+    val `newSessionStrategy`: FfiAccountSelectionStrategy
     , 
-    var `slotRoles`: Map<kotlin.String, FfiAccountSlotSchedulingRole>
+    val `slotRoles`: Map<kotlin.String, FfiAccountSlotSchedulingRole>
     
 ){
     
@@ -10536,13 +10543,13 @@ public object FfiConverterTypeFfiAccountFailoverPolicy: FfiConverterRustBuffer<F
 
 
 data class FfiAccountSlotsSnapshot (
-    var `slots`: List<FfiProviderAccountSlot>
+    val `slots`: List<FfiProviderAccountSlot>
     , 
-    var `capabilities`: List<FfiProviderMultiAccountCapability>
+    val `capabilities`: List<FfiProviderMultiAccountCapability>
     , 
-    var `policy`: FfiAccountFailoverPolicy
+    val `policy`: FfiAccountFailoverPolicy
     , 
-    var `activeFailovers`: List<FfiConversationFailoverState>
+    val `activeFailovers`: List<FfiConversationFailoverState>
     
 ){
     
@@ -10584,13 +10591,13 @@ public object FfiConverterTypeFfiAccountSlotsSnapshot: FfiConverterRustBuffer<Ff
 
 
 data class FfiAcpAgentAvailability (
-    var `spec`: FfiAcpAgentSpec
+    val `spec`: FfiAcpAgentSpec
     , 
-    var `installed`: kotlin.Boolean
+    val `installed`: kotlin.Boolean
     , 
-    var `resolvedPath`: kotlin.String?
+    val `resolvedPath`: kotlin.String?
     , 
-    var `availableModels`: List<FfiProviderModelSpec>
+    val `availableModels`: List<FfiProviderModelSpec>
     
 ){
     
@@ -10632,27 +10639,27 @@ public object FfiConverterTypeFfiAcpAgentAvailability: FfiConverterRustBuffer<Ff
 
 
 data class FfiAcpAgentSpec (
-    var `id`: kotlin.String
+    val `id`: kotlin.String
     , 
-    var `name`: kotlin.String
+    val `name`: kotlin.String
     , 
-    var `description`: kotlin.String
+    val `description`: kotlin.String
     , 
-    var `command`: kotlin.String
+    val `command`: kotlin.String
     , 
-    var `args`: List<kotlin.String>
+    val `args`: List<kotlin.String>
     , 
-    var `env`: Map<kotlin.String, kotlin.String>
+    val `env`: Map<kotlin.String, kotlin.String>
     , 
-    var `installHint`: kotlin.String?
+    val `installHint`: kotlin.String?
     , 
-    var `homepage`: kotlin.String?
+    val `homepage`: kotlin.String?
     , 
-    var `version`: kotlin.String?
+    val `version`: kotlin.String?
     , 
-    var `source`: FfiAcpAgentSource
+    val `source`: FfiAcpAgentSource
     , 
-    var `enabled`: kotlin.Boolean
+    val `enabled`: kotlin.Boolean
     
 ){
     
@@ -10715,23 +10722,23 @@ public object FfiConverterTypeFfiAcpAgentSpec: FfiConverterRustBuffer<FfiAcpAgen
 
 
 data class FfiAcpProbeResult (
-    var `agentId`: kotlin.String
+    val `agentId`: kotlin.String
     , 
-    var `ok`: kotlin.Boolean
+    val `ok`: kotlin.Boolean
     , 
-    var `protocolVersion`: kotlin.String?
+    val `protocolVersion`: kotlin.String?
     , 
-    var `serverName`: kotlin.String?
+    val `serverName`: kotlin.String?
     , 
-    var `serverVersion`: kotlin.String?
+    val `serverVersion`: kotlin.String?
     , 
-    var `capabilitiesSummary`: List<kotlin.String>
+    val `capabilitiesSummary`: List<kotlin.String>
     , 
-    var `authMethods`: List<kotlin.String>
+    val `authMethods`: List<kotlin.String>
     , 
-    var `latencyMs`: kotlin.ULong
+    val `latencyMs`: kotlin.ULong
     , 
-    var `error`: kotlin.String?
+    val `error`: kotlin.String?
     
 ){
     
@@ -10788,9 +10795,9 @@ public object FfiConverterTypeFfiAcpProbeResult: FfiConverterRustBuffer<FfiAcpPr
 
 
 data class FfiAcpRegistryRefreshResult (
-    var `agents`: List<FfiAcpAgentAvailability>
+    val `agents`: List<FfiAcpAgentAvailability>
     , 
-    var `warning`: kotlin.String?
+    val `warning`: kotlin.String?
     
 ){
     
@@ -10826,95 +10833,95 @@ public object FfiConverterTypeFfiAcpRegistryRefreshResult: FfiConverterRustBuffe
 
 
 data class FfiAgentCard (
-    var `agentId`: kotlin.String
+    val `agentId`: kotlin.String
     , 
-    var `workspaceId`: kotlin.String
+    val `workspaceId`: kotlin.String
     , 
-    var `cwd`: kotlin.String
+    val `cwd`: kotlin.String
     , 
-    var `title`: kotlin.String
+    val `title`: kotlin.String
     , 
-    var `provider`: FfiProviderKind
+    val `provider`: FfiProviderKind
     , 
-    var `providerLabel`: kotlin.String
+    val `providerLabel`: kotlin.String
     , 
-    var `model`: kotlin.String?
+    val `model`: kotlin.String?
     , 
-    var `effort`: FfiReasoningEffort?
+    val `effort`: FfiReasoningEffort?
     , 
-    var `fastMode`: kotlin.Boolean
+    val `fastMode`: kotlin.Boolean
     , 
-    var `mode`: FfiSessionMode
+    val `mode`: FfiSessionMode
     , 
-    var `statusLabel`: kotlin.String
+    val `statusLabel`: kotlin.String
     , 
-    var `isRunning`: kotlin.Boolean
+    val `isRunning`: kotlin.Boolean
     , 
-    var `hasBackgroundTasks`: kotlin.Boolean
+    val `hasBackgroundTasks`: kotlin.Boolean
     , 
-    var `hasArmedTimers`: kotlin.Boolean
+    val `hasArmedTimers`: kotlin.Boolean
     , 
-    var `hasRunningSubagents`: kotlin.Boolean
+    val `hasRunningSubagents`: kotlin.Boolean
     , 
-    var `hasPendingAsyncWork`: kotlin.Boolean
+    val `hasPendingAsyncWork`: kotlin.Boolean
     , 
-    var `isAwaitingPermission`: kotlin.Boolean
+    val `isAwaitingPermission`: kotlin.Boolean
     , 
-    var `parentAgentId`: kotlin.String?
+    val `parentAgentId`: kotlin.String?
     , 
-    var `parentHostId`: kotlin.String?
+    val `parentHostId`: kotlin.String?
     , 
-    var `archivedAtRfc3339`: kotlin.String?
+    val `archivedAtRfc3339`: kotlin.String?
     , 
-    var `handle`: kotlin.String?
+    val `handle`: kotlin.String?
     , 
-    var `clusterSuggestion`: FfiWorkspaceClusterSuggestion?
+    val `clusterSuggestion`: FfiWorkspaceClusterSuggestion?
     , 
-    var `worktreeBranch`: kotlin.String?
+    val `worktreeBranch`: kotlin.String?
     , 
-    var `taskSummary`: kotlin.String?
+    val `taskSummary`: kotlin.String?
     , 
-    var `forkedFromAgentId`: kotlin.String?
+    val `forkedFromAgentId`: kotlin.String?
     , 
-    var `forkedAtSeq`: kotlin.ULong?
+    val `forkedAtSeq`: kotlin.ULong?
     , 
-    var `acpAgentId`: kotlin.String?
+    val `acpAgentId`: kotlin.String?
     , 
-    var `attentionLabel`: kotlin.String?
+    val `attentionLabel`: kotlin.String?
     , 
-    var `latestSeq`: kotlin.ULong
+    val `latestSeq`: kotlin.ULong
     , 
-    var `createdAtRfc3339`: kotlin.String?
+    val `createdAtRfc3339`: kotlin.String?
     , 
-    var `lastHumanPromptAtRfc3339`: kotlin.String?
+    val `lastHumanPromptAtRfc3339`: kotlin.String?
     , 
-    var `updatedAtRfc3339`: kotlin.String
+    val `updatedAtRfc3339`: kotlin.String
     , 
-    var `isPinned`: kotlin.Boolean
+    val `isPinned`: kotlin.Boolean
     , 
-    var `seenSeq`: kotlin.ULong
+    val `seenSeq`: kotlin.ULong
     , 
-    var `isUnread`: kotlin.Boolean
+    val `isUnread`: kotlin.Boolean
     , 
-    var `queuedPrompts`: List<FfiQueuedPrompt>
+    val `queuedPrompts`: List<FfiQueuedPrompt>
     , 
-    var `labels`: Map<kotlin.String, kotlin.String>
+    val `labels`: Map<kotlin.String, kotlin.String>
     , 
-    var `isPersonalRouter`: kotlin.Boolean
+    val `isPersonalRouter`: kotlin.Boolean
     , 
-    var `isForegroundRunning`: kotlin.Boolean = false 
+    val `isForegroundRunning`: kotlin.Boolean = false 
     , 
-    var `isBackgroundWaiting`: kotlin.Boolean = false 
+    val `isBackgroundWaiting`: kotlin.Boolean = false 
     , 
-    var `supportsFastMode`: kotlin.Boolean = false 
+    val `supportsFastMode`: kotlin.Boolean = false 
     , 
-    var `waitingOn`: FfiAgentWaitingSummary? = null 
+    val `waitingOn`: FfiAgentWaitingSummary? = null 
     , 
-    var `foregroundStartedAtMs`: kotlin.Long? = null 
+    val `foregroundStartedAtMs`: kotlin.Long? = null 
     , 
-    var `activityState`: FfiAgentActivityState? = null 
+    val `activityState`: FfiAgentActivityState? = null 
     , 
-    var `foregroundPhase`: FfiForegroundTurnPhase? = null 
+    val `foregroundPhase`: FfiForegroundTurnPhase? = null 
     
 ){
     
@@ -11079,25 +11086,25 @@ public object FfiConverterTypeFfiAgentCard: FfiConverterRustBuffer<FfiAgentCard>
 
 
 data class FfiAgentStage (
-    var `revision`: kotlin.ULong
+    val `revision`: kotlin.ULong
     , 
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `agent`: FfiAgentCard?
+    val `agent`: FfiAgentCard?
     , 
-    var `turns`: List<FfiStageTurn>
+    val `turns`: List<FfiStageTurn>
     , 
-    var `pendingPermissions`: List<FfiTimelineItem>
+    val `pendingPermissions`: List<FfiTimelineItem>
     , 
-    var `pendingQuestions`: List<FfiTimelineItem>
+    val `pendingQuestions`: List<FfiTimelineItem>
     , 
-    var `sessionTurnDiffs`: List<FfiDiffFile>
+    val `sessionTurnDiffs`: List<FfiDiffFile>
     , 
-    var `insights`: FfiSessionInsights
+    val `insights`: FfiSessionInsights
     , 
-    var `latestSeq`: kotlin.ULong
+    val `latestSeq`: kotlin.ULong
     , 
-    var `pendingPlanApproval`: FfiPendingPlanApproval? = null 
+    val `pendingPlanApproval`: FfiPendingPlanApproval? = null 
     
 ){
     
@@ -11157,45 +11164,47 @@ public object FfiConverterTypeFfiAgentStage: FfiConverterRustBuffer<FfiAgentStag
 
 
 data class FfiAgentStageDelta (
-    var `revision`: kotlin.ULong
+    val `revision`: kotlin.ULong
     , 
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `agent`: FfiAgentCard?
+    val `agent`: FfiAgentCard?
     , 
-    var `replaceFromTurnIndex`: kotlin.UInt
+    val `replaceFromTurnIndex`: kotlin.UInt
     , 
-    var `changedTurns`: List<FfiStageTurn>
+    val `changedTurns`: List<FfiStageTurn>
     , 
-    var `totalTurnCount`: kotlin.UInt
+    val `totalTurnCount`: kotlin.UInt
     , 
-    var `pendingPermissions`: List<FfiTimelineItem>
+    val `pendingPermissions`: List<FfiTimelineItem>
     , 
-    var `pendingQuestions`: List<FfiTimelineItem>
+    val `pendingQuestions`: List<FfiTimelineItem>
     , 
-    var `sessionTurnDiffs`: List<FfiDiffFile>
+    val `sessionTurnDiffs`: List<FfiDiffFile>
     , 
-    var `insights`: FfiSessionInsights
+    val `insights`: FfiSessionInsights
     , 
-    var `latestSeq`: kotlin.ULong
+    val `latestSeq`: kotlin.ULong
     , 
-    var `reset`: kotlin.Boolean
+    val `reset`: kotlin.Boolean
     , 
-    var `auxRevision`: kotlin.ULong
+    val `auxRevision`: kotlin.ULong
     , 
-    var `auxUnchanged`: kotlin.Boolean
+    val `auxUnchanged`: kotlin.Boolean
     , 
-    var `windowStartTurnIndex`: kotlin.UInt
+    val `windowStartTurnIndex`: kotlin.UInt
     , 
-    var `hasOlderTurns`: kotlin.Boolean
+    val `hasOlderTurns`: kotlin.Boolean
     , 
-    var `oldestLoadedSeq`: kotlin.ULong
+    val `oldestLoadedSeq`: kotlin.ULong
     , 
-    var `hasOlderHistory`: kotlin.Boolean = false 
+    val `hasOlderHistory`: kotlin.Boolean = false 
     , 
-    var `activeTurnKey`: kotlin.String? = null 
+    val `activeTurnKey`: kotlin.String? = null 
     , 
-    var `pendingPlanApproval`: FfiPendingPlanApproval? = null 
+    val `pendingPlanApproval`: FfiPendingPlanApproval? = null 
+    , 
+    val `tailSegmentPatch`: FfiStageTailSegmentPatch? = null 
     
 ){
     
@@ -11232,6 +11241,7 @@ public object FfiConverterTypeFfiAgentStageDelta: FfiConverterRustBuffer<FfiAgen
             FfiConverterBoolean.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterOptionalTypeFfiPendingPlanApproval.read(buf),
+            FfiConverterOptionalTypeFfiStageTailSegmentPatch.read(buf),
         )
     }
 
@@ -11255,7 +11265,8 @@ public object FfiConverterTypeFfiAgentStageDelta: FfiConverterRustBuffer<FfiAgen
             FfiConverterULong.allocationSize(value.`oldestLoadedSeq`) +
             FfiConverterBoolean.allocationSize(value.`hasOlderHistory`) +
             FfiConverterOptionalString.allocationSize(value.`activeTurnKey`) +
-            FfiConverterOptionalTypeFfiPendingPlanApproval.allocationSize(value.`pendingPlanApproval`)
+            FfiConverterOptionalTypeFfiPendingPlanApproval.allocationSize(value.`pendingPlanApproval`) +
+            FfiConverterOptionalTypeFfiStageTailSegmentPatch.allocationSize(value.`tailSegmentPatch`)
     )
 
     override fun write(value: FfiAgentStageDelta, buf: ByteBuffer) {
@@ -11279,23 +11290,30 @@ public object FfiConverterTypeFfiAgentStageDelta: FfiConverterRustBuffer<FfiAgen
             FfiConverterBoolean.write(value.`hasOlderHistory`, buf)
             FfiConverterOptionalString.write(value.`activeTurnKey`, buf)
             FfiConverterOptionalTypeFfiPendingPlanApproval.write(value.`pendingPlanApproval`, buf)
+            FfiConverterOptionalTypeFfiStageTailSegmentPatch.write(value.`tailSegmentPatch`, buf)
     }
 }
 
 
 
 data class FfiAgentStageDeltaRequest (
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `agentId`: kotlin.String
+    val `agentId`: kotlin.String
     , 
-    var `sinceRevision`: kotlin.ULong
+    val `sinceRevision`: kotlin.ULong
     , 
-    var `sinceAuxRevision`: kotlin.ULong?
+    val `sinceAuxRevision`: kotlin.ULong?
     , 
-    var `turnLimit`: kotlin.UInt?
+    val `turnLimit`: kotlin.UInt?
     , 
-    var `sinceWindowStartTurnIndex`: kotlin.UInt?
+    val `sinceWindowStartTurnIndex`: kotlin.UInt?
+    , 
+    val `knownTailTurnKey`: kotlin.String? = null 
+    , 
+    val `knownTailLiveSegmentCount`: kotlin.UInt? = null 
+    , 
+    val `knownTailDisplaySegmentCount`: kotlin.UInt? = null 
     
 ){
     
@@ -11318,6 +11336,9 @@ public object FfiConverterTypeFfiAgentStageDeltaRequest: FfiConverterRustBuffer<
             FfiConverterOptionalULong.read(buf),
             FfiConverterOptionalUInt.read(buf),
             FfiConverterOptionalUInt.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalUInt.read(buf),
+            FfiConverterOptionalUInt.read(buf),
         )
     }
 
@@ -11327,7 +11348,10 @@ public object FfiConverterTypeFfiAgentStageDeltaRequest: FfiConverterRustBuffer<
             FfiConverterULong.allocationSize(value.`sinceRevision`) +
             FfiConverterOptionalULong.allocationSize(value.`sinceAuxRevision`) +
             FfiConverterOptionalUInt.allocationSize(value.`turnLimit`) +
-            FfiConverterOptionalUInt.allocationSize(value.`sinceWindowStartTurnIndex`)
+            FfiConverterOptionalUInt.allocationSize(value.`sinceWindowStartTurnIndex`) +
+            FfiConverterOptionalString.allocationSize(value.`knownTailTurnKey`) +
+            FfiConverterOptionalUInt.allocationSize(value.`knownTailLiveSegmentCount`) +
+            FfiConverterOptionalUInt.allocationSize(value.`knownTailDisplaySegmentCount`)
     )
 
     override fun write(value: FfiAgentStageDeltaRequest, buf: ByteBuffer) {
@@ -11337,55 +11361,58 @@ public object FfiConverterTypeFfiAgentStageDeltaRequest: FfiConverterRustBuffer<
             FfiConverterOptionalULong.write(value.`sinceAuxRevision`, buf)
             FfiConverterOptionalUInt.write(value.`turnLimit`, buf)
             FfiConverterOptionalUInt.write(value.`sinceWindowStartTurnIndex`, buf)
+            FfiConverterOptionalString.write(value.`knownTailTurnKey`, buf)
+            FfiConverterOptionalUInt.write(value.`knownTailLiveSegmentCount`, buf)
+            FfiConverterOptionalUInt.write(value.`knownTailDisplaySegmentCount`, buf)
     }
 }
 
 
 
 data class FfiAgentStagePrependDelta (
-    var `revision`: kotlin.ULong
+    val `revision`: kotlin.ULong
     , 
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `agent`: FfiAgentCard?
+    val `agent`: FfiAgentCard?
     , 
-    var `fallbackFull`: kotlin.Boolean
+    val `fallbackFull`: kotlin.Boolean
     , 
-    var `replaceHeadCount`: kotlin.UInt
+    val `replaceHeadCount`: kotlin.UInt
     , 
-    var `prependedTurns`: List<FfiStageTurn>
+    val `prependedTurns`: List<FfiStageTurn>
     , 
-    var `tailReplaceFromTurnIndex`: kotlin.UInt
+    val `tailReplaceFromTurnIndex`: kotlin.UInt
     , 
-    var `tailChangedTurns`: List<FfiStageTurn>
+    val `tailChangedTurns`: List<FfiStageTurn>
     , 
-    var `totalTurnCount`: kotlin.UInt
+    val `totalTurnCount`: kotlin.UInt
     , 
-    var `windowStartTurnIndex`: kotlin.UInt
+    val `windowStartTurnIndex`: kotlin.UInt
     , 
-    var `hasOlderTurns`: kotlin.Boolean
+    val `hasOlderTurns`: kotlin.Boolean
     , 
-    var `hasOlderHistory`: kotlin.Boolean
+    val `hasOlderHistory`: kotlin.Boolean
     , 
-    var `oldestLoadedSeq`: kotlin.ULong
+    val `oldestLoadedSeq`: kotlin.ULong
     , 
-    var `latestSeq`: kotlin.ULong
+    val `latestSeq`: kotlin.ULong
     , 
-    var `auxRevision`: kotlin.ULong
+    val `auxRevision`: kotlin.ULong
     , 
-    var `auxUnchanged`: kotlin.Boolean
+    val `auxUnchanged`: kotlin.Boolean
     , 
-    var `pendingPermissions`: List<FfiTimelineItem>
+    val `pendingPermissions`: List<FfiTimelineItem>
     , 
-    var `pendingQuestions`: List<FfiTimelineItem>
+    val `pendingQuestions`: List<FfiTimelineItem>
     , 
-    var `pendingPlanApproval`: FfiPendingPlanApproval?
+    val `pendingPlanApproval`: FfiPendingPlanApproval?
     , 
-    var `sessionTurnDiffs`: List<FfiDiffFile>
+    val `sessionTurnDiffs`: List<FfiDiffFile>
     , 
-    var `insights`: FfiSessionInsights
+    val `insights`: FfiSessionInsights
     , 
-    var `activeTurnKey`: kotlin.String?
+    val `activeTurnKey`: kotlin.String?
     
 ){
     
@@ -11481,25 +11508,25 @@ public object FfiConverterTypeFfiAgentStagePrependDelta: FfiConverterRustBuffer<
 
 
 data class FfiAgentStagePrependRequest (
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `agentId`: kotlin.String
+    val `agentId`: kotlin.String
     , 
-    var `sinceRevision`: kotlin.ULong
+    val `sinceRevision`: kotlin.ULong
     , 
-    var `sinceAuxRevision`: kotlin.ULong? = null 
+    val `sinceAuxRevision`: kotlin.ULong? = null 
     , 
-    var `knownFirstTurnKey`: kotlin.String
+    val `knownFirstTurnKey`: kotlin.String
     , 
-    var `knownSecondTurnKey`: kotlin.String
+    val `knownSecondTurnKey`: kotlin.String
     , 
-    var `knownTailTurnKey`: kotlin.String
+    val `knownTailTurnKey`: kotlin.String
     , 
-    var `knownTurnCount`: kotlin.UInt
+    val `knownTurnCount`: kotlin.UInt
     , 
-    var `knownLatestSeq`: kotlin.ULong? = null 
+    val `knownLatestSeq`: kotlin.ULong? = null 
     , 
-    var `omitSessionDiffs`: kotlin.Boolean = false 
+    val `omitSessionDiffs`: kotlin.Boolean = false 
     
 ){
     
@@ -11559,13 +11586,13 @@ public object FfiConverterTypeFfiAgentStagePrependRequest: FfiConverterRustBuffe
 
 
 data class FfiAgentTimeline (
-    var `revision`: kotlin.ULong
+    val `revision`: kotlin.ULong
     , 
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `agent`: FfiAgentCard?
+    val `agent`: FfiAgentCard?
     , 
-    var `items`: List<FfiTimelineItem>
+    val `items`: List<FfiTimelineItem>
     
 ){
     
@@ -11607,19 +11634,19 @@ public object FfiConverterTypeFfiAgentTimeline: FfiConverterRustBuffer<FfiAgentT
 
 
 data class FfiAgentTimelineDelta (
-    var `revision`: kotlin.ULong
+    val `revision`: kotlin.ULong
     , 
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `agent`: FfiAgentCard?
+    val `agent`: FfiAgentCard?
     , 
-    var `latestSeq`: kotlin.ULong
+    val `latestSeq`: kotlin.ULong
     , 
-    var `upsertedItems`: List<FfiTimelineItem>
+    val `upsertedItems`: List<FfiTimelineItem>
     , 
-    var `resolvedPermissions`: Map<kotlin.String, kotlin.String>
+    val `resolvedPermissions`: Map<kotlin.String, kotlin.String>
     , 
-    var `resolvedQuestions`: Map<kotlin.String, List<List<kotlin.String>>>
+    val `resolvedQuestions`: Map<kotlin.String, List<List<kotlin.String>>>
     
 ){
     
@@ -11670,13 +11697,13 @@ public object FfiConverterTypeFfiAgentTimelineDelta: FfiConverterRustBuffer<FfiA
 
 
 data class FfiAgentWaitingSummary (
-    var `timers`: kotlin.UInt
+    val `timers`: kotlin.UInt
     , 
-    var `subagents`: kotlin.UInt
+    val `subagents`: kotlin.UInt
     , 
-    var `backgroundTasks`: kotlin.UInt
+    val `backgroundTasks`: kotlin.UInt
     , 
-    var `goals`: kotlin.UInt
+    val `goals`: kotlin.UInt
     
 ){
     
@@ -11718,11 +11745,11 @@ public object FfiConverterTypeFfiAgentWaitingSummary: FfiConverterRustBuffer<Ffi
 
 
 data class FfiArtifactDetail (
-    var `summary`: FfiArtifactSummary
+    val `summary`: FfiArtifactSummary
     , 
-    var `content`: kotlin.String
+    val `content`: kotlin.String
     , 
-    var `revisions`: List<FfiArtifactRevisionMeta>
+    val `revisions`: List<FfiArtifactRevisionMeta>
     
 ){
     
@@ -11761,13 +11788,13 @@ public object FfiConverterTypeFfiArtifactDetail: FfiConverterRustBuffer<FfiArtif
 
 
 data class FfiArtifactRevisionMeta (
-    var `version`: kotlin.UInt
+    val `version`: kotlin.UInt
     , 
-    var `createdAtRfc3339`: kotlin.String
+    val `createdAtRfc3339`: kotlin.String
     , 
-    var `summaryNote`: kotlin.String?
+    val `summaryNote`: kotlin.String?
     , 
-    var `byteLen`: kotlin.ULong
+    val `byteLen`: kotlin.ULong
     
 ){
     
@@ -11809,29 +11836,29 @@ public object FfiConverterTypeFfiArtifactRevisionMeta: FfiConverterRustBuffer<Ff
 
 
 data class FfiArtifactSummary (
-    var `artifactId`: kotlin.String
+    val `artifactId`: kotlin.String
     , 
-    var `workspaceId`: kotlin.String
+    val `workspaceId`: kotlin.String
     , 
-    var `agentId`: kotlin.String?
+    val `agentId`: kotlin.String?
     , 
-    var `title`: kotlin.String
+    val `title`: kotlin.String
     , 
-    var `kind`: FfiArtifactKind
+    val `kind`: FfiArtifactKind
     , 
-    var `language`: kotlin.String?
+    val `language`: kotlin.String?
     , 
-    var `mimeType`: kotlin.String?
+    val `mimeType`: kotlin.String?
     , 
-    var `resourceUri`: kotlin.String?
+    val `resourceUri`: kotlin.String?
     , 
-    var `version`: kotlin.UInt
+    val `version`: kotlin.UInt
     , 
-    var `byteLen`: kotlin.ULong
+    val `byteLen`: kotlin.ULong
     , 
-    var `createdAtRfc3339`: kotlin.String
+    val `createdAtRfc3339`: kotlin.String
     , 
-    var `updatedAtRfc3339`: kotlin.String
+    val `updatedAtRfc3339`: kotlin.String
     
 ){
     
@@ -11897,29 +11924,29 @@ public object FfiConverterTypeFfiArtifactSummary: FfiConverterRustBuffer<FfiArti
 
 
 data class FfiAskSideQuestionRequest (
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `agentId`: kotlin.String?
+    val `agentId`: kotlin.String?
     , 
-    var `cwd`: kotlin.String
+    val `cwd`: kotlin.String
     , 
-    var `provider`: FfiProviderKind
+    val `provider`: FfiProviderKind
     , 
-    var `acpAgentId`: kotlin.String?
+    val `acpAgentId`: kotlin.String?
     , 
-    var `model`: kotlin.String?
+    val `model`: kotlin.String?
     , 
-    var `effort`: FfiReasoningEffort?
+    val `effort`: FfiReasoningEffort?
     , 
-    var `fastMode`: kotlin.Boolean?
+    val `fastMode`: kotlin.Boolean?
     , 
-    var `question`: kotlin.String
+    val `question`: kotlin.String
     , 
-    var `contextSummary`: kotlin.String
+    val `contextSummary`: kotlin.String
     , 
-    var `forceFreshFork`: kotlin.Boolean
+    val `forceFreshFork`: kotlin.Boolean
     , 
-    var `entryId`: kotlin.String?
+    val `entryId`: kotlin.String?
     
 ){
     
@@ -11985,11 +12012,11 @@ public object FfiConverterTypeFfiAskSideQuestionRequest: FfiConverterRustBuffer<
 
 
 data class FfiBridgeInfo (
-    var `protocolVersion`: kotlin.UInt
+    val `protocolVersion`: kotlin.UInt
     , 
-    var `coreVersion`: kotlin.String
+    val `coreVersion`: kotlin.String
     , 
-    var `capabilities`: List<kotlin.String>
+    val `capabilities`: List<kotlin.String>
     
 ){
     
@@ -12028,21 +12055,21 @@ public object FfiConverterTypeFfiBridgeInfo: FfiConverterRustBuffer<FfiBridgeInf
 
 
 data class FfiBriefingAgentRef (
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `hostName`: kotlin.String
+    val `hostName`: kotlin.String
     , 
-    var `agentId`: kotlin.String
+    val `agentId`: kotlin.String
     , 
-    var `title`: kotlin.String
+    val `title`: kotlin.String
     , 
-    var `provider`: FfiProviderKind
+    val `provider`: FfiProviderKind
     , 
-    var `statusLabel`: kotlin.String
+    val `statusLabel`: kotlin.String
     , 
-    var `isBusy`: kotlin.Boolean
+    val `isBusy`: kotlin.Boolean
     , 
-    var `isAwaiting`: kotlin.Boolean
+    val `isAwaiting`: kotlin.Boolean
     
 ){
     
@@ -12096,15 +12123,15 @@ public object FfiConverterTypeFfiBriefingAgentRef: FfiConverterRustBuffer<FfiBri
 
 
 data class FfiBriefingCounts (
-    var `needsYou`: kotlin.UInt
+    val `needsYou`: kotlin.UInt
     , 
-    var `running`: kotlin.UInt
+    val `running`: kotlin.UInt
     , 
-    var `doneRecent`: kotlin.UInt
+    val `doneRecent`: kotlin.UInt
     , 
-    var `hostsOnline`: kotlin.UInt
+    val `hostsOnline`: kotlin.UInt
     , 
-    var `hostsTotal`: kotlin.UInt
+    val `hostsTotal`: kotlin.UInt
     
 ){
     
@@ -12149,33 +12176,33 @@ public object FfiConverterTypeFfiBriefingCounts: FfiConverterRustBuffer<FfiBrief
 
 
 data class FfiBriefingDecision (
-    var `key`: kotlin.String
+    val `key`: kotlin.String
     , 
-    var `kind`: FfiBriefingDecisionKind
+    val `kind`: FfiBriefingDecisionKind
     , 
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `hostName`: kotlin.String
+    val `hostName`: kotlin.String
     , 
-    var `agentId`: kotlin.String
+    val `agentId`: kotlin.String
     , 
-    var `agentTitle`: kotlin.String
+    val `agentTitle`: kotlin.String
     , 
-    var `requestId`: kotlin.String?
+    val `requestId`: kotlin.String?
     , 
-    var `summary`: kotlin.String
+    val `summary`: kotlin.String
     , 
-    var `riskLevel`: kotlin.String?
+    val `riskLevel`: kotlin.String?
     , 
-    var `humanOnly`: kotlin.Boolean
+    val `humanOnly`: kotlin.Boolean
     , 
-    var `batchEligible`: kotlin.Boolean
+    val `batchEligible`: kotlin.Boolean
     , 
-    var `routerRecommendation`: FfiRouterRecommendation?
+    val `routerRecommendation`: FfiRouterRecommendation?
     , 
-    var `dispatchedByPersonalAgent`: kotlin.Boolean
+    val `dispatchedByPersonalAgent`: kotlin.Boolean
     , 
-    var `updatedAtMs`: kotlin.Long
+    val `updatedAtMs`: kotlin.Long
     
 ){
     
@@ -12247,19 +12274,19 @@ public object FfiConverterTypeFfiBriefingDecision: FfiConverterRustBuffer<FfiBri
 
 
 data class FfiBriefingGoalSnapshot (
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `hostName`: kotlin.String
+    val `hostName`: kotlin.String
     , 
-    var `agentId`: kotlin.String
+    val `agentId`: kotlin.String
     , 
-    var `goalId`: kotlin.String
+    val `goalId`: kotlin.String
     , 
-    var `status`: kotlin.String
+    val `status`: kotlin.String
     , 
-    var `objective`: kotlin.String
+    val `objective`: kotlin.String
     , 
-    var `updatedAtMs`: kotlin.Long
+    val `updatedAtMs`: kotlin.Long
     
 ){
     
@@ -12310,13 +12337,13 @@ public object FfiConverterTypeFfiBriefingGoalSnapshot: FfiConverterRustBuffer<Ff
 
 
 data class FfiBriefingHost (
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `name`: kotlin.String
+    val `name`: kotlin.String
     , 
-    var `online`: kotlin.Boolean
+    val `online`: kotlin.Boolean
     , 
-    var `isPersonalAgentHost`: kotlin.Boolean
+    val `isPersonalAgentHost`: kotlin.Boolean
     
 ){
     
@@ -12358,21 +12385,21 @@ public object FfiConverterTypeFfiBriefingHost: FfiConverterRustBuffer<FfiBriefin
 
 
 data class FfiBriefingMission (
-    var `key`: kotlin.String
+    val `key`: kotlin.String
     , 
-    var `root`: FfiBriefingWorker
+    val `root`: FfiBriefingWorker
     , 
-    var `workers`: List<FfiBriefingWorker>
+    val `workers`: List<FfiBriefingWorker>
     , 
-    var `hostNames`: List<kotlin.String>
+    val `hostNames`: List<kotlin.String>
     , 
-    var `done`: kotlin.UInt
+    val `done`: kotlin.UInt
     , 
-    var `total`: kotlin.UInt
+    val `total`: kotlin.UInt
     , 
-    var `state`: FfiBriefingMissionState
+    val `state`: FfiBriefingMissionState
     , 
-    var `updatedAtMs`: kotlin.Long
+    val `updatedAtMs`: kotlin.Long
     
 ){
     
@@ -12426,9 +12453,9 @@ public object FfiConverterTypeFfiBriefingMission: FfiConverterRustBuffer<FfiBrie
 
 
 data class FfiBriefingSinceLastVisit (
-    var `completed`: kotlin.UInt
+    val `completed`: kotlin.UInt
     , 
-    var `autoHandled`: kotlin.UInt
+    val `autoHandled`: kotlin.UInt
     
 ){
     
@@ -12464,19 +12491,19 @@ public object FfiConverterTypeFfiBriefingSinceLastVisit: FfiConverterRustBuffer<
 
 
 data class FfiBriefingWaitItem (
-    var `key`: kotlin.String
+    val `key`: kotlin.String
     , 
-    var `kind`: FfiBriefingWaitKind
+    val `kind`: FfiBriefingWaitKind
     , 
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `agentId`: kotlin.String
+    val `agentId`: kotlin.String
     , 
-    var `title`: kotlin.String
+    val `title`: kotlin.String
     , 
-    var `detail`: kotlin.String
+    val `detail`: kotlin.String
     , 
-    var `dueAtMs`: kotlin.Long?
+    val `dueAtMs`: kotlin.Long?
     
 ){
     
@@ -12527,23 +12554,23 @@ public object FfiConverterTypeFfiBriefingWaitItem: FfiConverterRustBuffer<FfiBri
 
 
 data class FfiBriefingWorker (
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `hostName`: kotlin.String
+    val `hostName`: kotlin.String
     , 
-    var `agentId`: kotlin.String
+    val `agentId`: kotlin.String
     , 
-    var `title`: kotlin.String
+    val `title`: kotlin.String
     , 
-    var `provider`: FfiProviderKind
+    val `provider`: FfiProviderKind
     , 
-    var `state`: FfiBriefingWorkerState
+    val `state`: FfiBriefingWorkerState
     , 
-    var `stepPreview`: kotlin.String
+    val `stepPreview`: kotlin.String
     , 
-    var `worktreeBranch`: kotlin.String?
+    val `worktreeBranch`: kotlin.String?
     , 
-    var `updatedAtMs`: kotlin.Long
+    val `updatedAtMs`: kotlin.Long
     
 ){
     
@@ -12600,15 +12627,15 @@ public object FfiConverterTypeFfiBriefingWorker: FfiConverterRustBuffer<FfiBrief
 
 
 data class FfiClientProject (
-    var `projectId`: kotlin.String
+    val `projectId`: kotlin.String
     , 
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `name`: kotlin.String
+    val `name`: kotlin.String
     , 
-    var `directories`: List<kotlin.String>
+    val `directories`: List<kotlin.String>
     , 
-    var `updatedAtMs`: kotlin.Long
+    val `updatedAtMs`: kotlin.Long
     
 ){
     
@@ -12653,67 +12680,67 @@ public object FfiConverterTypeFfiClientProject: FfiConverterRustBuffer<FfiClient
 
 
 data class FfiClientUiPreferences (
-    var `revision`: kotlin.ULong
+    val `revision`: kotlin.ULong
     , 
-    var `updatedAtMs`: kotlin.Long
+    val `updatedAtMs`: kotlin.Long
     , 
-    var `sidebarSortMode`: FfiSidebarProjectSort
+    val `sidebarSortMode`: FfiSidebarProjectSort
     , 
-    var `sidebarFilterMode`: FfiSidebarThreadFilter
+    val `sidebarFilterMode`: FfiSidebarThreadFilter
     , 
-    var `collapsedProjectIds`: List<kotlin.String>
+    val `collapsedProjectIds`: List<kotlin.String>
     , 
-    var `collapsedWorkspaceIds`: List<kotlin.String>
+    val `collapsedWorkspaceIds`: List<kotlin.String>
     , 
-    var `hiddenProjectKeys`: List<kotlin.String>
+    val `hiddenProjectKeys`: List<kotlin.String>
     , 
-    var `threadManualOrder`: Map<kotlin.String, List<kotlin.String>>
+    val `threadManualOrder`: Map<kotlin.String, List<kotlin.String>>
     , 
-    var `activeTurnSendBehavior`: FfiActiveTurnSendBehavior
+    val `activeTurnSendBehavior`: FfiActiveTurnSendBehavior
     , 
-    var `stepDisplayMode`: FfiStepDisplayMode
+    val `stepDisplayMode`: FfiStepDisplayMode
     , 
-    var `coalesceExploration`: kotlin.Boolean
+    val `coalesceExploration`: kotlin.Boolean
     , 
-    var `defaultSessionMode`: kotlin.String
+    val `defaultSessionMode`: kotlin.String
     , 
-    var `defaultProvider`: kotlin.String?
+    val `defaultProvider`: kotlin.String?
     , 
-    var `defaultModelByProvider`: Map<kotlin.String, kotlin.String>
+    val `defaultModelByProvider`: Map<kotlin.String, kotlin.String>
     , 
-    var `defaultEffortByProvider`: Map<kotlin.String, kotlin.String>
+    val `defaultEffortByProvider`: Map<kotlin.String, kotlin.String>
     , 
-    var `defaultFastModeByProvider`: Map<kotlin.String, kotlin.Boolean>
+    val `defaultFastModeByProvider`: Map<kotlin.String, kotlin.Boolean>
     , 
-    var `defaultUseWorktree`: kotlin.Boolean
+    val `defaultUseWorktree`: kotlin.Boolean
     , 
-    var `worktreeBranchPrefix`: kotlin.String
+    val `worktreeBranchPrefix`: kotlin.String
     , 
-    var `themeMode`: kotlin.String
+    val `themeMode`: kotlin.String
     , 
-    var `locale`: kotlin.String
+    val `locale`: kotlin.String
     , 
-    var `enterToSend`: kotlin.Boolean
+    val `enterToSend`: kotlin.Boolean
     , 
-    var `notifyOnApproval`: kotlin.Boolean
+    val `notifyOnApproval`: kotlin.Boolean
     , 
-    var `notifyOnTurnComplete`: kotlin.Boolean
+    val `notifyOnTurnComplete`: kotlin.Boolean
     , 
-    var `notifyOnAgentError`: kotlin.Boolean
+    val `notifyOnAgentError`: kotlin.Boolean
     , 
-    var `notifyOnGoalFinished`: kotlin.Boolean
+    val `notifyOnGoalFinished`: kotlin.Boolean
     , 
-    var `notifySoundEnabled`: kotlin.Boolean
+    val `notifySoundEnabled`: kotlin.Boolean
     , 
-    var `notifyQuietHoursEnabled`: kotlin.Boolean
+    val `notifyQuietHoursEnabled`: kotlin.Boolean
     , 
-    var `notifyQuietStartHour`: kotlin.UByte
+    val `notifyQuietStartHour`: kotlin.UByte
     , 
-    var `notifyQuietEndHour`: kotlin.UByte
+    val `notifyQuietEndHour`: kotlin.UByte
     , 
-    var `paLastVisitMs`: Map<kotlin.String, kotlin.Long>
+    val `paLastVisitMs`: Map<kotlin.String, kotlin.Long>
     , 
-    var `dismissedGoalIds`: List<kotlin.String>
+    val `dismissedGoalIds`: List<kotlin.String>
     
 ){
     
@@ -12836,41 +12863,41 @@ public object FfiConverterTypeFfiClientUiPreferences: FfiConverterRustBuffer<Ffi
 
 
 data class FfiClientUiPreferencesPatch (
-    var `sidebarSortMode`: FfiSidebarProjectSort? = null 
+    val `sidebarSortMode`: FfiSidebarProjectSort? = null 
     , 
-    var `sidebarFilterMode`: FfiSidebarThreadFilter? = null 
+    val `sidebarFilterMode`: FfiSidebarThreadFilter? = null 
     , 
-    var `collapsedProjectIds`: Map<kotlin.String, kotlin.Boolean>? = null 
+    val `collapsedProjectIds`: Map<kotlin.String, kotlin.Boolean>? = null 
     , 
-    var `collapsedWorkspaceIds`: Map<kotlin.String, kotlin.Boolean>? = null 
+    val `collapsedWorkspaceIds`: Map<kotlin.String, kotlin.Boolean>? = null 
     , 
-    var `hiddenProjectKeys`: Map<kotlin.String, kotlin.Boolean>? = null 
+    val `hiddenProjectKeys`: Map<kotlin.String, kotlin.Boolean>? = null 
     , 
-    var `threadManualOrder`: Map<kotlin.String, List<kotlin.String>>? = null 
+    val `threadManualOrder`: Map<kotlin.String, List<kotlin.String>>? = null 
     , 
-    var `activeTurnSendBehavior`: FfiActiveTurnSendBehavior? = null 
+    val `activeTurnSendBehavior`: FfiActiveTurnSendBehavior? = null 
     , 
-    var `stepDisplayMode`: FfiStepDisplayMode? = null 
+    val `stepDisplayMode`: FfiStepDisplayMode? = null 
     , 
-    var `coalesceExploration`: kotlin.Boolean? = null 
+    val `coalesceExploration`: kotlin.Boolean? = null 
     , 
-    var `defaultSessionMode`: kotlin.String? = null 
+    val `defaultSessionMode`: kotlin.String? = null 
     , 
-    var `defaultProvider`: kotlin.String? = null 
+    val `defaultProvider`: kotlin.String? = null 
     , 
-    var `defaultUseWorktree`: kotlin.Boolean? = null 
+    val `defaultUseWorktree`: kotlin.Boolean? = null 
     , 
-    var `worktreeBranchPrefix`: kotlin.String? = null 
+    val `worktreeBranchPrefix`: kotlin.String? = null 
     , 
-    var `themeMode`: kotlin.String? = null 
+    val `themeMode`: kotlin.String? = null 
     , 
-    var `locale`: kotlin.String? = null 
+    val `locale`: kotlin.String? = null 
     , 
-    var `enterToSend`: kotlin.Boolean? = null 
+    val `enterToSend`: kotlin.Boolean? = null 
     , 
-    var `paLastVisitMs`: Map<kotlin.String, kotlin.Long>? = null 
+    val `paLastVisitMs`: Map<kotlin.String, kotlin.Long>? = null 
     , 
-    var `dismissedGoalIdsAdd`: List<kotlin.String>? = null 
+    val `dismissedGoalIdsAdd`: List<kotlin.String>? = null 
     
 ){
     
@@ -12954,17 +12981,17 @@ public object FfiConverterTypeFfiClientUiPreferencesPatch: FfiConverterRustBuffe
 
 
 data class FfiCloudAuthFlowStart (
-    var `flowId`: kotlin.String
+    val `flowId`: kotlin.String
     , 
-    var `pollSecret`: kotlin.String
+    val `pollSecret`: kotlin.String
     , 
-    var `provider`: FfiCloudAuthProvider
+    val `provider`: FfiCloudAuthProvider
     , 
-    var `authorizeUrl`: kotlin.String
+    val `authorizeUrl`: kotlin.String
     , 
-    var `expiresInSecs`: kotlin.ULong
+    val `expiresInSecs`: kotlin.ULong
     , 
-    var `intervalSecs`: kotlin.ULong
+    val `intervalSecs`: kotlin.ULong
     
 ){
     
@@ -13012,13 +13039,13 @@ public object FfiConverterTypeFfiCloudAuthFlowStart: FfiConverterRustBuffer<FfiC
 
 
 data class FfiCloudSyncDevicePoll (
-    var `status`: FfiCloudSyncDevicePollStatus
+    val `status`: FfiCloudSyncDevicePollStatus
     , 
-    var `intervalSecs`: kotlin.ULong?
+    val `intervalSecs`: kotlin.ULong?
     , 
-    var `error`: kotlin.String?
+    val `error`: kotlin.String?
     , 
-    var `syncStatus`: FfiCloudSyncStatus?
+    val `syncStatus`: FfiCloudSyncStatus?
     
 ){
     
@@ -13060,25 +13087,25 @@ public object FfiConverterTypeFfiCloudSyncDevicePoll: FfiConverterRustBuffer<Ffi
 
 
 data class FfiCloudSyncResult (
-    var `hostsAdded`: kotlin.UInt
+    val `hostsAdded`: kotlin.UInt
     , 
-    var `hostsUpdated`: kotlin.UInt
+    val `hostsUpdated`: kotlin.UInt
     , 
-    var `hostsRemoved`: kotlin.UInt
+    val `hostsRemoved`: kotlin.UInt
     , 
-    var `projectsAdded`: kotlin.UInt
+    val `projectsAdded`: kotlin.UInt
     , 
-    var `projectsUpdated`: kotlin.UInt
+    val `projectsUpdated`: kotlin.UInt
     , 
-    var `projectsRemoved`: kotlin.UInt
+    val `projectsRemoved`: kotlin.UInt
     , 
-    var `preferencesUpdated`: kotlin.UInt
+    val `preferencesUpdated`: kotlin.UInt
     , 
-    var `pushedRemote`: kotlin.Boolean
+    val `pushedRemote`: kotlin.Boolean
     , 
-    var `vaultRevision`: kotlin.ULong
+    val `vaultRevision`: kotlin.ULong
     , 
-    var `syncedAtMs`: kotlin.Long
+    val `syncedAtMs`: kotlin.Long
     
 ){
     
@@ -13138,41 +13165,41 @@ public object FfiConverterTypeFfiCloudSyncResult: FfiConverterRustBuffer<FfiClou
 
 
 data class FfiCloudSyncStatus (
-    var `state`: FfiCloudSyncState
+    val `state`: FfiCloudSyncState
     , 
-    var `provider`: kotlin.String
+    val `provider`: kotlin.String
     , 
-    var `serverConfigured`: kotlin.Boolean
+    val `serverConfigured`: kotlin.Boolean
     , 
-    var `serverUrlOverride`: kotlin.String?
+    val `serverUrlOverride`: kotlin.String?
     , 
-    var `effectiveServerUrl`: kotlin.String?
+    val `effectiveServerUrl`: kotlin.String?
     , 
-    var `authProvider`: kotlin.String?
+    val `authProvider`: kotlin.String?
     , 
-    var `accountId`: kotlin.String?
+    val `accountId`: kotlin.String?
     , 
-    var `accountLogin`: kotlin.String?
+    val `accountLogin`: kotlin.String?
     , 
-    var `accountName`: kotlin.String?
+    val `accountName`: kotlin.String?
     , 
-    var `accountAvatarUrl`: kotlin.String?
+    val `accountAvatarUrl`: kotlin.String?
     , 
-    var `remoteVaultExists`: kotlin.Boolean
+    val `remoteVaultExists`: kotlin.Boolean
     , 
-    var `autoSyncEnabled`: kotlin.Boolean
+    val `autoSyncEnabled`: kotlin.Boolean
     , 
-    var `instantUnlockEnabled`: kotlin.Boolean
+    val `instantUnlockEnabled`: kotlin.Boolean
     , 
-    var `lastSyncedAtMs`: kotlin.Long?
+    val `lastSyncedAtMs`: kotlin.Long?
     , 
-    var `lastVaultRevision`: kotlin.ULong
+    val `lastVaultRevision`: kotlin.ULong
     , 
-    var `syncedHostCount`: kotlin.UInt
+    val `syncedHostCount`: kotlin.UInt
     , 
-    var `syncedProjectCount`: kotlin.UInt
+    val `syncedProjectCount`: kotlin.UInt
     , 
-    var `lastError`: kotlin.String?
+    val `lastError`: kotlin.String?
     
 ){
     
@@ -13256,21 +13283,21 @@ public object FfiConverterTypeFfiCloudSyncStatus: FfiConverterRustBuffer<FfiClou
 
 
 data class FfiComposePromptRequest (
-    var `provider`: FfiProviderKind
+    val `provider`: FfiProviderKind
     , 
-    var `rawText`: kotlin.String
+    val `rawText`: kotlin.String
     , 
-    var `explicitDirective`: FfiSlashDirective?
+    val `explicitDirective`: FfiSlashDirective?
     , 
-    var `hostId`: kotlin.String?
+    val `hostId`: kotlin.String?
     , 
-    var `cwd`: kotlin.String?
+    val `cwd`: kotlin.String?
     , 
-    var `contexts`: List<FfiComposerContextInput>
+    val `contexts`: List<FfiComposerContextInput>
     , 
-    var `quotes`: List<FfiComposerQuoteInput>
+    val `quotes`: List<FfiComposerQuoteInput>
     , 
-    var `pastes`: List<FfiComposerPasteInput>
+    val `pastes`: List<FfiComposerPasteInput>
     
 ){
     
@@ -13324,31 +13351,31 @@ public object FfiConverterTypeFfiComposePromptRequest: FfiConverterRustBuffer<Ff
 
 
 data class FfiComposedPrompt (
-    var `wirePrompt`: kotlin.String
+    val `wirePrompt`: kotlin.String
     , 
-    var `displayPrompt`: kotlin.String
+    val `displayPrompt`: kotlin.String
     , 
-    var `badges`: List<FfiPromptBadge>
+    val `badges`: List<FfiPromptBadge>
     , 
-    var `effectiveDirective`: FfiSlashDirective?
+    val `effectiveDirective`: FfiSlashDirective?
     , 
-    var `isCompact`: kotlin.Boolean
+    val `isCompact`: kotlin.Boolean
     , 
-    var `isBtw`: kotlin.Boolean
+    val `isBtw`: kotlin.Boolean
     , 
-    var `btwQuestion`: kotlin.String?
+    val `btwQuestion`: kotlin.String?
     , 
-    var `isFork`: kotlin.Boolean
+    val `isFork`: kotlin.Boolean
     , 
-    var `forkWorktree`: kotlin.Boolean
+    val `forkWorktree`: kotlin.Boolean
     , 
-    var `forkBranch`: kotlin.String?
+    val `forkBranch`: kotlin.String?
     , 
-    var `forkPrompt`: kotlin.String?
+    val `forkPrompt`: kotlin.String?
     , 
-    var `fastModeAction`: FfiFastModeSlashAction?
+    val `fastModeAction`: FfiFastModeSlashAction?
     , 
-    var `isEmpty`: kotlin.Boolean
+    val `isEmpty`: kotlin.Boolean
     
 ){
     
@@ -13417,17 +13444,17 @@ public object FfiConverterTypeFfiComposedPrompt: FfiConverterRustBuffer<FfiCompo
 
 
 data class FfiComposerDraftConfig (
-    var `provider`: FfiProviderKind?
+    val `provider`: FfiProviderKind?
     , 
-    var `acpAgentId`: kotlin.String?
+    val `acpAgentId`: kotlin.String?
     , 
-    var `model`: kotlin.String?
+    val `model`: kotlin.String?
     , 
-    var `effort`: FfiReasoningEffort?
+    val `effort`: FfiReasoningEffort?
     , 
-    var `fastMode`: kotlin.Boolean?
+    val `fastMode`: kotlin.Boolean?
     , 
-    var `mode`: FfiSessionMode?
+    val `mode`: FfiSessionMode?
     
 ){
     
@@ -13475,17 +13502,17 @@ public object FfiConverterTypeFfiComposerDraftConfig: FfiConverterRustBuffer<Ffi
 
 
 data class FfiComposerDraftState (
-    var `scopeKey`: kotlin.String
+    val `scopeKey`: kotlin.String
     , 
-    var `text`: kotlin.String
+    val `text`: kotlin.String
     , 
-    var `config`: FfiComposerDraftConfig?
+    val `config`: FfiComposerDraftConfig?
     , 
-    var `revision`: kotlin.ULong
+    val `revision`: kotlin.ULong
     , 
-    var `updatedAtMs`: kotlin.Long
+    val `updatedAtMs`: kotlin.Long
     , 
-    var `originClientId`: kotlin.String?
+    val `originClientId`: kotlin.String?
     
 ){
     
@@ -13533,11 +13560,11 @@ public object FfiConverterTypeFfiComposerDraftState: FfiConverterRustBuffer<FfiC
 
 
 data class FfiComposerPasteInput (
-    var `label`: kotlin.String
+    val `label`: kotlin.String
     , 
-    var `filename`: kotlin.String?
+    val `filename`: kotlin.String?
     , 
-    var `content`: kotlin.String
+    val `content`: kotlin.String
     
 ){
     
@@ -13576,11 +13603,11 @@ public object FfiConverterTypeFfiComposerPasteInput: FfiConverterRustBuffer<FfiC
 
 
 data class FfiComposerQuoteInput (
-    var `path`: kotlin.String
+    val `path`: kotlin.String
     , 
-    var `lineNumber`: kotlin.UInt?
+    val `lineNumber`: kotlin.UInt?
     , 
-    var `code`: kotlin.String
+    val `code`: kotlin.String
     
 ){
     
@@ -13619,29 +13646,29 @@ public object FfiConverterTypeFfiComposerQuoteInput: FfiConverterRustBuffer<FfiC
 
 
 data class FfiConditionalTimerRecord (
-    var `timerId`: kotlin.String
+    val `timerId`: kotlin.String
     , 
-    var `agentId`: kotlin.String
+    val `agentId`: kotlin.String
     , 
-    var `workspaceId`: kotlin.String
+    val `workspaceId`: kotlin.String
     , 
-    var `prompt`: kotlin.String
+    val `prompt`: kotlin.String
     , 
-    var `durationSeconds`: kotlin.ULong
+    val `durationSeconds`: kotlin.ULong
     , 
-    var `condition`: FfiTimerCondition
+    val `condition`: FfiTimerCondition
     , 
-    var `conditionLabel`: kotlin.String
+    val `conditionLabel`: kotlin.String
     , 
-    var `state`: FfiConditionalTimerState
+    val `state`: FfiConditionalTimerState
     , 
-    var `createdAtMs`: kotlin.ULong
+    val `createdAtMs`: kotlin.ULong
     , 
-    var `fireAtMs`: kotlin.ULong
+    val `fireAtMs`: kotlin.ULong
     , 
-    var `resolvedAtMs`: kotlin.ULong?
+    val `resolvedAtMs`: kotlin.ULong?
     , 
-    var `resolvedReason`: kotlin.String?
+    val `resolvedReason`: kotlin.String?
     
 ){
     
@@ -13707,19 +13734,19 @@ public object FfiConverterTypeFfiConditionalTimerRecord: FfiConverterRustBuffer<
 
 
 data class FfiContextOccupancyBreakdown (
-    var `agentId`: kotlin.String
+    val `agentId`: kotlin.String
     , 
-    var `model`: kotlin.String
+    val `model`: kotlin.String
     , 
-    var `contextWindowTokens`: kotlin.ULong
+    val `contextWindowTokens`: kotlin.ULong
     , 
-    var `totalUsedTokens`: kotlin.ULong
+    val `totalUsedTokens`: kotlin.ULong
     , 
-    var `occupancyPercent`: kotlin.Double
+    val `occupancyPercent`: kotlin.Double
     , 
-    var `level`: FfiContextOccupancyLevel
+    val `level`: FfiContextOccupancyLevel
     , 
-    var `segments`: List<FfiContextSegment>
+    val `segments`: List<FfiContextSegment>
     
 ){
     
@@ -13770,13 +13797,13 @@ public object FfiConverterTypeFfiContextOccupancyBreakdown: FfiConverterRustBuff
 
 
 data class FfiContextSegment (
-    var `category`: kotlin.String
+    val `category`: kotlin.String
     , 
-    var `label`: kotlin.String
+    val `label`: kotlin.String
     , 
-    var `tokens`: kotlin.ULong
+    val `tokens`: kotlin.ULong
     , 
-    var `percent`: kotlin.Double
+    val `percent`: kotlin.Double
     
 ){
     
@@ -13818,23 +13845,23 @@ public object FfiConverterTypeFfiContextSegment: FfiConverterRustBuffer<FfiConte
 
 
 data class FfiControlOperationItem (
-    var `itemIndex`: kotlin.UInt
+    val `itemIndex`: kotlin.UInt
     , 
-    var `method`: kotlin.String
+    val `method`: kotlin.String
     , 
-    var `field`: kotlin.String
+    val `field`: kotlin.String
     , 
-    var `targetValue`: kotlin.String
+    val `targetValue`: kotlin.String
     , 
-    var `rpcId`: kotlin.String
+    val `rpcId`: kotlin.String
     , 
-    var `rpcIdNum`: kotlin.Long
+    val `rpcIdNum`: kotlin.Long
     , 
-    var `status`: kotlin.String
+    val `status`: kotlin.String
     , 
-    var `error`: kotlin.String?
+    val `error`: kotlin.String?
     , 
-    var `resolvedAtShimSeq`: kotlin.ULong
+    val `resolvedAtShimSeq`: kotlin.ULong
     
 ){
     
@@ -13891,17 +13918,17 @@ public object FfiConverterTypeFfiControlOperationItem: FfiConverterRustBuffer<Ff
 
 
 data class FfiControlOperationStatus (
-    var `found`: kotlin.Boolean
+    val `found`: kotlin.Boolean
     , 
-    var `opId`: kotlin.String
+    val `opId`: kotlin.String
     , 
-    var `agentId`: kotlin.String?
+    val `agentId`: kotlin.String?
     , 
-    var `aggregateStatus`: kotlin.String
+    val `aggregateStatus`: kotlin.String
     , 
-    var `error`: kotlin.String?
+    val `error`: kotlin.String?
     , 
-    var `items`: List<FfiControlOperationItem>
+    val `items`: List<FfiControlOperationItem>
     
 ){
     
@@ -13949,37 +13976,37 @@ public object FfiConverterTypeFfiControlOperationStatus: FfiConverterRustBuffer<
 
 
 data class FfiConversationFailoverState (
-    var `agentId`: kotlin.String
+    val `agentId`: kotlin.String
     , 
-    var `provider`: FfiProviderKind
+    val `provider`: FfiProviderKind
     , 
-    var `currentSlotId`: kotlin.String?
+    val `currentSlotId`: kotlin.String?
     , 
-    var `status`: FfiConversationFailoverStatus
+    val `status`: FfiConversationFailoverStatus
     , 
-    var `epoch`: kotlin.ULong
+    val `epoch`: kotlin.ULong
     , 
-    var `generation`: kotlin.ULong
+    val `generation`: kotlin.ULong
     , 
-    var `burstRetries`: kotlin.UByte
+    val `burstRetries`: kotlin.UByte
     , 
-    var `pendingMsgId`: kotlin.String?
+    val `pendingMsgId`: kotlin.String?
     , 
-    var `pendingSwitchSlotId`: kotlin.String?
+    val `pendingSwitchSlotId`: kotlin.String?
     , 
-    var `candidates`: List<FfiFailoverCandidateSummary>
+    val `candidates`: List<FfiFailoverCandidateSummary>
     , 
-    var `earliestResetAtRfc3339`: kotlin.String?
+    val `earliestResetAtRfc3339`: kotlin.String?
     , 
-    var `partialTurnSummary`: kotlin.String?
+    val `partialTurnSummary`: kotlin.String?
     , 
-    var `detail`: kotlin.String?
+    val `detail`: kotlin.String?
     , 
-    var `defaultCredentialChanged`: kotlin.Boolean
+    val `defaultCredentialChanged`: kotlin.Boolean
     , 
-    var `detectedDefaultAccount`: kotlin.String?
+    val `detectedDefaultAccount`: kotlin.String?
     , 
-    var `updatedAtRfc3339`: kotlin.String
+    val `updatedAtRfc3339`: kotlin.String
     
 ){
     
@@ -14057,23 +14084,23 @@ public object FfiConverterTypeFfiConversationFailoverState: FfiConverterRustBuff
 
 
 data class FfiConversationSearchHit (
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `hostName`: kotlin.String
+    val `hostName`: kotlin.String
     , 
-    var `agentId`: kotlin.String
+    val `agentId`: kotlin.String
     , 
-    var `seq`: kotlin.ULong
+    val `seq`: kotlin.ULong
     , 
-    var `role`: kotlin.String
+    val `role`: kotlin.String
     , 
-    var `title`: kotlin.String
+    val `title`: kotlin.String
     , 
-    var `projectName`: kotlin.String
+    val `projectName`: kotlin.String
     , 
-    var `snippet`: kotlin.String
+    val `snippet`: kotlin.String
     , 
-    var `updatedAtRfc3339`: kotlin.String
+    val `updatedAtRfc3339`: kotlin.String
     
 ){
     
@@ -14130,37 +14157,37 @@ public object FfiConverterTypeFfiConversationSearchHit: FfiConverterRustBuffer<F
 
 
 data class FfiCreateScheduleRequest (
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `name`: kotlin.String
+    val `name`: kotlin.String
     , 
-    var `cronExpr`: kotlin.String
+    val `cronExpr`: kotlin.String
     , 
-    var `timezone`: kotlin.String?
+    val `timezone`: kotlin.String?
     , 
-    var `prompt`: kotlin.String
+    val `prompt`: kotlin.String
     , 
-    var `cwd`: kotlin.String
+    val `cwd`: kotlin.String
     , 
-    var `workspaceId`: kotlin.String?
+    val `workspaceId`: kotlin.String?
     , 
-    var `provider`: FfiProviderKind
+    val `provider`: FfiProviderKind
     , 
-    var `acpAgentId`: kotlin.String?
+    val `acpAgentId`: kotlin.String?
     , 
-    var `model`: kotlin.String?
+    val `model`: kotlin.String?
     , 
-    var `effort`: FfiReasoningEffort?
+    val `effort`: FfiReasoningEffort?
     , 
-    var `fastMode`: kotlin.Boolean
+    val `fastMode`: kotlin.Boolean
     , 
-    var `mode`: FfiSessionMode
+    val `mode`: FfiSessionMode
     , 
-    var `worktree`: kotlin.Boolean
+    val `worktree`: kotlin.Boolean
     , 
-    var `archiveOnFinish`: kotlin.Boolean
+    val `archiveOnFinish`: kotlin.Boolean
     , 
-    var `maxRuns`: kotlin.UInt?
+    val `maxRuns`: kotlin.UInt?
     
 ){
     
@@ -14238,39 +14265,39 @@ public object FfiConverterTypeFfiCreateScheduleRequest: FfiConverterRustBuffer<F
 
 
 data class FfiCreateSessionRequest (
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `cwd`: kotlin.String
+    val `cwd`: kotlin.String
     , 
-    var `extraDirs`: List<kotlin.String>
+    val `extraDirs`: List<kotlin.String>
     , 
-    var `provider`: FfiProviderKind
+    val `provider`: FfiProviderKind
     , 
-    var `acpAgentId`: kotlin.String?
+    val `acpAgentId`: kotlin.String?
     , 
-    var `model`: kotlin.String?
+    val `model`: kotlin.String?
     , 
-    var `effort`: FfiReasoningEffort?
+    val `effort`: FfiReasoningEffort?
     , 
-    var `fastMode`: kotlin.Boolean?
+    val `fastMode`: kotlin.Boolean?
     , 
-    var `mode`: FfiSessionMode
+    val `mode`: FfiSessionMode
     , 
-    var `initialPrompt`: kotlin.String
+    val `initialPrompt`: kotlin.String
     , 
-    var `initialDisplayPrompt`: kotlin.String?
+    val `initialDisplayPrompt`: kotlin.String?
     , 
-    var `initialBadges`: List<FfiPromptBadge>
+    val `initialBadges`: List<FfiPromptBadge>
     , 
-    var `worktreeBranch`: kotlin.String?
+    val `worktreeBranch`: kotlin.String?
     , 
-    var `workspaceId`: kotlin.String? = null 
+    val `workspaceId`: kotlin.String? = null 
     , 
-    var `handle`: kotlin.String? = null 
+    val `handle`: kotlin.String? = null 
     , 
-    var `autoCluster`: kotlin.Boolean? = null 
+    val `autoCluster`: kotlin.Boolean? = null 
     , 
-    var `accountSlotId`: kotlin.String? = null 
+    val `accountSlotId`: kotlin.String? = null 
     
 ){
     
@@ -14351,15 +14378,15 @@ public object FfiConverterTypeFfiCreateSessionRequest: FfiConverterRustBuffer<Ff
 
 
 data class FfiCreateWorkspaceEntryRequest (
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `cwd`: kotlin.String
+    val `cwd`: kotlin.String
     , 
-    var `path`: kotlin.String
+    val `path`: kotlin.String
     , 
-    var `isDir`: kotlin.Boolean
+    val `isDir`: kotlin.Boolean
     , 
-    var `initialContent`: kotlin.String?
+    val `initialContent`: kotlin.String?
     
 ){
     
@@ -14404,21 +14431,21 @@ public object FfiConverterTypeFfiCreateWorkspaceEntryRequest: FfiConverterRustBu
 
 
 data class FfiCreateWorkspaceV2Request (
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `sourceCwd`: kotlin.String
+    val `sourceCwd`: kotlin.String
     , 
-    var `title`: kotlin.String? = null 
+    val `title`: kotlin.String? = null 
     , 
-    var `isolation`: FfiWorkspaceIsolation
+    val `isolation`: FfiWorkspaceIsolation
     , 
-    var `worktreeMode`: FfiWorktreeCreateMode
+    val `worktreeMode`: FfiWorktreeCreateMode
     , 
-    var `worktreeBranch`: kotlin.String? = null 
+    val `worktreeBranch`: kotlin.String? = null 
     , 
-    var `baseRef`: kotlin.String? = null 
+    val `baseRef`: kotlin.String? = null 
     , 
-    var `prNumber`: kotlin.UInt? = null 
+    val `prNumber`: kotlin.UInt? = null 
     
 ){
     
@@ -14472,11 +14499,11 @@ public object FfiConverterTypeFfiCreateWorkspaceV2Request: FfiConverterRustBuffe
 
 
 data class FfiDeleteWorkspaceEntryRequest (
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `cwd`: kotlin.String
+    val `cwd`: kotlin.String
     , 
-    var `path`: kotlin.String
+    val `path`: kotlin.String
     
 ){
     
@@ -14515,13 +14542,13 @@ public object FfiConverterTypeFfiDeleteWorkspaceEntryRequest: FfiConverterRustBu
 
 
 data class FfiDiffFile (
-    var `path`: kotlin.String
+    val `path`: kotlin.String
     , 
-    var `additions`: kotlin.UInt
+    val `additions`: kotlin.UInt
     , 
-    var `deletions`: kotlin.UInt
+    val `deletions`: kotlin.UInt
     , 
-    var `lines`: List<FfiDiffLine>
+    val `lines`: List<FfiDiffLine>
     
 ){
     
@@ -14563,17 +14590,17 @@ public object FfiConverterTypeFfiDiffFile: FfiConverterRustBuffer<FfiDiffFile> {
 
 
 data class FfiDiffLine (
-    var `kind`: FfiDiffLineKind
+    val `kind`: FfiDiffLineKind
     , 
-    var `oldLine`: kotlin.UInt?
+    val `oldLine`: kotlin.UInt?
     , 
-    var `newLine`: kotlin.UInt?
+    val `newLine`: kotlin.UInt?
     , 
-    var `content`: kotlin.String
+    val `content`: kotlin.String
     , 
-    var `tokens`: List<FfiHighlightedToken> = listOf() 
+    val `tokens`: List<FfiHighlightedToken> = listOf() 
     , 
-    var `inlineChanges`: List<FfiInlineDiffSpan> = listOf() 
+    val `inlineChanges`: List<FfiInlineDiffSpan> = listOf() 
     
 ){
     
@@ -14621,11 +14648,11 @@ public object FfiConverterTypeFfiDiffLine: FfiConverterRustBuffer<FfiDiffLine> {
 
 
 data class FfiDirectoryEntry (
-    var `name`: kotlin.String
+    val `name`: kotlin.String
     , 
-    var `path`: kotlin.String
+    val `path`: kotlin.String
     , 
-    var `isGitRepo`: kotlin.Boolean
+    val `isGitRepo`: kotlin.Boolean
     
 ){
     
@@ -14664,11 +14691,11 @@ public object FfiConverterTypeFfiDirectoryEntry: FfiConverterRustBuffer<FfiDirec
 
 
 data class FfiDirectoryListing (
-    var `currentPath`: kotlin.String
+    val `currentPath`: kotlin.String
     , 
-    var `parentPath`: kotlin.String?
+    val `parentPath`: kotlin.String?
     , 
-    var `entries`: List<FfiDirectoryEntry>
+    val `entries`: List<FfiDirectoryEntry>
     
 ){
     
@@ -14707,15 +14734,15 @@ public object FfiConverterTypeFfiDirectoryListing: FfiConverterRustBuffer<FfiDir
 
 
 data class FfiDiscoveredProject (
-    var `path`: kotlin.String
+    val `path`: kotlin.String
     , 
-    var `name`: kotlin.String
+    val `name`: kotlin.String
     , 
-    var `gitBranch`: kotlin.String?
+    val `gitBranch`: kotlin.String?
     , 
-    var `isGitRepo`: kotlin.Boolean
+    val `isGitRepo`: kotlin.Boolean
     , 
-    var `lastModifiedUnix`: kotlin.Long
+    val `lastModifiedUnix`: kotlin.Long
     
 ){
     
@@ -14760,23 +14787,23 @@ public object FfiConverterTypeFfiDiscoveredProject: FfiConverterRustBuffer<FfiDi
 
 
 data class FfiExecuteWorktreeHandoffRequest (
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `workspaceId`: kotlin.String
+    val `workspaceId`: kotlin.String
     , 
-    var `sourceAgentId`: kotlin.String?
+    val `sourceAgentId`: kotlin.String?
     , 
-    var `direction`: FfiWorktreeHandoffDirection
+    val `direction`: FfiWorktreeHandoffDirection
     , 
-    var `mode`: FfiWorktreeHandoffMode
+    val `mode`: FfiWorktreeHandoffMode
     , 
-    var `targetWorkspaceId`: kotlin.String?
+    val `targetWorkspaceId`: kotlin.String?
     , 
-    var `includeCommitted`: kotlin.Boolean
+    val `includeCommitted`: kotlin.Boolean
     , 
-    var `branch`: kotlin.String?
+    val `branch`: kotlin.String?
     , 
-    var `allowThreeWayConflicts`: kotlin.Boolean
+    val `allowThreeWayConflicts`: kotlin.Boolean
     
 ){
     
@@ -14833,13 +14860,13 @@ public object FfiConverterTypeFfiExecuteWorktreeHandoffRequest: FfiConverterRust
 
 
 data class FfiExportOptions (
-    var `format`: FfiExportFormat
+    val `format`: FfiExportFormat
     , 
-    var `includeThinking`: kotlin.Boolean
+    val `includeThinking`: kotlin.Boolean
     , 
-    var `includeToolCalls`: kotlin.Boolean
+    val `includeToolCalls`: kotlin.Boolean
     , 
-    var `includeTimestamps`: kotlin.Boolean
+    val `includeTimestamps`: kotlin.Boolean
     
 ){
     
@@ -14881,15 +14908,15 @@ public object FfiConverterTypeFfiExportOptions: FfiConverterRustBuffer<FfiExport
 
 
 data class FfiExportedTranscript (
-    var `suggestedFilename`: kotlin.String
+    val `suggestedFilename`: kotlin.String
     , 
-    var `mimeType`: kotlin.String
+    val `mimeType`: kotlin.String
     , 
-    var `content`: kotlin.String
+    val `content`: kotlin.String
     , 
-    var `turnCount`: kotlin.ULong
+    val `turnCount`: kotlin.ULong
     , 
-    var `byteLen`: kotlin.ULong
+    val `byteLen`: kotlin.ULong
     
 ){
     
@@ -14934,27 +14961,27 @@ public object FfiConverterTypeFfiExportedTranscript: FfiConverterRustBuffer<FfiE
 
 
 data class FfiExternalMcpServerRecord (
-    var `id`: kotlin.String
+    val `id`: kotlin.String
     , 
-    var `name`: kotlin.String
+    val `name`: kotlin.String
     , 
-    var `scope`: FfiMcpServerScope
+    val `scope`: FfiMcpServerScope
     , 
-    var `transport`: FfiMcpTransportKind
+    val `transport`: FfiMcpTransportKind
     , 
-    var `envKeys`: List<kotlin.String>
+    val `envKeys`: List<kotlin.String>
     , 
-    var `maskedEnv`: Map<kotlin.String, kotlin.String>
+    val `maskedEnv`: Map<kotlin.String, kotlin.String>
     , 
-    var `maskedHeaders`: Map<kotlin.String, kotlin.String>
+    val `maskedHeaders`: Map<kotlin.String, kotlin.String>
     , 
-    var `enabled`: kotlin.Boolean
+    val `enabled`: kotlin.Boolean
     , 
-    var `editable`: kotlin.Boolean
+    val `editable`: kotlin.Boolean
     , 
-    var `sourcePath`: kotlin.String
+    val `sourcePath`: kotlin.String
     , 
-    var `lastProbe`: FfiMcpProbeResult?
+    val `lastProbe`: FfiMcpProbeResult?
     
 ){
     
@@ -15017,17 +15044,17 @@ public object FfiConverterTypeFfiExternalMcpServerRecord: FfiConverterRustBuffer
 
 
 data class FfiExtractedCodeBlock (
-    var `index`: kotlin.ULong
+    val `index`: kotlin.ULong
     , 
-    var `turnIndex`: kotlin.ULong
+    val `turnIndex`: kotlin.ULong
     , 
-    var `language`: kotlin.String
+    val `language`: kotlin.String
     , 
-    var `preview`: kotlin.String
+    val `preview`: kotlin.String
     , 
-    var `lineCount`: kotlin.ULong
+    val `lineCount`: kotlin.ULong
     , 
-    var `code`: kotlin.String
+    val `code`: kotlin.String
     
 ){
     
@@ -15075,13 +15102,13 @@ public object FfiConverterTypeFfiExtractedCodeBlock: FfiConverterRustBuffer<FfiE
 
 
 data class FfiFailoverCandidateSummary (
-    var `slotId`: kotlin.String
+    val `slotId`: kotlin.String
     , 
-    var `label`: kotlin.String
+    val `label`: kotlin.String
     , 
-    var `remainingPercent`: kotlin.Float?
+    val `remainingPercent`: kotlin.Float?
     , 
-    var `resetsAtRfc3339`: kotlin.String?
+    val `resetsAtRfc3339`: kotlin.String?
     
 ){
     
@@ -15123,17 +15150,17 @@ public object FfiConverterTypeFfiFailoverCandidateSummary: FfiConverterRustBuffe
 
 
 data class FfiFleetOverview (
-    var `revision`: kotlin.ULong
+    val `revision`: kotlin.ULong
     , 
-    var `totalPendingApprovals`: kotlin.UInt
+    val `totalPendingApprovals`: kotlin.UInt
     , 
-    var `hosts`: List<FfiHostCard>
+    val `hosts`: List<FfiHostCard>
     , 
-    var `projects`: List<FfiClientProject>
+    val `projects`: List<FfiClientProject>
     , 
-    var `projectOrder`: List<kotlin.String>
+    val `projectOrder`: List<kotlin.String>
     , 
-    var `localBootstrap`: FfiLocalBootstrapStatus? = null 
+    val `localBootstrap`: FfiLocalBootstrapStatus? = null 
     
 ){
     
@@ -15181,19 +15208,19 @@ public object FfiConverterTypeFfiFleetOverview: FfiConverterRustBuffer<FfiFleetO
 
 
 data class FfiFleetSidebar (
-    var `revision`: kotlin.ULong
+    val `revision`: kotlin.ULong
     , 
-    var `projects`: List<FfiSidebarProjectGroup>
+    val `projects`: List<FfiSidebarProjectGroup>
     , 
-    var `launchpadProjects`: List<FfiLaunchpadProject>
+    val `launchpadProjects`: List<FfiLaunchpadProject>
     , 
-    var `needsAttention`: List<FfiSidebarConversation>
+    val `needsAttention`: List<FfiSidebarConversation>
     , 
-    var `pinnedConversations`: List<FfiSidebarConversation>
+    val `pinnedConversations`: List<FfiSidebarConversation>
     , 
-    var `sort`: FfiSidebarProjectSort
+    val `sort`: FfiSidebarProjectSort
     , 
-    var `filter`: FfiSidebarThreadFilter
+    val `filter`: FfiSidebarThreadFilter
     
 ){
     
@@ -15244,19 +15271,19 @@ public object FfiConverterTypeFfiFleetSidebar: FfiConverterRustBuffer<FfiFleetSi
 
 
 data class FfiFleetSidebarRequest (
-    var `sort`: FfiSidebarProjectSort
+    val `sort`: FfiSidebarProjectSort
     , 
-    var `filter`: FfiSidebarThreadFilter
+    val `filter`: FfiSidebarThreadFilter
     , 
-    var `query`: kotlin.String
+    val `query`: kotlin.String
     , 
-    var `activeHostId`: kotlin.String?
+    val `activeHostId`: kotlin.String?
     , 
-    var `activeAgentId`: kotlin.String?
+    val `activeAgentId`: kotlin.String?
     , 
-    var `activeCwd`: kotlin.String?
+    val `activeCwd`: kotlin.String?
     , 
-    var `usePersistedPrefs`: kotlin.Boolean = false 
+    val `usePersistedPrefs`: kotlin.Boolean = false 
     
 ){
     
@@ -15307,21 +15334,21 @@ public object FfiConverterTypeFfiFleetSidebarRequest: FfiConverterRustBuffer<Ffi
 
 
 data class FfiForkAgentRequest (
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `sourceAgentId`: kotlin.String
+    val `sourceAgentId`: kotlin.String
     , 
-    var `upToSeq`: kotlin.ULong?
+    val `upToSeq`: kotlin.ULong?
     , 
-    var `worktree`: kotlin.Boolean
+    val `worktree`: kotlin.Boolean
     , 
-    var `branch`: kotlin.String?
+    val `branch`: kotlin.String?
     , 
-    var `baseRef`: kotlin.String?
+    val `baseRef`: kotlin.String?
     , 
-    var `title`: kotlin.String?
+    val `title`: kotlin.String?
     , 
-    var `initialPrompt`: kotlin.String?
+    val `initialPrompt`: kotlin.String?
     
 ){
     
@@ -15375,9 +15402,9 @@ public object FfiConverterTypeFfiForkAgentRequest: FfiConverterRustBuffer<FfiFor
 
 
 data class FfiForkAgentResult (
-    var `agent`: FfiAgentCard
+    val `agent`: FfiAgentCard
     , 
-    var `workspace`: FfiWorkspaceSummary?
+    val `workspace`: FfiWorkspaceSummary?
     
 ){
     
@@ -15413,13 +15440,13 @@ public object FfiConverterTypeFfiForkAgentResult: FfiConverterRustBuffer<FfiFork
 
 
 data class FfiGitFileEntry (
-    var `path`: kotlin.String
+    val `path`: kotlin.String
     , 
-    var `status`: kotlin.String
+    val `status`: kotlin.String
     , 
-    var `staged`: kotlin.Boolean
+    val `staged`: kotlin.Boolean
     , 
-    var `untracked`: kotlin.Boolean
+    val `untracked`: kotlin.Boolean
     
 ){
     
@@ -15461,13 +15488,13 @@ public object FfiConverterTypeFfiGitFileEntry: FfiConverterRustBuffer<FfiGitFile
 
 
 data class FfiGitReposInspection (
-    var `path`: kotlin.String
+    val `path`: kotlin.String
     , 
-    var `isGitRepo`: kotlin.Boolean
+    val `isGitRepo`: kotlin.Boolean
     , 
-    var `gitBranch`: kotlin.String?
+    val `gitBranch`: kotlin.String?
     , 
-    var `nestedGitRepos`: List<FfiNestedGitRepo>
+    val `nestedGitRepos`: List<FfiNestedGitRepo>
     
 ){
     
@@ -15509,47 +15536,47 @@ public object FfiConverterTypeFfiGitReposInspection: FfiConverterRustBuffer<FfiG
 
 
 data class FfiGitReview (
-    var `revision`: kotlin.ULong
+    val `revision`: kotlin.ULong
     , 
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `cwd`: kotlin.String
+    val `cwd`: kotlin.String
     , 
-    var `isGitRepo`: kotlin.Boolean
+    val `isGitRepo`: kotlin.Boolean
     , 
-    var `branch`: kotlin.String?
+    val `branch`: kotlin.String?
     , 
-    var `upstream`: kotlin.String?
+    val `upstream`: kotlin.String?
     , 
-    var `ahead`: kotlin.UInt
+    val `ahead`: kotlin.UInt
     , 
-    var `behind`: kotlin.UInt
+    val `behind`: kotlin.UInt
     , 
-    var `selectedPath`: kotlin.String?
+    val `selectedPath`: kotlin.String?
     , 
-    var `statusReverifyPending`: kotlin.Boolean
+    val `statusReverifyPending`: kotlin.Boolean
     , 
-    var `rawDiff`: kotlin.String
+    val `rawDiff`: kotlin.String
     , 
-    var `changedFiles`: List<FfiGitFileEntry>
+    val `changedFiles`: List<FfiGitFileEntry>
     , 
-    var `diffFiles`: List<FfiDiffFile>
+    val `diffFiles`: List<FfiDiffFile>
     , 
-    var `staged`: kotlin.Boolean = false 
+    val `staged`: kotlin.Boolean = false 
     , 
-    var `diffRevision`: kotlin.ULong = 0uL 
+    val `diffRevision`: kotlin.ULong = 0uL 
     , 
-    var `diffInFlight`: kotlin.Boolean = false 
+    val `diffInFlight`: kotlin.Boolean = false 
     , 
-    var `statusRevision`: kotlin.ULong = 0uL 
+    val `statusRevision`: kotlin.ULong = 0uL 
     , 
-    var `statusIdentityEpoch`: kotlin.ULong = 0uL 
+    val `statusIdentityEpoch`: kotlin.ULong = 0uL 
     , 
-    var `cwdIdentityEpoch`: kotlin.ULong = 0uL 
+    val `cwdIdentityEpoch`: kotlin.ULong = 0uL 
     , 
-    var `lastDiffErrorRevision`: kotlin.ULong = 0uL 
+    val `lastDiffErrorRevision`: kotlin.ULong = 0uL 
     , 
-    var `lastDiffErrorStatusRevision`: kotlin.ULong = 0uL 
+    val `lastDiffErrorStatusRevision`: kotlin.ULong = 0uL 
     
 ){
     
@@ -15642,11 +15669,11 @@ public object FfiConverterTypeFfiGitReview: FfiConverterRustBuffer<FfiGitReview>
 
 
 data class FfiGoalCriterion (
-    var `id`: kotlin.String
+    val `id`: kotlin.String
     , 
-    var `label`: kotlin.String
+    val `label`: kotlin.String
     , 
-    var `passed`: kotlin.Boolean
+    val `passed`: kotlin.Boolean
     
 ){
     
@@ -15685,43 +15712,43 @@ public object FfiConverterTypeFfiGoalCriterion: FfiConverterRustBuffer<FfiGoalCr
 
 
 data class FfiGoalRunRecord (
-    var `goalId`: kotlin.String
+    val `goalId`: kotlin.String
     , 
-    var `agentId`: kotlin.String
+    val `agentId`: kotlin.String
     , 
-    var `workspaceId`: kotlin.String
+    val `workspaceId`: kotlin.String
     , 
-    var `objective`: kotlin.String
+    val `objective`: kotlin.String
     , 
-    var `criteria`: List<FfiGoalCriterion>
+    val `criteria`: List<FfiGoalCriterion>
     , 
-    var `verifyCommand`: kotlin.String?
+    val `verifyCommand`: kotlin.String?
     , 
-    var `maxIterations`: kotlin.UInt
+    val `maxIterations`: kotlin.UInt
     , 
-    var `currentIteration`: kotlin.UInt
+    val `currentIteration`: kotlin.UInt
     , 
-    var `maxDurationSecs`: kotlin.ULong
+    val `maxDurationSecs`: kotlin.ULong
     , 
-    var `status`: FfiGoalStatus
+    val `status`: FfiGoalStatus
     , 
-    var `lastVerifyExitCode`: kotlin.Int?
+    val `lastVerifyExitCode`: kotlin.Int?
     , 
-    var `lastVerifyOutput`: kotlin.String?
+    val `lastVerifyOutput`: kotlin.String?
     , 
-    var `consecutiveIdenticalFailures`: kotlin.UInt
+    val `consecutiveIdenticalFailures`: kotlin.UInt
     , 
-    var `pauseReason`: kotlin.String?
+    val `pauseReason`: kotlin.String?
     , 
-    var `pausedByUser`: kotlin.Boolean
+    val `pausedByUser`: kotlin.Boolean
     , 
-    var `activeDurationSecs`: kotlin.ULong
+    val `activeDurationSecs`: kotlin.ULong
     , 
-    var `startedAtMs`: kotlin.ULong
+    val `startedAtMs`: kotlin.ULong
     , 
-    var `updatedAtMs`: kotlin.ULong
+    val `updatedAtMs`: kotlin.ULong
     , 
-    var `finishedAtMs`: kotlin.ULong?
+    val `finishedAtMs`: kotlin.ULong?
     
 ){
     
@@ -15808,19 +15835,19 @@ public object FfiConverterTypeFfiGoalRunRecord: FfiConverterRustBuffer<FfiGoalRu
 
 
 data class FfiGuardianAssessment (
-    var `riskLevel`: FfiGuardianRiskLevel
+    val `riskLevel`: FfiGuardianRiskLevel
     , 
-    var `decision`: FfiGuardianDecision
+    val `decision`: FfiGuardianDecision
     , 
-    var `confidence`: kotlin.Float
+    val `confidence`: kotlin.Float
     , 
-    var `classifierTier`: kotlin.String
+    val `classifierTier`: kotlin.String
     , 
-    var `reason`: kotlin.String
+    val `reason`: kotlin.String
     , 
-    var `signals`: List<kotlin.String>
+    val `signals`: List<kotlin.String>
     , 
-    var `latencyMs`: kotlin.ULong
+    val `latencyMs`: kotlin.ULong
     
 ){
     
@@ -15871,17 +15898,17 @@ public object FfiConverterTypeFfiGuardianAssessment: FfiConverterRustBuffer<FfiG
 
 
 data class FfiHandoffFileChange (
-    var `path`: kotlin.String
+    val `path`: kotlin.String
     , 
-    var `status`: kotlin.String
+    val `status`: kotlin.String
     , 
-    var `insertions`: kotlin.UInt
+    val `insertions`: kotlin.UInt
     , 
-    var `deletions`: kotlin.UInt
+    val `deletions`: kotlin.UInt
     , 
-    var `isUntracked`: kotlin.Boolean
+    val `isUntracked`: kotlin.Boolean
     , 
-    var `hasConflict`: kotlin.Boolean
+    val `hasConflict`: kotlin.Boolean
     
 ){
     
@@ -15929,13 +15956,13 @@ public object FfiConverterTypeFfiHandoffFileChange: FfiConverterRustBuffer<FfiHa
 
 
 data class FfiHighlightWorkspaceCodeRequest (
-    var `language`: kotlin.String
+    val `language`: kotlin.String
     , 
-    var `code`: kotlin.String
+    val `code`: kotlin.String
     , 
-    var `maxLines`: kotlin.UInt? = null 
+    val `maxLines`: kotlin.UInt? = null 
     , 
-    var `plainLineNumbers`: List<kotlin.UInt> = listOf() 
+    val `plainLineNumbers`: List<kotlin.UInt> = listOf() 
     
 ){
     
@@ -15977,15 +16004,15 @@ public object FfiConverterTypeFfiHighlightWorkspaceCodeRequest: FfiConverterRust
 
 
 data class FfiHighlightedCode (
-    var `language`: kotlin.String
+    val `language`: kotlin.String
     , 
-    var `lines`: List<FfiHighlightedLine>
+    val `lines`: List<FfiHighlightedLine>
     , 
-    var `totalLines`: kotlin.UInt
+    val `totalLines`: kotlin.UInt
     , 
-    var `totalLinesExact`: kotlin.Boolean
+    val `totalLinesExact`: kotlin.Boolean
     , 
-    var `truncated`: kotlin.Boolean
+    val `truncated`: kotlin.Boolean
     
 ){
     
@@ -16030,9 +16057,9 @@ public object FfiConverterTypeFfiHighlightedCode: FfiConverterRustBuffer<FfiHigh
 
 
 data class FfiHighlightedLine (
-    var `lineNumber`: kotlin.UInt
+    val `lineNumber`: kotlin.UInt
     , 
-    var `tokens`: List<FfiHighlightedToken>
+    val `tokens`: List<FfiHighlightedToken>
     
 ){
     
@@ -16068,15 +16095,25 @@ public object FfiConverterTypeFfiHighlightedLine: FfiConverterRustBuffer<FfiHigh
 
 
 data class FfiHighlightedToken (
-    var `text`: kotlin.String
+    val `text`: kotlin.String
     , 
-    var `fgHex`: kotlin.String
+    val `fgHex`: kotlin.String
     , 
-    var `bold`: kotlin.Boolean
+    val `bold`: kotlin.Boolean
     , 
-    var `italic`: kotlin.Boolean
+    val `italic`: kotlin.Boolean
     , 
-    var `lightFgHex`: kotlin.String? = null 
+    val `lightFgHex`: kotlin.String? = null 
+    , 
+    /**
+     * Packed `0x01RRGGBB` foreground color (`0` when absent or synthetic-hex fallback).
+     */
+    val `fgRgb`: kotlin.UInt = 0u 
+    , 
+    /**
+     * Packed `0x01RRGGBB` light-theme foreground color (`0` when absent).
+     */
+    val `lightFgRgb`: kotlin.UInt = 0u 
     
 ){
     
@@ -16098,6 +16135,8 @@ public object FfiConverterTypeFfiHighlightedToken: FfiConverterRustBuffer<FfiHig
             FfiConverterBoolean.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterOptionalString.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
         )
     }
 
@@ -16106,7 +16145,9 @@ public object FfiConverterTypeFfiHighlightedToken: FfiConverterRustBuffer<FfiHig
             FfiConverterString.allocationSize(value.`fgHex`) +
             FfiConverterBoolean.allocationSize(value.`bold`) +
             FfiConverterBoolean.allocationSize(value.`italic`) +
-            FfiConverterOptionalString.allocationSize(value.`lightFgHex`)
+            FfiConverterOptionalString.allocationSize(value.`lightFgHex`) +
+            FfiConverterUInt.allocationSize(value.`fgRgb`) +
+            FfiConverterUInt.allocationSize(value.`lightFgRgb`)
     )
 
     override fun write(value: FfiHighlightedToken, buf: ByteBuffer) {
@@ -16115,73 +16156,75 @@ public object FfiConverterTypeFfiHighlightedToken: FfiConverterRustBuffer<FfiHig
             FfiConverterBoolean.write(value.`bold`, buf)
             FfiConverterBoolean.write(value.`italic`, buf)
             FfiConverterOptionalString.write(value.`lightFgHex`, buf)
+            FfiConverterUInt.write(value.`fgRgb`, buf)
+            FfiConverterUInt.write(value.`lightFgRgb`, buf)
     }
 }
 
 
 
 data class FfiHostCard (
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `displayName`: kotlin.String
+    val `displayName`: kotlin.String
     , 
-    var `hostname`: kotlin.String
+    val `hostname`: kotlin.String
     , 
-    var `customName`: kotlin.String?
+    val `customName`: kotlin.String?
     , 
-    var `sshAlias`: kotlin.String?
+    val `sshAlias`: kotlin.String?
     , 
-    var `routeMode`: FfiHostRouteMode
+    val `routeMode`: FfiHostRouteMode
     , 
-    var `remoteDaemonPort`: kotlin.UShort
+    val `remoteDaemonPort`: kotlin.UShort
     , 
-    var `customDirectEndpoint`: kotlin.String?
+    val `customDirectEndpoint`: kotlin.String?
     , 
-    var `viaSshTunnel`: kotlin.Boolean
+    val `viaSshTunnel`: kotlin.Boolean
     , 
-    var `lastPingMs`: kotlin.UInt?
+    val `lastPingMs`: kotlin.UInt?
     , 
-    var `daemonVersion`: kotlin.String?
+    val `daemonVersion`: kotlin.String?
     , 
-    var `daemonProtocolVersion`: kotlin.UInt?
+    val `daemonProtocolVersion`: kotlin.UInt?
     , 
-    var `clientProtocolVersion`: kotlin.UInt
+    val `clientProtocolVersion`: kotlin.UInt
     , 
-    var `osArch`: kotlin.String?
+    val `osArch`: kotlin.String?
     , 
-    var `daemonPubkeyB64`: kotlin.String
+    val `daemonPubkeyB64`: kotlin.String
     , 
-    var `directEndpoints`: List<kotlin.String>
+    val `directEndpoints`: List<kotlin.String>
     , 
-    var `relayUrl`: kotlin.String?
+    val `relayUrl`: kotlin.String?
     , 
-    var `connectionState`: FfiConnectionState
+    val `connectionState`: FfiConnectionState
     , 
-    var `lastError`: kotlin.String?
+    val `lastError`: kotlin.String?
     , 
-    var `availableProviders`: List<FfiProviderKind>
+    val `availableProviders`: List<FfiProviderKind>
     , 
-    var `workspaceCount`: kotlin.UInt
+    val `workspaceCount`: kotlin.UInt
     , 
-    var `agentCount`: kotlin.UInt
+    val `agentCount`: kotlin.UInt
     , 
-    var `pendingApprovalCount`: kotlin.UInt
+    val `pendingApprovalCount`: kotlin.UInt
     , 
-    var `supportsServerQueue`: kotlin.Boolean
+    val `supportsServerQueue`: kotlin.Boolean
     , 
-    var `isLocal`: kotlin.Boolean
+    val `isLocal`: kotlin.Boolean
     , 
-    var `meshParticipate`: kotlin.Boolean
+    val `meshParticipate`: kotlin.Boolean
     , 
-    var `supportsSafeQueueFlush`: kotlin.Boolean = false 
+    val `supportsSafeQueueFlush`: kotlin.Boolean = false 
     , 
-    var `boardCasSupported`: kotlin.Boolean = false 
+    val `boardCasSupported`: kotlin.Boolean = false 
     , 
-    var `composerDraftSyncSupported`: kotlin.Boolean = false 
+    val `composerDraftSyncSupported`: kotlin.Boolean = false 
     , 
-    var `supportsRichSideSessions`: kotlin.Boolean = false 
+    val `supportsRichSideSessions`: kotlin.Boolean = false 
     , 
-    var `supportsCliInstall`: kotlin.Boolean = false 
+    val `supportsCliInstall`: kotlin.Boolean = false 
     
 ){
     
@@ -16304,69 +16347,69 @@ public object FfiConverterTypeFfiHostCard: FfiConverterRustBuffer<FfiHostCard> {
 
 
 data class FfiHostDetail (
-    var `revision`: kotlin.ULong
+    val `revision`: kotlin.ULong
     , 
-    var `host`: FfiHostCard
+    val `host`: FfiHostCard
     , 
-    var `discoveredProjects`: List<FfiDiscoveredProject>
+    val `discoveredProjects`: List<FfiDiscoveredProject>
     , 
-    var `directoryListing`: FfiDirectoryListing?
+    val `directoryListing`: FfiDirectoryListing?
     , 
-    var `providerCatalogs`: List<FfiProviderModelCatalog>
+    val `providerCatalogs`: List<FfiProviderModelCatalog>
     , 
-    var `workspaces`: List<FfiWorkspaceSummary>
+    val `workspaces`: List<FfiWorkspaceSummary>
     , 
-    var `agents`: List<FfiAgentCard>
+    val `agents`: List<FfiAgentCard>
     , 
-    var `archivedAgents`: List<FfiAgentCard>
+    val `archivedAgents`: List<FfiAgentCard>
     , 
-    var `lastCreatedAgentId`: kotlin.String?
+    val `lastCreatedAgentId`: kotlin.String?
     , 
-    var `replacedOptimisticAgents`: Map<kotlin.String, kotlin.String>
+    val `replacedOptimisticAgents`: Map<kotlin.String, kotlin.String>
     , 
-    var `quotas`: List<FfiProviderQuota>
+    val `quotas`: List<FfiProviderQuota>
     , 
-    var `terminals`: List<FfiTerminalSummary>
+    val `terminals`: List<FfiTerminalSummary>
     , 
-    var `activeTerminalId`: kotlin.String?
+    val `activeTerminalId`: kotlin.String?
     , 
-    var `activeTerminalSlot`: kotlin.UByte
+    val `activeTerminalSlot`: kotlin.UByte
     , 
-    var `schedules`: List<FfiScheduleSpec>
+    val `schedules`: List<FfiScheduleSpec>
     , 
-    var `providerSubagents`: Map<kotlin.String, List<FfiProviderSubagentDescriptor>>
+    val `providerSubagents`: Map<kotlin.String, List<FfiProviderSubagentDescriptor>>
     , 
-    var `gitReposByCwd`: Map<kotlin.String, FfiGitReposInspection>
+    val `gitReposByCwd`: Map<kotlin.String, FfiGitReposInspection>
     , 
-    var `workspaceBoards`: Map<kotlin.String, FfiWorkspaceBoardSnapshot>
+    val `workspaceBoards`: Map<kotlin.String, FfiWorkspaceBoardSnapshot>
     , 
-    var `workspaceEvents`: Map<kotlin.String, List<FfiWorkspaceEvent>>
+    val `workspaceEvents`: Map<kotlin.String, List<FfiWorkspaceEvent>>
     , 
-    var `workspaceOrganizeStatus`: Map<kotlin.String, FfiWorkspaceOrganizeStatus>
+    val `workspaceOrganizeStatus`: Map<kotlin.String, FfiWorkspaceOrganizeStatus>
     , 
-    var `acpAgents`: List<FfiAcpAgentAvailability>
+    val `acpAgents`: List<FfiAcpAgentAvailability>
     , 
-    var `artifacts`: List<FfiArtifactSummary>
+    val `artifacts`: List<FfiArtifactSummary>
     , 
-    var `conditionalTimers`: List<FfiConditionalTimerRecord>
+    val `conditionalTimers`: List<FfiConditionalTimerRecord>
     , 
-    var `goalRuns`: List<FfiGoalRunRecord>
+    val `goalRuns`: List<FfiGoalRunRecord>
     , 
-    var `monitorWatches`: List<FfiMonitorWatchRecord>
+    val `monitorWatches`: List<FfiMonitorWatchRecord>
     , 
-    var `workflowRuns`: List<FfiWorkflowRunRecord>
+    val `workflowRuns`: List<FfiWorkflowRunRecord>
     , 
-    var `archivedWorkspaces`: List<FfiWorkspaceSummary> = listOf() 
+    val `archivedWorkspaces`: List<FfiWorkspaceSummary> = listOf() 
     , 
-    var `workspaceScripts`: Map<kotlin.String, List<FfiWorkspaceScriptInfo>>? = null 
+    val `workspaceScripts`: Map<kotlin.String, List<FfiWorkspaceScriptInfo>>? = null 
     , 
-    var `accountSlotsSnapshotJson`: kotlin.String? = null 
+    val `accountSlotsSnapshotJson`: kotlin.String? = null 
     , 
-    var `accountSlotsSnapshot`: FfiAccountSlotsSnapshot? = null 
+    val `accountSlotsSnapshot`: FfiAccountSlotsSnapshot? = null 
     , 
-    var `providerReadinessJson`: kotlin.String? = null 
+    val `providerReadinessJson`: kotlin.String? = null 
     , 
-    var `cliInstallJobsJson`: kotlin.String? = null 
+    val `cliInstallJobsJson`: kotlin.String? = null 
     
 ){
     
@@ -16492,9 +16535,9 @@ public object FfiConverterTypeFfiHostDetail: FfiConverterRustBuffer<FfiHostDetai
 
 
 data class FfiInlineDiffSpan (
-    var `start`: kotlin.UInt
+    val `start`: kotlin.UInt
     , 
-    var `end`: kotlin.UInt
+    val `end`: kotlin.UInt
     
 ){
     
@@ -16530,23 +16573,23 @@ public object FfiConverterTypeFfiInlineDiffSpan: FfiConverterRustBuffer<FfiInlin
 
 
 data class FfiInlineSpan (
-    var `text`: kotlin.String
+    val `text`: kotlin.String
     , 
-    var `bold`: kotlin.Boolean
+    val `bold`: kotlin.Boolean
     , 
-    var `italic`: kotlin.Boolean
+    val `italic`: kotlin.Boolean
     , 
-    var `strikethrough`: kotlin.Boolean
+    val `strikethrough`: kotlin.Boolean
     , 
-    var `inlineCode`: kotlin.Boolean
+    val `inlineCode`: kotlin.Boolean
     , 
-    var `linkUrl`: kotlin.String?
+    val `linkUrl`: kotlin.String?
     , 
-    var `mathMl`: kotlin.String?
+    val `mathMl`: kotlin.String?
     , 
-    var `mathUnicode`: kotlin.String? = null 
+    val `mathUnicode`: kotlin.String? = null 
     , 
-    var `mathComplex`: kotlin.Boolean = false 
+    val `mathComplex`: kotlin.Boolean = false 
     
 ){
     
@@ -16603,9 +16646,9 @@ public object FfiConverterTypeFfiInlineSpan: FfiConverterRustBuffer<FfiInlineSpa
 
 
 data class FfiInstalledPlugin (
-    var `manifest`: FfiOrbitPluginManifest
+    val `manifest`: FfiOrbitPluginManifest
     , 
-    var `enabled`: kotlin.Boolean
+    val `enabled`: kotlin.Boolean
     
 ){
     
@@ -16641,19 +16684,19 @@ public object FfiConverterTypeFfiInstalledPlugin: FfiConverterRustBuffer<FfiInst
 
 
 data class FfiLaunchpadProject (
-    var `id`: kotlin.String
+    val `id`: kotlin.String
     , 
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `name`: kotlin.String
+    val `name`: kotlin.String
     , 
-    var `path`: kotlin.String
+    val `path`: kotlin.String
     , 
-    var `branch`: kotlin.String?
+    val `branch`: kotlin.String?
     , 
-    var `isGitRepo`: kotlin.Boolean
+    val `isGitRepo`: kotlin.Boolean
     , 
-    var `nestedGitRepos`: List<FfiNestedGitRepo>
+    val `nestedGitRepos`: List<FfiNestedGitRepo>
     
 ){
     
@@ -16704,11 +16747,11 @@ public object FfiConverterTypeFfiLaunchpadProject: FfiConverterRustBuffer<FfiLau
 
 
 data class FfiLocalBootstrapStatus (
-    var `stage`: kotlin.String
+    val `stage`: kotlin.String
     , 
-    var `error`: kotlin.String?
+    val `error`: kotlin.String?
     , 
-    var `optedOut`: kotlin.Boolean
+    val `optedOut`: kotlin.Boolean
     
 ){
     
@@ -16747,37 +16790,37 @@ public object FfiConverterTypeFfiLocalBootstrapStatus: FfiConverterRustBuffer<Ff
 
 
 data class FfiManagedSkillRecord (
-    var `id`: kotlin.String
+    val `id`: kotlin.String
     , 
-    var `slug`: kotlin.String
+    val `slug`: kotlin.String
     , 
-    var `name`: kotlin.String
+    val `name`: kotlin.String
     , 
-    var `description`: kotlin.String
+    val `description`: kotlin.String
     , 
-    var `source`: FfiSkillSource
+    val `source`: FfiSkillSource
     , 
-    var `path`: kotlin.String
+    val `path`: kotlin.String
     , 
-    var `enabled`: kotlin.Boolean
+    val `enabled`: kotlin.Boolean
     , 
-    var `editable`: kotlin.Boolean
+    val `editable`: kotlin.Boolean
     , 
-    var `triggers`: List<kotlin.String>
+    val `triggers`: List<kotlin.String>
     , 
-    var `allowedTools`: List<kotlin.String>
+    val `allowedTools`: List<kotlin.String>
     , 
-    var `hasScripts`: kotlin.Boolean
+    val `hasScripts`: kotlin.Boolean
     , 
-    var `hasReferences`: kotlin.Boolean
+    val `hasReferences`: kotlin.Boolean
     , 
-    var `approxTokens`: kotlin.UInt
+    val `approxTokens`: kotlin.UInt
     , 
-    var `updatedAtMs`: kotlin.ULong
+    val `updatedAtMs`: kotlin.ULong
     , 
-    var `argumentHint`: kotlin.String?
+    val `argumentHint`: kotlin.String?
     , 
-    var `isCommand`: kotlin.Boolean
+    val `isCommand`: kotlin.Boolean
     
 ){
     
@@ -16855,21 +16898,21 @@ public object FfiConverterTypeFfiManagedSkillRecord: FfiConverterRustBuffer<FfiM
 
 
 data class FfiMcpProbeResult (
-    var `ok`: kotlin.Boolean
+    val `ok`: kotlin.Boolean
     , 
-    var `serverName`: kotlin.String?
+    val `serverName`: kotlin.String?
     , 
-    var `serverVersion`: kotlin.String?
+    val `serverVersion`: kotlin.String?
     , 
-    var `protocolVersion`: kotlin.String?
+    val `protocolVersion`: kotlin.String?
     , 
-    var `tools`: List<FfiMcpToolSummary>
+    val `tools`: List<FfiMcpToolSummary>
     , 
-    var `latencyMs`: kotlin.ULong
+    val `latencyMs`: kotlin.ULong
     , 
-    var `error`: kotlin.String?
+    val `error`: kotlin.String?
     , 
-    var `probedAtMs`: kotlin.ULong
+    val `probedAtMs`: kotlin.ULong
     
 ){
     
@@ -16923,9 +16966,9 @@ public object FfiConverterTypeFfiMcpProbeResult: FfiConverterRustBuffer<FfiMcpPr
 
 
 data class FfiMcpToolSummary (
-    var `name`: kotlin.String
+    val `name`: kotlin.String
     , 
-    var `description`: kotlin.String
+    val `description`: kotlin.String
     
 ){
     
@@ -16961,13 +17004,13 @@ public object FfiConverterTypeFfiMcpToolSummary: FfiConverterRustBuffer<FfiMcpTo
 
 
 data class FfiMediaUrl (
-    var `url`: kotlin.String
+    val `url`: kotlin.String
     , 
-    var `modality`: kotlin.String
+    val `modality`: kotlin.String
     , 
-    var `mimeType`: kotlin.String
+    val `mimeType`: kotlin.String
     , 
-    var `filename`: kotlin.String
+    val `filename`: kotlin.String
     
 ){
     
@@ -17009,21 +17052,21 @@ public object FfiConverterTypeFfiMediaUrl: FfiConverterRustBuffer<FfiMediaUrl> {
 
 
 data class FfiMentionCandidate (
-    var `key`: kotlin.String
+    val `key`: kotlin.String
     , 
-    var `kind`: kotlin.String
+    val `kind`: kotlin.String
     , 
-    var `tokenLabel`: kotlin.String
+    val `tokenLabel`: kotlin.String
     , 
-    var `title`: kotlin.String
+    val `title`: kotlin.String
     , 
-    var `subtitle`: kotlin.String
+    val `subtitle`: kotlin.String
     , 
-    var `filePath`: kotlin.String
+    val `filePath`: kotlin.String
     , 
-    var `gitStatus`: kotlin.String
+    val `gitStatus`: kotlin.String
     , 
-    var `score`: kotlin.Int
+    val `score`: kotlin.Int
     
 ){
     
@@ -17077,17 +17120,17 @@ public object FfiConverterTypeFfiMentionCandidate: FfiConverterRustBuffer<FfiMen
 
 
 data class FfiMentionRankRequest (
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `cwd`: kotlin.String
+    val `cwd`: kotlin.String
     , 
-    var `query`: kotlin.String
+    val `query`: kotlin.String
     , 
-    var `limit`: kotlin.UInt
+    val `limit`: kotlin.UInt
     , 
-    var `workspaceId`: kotlin.String? = null 
+    val `workspaceId`: kotlin.String? = null 
     , 
-    var `activeAgentId`: kotlin.String? = null 
+    val `activeAgentId`: kotlin.String? = null 
     
 ){
     
@@ -17135,13 +17178,13 @@ public object FfiConverterTypeFfiMentionRankRequest: FfiConverterRustBuffer<FfiM
 
 
 data class FfiModelSelectionRequest (
-    var `hostId`: kotlin.String?
+    val `hostId`: kotlin.String?
     , 
-    var `provider`: FfiProviderKind
+    val `provider`: FfiProviderKind
     , 
-    var `desiredModel`: kotlin.String?
+    val `desiredModel`: kotlin.String?
     , 
-    var `desiredEffort`: FfiReasoningEffort?
+    val `desiredEffort`: FfiReasoningEffort?
     
 ){
     
@@ -17183,25 +17226,25 @@ public object FfiConverterTypeFfiModelSelectionRequest: FfiConverterRustBuffer<F
 
 
 data class FfiMonitorWatchRecord (
-    var `monitorId`: kotlin.String
+    val `monitorId`: kotlin.String
     , 
-    var `agentId`: kotlin.String
+    val `agentId`: kotlin.String
     , 
-    var `name`: kotlin.String
+    val `name`: kotlin.String
     , 
-    var `kind`: FfiMonitorKind
+    val `kind`: FfiMonitorKind
     , 
-    var `status`: FfiMonitorStatus
+    val `status`: FfiMonitorStatus
     , 
-    var `matchCount`: kotlin.ULong
+    val `matchCount`: kotlin.ULong
     , 
-    var `lastEventPreview`: kotlin.String?
+    val `lastEventPreview`: kotlin.String?
     , 
-    var `lastTriggeredAtMs`: kotlin.ULong?
+    val `lastTriggeredAtMs`: kotlin.ULong?
     , 
-    var `expiresAtMs`: kotlin.ULong?
+    val `expiresAtMs`: kotlin.ULong?
     , 
-    var `createdAtMs`: kotlin.ULong
+    val `createdAtMs`: kotlin.ULong
     
 ){
     
@@ -17261,13 +17304,13 @@ public object FfiConverterTypeFfiMonitorWatchRecord: FfiConverterRustBuffer<FfiM
 
 
 data class FfiNestedGitRepo (
-    var `path`: kotlin.String
+    val `path`: kotlin.String
     , 
-    var `relativePath`: kotlin.String
+    val `relativePath`: kotlin.String
     , 
-    var `name`: kotlin.String
+    val `name`: kotlin.String
     , 
-    var `gitBranch`: kotlin.String?
+    val `gitBranch`: kotlin.String?
     
 ){
     
@@ -17309,15 +17352,15 @@ public object FfiConverterTypeFfiNestedGitRepo: FfiConverterRustBuffer<FfiNested
 
 
 data class FfiOrbitPluginCapabilities (
-    var `fsReadGlobs`: List<kotlin.String>
+    val `fsReadGlobs`: List<kotlin.String>
     , 
-    var `httpDomains`: List<kotlin.String>
+    val `httpDomains`: List<kotlin.String>
     , 
-    var `hookEvents`: List<kotlin.String>
+    val `hookEvents`: List<kotlin.String>
     , 
-    var `maxFuel`: kotlin.ULong?
+    val `maxFuel`: kotlin.ULong?
     , 
-    var `maxMemoryBytes`: kotlin.UInt?
+    val `maxMemoryBytes`: kotlin.UInt?
     
 ){
     
@@ -17362,23 +17405,23 @@ public object FfiConverterTypeFfiOrbitPluginCapabilities: FfiConverterRustBuffer
 
 
 data class FfiOrbitPluginManifest (
-    var `id`: kotlin.String
+    val `id`: kotlin.String
     , 
-    var `name`: kotlin.String
+    val `name`: kotlin.String
     , 
-    var `version`: kotlin.String
+    val `version`: kotlin.String
     , 
-    var `description`: kotlin.String
+    val `description`: kotlin.String
     , 
-    var `author`: kotlin.String?
+    val `author`: kotlin.String?
     , 
-    var `wasmEntry`: kotlin.String
+    val `wasmEntry`: kotlin.String
     , 
-    var `capabilities`: FfiOrbitPluginCapabilities
+    val `capabilities`: FfiOrbitPluginCapabilities
     , 
-    var `mcpOps`: List<FfiOrbitPluginMcpOp>
+    val `mcpOps`: List<FfiOrbitPluginMcpOp>
     , 
-    var `uiSlots`: List<FfiOrbitPluginUiSlotDecl>
+    val `uiSlots`: List<FfiOrbitPluginUiSlotDecl>
     
 ){
     
@@ -17435,9 +17478,9 @@ public object FfiConverterTypeFfiOrbitPluginManifest: FfiConverterRustBuffer<Ffi
 
 
 data class FfiOrbitPluginMcpOp (
-    var `name`: kotlin.String
+    val `name`: kotlin.String
     , 
-    var `description`: kotlin.String
+    val `description`: kotlin.String
     
 ){
     
@@ -17473,9 +17516,9 @@ public object FfiConverterTypeFfiOrbitPluginMcpOp: FfiConverterRustBuffer<FfiOrb
 
 
 data class FfiOrbitPluginUiSlotDecl (
-    var `slot`: FfiOrbitPluginUiSlot
+    val `slot`: FfiOrbitPluginUiSlot
     , 
-    var `title`: kotlin.String
+    val `title`: kotlin.String
     
 ){
     
@@ -17511,27 +17554,27 @@ public object FfiConverterTypeFfiOrbitPluginUiSlotDecl: FfiConverterRustBuffer<F
 
 
 data class FfiPendingPlanApproval (
-    var `seq`: kotlin.ULong
+    val `seq`: kotlin.ULong
     , 
-    var `requestId`: kotlin.String
+    val `requestId`: kotlin.String
     , 
-    var `title`: kotlin.String
+    val `title`: kotlin.String
     , 
-    var `planMarkdown`: kotlin.String
+    val `planMarkdown`: kotlin.String
     , 
-    var `planTitle`: kotlin.String?
+    val `planTitle`: kotlin.String?
     , 
-    var `planFilePath`: kotlin.String?
+    val `planFilePath`: kotlin.String?
     , 
-    var `summary`: kotlin.String?
+    val `summary`: kotlin.String?
     , 
-    var `allowedPrompts`: List<kotlin.String>
+    val `allowedPrompts`: List<kotlin.String>
     , 
-    var `source`: kotlin.String?
+    val `source`: kotlin.String?
     , 
-    var `blocks`: List<FfiRichBlock>
+    val `blocks`: List<FfiRichBlock>
     , 
-    var `timestampMs`: kotlin.Long?
+    val `timestampMs`: kotlin.Long?
     
 ){
     
@@ -17594,15 +17637,15 @@ public object FfiConverterTypeFfiPendingPlanApproval: FfiConverterRustBuffer<Ffi
 
 
 data class FfiPermissionCheckpointRef (
-    var `childAgentId`: kotlin.String
+    val `childAgentId`: kotlin.String
     , 
-    var `childHostId`: kotlin.String?
+    val `childHostId`: kotlin.String?
     , 
-    var `permissionRequestId`: kotlin.String
+    val `permissionRequestId`: kotlin.String
     , 
-    var `title`: kotlin.String
+    val `title`: kotlin.String
     , 
-    var `allowedDecisions`: List<kotlin.String>
+    val `allowedDecisions`: List<kotlin.String>
     
 ){
     
@@ -17647,9 +17690,9 @@ public object FfiConverterTypeFfiPermissionCheckpointRef: FfiConverterRustBuffer
 
 
 data class FfiPermissionRequestId (
-    var `agentId`: kotlin.String
+    val `agentId`: kotlin.String
     , 
-    var `permissionRequestId`: kotlin.String
+    val `permissionRequestId`: kotlin.String
     
 ){
     
@@ -17685,27 +17728,27 @@ public object FfiConverterTypeFfiPermissionRequestId: FfiConverterRustBuffer<Ffi
 
 
 data class FfiPersonalAgentActivityEntry (
-    var `seq`: kotlin.ULong
+    val `seq`: kotlin.ULong
     , 
-    var `timestampMs`: kotlin.Long
+    val `timestampMs`: kotlin.Long
     , 
-    var `actor`: kotlin.String
+    val `actor`: kotlin.String
     , 
-    var `decision`: kotlin.String
+    val `decision`: kotlin.String
     , 
-    var `hostId`: kotlin.String?
+    val `hostId`: kotlin.String?
     , 
-    var `agentId`: kotlin.String?
+    val `agentId`: kotlin.String?
     , 
-    var `agentTitle`: kotlin.String
+    val `agentTitle`: kotlin.String
     , 
-    var `summary`: kotlin.String
+    val `summary`: kotlin.String
     , 
-    var `riskLevel`: kotlin.String?
+    val `riskLevel`: kotlin.String?
     , 
-    var `reason`: kotlin.String
+    val `reason`: kotlin.String
     , 
-    var `requestId`: kotlin.String?
+    val `requestId`: kotlin.String?
     
 ){
     
@@ -17768,23 +17811,23 @@ public object FfiConverterTypeFfiPersonalAgentActivityEntry: FfiConverterRustBuf
 
 
 data class FfiPersonalAgentBriefing (
-    var `personalAgent`: FfiBriefingAgentRef?
+    val `personalAgent`: FfiBriefingAgentRef?
     , 
-    var `needsYou`: List<FfiBriefingDecision>
+    val `needsYou`: List<FfiBriefingDecision>
     , 
-    var `missions`: List<FfiBriefingMission>
+    val `missions`: List<FfiBriefingMission>
     , 
-    var `otherActive`: List<FfiBriefingWorker>
+    val `otherActive`: List<FfiBriefingWorker>
     , 
-    var `waiting`: List<FfiBriefingWaitItem>
+    val `waiting`: List<FfiBriefingWaitItem>
     , 
-    var `hosts`: List<FfiBriefingHost>
+    val `hosts`: List<FfiBriefingHost>
     , 
-    var `counts`: FfiBriefingCounts
+    val `counts`: FfiBriefingCounts
     , 
-    var `sinceLastVisit`: FfiBriefingSinceLastVisit
+    val `sinceLastVisit`: FfiBriefingSinceLastVisit
     , 
-    var `goalSnapshots`: List<FfiBriefingGoalSnapshot>
+    val `goalSnapshots`: List<FfiBriefingGoalSnapshot>
     
 ){
     
@@ -17841,13 +17884,13 @@ public object FfiConverterTypeFfiPersonalAgentBriefing: FfiConverterRustBuffer<F
 
 
 data class FfiPickedElementBox (
-    var `x`: kotlin.Double
+    val `x`: kotlin.Double
     , 
-    var `y`: kotlin.Double
+    val `y`: kotlin.Double
     , 
-    var `width`: kotlin.Double
+    val `width`: kotlin.Double
     , 
-    var `height`: kotlin.Double
+    val `height`: kotlin.Double
     
 ){
     
@@ -17889,19 +17932,19 @@ public object FfiConverterTypeFfiPickedElementBox: FfiConverterRustBuffer<FfiPic
 
 
 data class FfiPlanApprovalPayload (
-    var `planMarkdown`: kotlin.String
+    val `planMarkdown`: kotlin.String
     , 
-    var `planTitle`: kotlin.String?
+    val `planTitle`: kotlin.String?
     , 
-    var `planFilePath`: kotlin.String?
+    val `planFilePath`: kotlin.String?
     , 
-    var `summary`: kotlin.String?
+    val `summary`: kotlin.String?
     , 
-    var `planFileBacked`: kotlin.Boolean
+    val `planFileBacked`: kotlin.Boolean
     , 
-    var `allowedPrompts`: List<kotlin.String>
+    val `allowedPrompts`: List<kotlin.String>
     , 
-    var `source`: kotlin.String?
+    val `source`: kotlin.String?
     
 ){
     
@@ -17952,17 +17995,17 @@ public object FfiConverterTypeFfiPlanApprovalPayload: FfiConverterRustBuffer<Ffi
 
 
 data class FfiPreviewWorktreeHandoffRequest (
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `workspaceId`: kotlin.String
+    val `workspaceId`: kotlin.String
     , 
-    var `sourceAgentId`: kotlin.String?
+    val `sourceAgentId`: kotlin.String?
     , 
-    var `direction`: FfiWorktreeHandoffDirection
+    val `direction`: FfiWorktreeHandoffDirection
     , 
-    var `targetWorkspaceId`: kotlin.String?
+    val `targetWorkspaceId`: kotlin.String?
     , 
-    var `includeCommitted`: kotlin.Boolean
+    val `includeCommitted`: kotlin.Boolean
     
 ){
     
@@ -18010,11 +18053,11 @@ public object FfiConverterTypeFfiPreviewWorktreeHandoffRequest: FfiConverterRust
 
 
 data class FfiPrimaryRouterSelection (
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `agentId`: kotlin.String?
+    val `agentId`: kotlin.String?
     , 
-    var `updatedAtMs`: kotlin.ULong
+    val `updatedAtMs`: kotlin.ULong
     
 ){
     
@@ -18053,37 +18096,37 @@ public object FfiConverterTypeFfiPrimaryRouterSelection: FfiConverterRustBuffer<
 
 
 data class FfiProjectMemoryItem (
-    var `id`: kotlin.String
+    val `id`: kotlin.String
     , 
-    var `workspaceRoot`: kotlin.String
+    val `workspaceRoot`: kotlin.String
     , 
-    var `title`: kotlin.String
+    val `title`: kotlin.String
     , 
-    var `content`: kotlin.String
+    val `content`: kotlin.String
     , 
-    var `category`: FfiMemoryCategory
+    val `category`: FfiMemoryCategory
     , 
-    var `status`: FfiMemoryStatus
+    val `status`: FfiMemoryStatus
     , 
-    var `confidence`: kotlin.Float
+    val `confidence`: kotlin.Float
     , 
-    var `filePaths`: List<kotlin.String>
+    val `filePaths`: List<kotlin.String>
     , 
-    var `tags`: List<kotlin.String>
+    val `tags`: List<kotlin.String>
     , 
-    var `sourceProvider`: kotlin.String?
+    val `sourceProvider`: kotlin.String?
     , 
-    var `sourceAgentId`: kotlin.String?
+    val `sourceAgentId`: kotlin.String?
     , 
-    var `sourcePath`: kotlin.String?
+    val `sourcePath`: kotlin.String?
     , 
-    var `accessCount`: kotlin.ULong
+    val `accessCount`: kotlin.ULong
     , 
-    var `createdAtMs`: kotlin.Long
+    val `createdAtMs`: kotlin.Long
     , 
-    var `updatedAtMs`: kotlin.Long
+    val `updatedAtMs`: kotlin.Long
     , 
-    var `lastAccessedMs`: kotlin.Long
+    val `lastAccessedMs`: kotlin.Long
     
 ){
     
@@ -18161,11 +18204,11 @@ public object FfiConverterTypeFfiProjectMemoryItem: FfiConverterRustBuffer<FfiPr
 
 
 data class FfiPromptBadge (
-    var `kind`: kotlin.String
+    val `kind`: kotlin.String
     , 
-    var `label`: kotlin.String
+    val `label`: kotlin.String
     , 
-    var `path`: kotlin.String?
+    val `path`: kotlin.String?
     
 ){
     
@@ -18204,29 +18247,29 @@ public object FfiConverterTypeFfiPromptBadge: FfiConverterRustBuffer<FfiPromptBa
 
 
 data class FfiProviderAccountSlot (
-    var `slotId`: kotlin.String
+    val `slotId`: kotlin.String
     , 
-    var `provider`: FfiProviderKind
+    val `provider`: FfiProviderKind
     , 
-    var `label`: kotlin.String
+    val `label`: kotlin.String
     , 
-    var `isolationKind`: FfiAccountIsolationKind
+    val `isolationKind`: FfiAccountIsolationKind
     , 
-    var `accountEmail`: kotlin.String?
+    val `accountEmail`: kotlin.String?
     , 
-    var `isSystemDefault`: kotlin.Boolean
+    val `isSystemDefault`: kotlin.Boolean
     , 
-    var `principalHash`: kotlin.String?
+    val `principalHash`: kotlin.String?
     , 
-    var `isDefault`: kotlin.Boolean
+    val `isDefault`: kotlin.Boolean
     , 
-    var `authState`: FfiAccountSlotAuthState
+    val `authState`: FfiAccountSlotAuthState
     , 
-    var `cooldownUntilMs`: kotlin.Long?
+    val `cooldownUntilMs`: kotlin.Long?
     , 
-    var `createdAtMs`: kotlin.Long
+    val `createdAtMs`: kotlin.Long
     , 
-    var `lastUsedAtMs`: kotlin.Long?
+    val `lastUsedAtMs`: kotlin.Long?
     
 ){
     
@@ -18292,17 +18335,17 @@ public object FfiConverterTypeFfiProviderAccountSlot: FfiConverterRustBuffer<Ffi
 
 
 data class FfiProviderLoginMethodOption (
-    var `id`: kotlin.String
+    val `id`: kotlin.String
     , 
-    var `label`: kotlin.String
+    val `label`: kotlin.String
     , 
-    var `isolationKind`: FfiAccountIsolationKind
+    val `isolationKind`: FfiAccountIsolationKind
     , 
-    var `acceptsCodeInput`: kotlin.Boolean
+    val `acceptsCodeInput`: kotlin.Boolean
     , 
-    var `requiresPlugin`: kotlin.String?
+    val `requiresPlugin`: kotlin.String?
     , 
-    var `isCustom`: kotlin.Boolean
+    val `isCustom`: kotlin.Boolean
     
 ){
     
@@ -18350,13 +18393,13 @@ public object FfiConverterTypeFfiProviderLoginMethodOption: FfiConverterRustBuff
 
 
 data class FfiProviderModelCatalog (
-    var `provider`: FfiProviderKind
+    val `provider`: FfiProviderKind
     , 
-    var `models`: List<FfiProviderModelSpec>
+    val `models`: List<FfiProviderModelSpec>
     , 
-    var `configuredDefaultModel`: kotlin.String?
+    val `configuredDefaultModel`: kotlin.String?
     , 
-    var `configuredDefaultEffort`: FfiReasoningEffort?
+    val `configuredDefaultEffort`: FfiReasoningEffort?
     
 ){
     
@@ -18398,19 +18441,19 @@ public object FfiConverterTypeFfiProviderModelCatalog: FfiConverterRustBuffer<Ff
 
 
 data class FfiProviderModelSpec (
-    var `id`: kotlin.String
+    val `id`: kotlin.String
     , 
-    var `label`: kotlin.String
+    val `label`: kotlin.String
     , 
-    var `description`: kotlin.String
+    val `description`: kotlin.String
     , 
-    var `isDefault`: kotlin.Boolean
+    val `isDefault`: kotlin.Boolean
     , 
-    var `defaultEffort`: FfiReasoningEffort?
+    val `defaultEffort`: FfiReasoningEffort?
     , 
-    var `thinkingOptions`: List<FfiThinkingOptionSpec>
+    val `thinkingOptions`: List<FfiThinkingOptionSpec>
     , 
-    var `supportsFastMode`: kotlin.Boolean
+    val `supportsFastMode`: kotlin.Boolean
     
 ){
     
@@ -18461,21 +18504,21 @@ public object FfiConverterTypeFfiProviderModelSpec: FfiConverterRustBuffer<FfiPr
 
 
 data class FfiProviderMultiAccountCapability (
-    var `provider`: FfiProviderKind
+    val `provider`: FfiProviderKind
     , 
-    var `supported`: kotlin.Boolean
+    val `supported`: kotlin.Boolean
     , 
-    var `maxSlots`: kotlin.UByte
+    val `maxSlots`: kotlin.UByte
     , 
-    var `isolationKind`: FfiAccountIsolationKind
+    val `isolationKind`: FfiAccountIsolationKind
     , 
-    var `supportedIsolationKinds`: List<FfiAccountIsolationKind>
+    val `supportedIsolationKinds`: List<FfiAccountIsolationKind>
     , 
-    var `reason`: kotlin.String?
+    val `reason`: kotlin.String?
     , 
-    var `alternatives`: List<kotlin.String>
+    val `alternatives`: List<kotlin.String>
     , 
-    var `loginMethods`: List<FfiProviderLoginMethodOption>
+    val `loginMethods`: List<FfiProviderLoginMethodOption>
     
 ){
     
@@ -18529,21 +18572,21 @@ public object FfiConverterTypeFfiProviderMultiAccountCapability: FfiConverterRus
 
 
 data class FfiProviderQuota (
-    var `provider`: FfiProviderKind
+    val `provider`: FfiProviderKind
     , 
-    var `providerLabel`: kotlin.String
+    val `providerLabel`: kotlin.String
     , 
-    var `status`: FfiQuotaProbeStatus
+    val `status`: FfiQuotaProbeStatus
     , 
-    var `accountSlotId`: kotlin.String?
+    val `accountSlotId`: kotlin.String?
     , 
-    var `accountLabel`: kotlin.String?
+    val `accountLabel`: kotlin.String?
     , 
-    var `windows`: List<FfiQuotaWindow>
+    val `windows`: List<FfiQuotaWindow>
     , 
-    var `creditsRemaining`: kotlin.Double?
+    val `creditsRemaining`: kotlin.Double?
     , 
-    var `error`: kotlin.String?
+    val `error`: kotlin.String?
     
 ){
     
@@ -18597,21 +18640,21 @@ public object FfiConverterTypeFfiProviderQuota: FfiConverterRustBuffer<FfiProvid
 
 
 data class FfiProviderSubagentDescriptor (
-    var `subagentId`: kotlin.String
+    val `subagentId`: kotlin.String
     , 
-    var `parentAgentId`: kotlin.String
+    val `parentAgentId`: kotlin.String
     , 
-    var `parentSubagentId`: kotlin.String?
+    val `parentSubagentId`: kotlin.String?
     , 
-    var `title`: kotlin.String
+    val `title`: kotlin.String
     , 
-    var `subtitle`: kotlin.String?
+    val `subtitle`: kotlin.String?
     , 
-    var `status`: FfiProviderSubagentStatus
+    val `status`: FfiProviderSubagentStatus
     , 
-    var `createdAtRfc3339`: kotlin.String
+    val `createdAtRfc3339`: kotlin.String
     , 
-    var `updatedAtRfc3339`: kotlin.String
+    val `updatedAtRfc3339`: kotlin.String
     
 ){
     
@@ -18665,15 +18708,15 @@ public object FfiConverterTypeFfiProviderSubagentDescriptor: FfiConverterRustBuf
 
 
 data class FfiProviderSubagentEvent (
-    var `seq`: kotlin.ULong
+    val `seq`: kotlin.ULong
     , 
-    var `parentAgentId`: kotlin.String
+    val `parentAgentId`: kotlin.String
     , 
-    var `subagentId`: kotlin.String
+    val `subagentId`: kotlin.String
     , 
-    var `timestampRfc3339`: kotlin.String
+    val `timestampRfc3339`: kotlin.String
     , 
-    var `summaryText`: kotlin.String
+    val `summaryText`: kotlin.String
     
 ){
     
@@ -18718,25 +18761,25 @@ public object FfiConverterTypeFfiProviderSubagentEvent: FfiConverterRustBuffer<F
 
 
 data class FfiPushDeviceRecord (
-    var `deviceId`: kotlin.String
+    val `deviceId`: kotlin.String
     , 
-    var `platform`: FfiPushPlatform
+    val `platform`: FfiPushPlatform
     , 
-    var `deviceName`: kotlin.String
+    val `deviceName`: kotlin.String
     , 
-    var `maskedToken`: kotlin.String
+    val `maskedToken`: kotlin.String
     , 
-    var `sandbox`: kotlin.Boolean
+    val `sandbox`: kotlin.Boolean
     , 
-    var `enabled`: kotlin.Boolean
+    val `enabled`: kotlin.Boolean
     , 
-    var `lastDeliveredAtMs`: kotlin.ULong?
+    val `lastDeliveredAtMs`: kotlin.ULong?
     , 
-    var `lastError`: kotlin.String?
+    val `lastError`: kotlin.String?
     , 
-    var `registeredAtMs`: kotlin.ULong
+    val `registeredAtMs`: kotlin.ULong
     , 
-    var `updatedAtMs`: kotlin.ULong
+    val `updatedAtMs`: kotlin.ULong
     
 ){
     
@@ -18796,9 +18839,9 @@ public object FfiConverterTypeFfiPushDeviceRecord: FfiConverterRustBuffer<FfiPus
 
 
 data class FfiPushDevicesSnapshot (
-    var `devices`: List<FfiPushDeviceRecord>
+    val `devices`: List<FfiPushDeviceRecord>
     , 
-    var `preferences`: FfiPushPreferences
+    val `preferences`: FfiPushPreferences
     
 ){
     
@@ -18834,29 +18877,29 @@ public object FfiConverterTypeFfiPushDevicesSnapshot: FfiConverterRustBuffer<Ffi
 
 
 data class FfiPushPreferences (
-    var `enabled`: kotlin.Boolean
+    val `enabled`: kotlin.Boolean
     , 
-    var `notifyPermissionRequired`: kotlin.Boolean
+    val `notifyPermissionRequired`: kotlin.Boolean
     , 
-    var `notifyTurnCompleted`: kotlin.Boolean
+    val `notifyTurnCompleted`: kotlin.Boolean
     , 
-    var `notifyAgentError`: kotlin.Boolean
+    val `notifyAgentError`: kotlin.Boolean
     , 
-    var `notifyGoalFinished`: kotlin.Boolean
+    val `notifyGoalFinished`: kotlin.Boolean
     , 
-    var `notifyTimerFired`: kotlin.Boolean
+    val `notifyTimerFired`: kotlin.Boolean
     , 
-    var `includeMessagePreview`: kotlin.Boolean
+    val `includeMessagePreview`: kotlin.Boolean
     , 
-    var `quietHoursEnabled`: kotlin.Boolean
+    val `quietHoursEnabled`: kotlin.Boolean
     , 
-    var `quietStartHour`: kotlin.UByte
+    val `quietStartHour`: kotlin.UByte
     , 
-    var `quietEndHour`: kotlin.UByte
+    val `quietEndHour`: kotlin.UByte
     , 
-    var `pushGatewayUrl`: kotlin.String?
+    val `pushGatewayUrl`: kotlin.String?
     , 
-    var `hasGatewayAuthToken`: kotlin.Boolean
+    val `hasGatewayAuthToken`: kotlin.Boolean
     
 ){
     
@@ -18922,13 +18965,13 @@ public object FfiConverterTypeFfiPushPreferences: FfiConverterRustBuffer<FfiPush
 
 
 data class FfiPushRegistrationStatus (
-    var `platform`: kotlin.String
+    val `platform`: kotlin.String
     , 
-    var `tokenRegistered`: kotlin.Boolean
+    val `tokenRegistered`: kotlin.Boolean
     , 
-    var `tokenPreview`: kotlin.String?
+    val `tokenPreview`: kotlin.String?
     , 
-    var `relaySyncSupported`: kotlin.Boolean
+    val `relaySyncSupported`: kotlin.Boolean
     
 ){
     
@@ -18970,15 +19013,15 @@ public object FfiConverterTypeFfiPushRegistrationStatus: FfiConverterRustBuffer<
 
 
 data class FfiQuestionItem (
-    var `id`: kotlin.String
+    val `id`: kotlin.String
     , 
-    var `header`: kotlin.String?
+    val `header`: kotlin.String?
     , 
-    var `question`: kotlin.String
+    val `question`: kotlin.String
     , 
-    var `options`: List<kotlin.String>
+    val `options`: List<kotlin.String>
     , 
-    var `isMultiSelect`: kotlin.Boolean
+    val `isMultiSelect`: kotlin.Boolean
     
 ){
     
@@ -19023,13 +19066,13 @@ public object FfiConverterTypeFfiQuestionItem: FfiConverterRustBuffer<FfiQuestio
 
 
 data class FfiQueuedPrompt (
-    var `queueId`: kotlin.String
+    val `queueId`: kotlin.String
     , 
-    var `displayText`: kotlin.String
+    val `displayText`: kotlin.String
     , 
-    var `badges`: List<FfiPromptBadge>
+    val `badges`: List<FfiPromptBadge>
     , 
-    var `createdAtRfc3339`: kotlin.String
+    val `createdAtRfc3339`: kotlin.String
     
 ){
     
@@ -19071,21 +19114,21 @@ public object FfiConverterTypeFfiQueuedPrompt: FfiConverterRustBuffer<FfiQueuedP
 
 
 data class FfiQuotaDepletionForecast (
-    var `provider`: kotlin.String
+    val `provider`: kotlin.String
     , 
-    var `accountSlotId`: kotlin.String?
+    val `accountSlotId`: kotlin.String?
     , 
-    var `windowLabel`: kotlin.String
+    val `windowLabel`: kotlin.String
     , 
-    var `remainingPercent`: kotlin.Double
+    val `remainingPercent`: kotlin.Double
     , 
-    var `burnRatePctPerHour`: kotlin.Double
+    val `burnRatePctPerHour`: kotlin.Double
     , 
-    var `estimatedDepletionSecs`: kotlin.ULong?
+    val `estimatedDepletionSecs`: kotlin.ULong?
     , 
-    var `resetsInSecs`: kotlin.ULong?
+    val `resetsInSecs`: kotlin.ULong?
     , 
-    var `likelyToExhaustBeforeReset`: kotlin.Boolean
+    val `likelyToExhaustBeforeReset`: kotlin.Boolean
     
 ){
     
@@ -19139,13 +19182,13 @@ public object FfiConverterTypeFfiQuotaDepletionForecast: FfiConverterRustBuffer<
 
 
 data class FfiQuotaWindow (
-    var `label`: kotlin.String
+    val `label`: kotlin.String
     , 
-    var `usedPercent`: kotlin.Float
+    val `usedPercent`: kotlin.Float
     , 
-    var `resetsAtRfc3339`: kotlin.String?
+    val `resetsAtRfc3339`: kotlin.String?
     , 
-    var `unknown`: kotlin.Boolean
+    val `unknown`: kotlin.Boolean
     
 ){
     
@@ -19187,17 +19230,17 @@ public object FfiConverterTypeFfiQuotaWindow: FfiConverterRustBuffer<FfiQuotaWin
 
 
 data class FfiReadWorkspaceFileRequest (
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `cwd`: kotlin.String
+    val `cwd`: kotlin.String
     , 
-    var `path`: kotlin.String
+    val `path`: kotlin.String
     , 
-    var `offsetBytes`: kotlin.ULong? = null 
+    val `offsetBytes`: kotlin.ULong? = null 
     , 
-    var `maxBytes`: kotlin.ULong? = null 
+    val `maxBytes`: kotlin.ULong? = null 
     , 
-    var `expectedEtag`: kotlin.String? = null 
+    val `expectedEtag`: kotlin.String? = null 
     
 ){
     
@@ -19245,17 +19288,17 @@ public object FfiConverterTypeFfiReadWorkspaceFileRequest: FfiConverterRustBuffe
 
 
 data class FfiRegisterPushDeviceRequest (
-    var `deviceId`: kotlin.String
+    val `deviceId`: kotlin.String
     , 
-    var `platform`: FfiPushPlatform
+    val `platform`: FfiPushPlatform
     , 
-    var `deviceName`: kotlin.String
+    val `deviceName`: kotlin.String
     , 
-    var `deviceToken`: kotlin.String
+    val `deviceToken`: kotlin.String
     , 
-    var `sandbox`: kotlin.Boolean
+    val `sandbox`: kotlin.Boolean
     , 
-    var `liveActivityToken`: kotlin.String? = null 
+    val `liveActivityToken`: kotlin.String? = null 
     
 ){
     
@@ -19303,13 +19346,13 @@ public object FfiConverterTypeFfiRegisterPushDeviceRequest: FfiConverterRustBuff
 
 
 data class FfiRenameWorkspaceEntryRequest (
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `cwd`: kotlin.String
+    val `cwd`: kotlin.String
     , 
-    var `oldPath`: kotlin.String
+    val `oldPath`: kotlin.String
     , 
-    var `newPath`: kotlin.String
+    val `newPath`: kotlin.String
     
 ){
     
@@ -19351,11 +19394,11 @@ public object FfiConverterTypeFfiRenameWorkspaceEntryRequest: FfiConverterRustBu
 
 
 data class FfiRenderDiagramRequest (
-    var `kind`: FfiDiagramKind
+    val `kind`: FfiDiagramKind
     , 
-    var `source`: kotlin.String
+    val `source`: kotlin.String
     , 
-    var `theme`: FfiDiagramTheme
+    val `theme`: FfiDiagramTheme
     
 ){
     
@@ -19394,19 +19437,19 @@ public object FfiConverterTypeFfiRenderDiagramRequest: FfiConverterRustBuffer<Ff
 
 
 data class FfiRenderDiagramView (
-    var `kind`: FfiDiagramKind
+    val `kind`: FfiDiagramKind
     , 
-    var `theme`: FfiDiagramTheme
+    val `theme`: FfiDiagramTheme
     , 
-    var `svg`: kotlin.String?
+    val `svg`: kotlin.String?
     , 
-    var `width`: kotlin.Float
+    val `width`: kotlin.Float
     , 
-    var `height`: kotlin.Float
+    val `height`: kotlin.Float
     , 
-    var `error`: kotlin.String?
+    val `error`: kotlin.String?
     , 
-    var `diagramTypeLabel`: kotlin.String?
+    val `diagramTypeLabel`: kotlin.String?
     
 ){
     
@@ -19457,21 +19500,21 @@ public object FfiConverterTypeFfiRenderDiagramView: FfiConverterRustBuffer<FfiRe
 
 
 data class FfiResolvedModelSelection (
-    var `provider`: FfiProviderKind
+    val `provider`: FfiProviderKind
     , 
-    var `catalog`: FfiProviderModelCatalog
+    val `catalog`: FfiProviderModelCatalog
     , 
-    var `selectedModelId`: kotlin.String?
+    val `selectedModelId`: kotlin.String?
     , 
-    var `selectedModelLabel`: kotlin.String
+    val `selectedModelLabel`: kotlin.String
     , 
-    var `selectedEffort`: FfiReasoningEffort?
+    val `selectedEffort`: FfiReasoningEffort?
     , 
-    var `selectedEffortLabel`: kotlin.String?
+    val `selectedEffortLabel`: kotlin.String?
     , 
-    var `thinkingOptions`: List<FfiThinkingOptionSpec>
+    val `thinkingOptions`: List<FfiThinkingOptionSpec>
     , 
-    var `supportsFastMode`: kotlin.Boolean
+    val `supportsFastMode`: kotlin.Boolean
     
 ){
     
@@ -19525,17 +19568,17 @@ public object FfiConverterTypeFfiResolvedModelSelection: FfiConverterRustBuffer<
 
 
 data class FfiRetryNotice (
-    var `attempt`: kotlin.UInt
+    val `attempt`: kotlin.UInt
     , 
-    var `maxAttempts`: kotlin.UInt?
+    val `maxAttempts`: kotlin.UInt?
     , 
-    var `mergedCount`: kotlin.UInt
+    val `mergedCount`: kotlin.UInt
     , 
-    var `recovered`: kotlin.Boolean
+    val `recovered`: kotlin.Boolean
     , 
-    var `summary`: kotlin.String
+    val `summary`: kotlin.String
     , 
-    var `detail`: kotlin.String
+    val `detail`: kotlin.String
     
 ){
     
@@ -19583,15 +19626,15 @@ public object FfiConverterTypeFfiRetryNotice: FfiConverterRustBuffer<FfiRetryNot
 
 
 data class FfiRewindAgentRequest (
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `agentId`: kotlin.String
+    val `agentId`: kotlin.String
     , 
-    var `toBeforeSeq`: kotlin.ULong
+    val `toBeforeSeq`: kotlin.ULong
     , 
-    var `restoreFiles`: kotlin.Boolean
+    val `restoreFiles`: kotlin.Boolean
     , 
-    var `restorePaths`: List<kotlin.String>? = null 
+    val `restorePaths`: List<kotlin.String>? = null 
     
 ){
     
@@ -19636,13 +19679,13 @@ public object FfiConverterTypeFfiRewindAgentRequest: FfiConverterRustBuffer<FfiR
 
 
 data class FfiRewindAgentResult (
-    var `agent`: FfiAgentCard
+    val `agent`: FfiAgentCard
     , 
-    var `restoredFiles`: kotlin.UInt
+    val `restoredFiles`: kotlin.UInt
     , 
-    var `restoredPrompt`: kotlin.String?
+    val `restoredPrompt`: kotlin.String?
     , 
-    var `notice`: kotlin.String?
+    val `notice`: kotlin.String?
     
 ){
     
@@ -19684,15 +19727,15 @@ public object FfiConverterTypeFfiRewindAgentResult: FfiConverterRustBuffer<FfiRe
 
 
 data class FfiRewindPreview (
-    var `agentId`: kotlin.String
+    val `agentId`: kotlin.String
     , 
-    var `toSeq`: kotlin.ULong
+    val `toSeq`: kotlin.ULong
     , 
-    var `checkpointKind`: FfiRewindCheckpointKind
+    val `checkpointKind`: FfiRewindCheckpointKind
     , 
-    var `files`: List<FfiRewindPreviewFile>
+    val `files`: List<FfiRewindPreviewFile>
     , 
-    var `externalConflicts`: List<kotlin.String>
+    val `externalConflicts`: List<kotlin.String>
     
 ){
     
@@ -19737,19 +19780,19 @@ public object FfiConverterTypeFfiRewindPreview: FfiConverterRustBuffer<FfiRewind
 
 
 data class FfiRewindPreviewFile (
-    var `path`: kotlin.String
+    val `path`: kotlin.String
     , 
-    var `action`: kotlin.String
+    val `action`: kotlin.String
     , 
-    var `additions`: kotlin.UInt
+    val `additions`: kotlin.UInt
     , 
-    var `deletions`: kotlin.UInt
+    val `deletions`: kotlin.UInt
     , 
-    var `reverseUnifiedDiff`: kotlin.String
+    val `reverseUnifiedDiff`: kotlin.String
     , 
-    var `hasExternalConflict`: kotlin.Boolean
+    val `hasExternalConflict`: kotlin.Boolean
     , 
-    var `diffFile`: FfiDiffFile?
+    val `diffFile`: FfiDiffFile?
     
 ){
     
@@ -19800,11 +19843,11 @@ public object FfiConverterTypeFfiRewindPreviewFile: FfiConverterRustBuffer<FfiRe
 
 
 data class FfiRouterRecommendation (
-    var `decision`: kotlin.String
+    val `decision`: kotlin.String
     , 
-    var `reason`: kotlin.String
+    val `reason`: kotlin.String
     , 
-    var `createdAtRfc3339`: kotlin.String
+    val `createdAtRfc3339`: kotlin.String
     
 ){
     
@@ -19843,17 +19886,17 @@ public object FfiConverterTypeFfiRouterRecommendation: FfiConverterRustBuffer<Ff
 
 
 data class FfiSandboxPolicy (
-    var `mode`: FfiSandboxMode
+    val `mode`: FfiSandboxMode
     , 
-    var `writableRoots`: List<kotlin.String>
+    val `writableRoots`: List<kotlin.String>
     , 
-    var `deniedReadPaths`: List<kotlin.String>
+    val `deniedReadPaths`: List<kotlin.String>
     , 
-    var `allowNetwork`: kotlin.Boolean
+    val `allowNetwork`: kotlin.Boolean
     , 
-    var `allowedDomains`: List<kotlin.String>
+    val `allowedDomains`: List<kotlin.String>
     , 
-    var `deniedDomains`: List<kotlin.String>
+    val `deniedDomains`: List<kotlin.String>
     
 ){
     
@@ -19901,23 +19944,23 @@ public object FfiConverterTypeFfiSandboxPolicy: FfiConverterRustBuffer<FfiSandbo
 
 
 data class FfiScheduleRunRecord (
-    var `runId`: kotlin.String
+    val `runId`: kotlin.String
     , 
-    var `scheduleId`: kotlin.String
+    val `scheduleId`: kotlin.String
     , 
-    var `agentId`: kotlin.String?
+    val `agentId`: kotlin.String?
     , 
-    var `workspaceId`: kotlin.String?
+    val `workspaceId`: kotlin.String?
     , 
-    var `status`: FfiScheduleRunStatus
+    val `status`: FfiScheduleRunStatus
     , 
-    var `summary`: kotlin.String?
+    val `summary`: kotlin.String?
     , 
-    var `error`: kotlin.String?
+    val `error`: kotlin.String?
     , 
-    var `startedAtRfc3339`: kotlin.String
+    val `startedAtRfc3339`: kotlin.String
     , 
-    var `finishedAtRfc3339`: kotlin.String?
+    val `finishedAtRfc3339`: kotlin.String?
     
 ){
     
@@ -19974,41 +20017,41 @@ public object FfiConverterTypeFfiScheduleRunRecord: FfiConverterRustBuffer<FfiSc
 
 
 data class FfiScheduleSpec (
-    var `scheduleId`: kotlin.String
+    val `scheduleId`: kotlin.String
     , 
-    var `kind`: FfiScheduleKind
+    val `kind`: FfiScheduleKind
     , 
-    var `name`: kotlin.String
+    val `name`: kotlin.String
     , 
-    var `cronExpr`: kotlin.String
+    val `cronExpr`: kotlin.String
     , 
-    var `timezone`: kotlin.String?
+    val `timezone`: kotlin.String?
     , 
-    var `prompt`: kotlin.String
+    val `prompt`: kotlin.String
     , 
-    var `status`: FfiScheduleStatus
+    val `status`: FfiScheduleStatus
     , 
-    var `cwd`: kotlin.String?
+    val `cwd`: kotlin.String?
     , 
-    var `workspaceId`: kotlin.String?
+    val `workspaceId`: kotlin.String?
     , 
-    var `provider`: FfiProviderKind?
+    val `provider`: FfiProviderKind?
     , 
-    var `mode`: FfiSessionMode?
+    val `mode`: FfiSessionMode?
     , 
-    var `worktree`: kotlin.Boolean
+    val `worktree`: kotlin.Boolean
     , 
-    var `archiveOnFinish`: kotlin.Boolean
+    val `archiveOnFinish`: kotlin.Boolean
     , 
-    var `targetAgentId`: kotlin.String?
+    val `targetAgentId`: kotlin.String?
     , 
-    var `maxRuns`: kotlin.UInt?
+    val `maxRuns`: kotlin.UInt?
     , 
-    var `runCount`: kotlin.UInt
+    val `runCount`: kotlin.UInt
     , 
-    var `lastRunAtRfc3339`: kotlin.String?
+    val `lastRunAtRfc3339`: kotlin.String?
     , 
-    var `nextRunAtRfc3339`: kotlin.String?
+    val `nextRunAtRfc3339`: kotlin.String?
     
 ){
     
@@ -20092,15 +20135,15 @@ public object FfiConverterTypeFfiScheduleSpec: FfiConverterRustBuffer<FfiSchedul
 
 
 data class FfiSendPromptRequest (
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `agentId`: kotlin.String
+    val `agentId`: kotlin.String
     , 
-    var `prompt`: kotlin.String
+    val `prompt`: kotlin.String
     , 
-    var `displayPrompt`: kotlin.String?
+    val `displayPrompt`: kotlin.String?
     , 
-    var `badges`: List<FfiPromptBadge>
+    val `badges`: List<FfiPromptBadge>
     
 ){
     
@@ -20145,19 +20188,19 @@ public object FfiConverterTypeFfiSendPromptRequest: FfiConverterRustBuffer<FfiSe
 
 
 data class FfiSendPromptWithBehaviorRequest (
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `agentId`: kotlin.String
+    val `agentId`: kotlin.String
     , 
-    var `prompt`: kotlin.String
+    val `prompt`: kotlin.String
     , 
-    var `displayPrompt`: kotlin.String? = null 
+    val `displayPrompt`: kotlin.String? = null 
     , 
-    var `badges`: List<FfiPromptBadge> = listOf() 
+    val `badges`: List<FfiPromptBadge> = listOf() 
     , 
-    var `behavior`: FfiActiveTurnBehavior
+    val `behavior`: FfiActiveTurnBehavior
     , 
-    var `messageId`: kotlin.String? = null 
+    val `messageId`: kotlin.String? = null 
     
 ){
     
@@ -20208,23 +20251,23 @@ public object FfiConverterTypeFfiSendPromptWithBehaviorRequest: FfiConverterRust
 
 
 data class FfiSessionBackgroundTask (
-    var `id`: kotlin.String
+    val `id`: kotlin.String
     , 
-    var `kind`: FfiSessionBackgroundTaskKind
+    val `kind`: FfiSessionBackgroundTaskKind
     , 
-    var `title`: kotlin.String
+    val `title`: kotlin.String
     , 
-    var `subtitle`: kotlin.String
+    val `subtitle`: kotlin.String
     , 
-    var `status`: FfiSessionBackgroundTaskStatus
+    val `status`: FfiSessionBackgroundTaskStatus
     , 
-    var `startedAtMs`: kotlin.Long?
+    val `startedAtMs`: kotlin.Long?
     , 
-    var `command`: kotlin.String?
+    val `command`: kotlin.String?
     , 
-    var `outputPreview`: kotlin.String?
+    val `outputPreview`: kotlin.String?
     , 
-    var `logPath`: kotlin.String?
+    val `logPath`: kotlin.String?
     
 ){
     
@@ -20281,23 +20324,23 @@ public object FfiConverterTypeFfiSessionBackgroundTask: FfiConverterRustBuffer<F
 
 
 data class FfiSessionInsights (
-    var `touchedFiles`: List<FfiSessionTouchedFile>
+    val `touchedFiles`: List<FfiSessionTouchedFile>
     , 
-    var `backgroundTasks`: List<FfiSessionBackgroundTask>
+    val `backgroundTasks`: List<FfiSessionBackgroundTask>
     , 
-    var `subagents`: List<FfiSessionSubagentEntry>
+    val `subagents`: List<FfiSessionSubagentEntry>
     , 
-    var `detectedLocalUrls`: List<kotlin.String>
+    val `detectedLocalUrls`: List<kotlin.String>
     , 
-    var `planSteps`: List<SessionPlanStepView> = listOf() 
+    val `planSteps`: List<SessionPlanStepView> = listOf() 
     , 
-    var `outlinePrompts`: List<SessionOutlinePromptView> = listOf() 
+    val `outlinePrompts`: List<SessionOutlinePromptView> = listOf() 
     , 
-    var `ancestorLineage`: List<FfiSubagentLineageStep> = listOf() 
+    val `ancestorLineage`: List<FfiSubagentLineageStep> = listOf() 
     , 
-    var `pullRequests`: List<FfiSessionPullRequest> = listOf() 
+    val `pullRequests`: List<FfiSessionPullRequest> = listOf() 
     , 
-    var `detectedLinks`: List<FfiSessionLink> = listOf() 
+    val `detectedLinks`: List<FfiSessionLink> = listOf() 
     
 ){
     
@@ -20354,13 +20397,13 @@ public object FfiConverterTypeFfiSessionInsights: FfiConverterRustBuffer<FfiSess
 
 
 data class FfiSessionLink (
-    var `url`: kotlin.String
+    val `url`: kotlin.String
     , 
-    var `label`: kotlin.String
+    val `label`: kotlin.String
     , 
-    var `host`: kotlin.String
+    val `host`: kotlin.String
     , 
-    var `lastSeq`: kotlin.ULong
+    val `lastSeq`: kotlin.ULong
     
 ){
     
@@ -20402,15 +20445,15 @@ public object FfiConverterTypeFfiSessionLink: FfiConverterRustBuffer<FfiSessionL
 
 
 data class FfiSessionPullRequest (
-    var `url`: kotlin.String
+    val `url`: kotlin.String
     , 
-    var `number`: kotlin.ULong
+    val `number`: kotlin.ULong
     , 
-    var `repo`: kotlin.String
+    val `repo`: kotlin.String
     , 
-    var `title`: kotlin.String?
+    val `title`: kotlin.String?
     , 
-    var `lastSeq`: kotlin.ULong
+    val `lastSeq`: kotlin.ULong
     
 ){
     
@@ -20455,39 +20498,39 @@ public object FfiConverterTypeFfiSessionPullRequest: FfiConverterRustBuffer<FfiS
 
 
 data class FfiSessionSubagentEntry (
-    var `id`: kotlin.String
+    val `id`: kotlin.String
     , 
-    var `role`: kotlin.String
+    val `role`: kotlin.String
     , 
-    var `promptPreview`: kotlin.String
+    val `promptPreview`: kotlin.String
     , 
-    var `status`: FfiToolStatus
+    val `status`: FfiToolStatus
     , 
-    var `childAgentId`: kotlin.String?
+    val `childAgentId`: kotlin.String?
     , 
-    var `providerSubagentId`: kotlin.String?
+    val `providerSubagentId`: kotlin.String?
     , 
-    var `lastSeq`: kotlin.ULong
+    val `lastSeq`: kotlin.ULong
     , 
-    var `hostId`: kotlin.String? = null 
+    val `hostId`: kotlin.String? = null 
     , 
-    var `hostName`: kotlin.String? = null 
+    val `hostName`: kotlin.String? = null 
     , 
-    var `parentAgentId`: kotlin.String? = null 
+    val `parentAgentId`: kotlin.String? = null 
     , 
-    var `parentHostId`: kotlin.String? = null 
+    val `parentHostId`: kotlin.String? = null 
     , 
-    var `depth`: kotlin.UInt = 0u 
+    val `depth`: kotlin.UInt = 0u 
     , 
-    var `lineage`: List<FfiSubagentLineageStep> = listOf() 
+    val `lineage`: List<FfiSubagentLineageStep> = listOf() 
     , 
-    var `avatarSlug`: kotlin.String? = null 
+    val `avatarSlug`: kotlin.String? = null 
     , 
-    var `provider`: FfiProviderKind? = null 
+    val `provider`: FfiProviderKind? = null 
     , 
-    var `model`: kotlin.String? = null 
+    val `model`: kotlin.String? = null 
     , 
-    var `updatedAtMs`: kotlin.Long? = null 
+    val `updatedAtMs`: kotlin.Long? = null 
     
 ){
     
@@ -20568,13 +20611,13 @@ public object FfiConverterTypeFfiSessionSubagentEntry: FfiConverterRustBuffer<Ff
 
 
 data class FfiSessionTelemetrySnapshot (
-    var `agentId`: kotlin.String
+    val `agentId`: kotlin.String
     , 
-    var `lastTurn`: FfiTurnTelemetry?
+    val `lastTurn`: FfiTurnTelemetry?
     , 
-    var `sessionUsage`: FfiSessionUsage
+    val `sessionUsage`: FfiSessionUsage
     , 
-    var `sessionStats`: FfiSessionTelemetryStats
+    val `sessionStats`: FfiSessionTelemetryStats
     
 ){
     
@@ -20616,35 +20659,35 @@ public object FfiConverterTypeFfiSessionTelemetrySnapshot: FfiConverterRustBuffe
 
 
 data class FfiSessionTelemetryStats (
-    var `turns`: kotlin.ULong
+    val `turns`: kotlin.ULong
     , 
-    var `steps`: kotlin.ULong
+    val `steps`: kotlin.ULong
     , 
-    var `modelDurationMs`: kotlin.ULong
+    val `modelDurationMs`: kotlin.ULong
     , 
-    var `toolDurationMs`: kotlin.ULong
+    val `toolDurationMs`: kotlin.ULong
     , 
-    var `activeGenerationMs`: kotlin.ULong
+    val `activeGenerationMs`: kotlin.ULong
     , 
-    var `ttftSumMs`: kotlin.ULong
+    val `ttftSumMs`: kotlin.ULong
     , 
-    var `ttftSamples`: kotlin.ULong
+    val `ttftSamples`: kotlin.ULong
     , 
-    var `outputTps`: kotlin.Double?
+    val `outputTps`: kotlin.Double?
     , 
-    var `inputTokens`: kotlin.ULong
+    val `inputTokens`: kotlin.ULong
     , 
-    var `outputTokens`: kotlin.ULong
+    val `outputTokens`: kotlin.ULong
     , 
-    var `cacheReadTokens`: kotlin.ULong
+    val `cacheReadTokens`: kotlin.ULong
     , 
-    var `cacheWriteTokens`: kotlin.ULong
+    val `cacheWriteTokens`: kotlin.ULong
     , 
-    var `costUsd`: kotlin.Double
+    val `costUsd`: kotlin.Double
     , 
-    var `cacheSavingsUsd`: kotlin.Double
+    val `cacheSavingsUsd`: kotlin.Double
     , 
-    var `costIsOfficial`: kotlin.Boolean
+    val `costIsOfficial`: kotlin.Boolean
     
 ){
     
@@ -20719,17 +20762,17 @@ public object FfiConverterTypeFfiSessionTelemetryStats: FfiConverterRustBuffer<F
 
 
 data class FfiSessionTouchedFile (
-    var `path`: kotlin.String
+    val `path`: kotlin.String
     , 
-    var `displayPath`: kotlin.String
+    val `displayPath`: kotlin.String
     , 
-    var `action`: FfiSessionTouchedFileAction
+    val `action`: FfiSessionTouchedFileAction
     , 
-    var `additions`: kotlin.UInt
+    val `additions`: kotlin.UInt
     , 
-    var `deletions`: kotlin.UInt
+    val `deletions`: kotlin.UInt
     , 
-    var `lastSeq`: kotlin.ULong
+    val `lastSeq`: kotlin.ULong
     
 ){
     
@@ -20777,21 +20820,21 @@ public object FfiConverterTypeFfiSessionTouchedFile: FfiConverterRustBuffer<FfiS
 
 
 data class FfiSessionUsage (
-    var `agentId`: kotlin.String
+    val `agentId`: kotlin.String
     , 
-    var `turns`: kotlin.ULong
+    val `turns`: kotlin.ULong
     , 
-    var `inputTokens`: kotlin.ULong
+    val `inputTokens`: kotlin.ULong
     , 
-    var `outputTokens`: kotlin.ULong
+    val `outputTokens`: kotlin.ULong
     , 
-    var `cacheReadTokens`: kotlin.ULong
+    val `cacheReadTokens`: kotlin.ULong
     , 
-    var `cacheWriteTokens`: kotlin.ULong
+    val `cacheWriteTokens`: kotlin.ULong
     , 
-    var `estimatedCostUsd`: kotlin.Double
+    val `estimatedCostUsd`: kotlin.Double
     , 
-    var `cacheSavingsUsd`: kotlin.Double
+    val `cacheSavingsUsd`: kotlin.Double
     
 ){
     
@@ -20845,17 +20888,17 @@ public object FfiConverterTypeFfiSessionUsage: FfiConverterRustBuffer<FfiSession
 
 
 data class FfiSidebarConversation (
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `agent`: FfiAgentCard
+    val `agent`: FfiAgentCard
     , 
-    var `isWorktree`: kotlin.Boolean
+    val `isWorktree`: kotlin.Boolean
     , 
-    var `isPinned`: kotlin.Boolean
+    val `isPinned`: kotlin.Boolean
     , 
-    var `isUnread`: kotlin.Boolean
+    val `isUnread`: kotlin.Boolean
     , 
-    var `seenSeq`: kotlin.ULong
+    val `seenSeq`: kotlin.ULong
     
 ){
     
@@ -20903,41 +20946,41 @@ public object FfiConverterTypeFfiSidebarConversation: FfiConverterRustBuffer<Ffi
 
 
 data class FfiSidebarProjectGroup (
-    var `id`: kotlin.String
+    val `id`: kotlin.String
     , 
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `name`: kotlin.String
+    val `name`: kotlin.String
     , 
-    var `primaryCwd`: kotlin.String
+    val `primaryCwd`: kotlin.String
     , 
-    var `directories`: List<kotlin.String>
+    val `directories`: List<kotlin.String>
     , 
-    var `gitBranch`: kotlin.String?
+    val `gitBranch`: kotlin.String?
     , 
-    var `isGitRepo`: kotlin.Boolean
+    val `isGitRepo`: kotlin.Boolean
     , 
-    var `nestedGitRepos`: List<FfiNestedGitRepo>
+    val `nestedGitRepos`: List<FfiNestedGitRepo>
     , 
-    var `pinnedProjectId`: kotlin.String?
+    val `pinnedProjectId`: kotlin.String?
     , 
-    var `isHomeWorkspace`: kotlin.Boolean
+    val `isHomeWorkspace`: kotlin.Boolean
     , 
-    var `sortWeightMs`: kotlin.Long
+    val `sortWeightMs`: kotlin.Long
     , 
-    var `sortOrderKey`: kotlin.String
+    val `sortOrderKey`: kotlin.String
     , 
-    var `conversations`: List<FfiSidebarConversation>
+    val `conversations`: List<FfiSidebarConversation>
     , 
-    var `workspaces`: List<FfiSidebarWorkspaceGroup>
+    val `workspaces`: List<FfiSidebarWorkspaceGroup>
     , 
-    var `unclassifiedConversations`: List<FfiSidebarConversation>
+    val `unclassifiedConversations`: List<FfiSidebarConversation>
     , 
-    var `workspaceIds`: List<kotlin.String> = listOf() 
+    val `workspaceIds`: List<kotlin.String> = listOf() 
     , 
-    var `scopeKey`: kotlin.String = "" 
+    val `scopeKey`: kotlin.String = "" 
     , 
-    var `isCollapsed`: kotlin.Boolean = false 
+    val `isCollapsed`: kotlin.Boolean = false 
     
 ){
     
@@ -21021,37 +21064,37 @@ public object FfiConverterTypeFfiSidebarProjectGroup: FfiConverterRustBuffer<Ffi
 
 
 data class FfiSidebarWorkspaceGroup (
-    var `workspaceId`: kotlin.String
+    val `workspaceId`: kotlin.String
     , 
-    var `title`: kotlin.String
+    val `title`: kotlin.String
     , 
-    var `missionGoal`: kotlin.String?
+    val `missionGoal`: kotlin.String?
     , 
-    var `cwd`: kotlin.String
+    val `cwd`: kotlin.String
     , 
-    var `gitBranch`: kotlin.String?
+    val `gitBranch`: kotlin.String?
     , 
-    var `isWorktree`: kotlin.Boolean
+    val `isWorktree`: kotlin.Boolean
     , 
-    var `boardRevision`: kotlin.ULong
+    val `boardRevision`: kotlin.ULong
     , 
-    var `hasConflict`: kotlin.Boolean
+    val `hasConflict`: kotlin.Boolean
     , 
-    var `peerCount`: kotlin.UInt
+    val `peerCount`: kotlin.UInt
     , 
-    var `runningCount`: kotlin.UInt
+    val `runningCount`: kotlin.UInt
     , 
-    var `unreadCount`: kotlin.UInt
+    val `unreadCount`: kotlin.UInt
     , 
-    var `isMultiAgent`: kotlin.Boolean
+    val `isMultiAgent`: kotlin.Boolean
     , 
-    var `isCurated`: kotlin.Boolean
+    val `isCurated`: kotlin.Boolean
     , 
-    var `conversations`: List<FfiSidebarConversation>
+    val `conversations`: List<FfiSidebarConversation>
     , 
-    var `scopeKey`: kotlin.String = "" 
+    val `scopeKey`: kotlin.String = "" 
     , 
-    var `isCollapsed`: kotlin.Boolean = false 
+    val `isCollapsed`: kotlin.Boolean = false 
     
 ){
     
@@ -21129,21 +21172,21 @@ public object FfiConverterTypeFfiSidebarWorkspaceGroup: FfiConverterRustBuffer<F
 
 
 data class FfiSlashCommand (
-    var `id`: kotlin.String
+    val `id`: kotlin.String
     , 
-    var `command`: kotlin.String
+    val `command`: kotlin.String
     , 
-    var `label`: kotlin.String
+    val `label`: kotlin.String
     , 
-    var `description`: kotlin.String
+    val `description`: kotlin.String
     , 
-    var `shortcutKey`: kotlin.String?
+    val `shortcutKey`: kotlin.String?
     , 
-    var `iconKey`: kotlin.String
+    val `iconKey`: kotlin.String
     , 
-    var `keywords`: List<kotlin.String>
+    val `keywords`: List<kotlin.String>
     , 
-    var `desktopOnly`: kotlin.Boolean
+    val `desktopOnly`: kotlin.Boolean
     
 ){
     
@@ -21197,33 +21240,33 @@ public object FfiConverterTypeFfiSlashCommand: FfiConverterRustBuffer<FfiSlashCo
 
 
 data class FfiSpawnWorkspacePeerRequest (
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `workspaceId`: kotlin.String
+    val `workspaceId`: kotlin.String
     , 
-    var `cwd`: kotlin.String
+    val `cwd`: kotlin.String
     , 
-    var `extraDirs`: List<kotlin.String>
+    val `extraDirs`: List<kotlin.String>
     , 
-    var `provider`: FfiProviderKind
+    val `provider`: FfiProviderKind
     , 
-    var `acpAgentId`: kotlin.String?
+    val `acpAgentId`: kotlin.String?
     , 
-    var `model`: kotlin.String?
+    val `model`: kotlin.String?
     , 
-    var `effort`: FfiReasoningEffort?
+    val `effort`: FfiReasoningEffort?
     , 
-    var `fastMode`: kotlin.Boolean?
+    val `fastMode`: kotlin.Boolean?
     , 
-    var `mode`: FfiSessionMode
+    val `mode`: FfiSessionMode
     , 
-    var `initialPrompt`: kotlin.String
+    val `initialPrompt`: kotlin.String
     , 
-    var `worktreeBranch`: kotlin.String?
+    val `worktreeBranch`: kotlin.String?
     , 
-    var `handle`: kotlin.String?
+    val `handle`: kotlin.String?
     , 
-    var `profileId`: kotlin.String?
+    val `profileId`: kotlin.String?
     
 ){
     
@@ -21294,76 +21337,126 @@ public object FfiConverterTypeFfiSpawnWorkspacePeerRequest: FfiConverterRustBuff
 
 
 
+data class FfiStageTailSegmentPatch (
+    val `turnKey`: kotlin.String
+    , 
+    val `keepLivePrefix`: kotlin.UInt
+    , 
+    val `keepDisplayPrefix`: kotlin.UInt? = null 
+    , 
+    val `preserveOpeningItems`: kotlin.Boolean = false 
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiStageTailSegmentPatch: FfiConverterRustBuffer<FfiStageTailSegmentPatch> {
+    override fun read(buf: ByteBuffer): FfiStageTailSegmentPatch {
+        return FfiStageTailSegmentPatch(
+            FfiConverterString.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterOptionalUInt.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiStageTailSegmentPatch) = (
+            FfiConverterString.allocationSize(value.`turnKey`) +
+            FfiConverterUInt.allocationSize(value.`keepLivePrefix`) +
+            FfiConverterOptionalUInt.allocationSize(value.`keepDisplayPrefix`) +
+            FfiConverterBoolean.allocationSize(value.`preserveOpeningItems`)
+    )
+
+    override fun write(value: FfiStageTailSegmentPatch, buf: ByteBuffer) {
+            FfiConverterString.write(value.`turnKey`, buf)
+            FfiConverterUInt.write(value.`keepLivePrefix`, buf)
+            FfiConverterOptionalUInt.write(value.`keepDisplayPrefix`, buf)
+            FfiConverterBoolean.write(value.`preserveOpeningItems`, buf)
+    }
+}
+
+
+
 data class FfiStageTurn (
-    var `key`: kotlin.String
+    val `key`: kotlin.String
     , 
-    var `turnIndex`: kotlin.UInt
+    val `turnIndex`: kotlin.UInt
     , 
-    var `anchorSeq`: kotlin.ULong
+    val `anchorSeq`: kotlin.ULong
     , 
-    var `userPrompt`: FfiTimelineItem?
+    val `userPrompt`: FfiTimelineItem?
     , 
-    var `agentMessage`: FfiTimelineItem?
+    val `agentMessage`: FfiTimelineItem?
     , 
-    var `isCompactionCommand`: kotlin.Boolean
+    val `isCompactionCommand`: kotlin.Boolean
     , 
-    var `foldedSteps`: List<FfiTimelineItem>
+    val `foldedSteps`: List<FfiTimelineItem>
     , 
-    var `workCounts`: FfiTurnWorkCounts
+    val `workCounts`: FfiTurnWorkCounts
     , 
-    var `workSummaryLabel`: kotlin.String
+    val `workSummaryLabel`: kotlin.String
     , 
-    var `workSummaryLiveLabel`: kotlin.String
+    val `workSummaryLiveLabel`: kotlin.String
     , 
-    var `workSummaryLiveDetail`: kotlin.String?
+    val `workSummaryLiveDetail`: kotlin.String?
     , 
-    var `workSummaryIncludesFailure`: kotlin.Boolean
+    val `workSummaryIncludesFailure`: kotlin.Boolean
     , 
-    var `thoughtDurationMs`: kotlin.Long?
+    val `thoughtDurationMs`: kotlin.Long?
     , 
-    var `workDurationMs`: kotlin.Long?
+    val `workDurationMs`: kotlin.Long?
     , 
-    var `turnDurationMs`: kotlin.Long?
+    val `turnDurationMs`: kotlin.Long?
     , 
-    var `terminalReply`: FfiTimelineItem?
+    val `terminalReply`: FfiTimelineItem?
     , 
-    var `lastAssistantReply`: FfiTimelineItem?
+    val `lastAssistantReply`: FfiTimelineItem?
     , 
-    var `notices`: List<FfiTimelineItem>
+    val `notices`: List<FfiTimelineItem>
     , 
-    var `compactions`: List<FfiTurnCompactionItem>
+    val `compactions`: List<FfiTurnCompactionItem>
     , 
-    var `liveSegments`: List<FfiTurnLiveSegment>
+    val `liveSegments`: List<FfiTurnLiveSegment>
     , 
-    var `turnDiffs`: List<FfiTurnFileDiffSummary>
+    val `turnDiffs`: List<FfiTurnFileDiffSummary>
     , 
-    var `hasError`: kotlin.Boolean
+    val `hasError`: kotlin.Boolean
     , 
-    var `hasUnrecoveredError`: kotlin.Boolean
+    val `hasUnrecoveredError`: kotlin.Boolean
     , 
-    var `hasActiveItem`: kotlin.Boolean
+    val `hasActiveItem`: kotlin.Boolean
     , 
-    var `startedAtMs`: kotlin.Long?
+    val `startedAtMs`: kotlin.Long?
     , 
-    var `completedAtMs`: kotlin.Long?
+    val `completedAtMs`: kotlin.Long?
     , 
-    var `latestActivityMs`: kotlin.Long?
+    val `latestActivityMs`: kotlin.Long?
     , 
-    var `latestVisibleProgressMs`: kotlin.Long?
+    val `latestVisibleProgressMs`: kotlin.Long?
     , 
-    var `foldHint`: FfiTurnFoldHint? = null 
+    val `foldHint`: FfiTurnFoldHint? = null 
     , 
-    var `displaySegments`: List<FfiTurnLiveSegment>? = null 
+    val `displaySegments`: List<FfiTurnLiveSegment>? = null 
     , 
-    var `hasVisibleBody`: kotlin.Boolean = false 
+    val `hasVisibleBody`: kotlin.Boolean = false 
     , 
-    var `forkUpToSeq`: kotlin.ULong? = null 
+    val `forkUpToSeq`: kotlin.ULong? = null 
     , 
-    var `footerReplyText`: kotlin.String? = null 
+    val `footerReplyText`: kotlin.String? = null 
     , 
-    var `effectiveWorkDurationMs`: kotlin.Long? = null 
+    val `effectiveWorkDurationMs`: kotlin.Long? = null 
     , 
-    var `trailingActivityStartedAtMs`: kotlin.Long? = null 
+    val `trailingActivityStartedAtMs`: kotlin.Long? = null 
+    , 
+    val `turnRevision`: kotlin.ULong = 0uL 
     
 ){
     
@@ -21415,6 +21508,7 @@ public object FfiConverterTypeFfiStageTurn: FfiConverterRustBuffer<FfiStageTurn>
             FfiConverterOptionalString.read(buf),
             FfiConverterOptionalLong.read(buf),
             FfiConverterOptionalLong.read(buf),
+            FfiConverterULong.read(buf),
         )
     }
 
@@ -21453,7 +21547,8 @@ public object FfiConverterTypeFfiStageTurn: FfiConverterRustBuffer<FfiStageTurn>
             FfiConverterOptionalULong.allocationSize(value.`forkUpToSeq`) +
             FfiConverterOptionalString.allocationSize(value.`footerReplyText`) +
             FfiConverterOptionalLong.allocationSize(value.`effectiveWorkDurationMs`) +
-            FfiConverterOptionalLong.allocationSize(value.`trailingActivityStartedAtMs`)
+            FfiConverterOptionalLong.allocationSize(value.`trailingActivityStartedAtMs`) +
+            FfiConverterULong.allocationSize(value.`turnRevision`)
     )
 
     override fun write(value: FfiStageTurn, buf: ByteBuffer) {
@@ -21492,17 +21587,18 @@ public object FfiConverterTypeFfiStageTurn: FfiConverterRustBuffer<FfiStageTurn>
             FfiConverterOptionalString.write(value.`footerReplyText`, buf)
             FfiConverterOptionalLong.write(value.`effectiveWorkDurationMs`, buf)
             FfiConverterOptionalLong.write(value.`trailingActivityStartedAtMs`, buf)
+            FfiConverterULong.write(value.`turnRevision`, buf)
     }
 }
 
 
 
 data class FfiStagedAttachment (
-    var `path`: kotlin.String
+    val `path`: kotlin.String
     , 
-    var `filename`: kotlin.String
+    val `filename`: kotlin.String
     , 
-    var `sizeBytes`: kotlin.ULong
+    val `sizeBytes`: kotlin.ULong
     
 ){
     
@@ -21541,11 +21637,11 @@ public object FfiConverterTypeFfiStagedAttachment: FfiConverterRustBuffer<FfiSta
 
 
 data class FfiSubagentLineageStep (
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `agentId`: kotlin.String
+    val `agentId`: kotlin.String
     , 
-    var `title`: kotlin.String
+    val `title`: kotlin.String
     
 ){
     
@@ -21584,7 +21680,7 @@ public object FfiConverterTypeFfiSubagentLineageStep: FfiConverterRustBuffer<Ffi
 
 
 data class FfiTableCell (
-    var `spans`: List<FfiInlineSpan>
+    val `spans`: List<FfiInlineSpan>
     
 ){
     
@@ -21617,7 +21713,7 @@ public object FfiConverterTypeFfiTableCell: FfiConverterRustBuffer<FfiTableCell>
 
 
 data class FfiTableRow (
-    var `cells`: List<FfiTableCell>
+    val `cells`: List<FfiTableCell>
     
 ){
     
@@ -21650,9 +21746,9 @@ public object FfiConverterTypeFfiTableRow: FfiConverterRustBuffer<FfiTableRow> {
 
 
 data class FfiTerminalRow (
-    var `rowIndex`: kotlin.UShort
+    val `rowIndex`: kotlin.UShort
     , 
-    var `spans`: List<FfiTerminalSpan>
+    val `spans`: List<FfiTerminalSpan>
     
 ){
     
@@ -21688,17 +21784,17 @@ public object FfiConverterTypeFfiTerminalRow: FfiConverterRustBuffer<FfiTerminal
 
 
 data class FfiTerminalScreen (
-    var `cols`: kotlin.UShort
+    val `cols`: kotlin.UShort
     , 
-    var `rows`: kotlin.UShort
+    val `rows`: kotlin.UShort
     , 
-    var `cursorRow`: kotlin.UShort
+    val `cursorRow`: kotlin.UShort
     , 
-    var `cursorCol`: kotlin.UShort
+    val `cursorCol`: kotlin.UShort
     , 
-    var `rowsData`: List<FfiTerminalRow>
+    val `rowsData`: List<FfiTerminalRow>
     , 
-    var `scrollbackLines`: List<kotlin.String> = listOf() 
+    val `scrollbackLines`: List<kotlin.String> = listOf() 
     
 ){
     
@@ -21746,23 +21842,23 @@ public object FfiConverterTypeFfiTerminalScreen: FfiConverterRustBuffer<FfiTermi
 
 
 data class FfiTerminalScreenDelta (
-    var `revision`: kotlin.ULong
+    val `revision`: kotlin.ULong
     , 
-    var `slot`: kotlin.UByte
+    val `slot`: kotlin.UByte
     , 
-    var `reset`: kotlin.Boolean
+    val `reset`: kotlin.Boolean
     , 
-    var `cols`: kotlin.UShort
+    val `cols`: kotlin.UShort
     , 
-    var `rows`: kotlin.UShort
+    val `rows`: kotlin.UShort
     , 
-    var `cursorRow`: kotlin.UShort
+    val `cursorRow`: kotlin.UShort
     , 
-    var `cursorCol`: kotlin.UShort
+    val `cursorCol`: kotlin.UShort
     , 
-    var `changedRows`: List<FfiTerminalRow>
+    val `changedRows`: List<FfiTerminalRow>
     , 
-    var `scrollbackLines`: List<kotlin.String>?
+    val `scrollbackLines`: List<kotlin.String>?
     
 ){
     
@@ -21819,17 +21915,17 @@ public object FfiConverterTypeFfiTerminalScreenDelta: FfiConverterRustBuffer<Ffi
 
 
 data class FfiTerminalSpan (
-    var `text`: kotlin.String
+    val `text`: kotlin.String
     , 
-    var `fgHex`: kotlin.String
+    val `fgHex`: kotlin.String
     , 
-    var `bgHex`: kotlin.String?
+    val `bgHex`: kotlin.String?
     , 
-    var `bold`: kotlin.Boolean
+    val `bold`: kotlin.Boolean
     , 
-    var `underline`: kotlin.Boolean
+    val `underline`: kotlin.Boolean
     , 
-    var `inverse`: kotlin.Boolean
+    val `inverse`: kotlin.Boolean
     
 ){
     
@@ -21877,17 +21973,17 @@ public object FfiConverterTypeFfiTerminalSpan: FfiConverterRustBuffer<FfiTermina
 
 
 data class FfiTerminalSummary (
-    var `terminalId`: kotlin.String
+    val `terminalId`: kotlin.String
     , 
-    var `cwd`: kotlin.String
+    val `cwd`: kotlin.String
     , 
-    var `title`: kotlin.String
+    val `title`: kotlin.String
     , 
-    var `cols`: kotlin.UShort
+    val `cols`: kotlin.UShort
     , 
-    var `rows`: kotlin.UShort
+    val `rows`: kotlin.UShort
     , 
-    var `createdAtRfc3339`: kotlin.String
+    val `createdAtRfc3339`: kotlin.String
     
 ){
     
@@ -21935,13 +22031,13 @@ public object FfiConverterTypeFfiTerminalSummary: FfiConverterRustBuffer<FfiTerm
 
 
 data class FfiThinkingOptionSpec (
-    var `effort`: FfiReasoningEffort
+    val `effort`: FfiReasoningEffort
     , 
-    var `label`: kotlin.String
+    val `label`: kotlin.String
     , 
-    var `description`: kotlin.String?
+    val `description`: kotlin.String?
     , 
-    var `isDefault`: kotlin.Boolean
+    val `isDefault`: kotlin.Boolean
     
 ){
     
@@ -21983,17 +22079,17 @@ public object FfiConverterTypeFfiThinkingOptionSpec: FfiConverterRustBuffer<FfiT
 
 
 data class FfiThreadPrefSeed (
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `agentId`: kotlin.String
+    val `agentId`: kotlin.String
     , 
-    var `seenSeq`: kotlin.ULong
+    val `seenSeq`: kotlin.ULong
     , 
-    var `isPinned`: kotlin.Boolean
+    val `isPinned`: kotlin.Boolean
     , 
-    var `pinnedOrder`: kotlin.Long
+    val `pinnedOrder`: kotlin.Long
     , 
-    var `updatedAtMs`: kotlin.Long
+    val `updatedAtMs`: kotlin.Long
     
 ){
     
@@ -22041,31 +22137,31 @@ public object FfiConverterTypeFfiThreadPrefSeed: FfiConverterRustBuffer<FfiThrea
 
 
 data class FfiToolStepDescriptor (
-    var `kind`: FfiToolStepKind
+    val `kind`: FfiToolStepKind
     , 
-    var `verb`: kotlin.String
+    val `verb`: kotlin.String
     , 
-    var `target`: kotlin.String
+    val `target`: kotlin.String
     , 
-    var `secondaryMeta`: kotlin.String?
+    val `secondaryMeta`: kotlin.String?
     , 
-    var `openPath`: kotlin.String?
+    val `openPath`: kotlin.String?
     , 
-    var `additions`: kotlin.UInt
+    val `additions`: kotlin.UInt
     , 
-    var `deletions`: kotlin.UInt
+    val `deletions`: kotlin.UInt
     , 
-    var `exitCode`: kotlin.Int?
+    val `exitCode`: kotlin.Int?
     , 
-    var `isRunning`: kotlin.Boolean
+    val `isRunning`: kotlin.Boolean
     , 
-    var `isFailed`: kotlin.Boolean
+    val `isFailed`: kotlin.Boolean
     , 
-    var `isDenied`: kotlin.Boolean
+    val `isDenied`: kotlin.Boolean
     , 
-    var `hasExpandableDetail`: kotlin.Boolean
+    val `hasExpandableDetail`: kotlin.Boolean
     , 
-    var `iconKind`: FfiToolIconKind
+    val `iconKind`: FfiToolIconKind
     
 ){
     
@@ -22134,9 +22230,9 @@ public object FfiConverterTypeFfiToolStepDescriptor: FfiConverterRustBuffer<FfiT
 
 
 data class FfiTurnCompactionItem (
-    var `seq`: kotlin.ULong
+    val `seq`: kotlin.ULong
     , 
-    var `label`: kotlin.String
+    val `label`: kotlin.String
     
 ){
     
@@ -22172,11 +22268,11 @@ public object FfiConverterTypeFfiTurnCompactionItem: FfiConverterRustBuffer<FfiT
 
 
 data class FfiTurnFileDiffSummary (
-    var `path`: kotlin.String
+    val `path`: kotlin.String
     , 
-    var `additions`: kotlin.UInt
+    val `additions`: kotlin.UInt
     , 
-    var `deletions`: kotlin.UInt
+    val `deletions`: kotlin.UInt
     
 ){
     
@@ -22215,15 +22311,15 @@ public object FfiConverterTypeFfiTurnFileDiffSummary: FfiConverterRustBuffer<Ffi
 
 
 data class FfiTurnFoldHint (
-    var `threshold`: kotlin.UInt
+    val `threshold`: kotlin.UInt
     , 
-    var `recentVisible`: kotlin.UInt
+    val `recentVisible`: kotlin.UInt
     , 
-    var `hiddenCount`: kotlin.UInt
+    val `hiddenCount`: kotlin.UInt
     , 
-    var `isWorkedOnlyFoldable`: kotlin.Boolean
+    val `isWorkedOnlyFoldable`: kotlin.Boolean
     , 
-    var `trailingFailureStart`: kotlin.UInt?
+    val `trailingFailureStart`: kotlin.UInt?
     
 ){
     
@@ -22268,45 +22364,45 @@ public object FfiConverterTypeFfiTurnFoldHint: FfiConverterRustBuffer<FfiTurnFol
 
 
 data class FfiTurnTelemetry (
-    var `outputTps`: kotlin.Double?
+    val `outputTps`: kotlin.Double?
     , 
-    var `ttftMs`: kotlin.ULong?
+    val `ttftMs`: kotlin.ULong?
     , 
-    var `activeGenerationMs`: kotlin.ULong
+    val `activeGenerationMs`: kotlin.ULong
     , 
-    var `totalDurationMs`: kotlin.ULong
+    val `totalDurationMs`: kotlin.ULong
     , 
-    var `steps`: kotlin.UInt
+    val `steps`: kotlin.UInt
     , 
-    var `modelDurationMs`: kotlin.ULong
+    val `modelDurationMs`: kotlin.ULong
     , 
-    var `toolDurationMs`: kotlin.ULong
+    val `toolDurationMs`: kotlin.ULong
     , 
-    var `ttftSumMs`: kotlin.ULong
+    val `ttftSumMs`: kotlin.ULong
     , 
-    var `ttftSamples`: kotlin.UInt
+    val `ttftSamples`: kotlin.UInt
     , 
-    var `inputTokens`: kotlin.ULong
+    val `inputTokens`: kotlin.ULong
     , 
-    var `outputTokens`: kotlin.ULong
+    val `outputTokens`: kotlin.ULong
     , 
-    var `timedOutputTokens`: kotlin.ULong
+    val `timedOutputTokens`: kotlin.ULong
     , 
-    var `cacheReadTokens`: kotlin.ULong
+    val `cacheReadTokens`: kotlin.ULong
     , 
-    var `cacheWriteTokens`: kotlin.ULong
+    val `cacheWriteTokens`: kotlin.ULong
     , 
-    var `estimatedCostUsd`: kotlin.Double
+    val `estimatedCostUsd`: kotlin.Double
     , 
-    var `costIsOfficial`: kotlin.Boolean
+    val `costIsOfficial`: kotlin.Boolean
     , 
-    var `isStreaming`: kotlin.Boolean
+    val `isStreaming`: kotlin.Boolean
     , 
-    var `isEstimated`: kotlin.Boolean
+    val `isEstimated`: kotlin.Boolean
     , 
-    var `model`: kotlin.String?
+    val `model`: kotlin.String?
     , 
-    var `updatedAtMs`: kotlin.Long
+    val `updatedAtMs`: kotlin.Long
     
 ){
     
@@ -22396,39 +22492,39 @@ public object FfiConverterTypeFfiTurnTelemetry: FfiConverterRustBuffer<FfiTurnTe
 
 
 data class FfiTurnWorkCounts (
-    var `editedFileCount`: kotlin.UInt
+    val `editedFileCount`: kotlin.UInt
     , 
-    var `createdFileCount`: kotlin.UInt
+    val `createdFileCount`: kotlin.UInt
     , 
-    var `commandCount`: kotlin.UInt
+    val `commandCount`: kotlin.UInt
     , 
-    var `readFileCount`: kotlin.UInt
+    val `readFileCount`: kotlin.UInt
     , 
-    var `searchCount`: kotlin.UInt
+    val `searchCount`: kotlin.UInt
     , 
-    var `subagentCount`: kotlin.UInt
+    val `subagentCount`: kotlin.UInt
     , 
-    var `mcpServerCount`: kotlin.UInt
+    val `mcpServerCount`: kotlin.UInt
     , 
-    var `otherToolCount`: kotlin.UInt
+    val `otherToolCount`: kotlin.UInt
     , 
-    var `thoughtCount`: kotlin.UInt
+    val `thoughtCount`: kotlin.UInt
     , 
-    var `narrationCount`: kotlin.UInt
+    val `narrationCount`: kotlin.UInt
     , 
-    var `actionSteps`: kotlin.UInt
+    val `actionSteps`: kotlin.UInt
     , 
-    var `totalSteps`: kotlin.UInt
+    val `totalSteps`: kotlin.UInt
     , 
-    var `failedCount`: kotlin.UInt
+    val `failedCount`: kotlin.UInt
     , 
-    var `deniedCount`: kotlin.UInt
+    val `deniedCount`: kotlin.UInt
     , 
-    var `unrecoveredFailureCount`: kotlin.UInt
+    val `unrecoveredFailureCount`: kotlin.UInt
     , 
-    var `additions`: kotlin.UInt
+    val `additions`: kotlin.UInt
     , 
-    var `deletions`: kotlin.UInt
+    val `deletions`: kotlin.UInt
     
 ){
     
@@ -22509,23 +22605,23 @@ public object FfiConverterTypeFfiTurnWorkCounts: FfiConverterRustBuffer<FfiTurnW
 
 
 data class FfiUpdateAgentRequest (
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `agentId`: kotlin.String
+    val `agentId`: kotlin.String
     , 
-    var `title`: kotlin.String? = null 
+    val `title`: kotlin.String? = null 
     , 
-    var `model`: kotlin.String? = null 
+    val `model`: kotlin.String? = null 
     , 
-    var `effort`: FfiReasoningEffort? = null 
+    val `effort`: FfiReasoningEffort? = null 
     , 
-    var `fastMode`: kotlin.Boolean? = null 
+    val `fastMode`: kotlin.Boolean? = null 
     , 
-    var `mode`: FfiSessionMode? = null 
+    val `mode`: FfiSessionMode? = null 
     , 
-    var `labels`: Map<kotlin.String, kotlin.String>? = null 
+    val `labels`: Map<kotlin.String, kotlin.String>? = null 
     , 
-    var `handle`: kotlin.String? = null 
+    val `handle`: kotlin.String? = null 
     
 ){
     
@@ -22582,21 +22678,21 @@ public object FfiConverterTypeFfiUpdateAgentRequest: FfiConverterRustBuffer<FfiU
 
 
 data class FfiUpdateHostConfigRequest (
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `customName`: kotlin.String?
+    val `customName`: kotlin.String?
     , 
-    var `routeMode`: FfiHostRouteMode?
+    val `routeMode`: FfiHostRouteMode?
     , 
-    var `sshAlias`: kotlin.String?
+    val `sshAlias`: kotlin.String?
     , 
-    var `remoteDaemonPort`: kotlin.UShort?
+    val `remoteDaemonPort`: kotlin.UShort?
     , 
-    var `customDirectEndpoint`: kotlin.String?
+    val `customDirectEndpoint`: kotlin.String?
     , 
-    var `relayUrl`: kotlin.String?
+    val `relayUrl`: kotlin.String?
     , 
-    var `reconnect`: kotlin.Boolean
+    val `reconnect`: kotlin.Boolean
     
 ){
     
@@ -22650,21 +22746,21 @@ public object FfiConverterTypeFfiUpdateHostConfigRequest: FfiConverterRustBuffer
 
 
 data class FfiUpdateScheduleRequest (
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `scheduleId`: kotlin.String
+    val `scheduleId`: kotlin.String
     , 
-    var `name`: kotlin.String? = null 
+    val `name`: kotlin.String? = null 
     , 
-    var `cronExpr`: kotlin.String? = null 
+    val `cronExpr`: kotlin.String? = null 
     , 
-    var `timezone`: kotlin.String? = null 
+    val `timezone`: kotlin.String? = null 
     , 
-    var `prompt`: kotlin.String? = null 
+    val `prompt`: kotlin.String? = null 
     , 
-    var `maxRuns`: kotlin.UInt? = null 
+    val `maxRuns`: kotlin.UInt? = null 
     , 
-    var `archiveOnFinish`: kotlin.Boolean? = null 
+    val `archiveOnFinish`: kotlin.Boolean? = null 
     
 ){
     
@@ -22718,17 +22814,17 @@ public object FfiConverterTypeFfiUpdateScheduleRequest: FfiConverterRustBuffer<F
 
 
 data class FfiUpdateWorkspaceBoardCasRequest (
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `workspaceId`: kotlin.String
+    val `workspaceId`: kotlin.String
     , 
-    var `content`: kotlin.String
+    val `content`: kotlin.String
     , 
-    var `section`: kotlin.String? = null 
+    val `section`: kotlin.String? = null 
     , 
-    var `expectedRevision`: kotlin.ULong? = null 
+    val `expectedRevision`: kotlin.ULong? = null 
     , 
-    var `updatedBy`: kotlin.String? = null 
+    val `updatedBy`: kotlin.String? = null 
     
 ){
     
@@ -22776,27 +22872,27 @@ public object FfiConverterTypeFfiUpdateWorkspaceBoardCasRequest: FfiConverterRus
 
 
 data class FfiUpsertArtifactRequest (
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `artifactId`: kotlin.String?
+    val `artifactId`: kotlin.String?
     , 
-    var `workspaceId`: kotlin.String
+    val `workspaceId`: kotlin.String
     , 
-    var `agentId`: kotlin.String?
+    val `agentId`: kotlin.String?
     , 
-    var `title`: kotlin.String
+    val `title`: kotlin.String
     , 
-    var `kind`: FfiArtifactKind
+    val `kind`: FfiArtifactKind
     , 
-    var `language`: kotlin.String?
+    val `language`: kotlin.String?
     , 
-    var `mimeType`: kotlin.String?
+    val `mimeType`: kotlin.String?
     , 
-    var `resourceUri`: kotlin.String?
+    val `resourceUri`: kotlin.String?
     , 
-    var `content`: kotlin.String
+    val `content`: kotlin.String
     , 
-    var `summaryNote`: kotlin.String?
+    val `summaryNote`: kotlin.String?
     
 ){
     
@@ -22859,19 +22955,19 @@ public object FfiConverterTypeFfiUpsertArtifactRequest: FfiConverterRustBuffer<F
 
 
 data class FfiUsageDailyPoint (
-    var `date`: kotlin.String
+    val `date`: kotlin.String
     , 
-    var `inputTokens`: kotlin.ULong
+    val `inputTokens`: kotlin.ULong
     , 
-    var `outputTokens`: kotlin.ULong
+    val `outputTokens`: kotlin.ULong
     , 
-    var `cacheReadTokens`: kotlin.ULong
+    val `cacheReadTokens`: kotlin.ULong
     , 
-    var `cacheWriteTokens`: kotlin.ULong
+    val `cacheWriteTokens`: kotlin.ULong
     , 
-    var `costUsd`: kotlin.Double
+    val `costUsd`: kotlin.Double
     , 
-    var `turns`: kotlin.UInt
+    val `turns`: kotlin.UInt
     
 ){
     
@@ -22922,29 +23018,29 @@ public object FfiConverterTypeFfiUsageDailyPoint: FfiConverterRustBuffer<FfiUsag
 
 
 data class FfiUsageInsightsSnapshot (
-    var `days`: kotlin.UInt
+    val `days`: kotlin.UInt
     , 
-    var `totalCostUsd`: kotlin.Double
+    val `totalCostUsd`: kotlin.Double
     , 
-    var `totalCacheSavingsUsd`: kotlin.Double
+    val `totalCacheSavingsUsd`: kotlin.Double
     , 
-    var `totalInputTokens`: kotlin.ULong
+    val `totalInputTokens`: kotlin.ULong
     , 
-    var `totalOutputTokens`: kotlin.ULong
+    val `totalOutputTokens`: kotlin.ULong
     , 
-    var `totalCacheReadTokens`: kotlin.ULong
+    val `totalCacheReadTokens`: kotlin.ULong
     , 
-    var `totalCacheWriteTokens`: kotlin.ULong
+    val `totalCacheWriteTokens`: kotlin.ULong
     , 
-    var `totalTurns`: kotlin.UInt
+    val `totalTurns`: kotlin.UInt
     , 
-    var `daily`: List<FfiUsageDailyPoint>
+    val `daily`: List<FfiUsageDailyPoint>
     , 
-    var `byModel`: List<FfiUsageModelBreakdown>
+    val `byModel`: List<FfiUsageModelBreakdown>
     , 
-    var `byProject`: List<FfiUsageProjectBreakdown>
+    val `byProject`: List<FfiUsageProjectBreakdown>
     , 
-    var `forecasts`: List<FfiQuotaDepletionForecast>
+    val `forecasts`: List<FfiQuotaDepletionForecast>
     
 ){
     
@@ -23010,21 +23106,21 @@ public object FfiConverterTypeFfiUsageInsightsSnapshot: FfiConverterRustBuffer<F
 
 
 data class FfiUsageModelBreakdown (
-    var `provider`: kotlin.String
+    val `provider`: kotlin.String
     , 
-    var `model`: kotlin.String
+    val `model`: kotlin.String
     , 
-    var `inputTokens`: kotlin.ULong
+    val `inputTokens`: kotlin.ULong
     , 
-    var `outputTokens`: kotlin.ULong
+    val `outputTokens`: kotlin.ULong
     , 
-    var `cacheReadTokens`: kotlin.ULong
+    val `cacheReadTokens`: kotlin.ULong
     , 
-    var `cacheWriteTokens`: kotlin.ULong
+    val `cacheWriteTokens`: kotlin.ULong
     , 
-    var `costUsd`: kotlin.Double
+    val `costUsd`: kotlin.Double
     , 
-    var `turns`: kotlin.UInt
+    val `turns`: kotlin.UInt
     
 ){
     
@@ -23078,13 +23174,13 @@ public object FfiConverterTypeFfiUsageModelBreakdown: FfiConverterRustBuffer<Ffi
 
 
 data class FfiUsageProjectBreakdown (
-    var `workspaceCwd`: kotlin.String
+    val `workspaceCwd`: kotlin.String
     , 
-    var `costUsd`: kotlin.Double
+    val `costUsd`: kotlin.Double
     , 
-    var `totalTokens`: kotlin.ULong
+    val `totalTokens`: kotlin.ULong
     , 
-    var `turns`: kotlin.UInt
+    val `turns`: kotlin.UInt
     
 ){
     
@@ -23126,15 +23222,15 @@ public object FfiConverterTypeFfiUsageProjectBreakdown: FfiConverterRustBuffer<F
 
 
 data class FfiWorkSummaryResult (
-    var `counts`: FfiTurnWorkCounts
+    val `counts`: FfiTurnWorkCounts
     , 
-    var `label`: kotlin.String
+    val `label`: kotlin.String
     , 
-    var `liveLabel`: kotlin.String
+    val `liveLabel`: kotlin.String
     , 
-    var `liveDetail`: kotlin.String?
+    val `liveDetail`: kotlin.String?
     , 
-    var `labelIncludesFailure`: kotlin.Boolean
+    val `labelIncludesFailure`: kotlin.Boolean
     
 ){
     
@@ -23179,31 +23275,31 @@ public object FfiConverterTypeFfiWorkSummaryResult: FfiConverterRustBuffer<FfiWo
 
 
 data class FfiWorkflowRunRecord (
-    var `runId`: kotlin.String
+    val `runId`: kotlin.String
     , 
-    var `name`: kotlin.String
+    val `name`: kotlin.String
     , 
-    var `kind`: FfiWorkflowKind
+    val `kind`: FfiWorkflowKind
     , 
-    var `workspaceCwd`: kotlin.String
+    val `workspaceCwd`: kotlin.String
     , 
-    var `ownerAgentId`: kotlin.String?
+    val `ownerAgentId`: kotlin.String?
     , 
-    var `status`: FfiWorkflowRunStatus
+    val `status`: FfiWorkflowRunStatus
     , 
-    var `maxConcurrency`: kotlin.UInt
+    val `maxConcurrency`: kotlin.UInt
     , 
-    var `verifyCommand`: kotlin.String?
+    val `verifyCommand`: kotlin.String?
     , 
-    var `winnerStepId`: kotlin.String?
+    val `winnerStepId`: kotlin.String?
     , 
-    var `steps`: List<FfiWorkflowStepRecord>
+    val `steps`: List<FfiWorkflowStepRecord>
     , 
-    var `createdAtMs`: kotlin.ULong
+    val `createdAtMs`: kotlin.ULong
     , 
-    var `updatedAtMs`: kotlin.ULong
+    val `updatedAtMs`: kotlin.ULong
     , 
-    var `finishedAtMs`: kotlin.ULong?
+    val `finishedAtMs`: kotlin.ULong?
     
 ){
     
@@ -23272,43 +23368,43 @@ public object FfiConverterTypeFfiWorkflowRunRecord: FfiConverterRustBuffer<FfiWo
 
 
 data class FfiWorkflowStepRecord (
-    var `runId`: kotlin.String
+    val `runId`: kotlin.String
     , 
-    var `stepId`: kotlin.String
+    val `stepId`: kotlin.String
     , 
-    var `name`: kotlin.String
+    val `name`: kotlin.String
     , 
-    var `status`: FfiWorkflowStepStatus
+    val `status`: FfiWorkflowStepStatus
     , 
-    var `dependsOn`: List<kotlin.String>
+    val `dependsOn`: List<kotlin.String>
     , 
-    var `agentId`: kotlin.String?
+    val `agentId`: kotlin.String?
     , 
-    var `worktreeCwd`: kotlin.String?
+    val `worktreeCwd`: kotlin.String?
     , 
-    var `provider`: FfiProviderKind
+    val `provider`: FfiProviderKind
     , 
-    var `model`: kotlin.String?
+    val `model`: kotlin.String?
     , 
-    var `outputPreview`: kotlin.String?
+    val `outputPreview`: kotlin.String?
     , 
-    var `diffAdditions`: kotlin.UInt
+    val `diffAdditions`: kotlin.UInt
     , 
-    var `diffDeletions`: kotlin.UInt
+    val `diffDeletions`: kotlin.UInt
     , 
-    var `diffFiles`: kotlin.UInt
+    val `diffFiles`: kotlin.UInt
     , 
-    var `verifyPassed`: kotlin.Boolean?
+    val `verifyPassed`: kotlin.Boolean?
     , 
-    var `verifyOutput`: kotlin.String?
+    val `verifyOutput`: kotlin.String?
     , 
-    var `error`: kotlin.String?
+    val `error`: kotlin.String?
     , 
-    var `isWinner`: kotlin.Boolean
+    val `isWinner`: kotlin.Boolean
     , 
-    var `startedAtMs`: kotlin.ULong?
+    val `startedAtMs`: kotlin.ULong?
     , 
-    var `finishedAtMs`: kotlin.ULong?
+    val `finishedAtMs`: kotlin.ULong?
     
 ){
     
@@ -23395,17 +23491,17 @@ public object FfiConverterTypeFfiWorkflowStepRecord: FfiConverterRustBuffer<FfiW
 
 
 data class FfiWorkspaceBoardSnapshot (
-    var `workspaceId`: kotlin.String
+    val `workspaceId`: kotlin.String
     , 
-    var `content`: kotlin.String
+    val `content`: kotlin.String
     , 
-    var `revision`: kotlin.ULong
+    val `revision`: kotlin.ULong
     , 
-    var `updatedBy`: kotlin.String?
+    val `updatedBy`: kotlin.String?
     , 
-    var `updatedAtRfc3339`: kotlin.String
+    val `updatedAtRfc3339`: kotlin.String
     , 
-    var `boardPath`: kotlin.String?
+    val `boardPath`: kotlin.String?
     
 ){
     
@@ -23453,11 +23549,11 @@ public object FfiConverterTypeFfiWorkspaceBoardSnapshot: FfiConverterRustBuffer<
 
 
 data class FfiWorkspaceBoardUpdateOutcome (
-    var `ok`: kotlin.Boolean
+    val `ok`: kotlin.Boolean
     , 
-    var `conflict`: kotlin.Boolean
+    val `conflict`: kotlin.Boolean
     , 
-    var `board`: FfiWorkspaceBoardSnapshot
+    val `board`: FfiWorkspaceBoardSnapshot
     
 ){
     
@@ -23496,17 +23592,17 @@ public object FfiConverterTypeFfiWorkspaceBoardUpdateOutcome: FfiConverterRustBu
 
 
 data class FfiWorkspaceClusterSuggestion (
-    var `targetWorkspaceId`: kotlin.String
+    val `targetWorkspaceId`: kotlin.String
     , 
-    var `targetWorkspaceTitle`: kotlin.String
+    val `targetWorkspaceTitle`: kotlin.String
     , 
-    var `confidence`: kotlin.Float
+    val `confidence`: kotlin.Float
     , 
-    var `reason`: kotlin.String
+    val `reason`: kotlin.String
     , 
-    var `autoApplied`: kotlin.Boolean
+    val `autoApplied`: kotlin.Boolean
     , 
-    var `previousWorkspaceId`: kotlin.String?
+    val `previousWorkspaceId`: kotlin.String?
     
 ){
     
@@ -23554,15 +23650,15 @@ public object FfiConverterTypeFfiWorkspaceClusterSuggestion: FfiConverterRustBuf
 
 
 data class FfiWorkspaceEntryMutationResult (
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `cwd`: kotlin.String
+    val `cwd`: kotlin.String
     , 
-    var `path`: kotlin.String
+    val `path`: kotlin.String
     , 
-    var `newPath`: kotlin.String?
+    val `newPath`: kotlin.String?
     , 
-    var `action`: kotlin.String
+    val `action`: kotlin.String
     
 ){
     
@@ -23607,21 +23703,21 @@ public object FfiConverterTypeFfiWorkspaceEntryMutationResult: FfiConverterRustB
 
 
 data class FfiWorkspaceEvent (
-    var `seq`: kotlin.ULong
+    val `seq`: kotlin.ULong
     , 
-    var `workspaceId`: kotlin.String
+    val `workspaceId`: kotlin.String
     , 
-    var `agentId`: kotlin.String?
+    val `agentId`: kotlin.String?
     , 
-    var `agentHandle`: kotlin.String?
+    val `agentHandle`: kotlin.String?
     , 
-    var `kind`: FfiWorkspaceEventKind
+    val `kind`: FfiWorkspaceEventKind
     , 
-    var `summary`: kotlin.String
+    val `summary`: kotlin.String
     , 
-    var `filePath`: kotlin.String?
+    val `filePath`: kotlin.String?
     , 
-    var `createdAtRfc3339`: kotlin.String
+    val `createdAtRfc3339`: kotlin.String
     
 ){
     
@@ -23675,45 +23771,45 @@ public object FfiConverterTypeFfiWorkspaceEvent: FfiConverterRustBuffer<FfiWorks
 
 
 data class FfiWorkspaceFile (
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `cwd`: kotlin.String
+    val `cwd`: kotlin.String
     , 
-    var `path`: kotlin.String
+    val `path`: kotlin.String
     , 
-    var `resolvedPath`: kotlin.String
+    val `resolvedPath`: kotlin.String
     , 
-    var `language`: kotlin.String
+    val `language`: kotlin.String
     , 
-    var `contentKind`: kotlin.String
+    val `contentKind`: kotlin.String
     , 
-    var `mimeType`: kotlin.String?
+    val `mimeType`: kotlin.String?
     , 
-    var `content`: kotlin.String
+    val `content`: kotlin.String
     , 
-    var `sizeBytes`: kotlin.ULong
+    val `sizeBytes`: kotlin.ULong
     , 
-    var `truncated`: kotlin.Boolean
+    val `truncated`: kotlin.Boolean
     , 
-    var `etag`: kotlin.String?
+    val `etag`: kotlin.String?
     , 
-    var `mtimeUnixMs`: kotlin.Long?
+    val `mtimeUnixMs`: kotlin.Long?
     , 
-    var `writable`: kotlin.Boolean
+    val `writable`: kotlin.Boolean
     , 
-    var `lineEnding`: kotlin.String?
+    val `lineEnding`: kotlin.String?
     , 
-    var `highlightedLines`: List<FfiHighlightedLine>
+    val `highlightedLines`: List<FfiHighlightedLine>
     , 
-    var `markdownBlocks`: List<FfiRichBlock>
+    val `markdownBlocks`: List<FfiRichBlock>
     , 
-    var `offsetBytes`: kotlin.ULong = 0uL 
+    val `offsetBytes`: kotlin.ULong = 0uL 
     , 
-    var `nextOffsetBytes`: kotlin.ULong = 0uL 
+    val `nextOffsetBytes`: kotlin.ULong = 0uL 
     , 
-    var `etagMismatch`: kotlin.Boolean = false 
+    val `etagMismatch`: kotlin.Boolean = false 
     , 
-    var `highlightTruncated`: kotlin.Boolean = false 
+    val `highlightTruncated`: kotlin.Boolean = false 
     
 ){
     
@@ -23803,13 +23899,13 @@ public object FfiConverterTypeFfiWorkspaceFile: FfiConverterRustBuffer<FfiWorksp
 
 
 data class FfiWorkspaceFileConflict (
-    var `currentEtag`: kotlin.String
+    val `currentEtag`: kotlin.String
     , 
-    var `currentContent`: kotlin.String?
+    val `currentContent`: kotlin.String?
     , 
-    var `currentSizeBytes`: kotlin.ULong
+    val `currentSizeBytes`: kotlin.ULong
     , 
-    var `currentMtimeUnixMs`: kotlin.Long?
+    val `currentMtimeUnixMs`: kotlin.Long?
     
 ){
     
@@ -23851,19 +23947,19 @@ public object FfiConverterTypeFfiWorkspaceFileConflict: FfiConverterRustBuffer<F
 
 
 data class FfiWorkspaceFileWriteResult (
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `cwd`: kotlin.String
+    val `cwd`: kotlin.String
     , 
-    var `path`: kotlin.String
+    val `path`: kotlin.String
     , 
-    var `etag`: kotlin.String
+    val `etag`: kotlin.String
     , 
-    var `sizeBytes`: kotlin.ULong
+    val `sizeBytes`: kotlin.ULong
     , 
-    var `mtimeUnixMs`: kotlin.Long?
+    val `mtimeUnixMs`: kotlin.Long?
     , 
-    var `conflict`: FfiWorkspaceFileConflict?
+    val `conflict`: FfiWorkspaceFileConflict?
     
 ){
     
@@ -23914,17 +24010,17 @@ public object FfiConverterTypeFfiWorkspaceFileWriteResult: FfiConverterRustBuffe
 
 
 data class FfiWorkspaceOrganizeStatus (
-    var `projectRoot`: kotlin.String
+    val `projectRoot`: kotlin.String
     , 
-    var `phase`: FfiWorkspaceOrganizePhase
+    val `phase`: FfiWorkspaceOrganizePhase
     , 
-    var `message`: kotlin.String
+    val `message`: kotlin.String
     , 
-    var `createdWorkspaces`: kotlin.UInt
+    val `createdWorkspaces`: kotlin.UInt
     , 
-    var `groupedAgents`: kotlin.UInt
+    val `groupedAgents`: kotlin.UInt
     , 
-    var `summarizedAgents`: kotlin.UInt
+    val `summarizedAgents`: kotlin.UInt
     
 ){
     
@@ -23972,23 +24068,23 @@ public object FfiConverterTypeFfiWorkspaceOrganizeStatus: FfiConverterRustBuffer
 
 
 data class FfiWorkspaceScriptInfo (
-    var `workspaceId`: kotlin.String
+    val `workspaceId`: kotlin.String
     , 
-    var `name`: kotlin.String
+    val `name`: kotlin.String
     , 
-    var `command`: kotlin.String
+    val `command`: kotlin.String
     , 
-    var `kind`: FfiWorkspaceScriptKind
+    val `kind`: FfiWorkspaceScriptKind
     , 
-    var `status`: FfiWorkspaceScriptStatus
+    val `status`: FfiWorkspaceScriptStatus
     , 
-    var `terminalId`: kotlin.String?
+    val `terminalId`: kotlin.String?
     , 
-    var `port`: kotlin.UShort?
+    val `port`: kotlin.UShort?
     , 
-    var `proxyUrl`: kotlin.String?
+    val `proxyUrl`: kotlin.String?
     , 
-    var `lastError`: kotlin.String?
+    val `lastError`: kotlin.String?
     
 ){
     
@@ -24045,31 +24141,31 @@ public object FfiConverterTypeFfiWorkspaceScriptInfo: FfiConverterRustBuffer<Ffi
 
 
 data class FfiWorkspaceSummary (
-    var `workspaceId`: kotlin.String
+    val `workspaceId`: kotlin.String
     , 
-    var `title`: kotlin.String
+    val `title`: kotlin.String
     , 
-    var `cwd`: kotlin.String
+    val `cwd`: kotlin.String
     , 
-    var `gitBranch`: kotlin.String?
+    val `gitBranch`: kotlin.String?
     , 
-    var `isWorktree`: kotlin.Boolean
+    val `isWorktree`: kotlin.Boolean
     , 
-    var `missionGoal`: kotlin.String?
+    val `missionGoal`: kotlin.String?
     , 
-    var `projectRoot`: kotlin.String?
+    val `projectRoot`: kotlin.String?
     , 
-    var `sourceCwd`: kotlin.String?
+    val `sourceCwd`: kotlin.String?
     , 
-    var `boardRevision`: kotlin.ULong
+    val `boardRevision`: kotlin.ULong
     , 
-    var `isCurated`: kotlin.Boolean
+    val `isCurated`: kotlin.Boolean
     , 
-    var `updatedAtRfc3339`: kotlin.String
+    val `updatedAtRfc3339`: kotlin.String
     , 
-    var `archivedAtRfc3339`: kotlin.String? = null 
+    val `archivedAtRfc3339`: kotlin.String? = null 
     , 
-    var `background`: kotlin.Boolean = false 
+    val `background`: kotlin.Boolean = false 
     
 ){
     
@@ -24138,23 +24234,23 @@ public object FfiConverterTypeFfiWorkspaceSummary: FfiConverterRustBuffer<FfiWor
 
 
 data class FfiWorktreeHandoffOutcome (
-    var `direction`: FfiWorktreeHandoffDirection
+    val `direction`: FfiWorktreeHandoffDirection
     , 
-    var `mode`: FfiWorktreeHandoffMode
+    val `mode`: FfiWorktreeHandoffMode
     , 
-    var `appliedFiles`: kotlin.UInt
+    val `appliedFiles`: kotlin.UInt
     , 
-    var `backupRef`: kotlin.String?
+    val `backupRef`: kotlin.String?
     , 
-    var `targetWorkspace`: FfiWorkspaceSummary?
+    val `targetWorkspace`: FfiWorkspaceSummary?
     , 
-    var `targetCwd`: kotlin.String
+    val `targetCwd`: kotlin.String
     , 
-    var `hadConflicts`: kotlin.Boolean
+    val `hadConflicts`: kotlin.Boolean
     , 
-    var `conflictFiles`: List<kotlin.String>
+    val `conflictFiles`: List<kotlin.String>
     , 
-    var `summary`: kotlin.String
+    val `summary`: kotlin.String
     
 ){
     
@@ -24211,31 +24307,31 @@ public object FfiConverterTypeFfiWorktreeHandoffOutcome: FfiConverterRustBuffer<
 
 
 data class FfiWorktreeHandoffPreview (
-    var `direction`: FfiWorktreeHandoffDirection
+    val `direction`: FfiWorktreeHandoffDirection
     , 
-    var `sourceCwd`: kotlin.String
+    val `sourceCwd`: kotlin.String
     , 
-    var `targetCwd`: kotlin.String
+    val `targetCwd`: kotlin.String
     , 
-    var `sourceBranch`: kotlin.String?
+    val `sourceBranch`: kotlin.String?
     , 
-    var `targetBranch`: kotlin.String?
+    val `targetBranch`: kotlin.String?
     , 
-    var `commitCount`: kotlin.UInt
+    val `commitCount`: kotlin.UInt
     , 
-    var `files`: List<FfiHandoffFileChange>
+    val `files`: List<FfiHandoffFileChange>
     , 
-    var `totalInsertions`: kotlin.UInt
+    val `totalInsertions`: kotlin.UInt
     , 
-    var `totalDeletions`: kotlin.UInt
+    val `totalDeletions`: kotlin.UInt
     , 
-    var `targetDirty`: kotlin.Boolean
+    val `targetDirty`: kotlin.Boolean
     , 
-    var `conflicts`: List<kotlin.String>
+    val `conflicts`: List<kotlin.String>
     , 
-    var `canApplyCleanly`: kotlin.Boolean
+    val `canApplyCleanly`: kotlin.Boolean
     , 
-    var `warning`: kotlin.String?
+    val `warning`: kotlin.String?
     
 ){
     
@@ -24304,17 +24400,17 @@ public object FfiConverterTypeFfiWorktreeHandoffPreview: FfiConverterRustBuffer<
 
 
 data class FfiWriteWorkspaceFileRequest (
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `cwd`: kotlin.String
+    val `cwd`: kotlin.String
     , 
-    var `path`: kotlin.String
+    val `path`: kotlin.String
     , 
-    var `content`: kotlin.String
+    val `content`: kotlin.String
     , 
-    var `expectedEtag`: kotlin.String?
+    val `expectedEtag`: kotlin.String?
     , 
-    var `force`: kotlin.Boolean
+    val `force`: kotlin.Boolean
     
 ){
     
@@ -24362,13 +24458,13 @@ public object FfiConverterTypeFfiWriteWorkspaceFileRequest: FfiConverterRustBuff
 
 
 data class GitCommitResult (
-    var `commitSha`: kotlin.String
+    val `commitSha`: kotlin.String
     , 
-    var `shortSha`: kotlin.String
+    val `shortSha`: kotlin.String
     , 
-    var `summary`: kotlin.String
+    val `summary`: kotlin.String
     , 
-    var `branch`: kotlin.String?
+    val `branch`: kotlin.String?
     
 ){
     
@@ -24410,27 +24506,27 @@ public object FfiConverterTypeGitCommitResult: FfiConverterRustBuffer<GitCommitR
 
 
 data class GitConflictBlock (
-    var `index`: kotlin.UInt
+    val `index`: kotlin.UInt
     , 
-    var `startLine`: kotlin.UInt
+    val `startLine`: kotlin.UInt
     , 
-    var `endLine`: kotlin.UInt
+    val `endLine`: kotlin.UInt
     , 
-    var `oursLabel`: kotlin.String
+    val `oursLabel`: kotlin.String
     , 
-    var `baseLabel`: kotlin.String?
+    val `baseLabel`: kotlin.String?
     , 
-    var `theirsLabel`: kotlin.String
+    val `theirsLabel`: kotlin.String
     , 
-    var `ours`: kotlin.String
+    val `ours`: kotlin.String
     , 
-    var `base`: kotlin.String?
+    val `base`: kotlin.String?
     , 
-    var `theirs`: kotlin.String
+    val `theirs`: kotlin.String
     , 
-    var `contextBefore`: List<kotlin.String>
+    val `contextBefore`: List<kotlin.String>
     , 
-    var `contextAfter`: List<kotlin.String>
+    val `contextAfter`: List<kotlin.String>
     
 ){
     
@@ -24493,17 +24589,17 @@ public object FfiConverterTypeGitConflictBlock: FfiConverterRustBuffer<GitConfli
 
 
 data class GitConflictFile (
-    var `path`: kotlin.String
+    val `path`: kotlin.String
     , 
-    var `blocks`: List<GitConflictBlock>
+    val `blocks`: List<GitConflictBlock>
     , 
-    var `isBinary`: kotlin.Boolean
+    val `isBinary`: kotlin.Boolean
     , 
-    var `unmergedInIndex`: kotlin.Boolean
+    val `unmergedInIndex`: kotlin.Boolean
     , 
-    var `totalBlocks`: kotlin.UInt
+    val `totalBlocks`: kotlin.UInt
     , 
-    var `contentSha256`: kotlin.String?
+    val `contentSha256`: kotlin.String?
     
 ){
     
@@ -24551,7 +24647,7 @@ public object FfiConverterTypeGitConflictFile: FfiConverterRustBuffer<GitConflic
 
 
 data class GitConflictListResult (
-    var `files`: List<GitConflictFile>
+    val `files`: List<GitConflictFile>
     
 ){
     
@@ -24584,11 +24680,11 @@ public object FfiConverterTypeGitConflictListResult: FfiConverterRustBuffer<GitC
 
 
 data class GitCreatePrResult (
-    var `url`: kotlin.String
+    val `url`: kotlin.String
     , 
-    var `number`: kotlin.ULong?
+    val `number`: kotlin.ULong?
     , 
-    var `title`: kotlin.String
+    val `title`: kotlin.String
     
 ){
     
@@ -24627,21 +24723,21 @@ public object FfiConverterTypeGitCreatePrResult: FfiConverterRustBuffer<GitCreat
 
 
 data class GitGeneratedCommitMessage (
-    var `message`: kotlin.String
+    val `message`: kotlin.String
     , 
-    var `subject`: kotlin.String
+    val `subject`: kotlin.String
     , 
-    var `body`: kotlin.String?
+    val `body`: kotlin.String?
     , 
-    var `commitType`: kotlin.String
+    val `commitType`: kotlin.String
     , 
-    var `scope`: kotlin.String?
+    val `scope`: kotlin.String?
     , 
-    var `diffSource`: kotlin.String
+    val `diffSource`: kotlin.String
     , 
-    var `filesAnalyzed`: kotlin.UInt
+    val `filesAnalyzed`: kotlin.UInt
     , 
-    var `generator`: kotlin.String
+    val `generator`: kotlin.String
     
 ){
     
@@ -24695,17 +24791,17 @@ public object FfiConverterTypeGitGeneratedCommitMessage: FfiConverterRustBuffer<
 
 
 data class GitPrCheckItem (
-    var `name`: kotlin.String
+    val `name`: kotlin.String
     , 
-    var `state`: GitCiCheckState
+    val `state`: GitCiCheckState
     , 
-    var `workflow`: kotlin.String?
+    val `workflow`: kotlin.String?
     , 
-    var `rawStatus`: kotlin.String?
+    val `rawStatus`: kotlin.String?
     , 
-    var `rawConclusion`: kotlin.String?
+    val `rawConclusion`: kotlin.String?
     , 
-    var `detailsUrl`: kotlin.String?
+    val `detailsUrl`: kotlin.String?
     
 ){
     
@@ -24753,27 +24849,27 @@ public object FfiConverterTypeGitPrCheckItem: FfiConverterRustBuffer<GitPrCheckI
 
 
 data class GitPrReviewComment (
-    var `id`: kotlin.String
+    val `id`: kotlin.String
     , 
-    var `author`: kotlin.String
+    val `author`: kotlin.String
     , 
-    var `body`: kotlin.String
+    val `body`: kotlin.String
     , 
-    var `path`: kotlin.String?
+    val `path`: kotlin.String?
     , 
-    var `line`: kotlin.UInt?
+    val `line`: kotlin.UInt?
     , 
-    var `startLine`: kotlin.UInt?
+    val `startLine`: kotlin.UInt?
     , 
-    var `url`: kotlin.String?
+    val `url`: kotlin.String?
     , 
-    var `createdAt`: kotlin.String?
+    val `createdAt`: kotlin.String?
     , 
-    var `isResolved`: kotlin.Boolean
+    val `isResolved`: kotlin.Boolean
     , 
-    var `isOutdated`: kotlin.Boolean
+    val `isOutdated`: kotlin.Boolean
     , 
-    var `kind`: kotlin.String
+    val `kind`: kotlin.String
     
 ){
     
@@ -24836,39 +24932,39 @@ public object FfiConverterTypeGitPrReviewComment: FfiConverterRustBuffer<GitPrRe
 
 
 data class GitPrStatus (
-    var `availability`: GitPrAvailability
+    val `availability`: GitPrAvailability
     , 
-    var `reason`: kotlin.String?
+    val `reason`: kotlin.String?
     , 
-    var `number`: kotlin.ULong?
+    val `number`: kotlin.ULong?
     , 
-    var `title`: kotlin.String?
+    val `title`: kotlin.String?
     , 
-    var `url`: kotlin.String?
+    val `url`: kotlin.String?
     , 
-    var `state`: kotlin.String?
+    val `state`: kotlin.String?
     , 
-    var `isDraft`: kotlin.Boolean
+    val `isDraft`: kotlin.Boolean
     , 
-    var `mergeable`: kotlin.String?
+    val `mergeable`: kotlin.String?
     , 
-    var `reviewDecision`: kotlin.String?
+    val `reviewDecision`: kotlin.String?
     , 
-    var `headRef`: kotlin.String?
+    val `headRef`: kotlin.String?
     , 
-    var `baseRef`: kotlin.String?
+    val `baseRef`: kotlin.String?
     , 
-    var `checks`: List<GitPrCheckItem>
+    val `checks`: List<GitPrCheckItem>
     , 
-    var `passingChecks`: kotlin.UInt
+    val `passingChecks`: kotlin.UInt
     , 
-    var `failingChecks`: kotlin.UInt
+    val `failingChecks`: kotlin.UInt
     , 
-    var `pendingChecks`: kotlin.UInt
+    val `pendingChecks`: kotlin.UInt
     , 
-    var `reviewComments`: List<GitPrReviewComment>
+    val `reviewComments`: List<GitPrReviewComment>
     , 
-    var `unresolvedCommentCount`: kotlin.UInt
+    val `unresolvedCommentCount`: kotlin.UInt
     
 ){
     
@@ -24949,11 +25045,11 @@ public object FfiConverterTypeGitPrStatus: FfiConverterRustBuffer<GitPrStatus> {
 
 
 data class GitPushResult (
-    var `remote`: kotlin.String
+    val `remote`: kotlin.String
     , 
-    var `branch`: kotlin.String
+    val `branch`: kotlin.String
     , 
-    var `output`: kotlin.String
+    val `output`: kotlin.String
     
 ){
     
@@ -24992,11 +25088,11 @@ public object FfiConverterTypeGitPushResult: FfiConverterRustBuffer<GitPushResul
 
 
 data class GitRebaseActionResult (
-    var `action`: kotlin.String
+    val `action`: kotlin.String
     , 
-    var `status`: GitRebaseStatus
+    val `status`: GitRebaseStatus
     , 
-    var `summary`: kotlin.String
+    val `summary`: kotlin.String
     
 ){
     
@@ -25035,25 +25131,25 @@ public object FfiConverterTypeGitRebaseActionResult: FfiConverterRustBuffer<GitR
 
 
 data class GitRebaseStatus (
-    var `inProgress`: kotlin.Boolean
+    val `inProgress`: kotlin.Boolean
     , 
-    var `kind`: GitRebaseKind
+    val `kind`: GitRebaseKind
     , 
-    var `currentStep`: kotlin.UInt?
+    val `currentStep`: kotlin.UInt?
     , 
-    var `totalSteps`: kotlin.UInt?
+    val `totalSteps`: kotlin.UInt?
     , 
-    var `headName`: kotlin.String?
+    val `headName`: kotlin.String?
     , 
-    var `onto`: kotlin.String?
+    val `onto`: kotlin.String?
     , 
-    var `stoppedMessage`: kotlin.String?
+    val `stoppedMessage`: kotlin.String?
     , 
-    var `conflictedFiles`: List<kotlin.String>
+    val `conflictedFiles`: List<kotlin.String>
     , 
-    var `mergeInProgress`: kotlin.Boolean
+    val `mergeInProgress`: kotlin.Boolean
     , 
-    var `cherryPickInProgress`: kotlin.Boolean
+    val `cherryPickInProgress`: kotlin.Boolean
     
 ){
     
@@ -25113,13 +25209,13 @@ public object FfiConverterTypeGitRebaseStatus: FfiConverterRustBuffer<GitRebaseS
 
 
 data class GitResolveConflictResult (
-    var `path`: kotlin.String
+    val `path`: kotlin.String
     , 
-    var `remainingBlocks`: kotlin.UInt
+    val `remainingBlocks`: kotlin.UInt
     , 
-    var `staged`: kotlin.Boolean
+    val `staged`: kotlin.Boolean
     , 
-    var `summary`: kotlin.String
+    val `summary`: kotlin.String
     
 ){
     
@@ -25161,19 +25257,19 @@ public object FfiConverterTypeGitResolveConflictResult: FfiConverterRustBuffer<G
 
 
 data class GitStashEntry (
-    var `stashRef`: kotlin.String
+    val `stashRef`: kotlin.String
     , 
-    var `index`: kotlin.UInt
+    val `index`: kotlin.UInt
     , 
-    var `branch`: kotlin.String?
+    val `branch`: kotlin.String?
     , 
-    var `message`: kotlin.String
+    val `message`: kotlin.String
     , 
-    var `oid`: kotlin.String?
+    val `oid`: kotlin.String?
     , 
-    var `shortSha`: kotlin.String?
+    val `shortSha`: kotlin.String?
     , 
-    var `createdAt`: kotlin.String?
+    val `createdAt`: kotlin.String?
     
 ){
     
@@ -25224,7 +25320,7 @@ public object FfiConverterTypeGitStashEntry: FfiConverterRustBuffer<GitStashEntr
 
 
 data class GitStashListResult (
-    var `entries`: List<GitStashEntry>
+    val `entries`: List<GitStashEntry>
     
 ){
     
@@ -25257,13 +25353,13 @@ public object FfiConverterTypeGitStashListResult: FfiConverterRustBuffer<GitStas
 
 
 data class GitStashMutationResult (
-    var `action`: kotlin.String
+    val `action`: kotlin.String
     , 
-    var `stashRef`: kotlin.String?
+    val `stashRef`: kotlin.String?
     , 
-    var `summary`: kotlin.String
+    val `summary`: kotlin.String
     , 
-    var `hadConflicts`: kotlin.Boolean
+    val `hadConflicts`: kotlin.Boolean
     
 ){
     
@@ -25305,19 +25401,19 @@ public object FfiConverterTypeGitStashMutationResult: FfiConverterRustBuffer<Git
 
 
 data class GuardianAssessment (
-    var `riskLevel`: GuardianRiskLevel
+    val `riskLevel`: GuardianRiskLevel
     , 
-    var `decision`: GuardianDecision
+    val `decision`: GuardianDecision
     , 
-    var `confidence`: kotlin.Float
+    val `confidence`: kotlin.Float
     , 
-    var `classifierTier`: kotlin.String
+    val `classifierTier`: kotlin.String
     , 
-    var `reason`: kotlin.String
+    val `reason`: kotlin.String
     , 
-    var `signals`: List<kotlin.String>
+    val `signals`: List<kotlin.String>
     , 
-    var `latencyMs`: kotlin.ULong
+    val `latencyMs`: kotlin.ULong
     
 ){
     
@@ -25368,19 +25464,19 @@ public object FfiConverterTypeGuardianAssessment: FfiConverterRustBuffer<Guardia
 
 
 data class GuardianAuditEntry (
-    var `id`: kotlin.String
+    val `id`: kotlin.String
     , 
-    var `agentId`: kotlin.String
+    val `agentId`: kotlin.String
     , 
-    var `requestId`: kotlin.String
+    val `requestId`: kotlin.String
     , 
-    var `toolName`: kotlin.String
+    val `toolName`: kotlin.String
     , 
-    var `targetSummary`: kotlin.String
+    val `targetSummary`: kotlin.String
     , 
-    var `assessment`: GuardianAssessment
+    val `assessment`: GuardianAssessment
     , 
-    var `decidedAtMs`: kotlin.ULong
+    val `decidedAtMs`: kotlin.ULong
     
 ){
     
@@ -25431,9 +25527,9 @@ public object FfiConverterTypeGuardianAuditEntry: FfiConverterRustBuffer<Guardia
 
 
 data class GuardianConfigSnapshotView (
-    var `config`: GuardianPolicyConfig
+    val `config`: GuardianPolicyConfig
     , 
-    var `recentAudits`: List<GuardianAuditEntry>
+    val `recentAudits`: List<GuardianAuditEntry>
     
 ){
     
@@ -25469,29 +25565,29 @@ public object FfiConverterTypeGuardianConfigSnapshotView: FfiConverterRustBuffer
 
 
 data class GuardianPolicyConfig (
-    var `enabled`: kotlin.Boolean
+    val `enabled`: kotlin.Boolean
     , 
-    var `autoApproveMaxRisk`: GuardianRiskLevel
+    val `autoApproveMaxRisk`: GuardianRiskLevel
     , 
-    var `useAiClassifierForMedium`: kotlin.Boolean
+    val `useAiClassifierForMedium`: kotlin.Boolean
     , 
-    var `classifierTimeoutMs`: kotlin.ULong
+    val `classifierTimeoutMs`: kotlin.ULong
     , 
-    var `allowReadOnlyTools`: kotlin.Boolean
+    val `allowReadOnlyTools`: kotlin.Boolean
     , 
-    var `allowWorkspaceTests`: kotlin.Boolean
+    val `allowWorkspaceTests`: kotlin.Boolean
     , 
-    var `blockedCommandPatterns`: List<kotlin.String>
+    val `blockedCommandPatterns`: List<kotlin.String>
     , 
-    var `trustedCommandPrefixes`: List<kotlin.String>
+    val `trustedCommandPrefixes`: List<kotlin.String>
     , 
-    var `llmTier2Enabled`: kotlin.Boolean
+    val `llmTier2Enabled`: kotlin.Boolean
     , 
-    var `llmProvider`: ProviderKind?
+    val `llmProvider`: ProviderKind?
     , 
-    var `llmModel`: kotlin.String?
+    val `llmModel`: kotlin.String?
     , 
-    var `llmTimeoutMs`: kotlin.ULong
+    val `llmTimeoutMs`: kotlin.ULong
     
 ){
     
@@ -25557,31 +25653,31 @@ public object FfiConverterTypeGuardianPolicyConfig: FfiConverterRustBuffer<Guard
 
 
 data class PermissionRuleRecord (
-    var `id`: kotlin.String
+    val `id`: kotlin.String
     , 
-    var `scopeKind`: PermissionRuleScopeKind
+    val `scopeKind`: PermissionRuleScopeKind
     , 
-    var `projectCwd`: kotlin.String?
+    val `projectCwd`: kotlin.String?
     , 
-    var `provider`: ProviderKind?
+    val `provider`: ProviderKind?
     , 
-    var `toolKind`: PermissionRuleToolKind
+    val `toolKind`: PermissionRuleToolKind
     , 
-    var `patternKind`: PermissionRulePatternKind
+    val `patternKind`: PermissionRulePatternKind
     , 
-    var `pattern`: kotlin.String
+    val `pattern`: kotlin.String
     , 
-    var `decision`: PermissionRuleDecision
+    val `decision`: PermissionRuleDecision
     , 
-    var `source`: PermissionRuleSource
+    val `source`: PermissionRuleSource
     , 
-    var `note`: kotlin.String?
+    val `note`: kotlin.String?
     , 
-    var `createdAt`: Rfc3339Timestamp
+    val `createdAt`: Rfc3339Timestamp
     , 
-    var `lastMatchedAt`: Rfc3339Timestamp?
+    val `lastMatchedAt`: Rfc3339Timestamp?
     , 
-    var `matchCount`: kotlin.ULong
+    val `matchCount`: kotlin.ULong
     
 ){
     
@@ -25650,31 +25746,31 @@ public object FfiConverterTypePermissionRuleRecord: FfiConverterRustBuffer<Permi
 
 
 data class PersonalRouterConfig (
-    var `enabled`: kotlin.Boolean
+    val `enabled`: kotlin.Boolean
     , 
-    var `routerAgentId`: kotlin.String?
+    val `routerAgentId`: kotlin.String?
     , 
-    var `provider`: ProviderKind
+    val `provider`: ProviderKind
     , 
-    var `acpAgentId`: kotlin.String?
+    val `acpAgentId`: kotlin.String?
     , 
-    var `model`: kotlin.String?
+    val `model`: kotlin.String?
     , 
-    var `effort`: ReasoningEffort?
+    val `effort`: ReasoningEffort?
     , 
-    var `cwd`: kotlin.String?
+    val `cwd`: kotlin.String?
     , 
-    var `scope`: RouterScope
+    val `scope`: RouterScope
     , 
-    var `preReviewMode`: RouterPreReviewMode
+    val `preReviewMode`: RouterPreReviewMode
     , 
-    var `shareHostHermesMemory`: kotlin.Boolean
+    val `shareHostHermesMemory`: kotlin.Boolean
     , 
-    var `soulPromptOverride`: kotlin.String?
+    val `soulPromptOverride`: kotlin.String?
     , 
-    var `externalWebhookUrl`: kotlin.String?
+    val `externalWebhookUrl`: kotlin.String?
     , 
-    var `hasExternalWebhookSecret`: kotlin.Boolean
+    val `hasExternalWebhookSecret`: kotlin.Boolean
     
 ){
     
@@ -25743,11 +25839,11 @@ public object FfiConverterTypePersonalRouterConfig: FfiConverterRustBuffer<Perso
 
 
 data class PromptBadge (
-    var `kind`: kotlin.String
+    val `kind`: kotlin.String
     , 
-    var `label`: kotlin.String
+    val `label`: kotlin.String
     , 
-    var `path`: kotlin.String?
+    val `path`: kotlin.String?
     
 ){
     
@@ -25786,29 +25882,29 @@ public object FfiConverterTypePromptBadge: FfiConverterRustBuffer<PromptBadge> {
 
 
 data class PushPreferences (
-    var `enabled`: kotlin.Boolean
+    val `enabled`: kotlin.Boolean
     , 
-    var `notifyPermissionRequired`: kotlin.Boolean
+    val `notifyPermissionRequired`: kotlin.Boolean
     , 
-    var `notifyTurnCompleted`: kotlin.Boolean
+    val `notifyTurnCompleted`: kotlin.Boolean
     , 
-    var `notifyAgentError`: kotlin.Boolean
+    val `notifyAgentError`: kotlin.Boolean
     , 
-    var `notifyGoalFinished`: kotlin.Boolean
+    val `notifyGoalFinished`: kotlin.Boolean
     , 
-    var `notifyTimerFired`: kotlin.Boolean
+    val `notifyTimerFired`: kotlin.Boolean
     , 
-    var `includeMessagePreview`: kotlin.Boolean
+    val `includeMessagePreview`: kotlin.Boolean
     , 
-    var `quietHoursEnabled`: kotlin.Boolean
+    val `quietHoursEnabled`: kotlin.Boolean
     , 
-    var `quietStartHour`: kotlin.UByte
+    val `quietStartHour`: kotlin.UByte
     , 
-    var `quietEndHour`: kotlin.UByte
+    val `quietEndHour`: kotlin.UByte
     , 
-    var `pushGatewayUrl`: kotlin.String?
+    val `pushGatewayUrl`: kotlin.String?
     , 
-    var `hasGatewayAuthToken`: kotlin.Boolean
+    val `hasGatewayAuthToken`: kotlin.Boolean
     
 ){
     
@@ -25874,11 +25970,11 @@ public object FfiConverterTypePushPreferences: FfiConverterRustBuffer<PushPrefer
 
 
 data class PushTestResultView (
-    var `attempted`: kotlin.UInt
+    val `attempted`: kotlin.UInt
     , 
-    var `delivered`: kotlin.UInt
+    val `delivered`: kotlin.UInt
     , 
-    var `detail`: kotlin.String
+    val `detail`: kotlin.String
     
 ){
     
@@ -25917,13 +26013,13 @@ public object FfiConverterTypePushTestResultView: FfiConverterRustBuffer<PushTes
 
 
 data class QueuedPromptView (
-    var `queueId`: kotlin.String
+    val `queueId`: kotlin.String
     , 
-    var `displayText`: kotlin.String
+    val `displayText`: kotlin.String
     , 
-    var `badges`: List<PromptBadge>
+    val `badges`: List<PromptBadge>
     , 
-    var `createdAt`: Rfc3339Timestamp
+    val `createdAt`: Rfc3339Timestamp
     
 ){
     
@@ -25965,11 +26061,11 @@ public object FfiConverterTypeQueuedPromptView: FfiConverterRustBuffer<QueuedPro
 
 
 data class ResolvePermissionsBatchResult (
-    var `resolvedCount`: MobileCount
+    val `resolvedCount`: MobileCount
     , 
-    var `skippedCount`: MobileCount
+    val `skippedCount`: MobileCount
     , 
-    var `skippedReasons`: List<BatchPermissionSkipReason>
+    val `skippedReasons`: List<BatchPermissionSkipReason>
     
 ){
     
@@ -26008,35 +26104,35 @@ public object FfiConverterTypeResolvePermissionsBatchResult: FfiConverterRustBuf
 
 
 data class RouterHostCapabilities (
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `hostName`: kotlin.String
+    val `hostName`: kotlin.String
     , 
-    var `isLocal`: kotlin.Boolean
+    val `isLocal`: kotlin.Boolean
     , 
-    var `online`: kotlin.Boolean
+    val `online`: kotlin.Boolean
     , 
-    var `hermesInstalled`: kotlin.Boolean
+    val `hermesInstalled`: kotlin.Boolean
     , 
-    var `hermesVersion`: kotlin.String?
+    val `hermesVersion`: kotlin.String?
     , 
-    var `hermesHasExistingMemory`: kotlin.Boolean
+    val `hermesHasExistingMemory`: kotlin.Boolean
     , 
-    var `hermesAcpReady`: kotlin.Boolean
+    val `hermesAcpReady`: kotlin.Boolean
     , 
-    var `hermesGatewayRunning`: kotlin.Boolean
+    val `hermesGatewayRunning`: kotlin.Boolean
     , 
-    var `availableProviders`: List<ProviderKind>
+    val `availableProviders`: List<ProviderKind>
     , 
-    var `activeRouterAgentId`: kotlin.String?
+    val `activeRouterAgentId`: kotlin.String?
     , 
-    var `activeRouterStatus`: AgentStatus?
+    val `activeRouterStatus`: AgentStatus?
     , 
-    var `routerEnabled`: kotlin.Boolean
+    val `routerEnabled`: kotlin.Boolean
     , 
-    var `recommendedScore`: kotlin.UByte
+    val `recommendedScore`: kotlin.UByte
     , 
-    var `recommendationReason`: kotlin.String?
+    val `recommendationReason`: kotlin.String?
     
 ){
     
@@ -26111,15 +26207,15 @@ public object FfiConverterTypeRouterHostCapabilities: FfiConverterRustBuffer<Rou
 
 
 data class RouterStatusSnapshot (
-    var `config`: PersonalRouterConfig
+    val `config`: PersonalRouterConfig
     , 
-    var `hostCapabilities`: RouterHostCapabilities
+    val `hostCapabilities`: RouterHostCapabilities
     , 
-    var `routerAgent`: AgentSummary?
+    val `routerAgent`: AgentSummary?
     , 
-    var `managedWorkersCount`: MobileCount
+    val `managedWorkersCount`: MobileCount
     , 
-    var `pendingApprovalsCount`: MobileCount
+    val `pendingApprovalsCount`: MobileCount
     
 ){
     
@@ -26164,13 +26260,13 @@ public object FfiConverterTypeRouterStatusSnapshot: FfiConverterRustBuffer<Route
 
 
 data class SearchMessagesRequest (
-    var `query`: kotlin.String
+    val `query`: kotlin.String
     , 
-    var `hostId`: kotlin.String?
+    val `hostId`: kotlin.String?
     , 
-    var `agentId`: kotlin.String?
+    val `agentId`: kotlin.String?
     , 
-    var `limit`: kotlin.UInt?
+    val `limit`: kotlin.UInt?
     
 ){
     
@@ -26212,11 +26308,11 @@ public object FfiConverterTypeSearchMessagesRequest: FfiConverterRustBuffer<Sear
 
 
 data class SearchMessagesResponse (
-    var `hits`: List<ConversationSearchHit>
+    val `hits`: List<ConversationSearchHit>
     , 
-    var `remoteHostsQueried`: kotlin.UInt
+    val `remoteHostsQueried`: kotlin.UInt
     , 
-    var `remoteHostsFailed`: kotlin.UInt
+    val `remoteHostsFailed`: kotlin.UInt
     
 ){
     
@@ -26255,9 +26351,9 @@ public object FfiConverterTypeSearchMessagesResponse: FfiConverterRustBuffer<Sea
 
 
 data class SessionOutlinePromptView (
-    var `seq`: kotlin.ULong
+    val `seq`: kotlin.ULong
     , 
-    var `preview`: kotlin.String
+    val `preview`: kotlin.String
     
 ){
     
@@ -26293,15 +26389,15 @@ public object FfiConverterTypeSessionOutlinePromptView: FfiConverterRustBuffer<S
 
 
 data class SessionPlanStepView (
-    var `id`: kotlin.String
+    val `id`: kotlin.String
     , 
-    var `title`: kotlin.String
+    val `title`: kotlin.String
     , 
-    var `status`: SessionPlanStepStatus
+    val `status`: SessionPlanStepStatus
     , 
-    var `activeForm`: kotlin.String?
+    val `activeForm`: kotlin.String?
     , 
-    var `updatedSeq`: kotlin.ULong
+    val `updatedSeq`: kotlin.ULong
     
 ){
     
@@ -26346,21 +26442,21 @@ public object FfiConverterTypeSessionPlanStepView: FfiConverterRustBuffer<Sessio
 
 
 data class SessionUsage (
-    var `agentId`: kotlin.String
+    val `agentId`: kotlin.String
     , 
-    var `turns`: kotlin.ULong
+    val `turns`: kotlin.ULong
     , 
-    var `inputTokens`: kotlin.ULong
+    val `inputTokens`: kotlin.ULong
     , 
-    var `outputTokens`: kotlin.ULong
+    val `outputTokens`: kotlin.ULong
     , 
-    var `cacheReadTokens`: kotlin.ULong
+    val `cacheReadTokens`: kotlin.ULong
     , 
-    var `cacheWriteTokens`: kotlin.ULong
+    val `cacheWriteTokens`: kotlin.ULong
     , 
-    var `estimatedCostUsd`: kotlin.Double
+    val `estimatedCostUsd`: kotlin.Double
     , 
-    var `cacheSavingsUsd`: kotlin.Double
+    val `cacheSavingsUsd`: kotlin.Double
     
 ){
     
@@ -26414,19 +26510,19 @@ public object FfiConverterTypeSessionUsage: FfiConverterRustBuffer<SessionUsage>
 
 
 data class StartDagWorkflowRequest (
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `name`: kotlin.String
+    val `name`: kotlin.String
     , 
-    var `cwd`: kotlin.String
+    val `cwd`: kotlin.String
     , 
-    var `steps`: List<DagStepSpec>
+    val `steps`: List<DagStepSpec>
     , 
-    var `defaultProvider`: ProviderKind
+    val `defaultProvider`: ProviderKind
     , 
-    var `defaultMode`: SessionMode
+    val `defaultMode`: SessionMode
     , 
-    var `maxConcurrency`: kotlin.UInt?
+    val `maxConcurrency`: kotlin.UInt?
     
 ){
     
@@ -26477,23 +26573,23 @@ public object FfiConverterTypeStartDagWorkflowRequest: FfiConverterRustBuffer<St
 
 
 data class StartGoalRunRequest (
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `agentId`: kotlin.String
+    val `agentId`: kotlin.String
     , 
-    var `objective`: kotlin.String
+    val `objective`: kotlin.String
     , 
-    var `criteria`: List<kotlin.String>
+    val `criteria`: List<kotlin.String>
     , 
-    var `verifyCommand`: kotlin.String?
+    val `verifyCommand`: kotlin.String?
     , 
-    var `maxIterations`: kotlin.UInt?
+    val `maxIterations`: kotlin.UInt?
     , 
-    var `maxDurationSecs`: kotlin.ULong?
+    val `maxDurationSecs`: kotlin.ULong?
     , 
-    var `replaceExisting`: kotlin.Boolean
+    val `replaceExisting`: kotlin.Boolean
     , 
-    var `dispatchInitialPrompt`: kotlin.Boolean?
+    val `dispatchInitialPrompt`: kotlin.Boolean?
     
 ){
     
@@ -26550,15 +26646,15 @@ public object FfiConverterTypeStartGoalRunRequest: FfiConverterRustBuffer<StartG
 
 
 data class StartMonitorWatchRequest (
-    var `hostId`: kotlin.String
+    val `hostId`: kotlin.String
     , 
-    var `agentId`: kotlin.String
+    val `agentId`: kotlin.String
     , 
-    var `name`: kotlin.String
+    val `name`: kotlin.String
     , 
-    var `kind`: MonitorKind
+    val `kind`: MonitorKind
     , 
-    var `expiresInSecs`: kotlin.ULong?
+    val `expiresInSecs`: kotlin.ULong?
     
 ){
     
@@ -26603,11 +26699,11 @@ public object FfiConverterTypeStartMonitorWatchRequest: FfiConverterRustBuffer<S
 
 
 data class UpdatePushPreferencesRequest (
-    var `preferences`: PushPreferences
+    val `preferences`: PushPreferences
     , 
-    var `gatewayAuthToken`: kotlin.String?
+    val `gatewayAuthToken`: kotlin.String?
     , 
-    var `keepExistingGatewayToken`: kotlin.Boolean
+    val `keepExistingGatewayToken`: kotlin.Boolean
     
 ){
     
@@ -26646,25 +26742,25 @@ public object FfiConverterTypeUpdatePushPreferencesRequest: FfiConverterRustBuff
 
 
 data class UpsertPermissionRuleInput (
-    var `id`: kotlin.String?
+    val `id`: kotlin.String?
     , 
-    var `scopeKind`: PermissionRuleScopeKind
+    val `scopeKind`: PermissionRuleScopeKind
     , 
-    var `projectCwd`: kotlin.String?
+    val `projectCwd`: kotlin.String?
     , 
-    var `provider`: ProviderKind?
+    val `provider`: ProviderKind?
     , 
-    var `toolKind`: PermissionRuleToolKind
+    val `toolKind`: PermissionRuleToolKind
     , 
-    var `patternKind`: PermissionRulePatternKind
+    val `patternKind`: PermissionRulePatternKind
     , 
-    var `pattern`: kotlin.String
+    val `pattern`: kotlin.String
     , 
-    var `decision`: PermissionRuleDecision
+    val `decision`: PermissionRuleDecision
     , 
-    var `source`: PermissionRuleSource
+    val `source`: PermissionRuleSource
     , 
-    var `note`: kotlin.String?
+    val `note`: kotlin.String?
     
 ){
     
@@ -26724,17 +26820,17 @@ public object FfiConverterTypeUpsertPermissionRuleInput: FfiConverterRustBuffer<
 
 
 data class WorkspaceClusterSuggestion (
-    var `targetWorkspaceId`: kotlin.String
+    val `targetWorkspaceId`: kotlin.String
     , 
-    var `targetWorkspaceTitle`: kotlin.String
+    val `targetWorkspaceTitle`: kotlin.String
     , 
-    var `confidence`: kotlin.Float
+    val `confidence`: kotlin.Float
     , 
-    var `reason`: kotlin.String
+    val `reason`: kotlin.String
     , 
-    var `autoApplied`: kotlin.Boolean
+    val `autoApplied`: kotlin.Boolean
     , 
-    var `previousWorkspaceId`: kotlin.String?
+    val `previousWorkspaceId`: kotlin.String?
     
 ){
     
@@ -34988,6 +35084,38 @@ public object FfiConverterOptionalTypeFfiSandboxPolicy: FfiConverterRustBuffer<F
 /**
  * @suppress
  */
+public object FfiConverterOptionalTypeFfiStageTailSegmentPatch: FfiConverterRustBuffer<FfiStageTailSegmentPatch?> {
+    override fun read(buf: ByteBuffer): FfiStageTailSegmentPatch? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeFfiStageTailSegmentPatch.read(buf)
+    }
+
+    override fun allocationSize(value: FfiStageTailSegmentPatch?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeFfiStageTailSegmentPatch.allocationSize(value)
+        }
+    }
+
+    override fun write(value: FfiStageTailSegmentPatch?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeFfiStageTailSegmentPatch.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterOptionalTypeFfiTerminalScreen: FfiConverterRustBuffer<FfiTerminalScreen?> {
     override fun read(buf: ByteBuffer): FfiTerminalScreen? {
         if (buf.get().toInt() == 0) {
@@ -40207,6 +40335,20 @@ public typealias FfiConverterTypeRfc3339Timestamp = FfiConverterString fun `defa
 }
     )
     }
+    
+
+        /**
+         * Marks the calling persistent `>= 2 MiB`-stack worker thread (e.g. an Apple `OrbitCoreExecutor`
+         * lane thread) so `OrbitAppCore::run_mobile_rpc` executes directly in-place with zero per-call
+         * OS thread creation.
+         */ fun `orbitMarkCurrentThreadLargeStack`()
+        = 
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_func_orbit_mark_current_thread_large_stack(
+    
+        _status)
+}
+    
     
  fun `parseMarkdownPreview`(`markdown`: kotlin.String, `streaming`: kotlin.Boolean): List<FfiRichBlock> {
             return FfiConverterSequenceTypeFfiRichBlock.lift(

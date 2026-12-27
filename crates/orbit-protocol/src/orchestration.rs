@@ -217,7 +217,7 @@ pub enum AgentMessageKind {
 }
 
 /// Inline actionable permission metadata embedded in a child-to-parent permission checkpoint notification.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionCheckpointRef {
     pub agent_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

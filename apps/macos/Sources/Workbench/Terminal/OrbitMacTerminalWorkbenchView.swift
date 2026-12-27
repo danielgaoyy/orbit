@@ -710,7 +710,7 @@ struct OrbitMacTerminalWorkbenchView: View {
     @ViewBuilder
     private func searchOverlayBar(palette: OrbitPalette, hostId: String, tab: OrbitMacTerminalTabItem) -> some View {
         let surfaceKey = OrbitTerminalSurfaceRegistry.shared.surfaceKey(hostId: hostId, terminalId: tab.terminalId)
-        let surface = mountedSurfacesByKey[surfaceKey]
+        let surface = mountedSurfacesByKey[surfaceKey].flatMap { $0.isTornDown ? nil : $0 }
             ?? OrbitTerminalSurfaceRegistry.shared.existingSurface(hostId: hostId, terminalId: tab.terminalId)
         let matchCount = surface?.surfaceState.searchMatchCount ?? 0
         let activeIdx = surface?.surfaceState.searchActiveIndex ?? 0

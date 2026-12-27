@@ -8,20 +8,23 @@ use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::ops::Deref;
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+#[cfg(feature = "app-core")]
+use std::sync::RwLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "app-core")]
 use syntect::highlighting::{
     FontStyle, HighlightIterator, HighlightState, Highlighter, Style, Theme, ThemeSet,
 };
+#[cfg(feature = "app-core")]
 use syntect::parsing::{ParseState, ScopeStack, SyntaxSet};
-use syntect::util::LinesWithEndings;
 
 mod diff;
 mod streaming;
 mod terminal;
-#[cfg(test)]
+#[cfg(all(test, feature = "app-core"))]
 mod tests;
 
 pub use diff::*;
@@ -138,6 +141,51 @@ impl HexColor {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    #[inline]
+    const fn hex_nibble(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+
+    /// Packs a `#RRGGBB` color into `0x01RRGGBB` (`0` when empty or non-6-digit hex) so FFI
+    /// bridges transfer token colors in 4 bytes with zero heap `String` allocations while
+    /// distinguishing pure black (`0x0100_0000`) from absent (`0`).
+    #[inline]
+    pub const fn to_packed_rgb_u32(self) -> u32 {
+        if self.len != 7 || self.bytes[0] != b'#' {
+            return 0;
+        }
+        let (Some(r1), Some(r0), Some(g1), Some(g0), Some(b1), Some(b0)) = (
+            Self::hex_nibble(self.bytes[1]),
+            Self::hex_nibble(self.bytes[2]),
+            Self::hex_nibble(self.bytes[3]),
+            Self::hex_nibble(self.bytes[4]),
+            Self::hex_nibble(self.bytes[5]),
+            Self::hex_nibble(self.bytes[6]),
+        ) else {
+            return 0;
+        };
+        let r = ((r1 as u32) << 4) | (r0 as u32);
+        let g = ((g1 as u32) << 4) | (g0 as u32);
+        let b = ((b1 as u32) << 4) | (b0 as u32);
+        0x0100_0000 | (r << 16) | (g << 8) | b
+    }
+
+    #[inline]
+    pub const fn from_packed_rgb_u32(packed: u32) -> Self {
+        if (packed & 0xFF00_0000) == 0 {
+            return Self::EMPTY;
+        }
+        let r = ((packed >> 16) & 0xFF) as u8;
+        let g = ((packed >> 8) & 0xFF) as u8;
+        let b = (packed & 0xFF) as u8;
+        Self::from_rgb(r, g, b)
     }
 }
 
@@ -323,11 +371,13 @@ pub enum RichBlockView {
     HorizontalRule,
 }
 
+#[cfg(feature = "app-core")]
 fn syntax_set_slot() -> &'static RwLock<Option<Arc<SyntaxSet>>> {
     static PS: OnceLock<RwLock<Option<Arc<SyntaxSet>>>> = OnceLock::new();
     PS.get_or_init(|| RwLock::new(None))
 }
 
+#[cfg(feature = "app-core")]
 fn syntax_set_arc() -> Arc<SyntaxSet> {
     if let Ok(guard) = syntax_set_slot().read()
         && let Some(existing) = guard.as_ref()
@@ -348,6 +398,7 @@ fn syntax_set_arc() -> Arc<SyntaxSet> {
 /// Releases the lazily-loaded `syntect` `SyntaxSet` and all compiled `fancy-regex` grammar
 /// engines so idle / memory-pressured clients can return 40–90 MiB to the OS and re-load on demand.
 /// Returns `true` if a loaded `SyntaxSet` was evicted.
+#[cfg(feature = "app-core")]
 pub fn clear_syntax_set_cache() -> bool {
     let evicted = if let Ok(mut guard) = syntax_set_slot().write() {
         guard.take()
@@ -367,11 +418,18 @@ pub fn clear_syntax_set_cache() -> bool {
     evicted.is_some()
 }
 
+#[cfg(not(feature = "app-core"))]
+pub fn clear_syntax_set_cache() -> bool {
+    false
+}
+
+#[cfg(feature = "app-core")]
 fn bundled_theme_set() -> &'static ThemeSet {
     static TS: OnceLock<ThemeSet> = OnceLock::new();
     TS.get_or_init(ThemeSet::load_defaults)
 }
 
+#[cfg(feature = "app-core")]
 fn default_dark_theme() -> Option<&'static Theme> {
     let ts = bundled_theme_set();
     ts.themes
@@ -379,6 +437,7 @@ fn default_dark_theme() -> Option<&'static Theme> {
         .or_else(|| ts.themes.values().next())
 }
 
+#[cfg(feature = "app-core")]
 fn default_light_theme() -> Option<&'static Theme> {
     let ts = bundled_theme_set();
     ts.themes
@@ -388,6 +447,7 @@ fn default_light_theme() -> Option<&'static Theme> {
 }
 
 /// Resolve the bundled `syntect` theme for the given appearance mode.
+#[cfg(feature = "app-core")]
 pub fn syntax_theme(kind: SyntaxThemeKind) -> Option<&'static Theme> {
     match kind {
         SyntaxThemeKind::Dark => default_dark_theme(),
@@ -406,7 +466,8 @@ pub fn default_plain_fg_hex(kind: SyntaxThemeKind) -> &'static str {
 /// Fast plain-token code line builder used when syntax highlighting is disabled or for single
 /// actively typing partial lines.
 fn plain_code_lines(code: &str) -> Vec<HighlightedLineView> {
-    let mut out: Vec<HighlightedLineView> = LinesWithEndings::from(code)
+    let mut out: Vec<HighlightedLineView> = code
+        .split_inclusive('\n')
         .enumerate()
         .map(|(idx, line)| HighlightedLineView {
             line_number: (idx + 1) as u32,
@@ -1031,7 +1092,7 @@ impl StreamingCodeHighlightCache {
     }
 
     fn append_lines_to_entry(entry: &mut StreamingCodeHighlightEntry, delta: &str) {
-        for raw_line in LinesWithEndings::from(delta) {
+        for raw_line in delta.split_inclusive('\n') {
             let line_num = u32::try_from(entry.lines.len().saturating_add(1)).unwrap_or(u32::MAX);
             let trimmed = raw_line.trim_end_matches(&['\r', '\n'][..]);
             let can_highlight = entry.lines.len() < entry.max_lines
@@ -1282,6 +1343,7 @@ fn plain_line_tokens(trimmed_line: &str) -> Vec<HighlightedTokenView> {
     }]
 }
 
+#[cfg(feature = "app-core")]
 fn resolve_syntax_for_lang<'a>(
     ps: &'a SyntaxSet,
     lang_token: &str,
@@ -1299,11 +1361,13 @@ fn resolve_syntax_for_lang<'a>(
     }
 }
 
+#[cfg(feature = "app-core")]
 type DualThemeStyleKey = ((u8, u8, u8), (u8, u8, u8), bool, bool);
 
 /// Stream-merge dual-theme `syntect` token iterators into coalesced [`HighlightedTokenView`] spans
 /// with zero intermediate `Vec<(Style, &str)>` allocations. Compares `(dark_rgb, light_rgb, bold, italic)`
 /// tuples BEFORE formatting hex strings so adjacent identical-style runs perform zero hex allocations.
+#[cfg(feature = "app-core")]
 fn merge_dual_theme_iters<'a>(
     mut dark_iter: impl Iterator<Item = (Style, &'a str)>,
     mut light_iter: impl Iterator<Item = (Style, &'a str)>,
@@ -1381,6 +1445,7 @@ fn merge_dual_theme_iters<'a>(
 }
 
 /// Shared single-grammar, dual-theme (`base16-ocean.dark` + `InspiredGitHub`) `syntect` line highlighter.
+#[cfg(feature = "app-core")]
 struct DualThemeLineHighlighter<'a> {
     ps: Arc<SyntaxSet>,
     parse_state: ParseState,
@@ -1390,6 +1455,7 @@ struct DualThemeLineHighlighter<'a> {
     light_state: HighlightState,
 }
 
+#[cfg(feature = "app-core")]
 impl<'a> DualThemeLineHighlighter<'a> {
     fn new(lang_token: &str) -> Option<Self> {
         let (dark_theme, light_theme) = default_dark_theme().zip(default_light_theme())?;
@@ -1420,6 +1486,20 @@ impl<'a> DualThemeLineHighlighter<'a> {
             }
             Err(_) => plain_line_tokens(trimmed_line),
         }
+    }
+}
+
+#[cfg(not(feature = "app-core"))]
+struct DualThemeLineHighlighter<'a>(std::marker::PhantomData<&'a ()>);
+
+#[cfg(not(feature = "app-core"))]
+impl<'a> DualThemeLineHighlighter<'a> {
+    fn new(_lang_token: &str) -> Option<Self> {
+        None
+    }
+
+    fn highlight_line(&mut self, _raw_line: &str, trimmed_line: &str) -> Vec<HighlightedTokenView> {
+        plain_line_tokens(trimmed_line)
     }
 }
 
@@ -1636,7 +1716,7 @@ pub(crate) fn highlight_code_lines_capped_arc(
     let mut out = Vec::with_capacity(total_lines);
 
     let mut highlighted_bytes: usize = 0;
-    for (idx, line) in LinesWithEndings::from(code).enumerate() {
+    for (idx, line) in code.split_inclusive('\n').enumerate() {
         let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
         let within_budget = idx < max_highlighted_lines
             && line.len() <= MAX_HIGHLIGHT_LINE_BYTES
@@ -2719,4 +2799,20 @@ fn parse_html_media_tag_with_context(
         .unwrap_or_default();
     let kind = classify_markdown_media_kind(&src, default_kind);
     Some((src, alt, kind))
+}
+
+#[cfg(all(test, not(feature = "app-core")))]
+mod no_app_core_tests {
+    use super::*;
+
+    #[test]
+    fn markdown_and_plain_code_fallback_work_without_app_core_syntect() {
+        assert!(!clear_syntax_set_cache());
+        let blocks = parse_markdown_blocks("Hello\n\n```rust\nfn main() {}\n```\n", false);
+        assert_eq!(blocks.len(), 2);
+        let highlighted = highlight_workspace_code_capped("rust", "fn main() {}\nlet x = 1;\n", 10);
+        assert_eq!(highlighted.total_lines, 2);
+        assert_eq!(highlighted.lines.len(), 2);
+        assert_eq!(highlighted.lines[0].tokens[0].text, "fn main() {}");
+    }
 }

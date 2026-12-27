@@ -254,9 +254,11 @@ impl OrbitStore {
         db_path: Option<std::path::PathBuf>,
         exclusive_lock: Option<crate::OrbitDbLock>,
         read_pool_size: usize,
-        cache_size_kib: i64,
+        write_cache_size_kib: i64,
+        read_cache_size_kib: i64,
     ) -> Result<Self, StoreError> {
-        let cache_size_kib = cache_size_kib.clamp(512, 64_000);
+        let cache_size_kib = write_cache_size_kib.clamp(512, 64_000);
+        let read_cache_size_kib = read_cache_size_kib.clamp(512, 64_000);
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
         let mmap_bytes = if db_path.is_some() {
             crate::SQLITE_MMAP_SIZE_BYTES
@@ -882,10 +884,8 @@ impl OrbitStore {
                 ON client_replica_events(host_id, agent_id, coalesce_key, seq);
             CREATE INDEX IF NOT EXISTS idx_replica_agent_seq
                 ON client_replica_events(agent_id, seq);
-            CREATE INDEX IF NOT EXISTS idx_replica_agent_type_seq
-                ON client_replica_events(agent_id, event_type, seq);
-            CREATE INDEX IF NOT EXISTS idx_replica_agent_coalesce_seq
-                ON client_replica_events(agent_id, coalesce_key, seq);
+            DROP INDEX IF EXISTS idx_replica_agent_type_seq;
+            DROP INDEX IF EXISTS idx_replica_agent_coalesce_seq;
             CREATE INDEX IF NOT EXISTS idx_replica_cursors_agent_id
                 ON client_replica_cursors(agent_id);
             CREATE INDEX IF NOT EXISTS idx_client_projects_host_id
@@ -1215,7 +1215,7 @@ impl OrbitStore {
             Some(p) if p != Path::new(":memory:") => Some(ReadPool::open_with_config(
                 p,
                 read_pool_size,
-                cache_size_kib,
+                read_cache_size_kib,
             )?),
             _ => None,
         };

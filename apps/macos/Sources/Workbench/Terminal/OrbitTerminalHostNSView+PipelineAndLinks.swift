@@ -56,7 +56,7 @@ extension OrbitTerminalHostNSView {
         let writerTask = Task(priority: .userInitiated) {
             for await data in stream {
                 if Task.isCancelled { break }
-                await OrbitCoreExecutor.shared.run(lane: .userInteractive) {
+                await OrbitCoreExecutor.shared.run(lane: .terminalInput) {
                     var delivered = false
                     if !remoteTerminalId.isEmpty {
                         delivered = (try? desktop.writeTerminalInputByIdBytes(

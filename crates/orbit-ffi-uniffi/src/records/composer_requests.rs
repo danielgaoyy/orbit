@@ -295,6 +295,12 @@ pub struct FfiAgentStageDeltaRequest {
     pub since_aux_revision: Option<u64>,
     pub turn_limit: Option<u32>,
     pub since_window_start_turn_index: Option<u32>,
+    #[uniffi(default = None)]
+    pub known_tail_turn_key: Option<String>,
+    #[uniffi(default = None)]
+    pub known_tail_live_segment_count: Option<u32>,
+    #[uniffi(default = None)]
+    pub known_tail_display_segment_count: Option<u32>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]

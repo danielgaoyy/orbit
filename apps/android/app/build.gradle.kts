@@ -107,6 +107,10 @@ kotlin {
     }
 }
 
+composeCompiler {
+    stabilityConfigurationFiles.add(layout.projectDirectory.file("compose_compiler_config.conf"))
+}
+
 dependencies {
     implementation("com.google.firebase:firebase-messaging:24.1.2")
     implementation(libs.androidx.core.ktx)

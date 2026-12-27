@@ -11410,3 +11410,264 @@ fn single_tx_timeline_append_with_shim_cursor_and_idle_maintenance() {
         1
     );
 }
+
+#[test]
+fn wave2_store_optimizations_recursive_subagents_fts_running_skip_and_idle_orphan_sweep() {
+    let store = OrbitStore::open_in_memory().expect("open store");
+    let now = Utc::now();
+    let ws = WorkspaceSummary {
+        workspace_id: "ws_w2".into(),
+        title: "Wave2".into(),
+        cwd: "/tmp/w2".into(),
+        git_branch: Some("main".into()),
+        is_worktree: false,
+        updated_at: now,
+        source_cwd: None,
+        base_ref: None,
+        parent_workspace_id: None,
+        archived_at: None,
+        background: false,
+        setup_status: orbit_protocol::WorkspaceSetupStatus::Idle,
+        mission_goal: None,
+        project_root: None,
+        board_revision: 0,
+        title_locked: false,
+        auto_clustered: false,
+        is_curated: false,
+    };
+    store.upsert_workspace(&ws).expect("upsert ws");
+
+    let mk_ag = |id: &str, parent: Option<&str>, tier: &str| -> AgentSummary {
+        let mut labels = std::collections::HashMap::new();
+        labels.insert(orbit_protocol::LABEL_SESSION_TIER.into(), tier.into());
+        AgentSummary {
+            agent_id: id.into(),
+            workspace_id: "ws_w2".into(),
+            cwd: "/tmp/w2".into(),
+            title: id.into(),
+            provider: ProviderKind::Codex,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: SessionMode::FullAccess,
+            status: AgentStatus::Idle,
+            parent_agent_id: parent.map(str::to_string),
+            parent_host_id: None,
+            latest_seq: 0,
+            timeline_epoch: 1,
+            created_at: now,
+            updated_at: now,
+            archived_at: None,
+            background: false,
+            auto_archive: false,
+            profile_id: None,
+            labels,
+            attention: AttentionState::None,
+            last_activity_at: Some(now),
+            last_human_prompt_at: None,
+            queued_prompts: Vec::new(),
+            read_seq: 0,
+            is_pinned: false,
+            pinned_order: 0,
+            handle: None,
+            cluster_suggestion: None,
+            task_summary: None,
+            forked_from_agent_id: None,
+            forked_at_seq: None,
+            acp_agent_id: None,
+            has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
+            foreground_phase: None,
+        }
+    };
+
+    // 1. Recursive CTE descendant subagents: includes sub_1 -> sub_2, excludes detached_conv -> sub_under_detached
+    store
+        .upsert_agent(
+            &mk_ag("ag_root", None, orbit_protocol::SESSION_TIER_CONVERSATION),
+            None,
+        )
+        .expect("root");
+    store
+        .upsert_agent(
+            &mk_ag(
+                "ag_sub_1",
+                Some("ag_root"),
+                orbit_protocol::SESSION_TIER_SUBAGENT,
+            ),
+            None,
+        )
+        .expect("sub1");
+    store
+        .upsert_agent(
+            &mk_ag(
+                "ag_sub_2",
+                Some("ag_sub_1"),
+                orbit_protocol::SESSION_TIER_SUBAGENT,
+            ),
+            None,
+        )
+        .expect("sub2");
+    store
+        .upsert_agent(
+            &mk_ag(
+                "ag_detached",
+                Some("ag_root"),
+                orbit_protocol::SESSION_TIER_CONVERSATION,
+            ),
+            None,
+        )
+        .expect("detached");
+    store
+        .upsert_agent(
+            &mk_ag(
+                "ag_sub_under_detached",
+                Some("ag_detached"),
+                orbit_protocol::SESSION_TIER_SUBAGENT,
+            ),
+            None,
+        )
+        .expect("sub_under_detached");
+
+    let desc = store
+        .list_local_descendant_subagents("ag_root")
+        .expect("list descendants");
+    let desc_ids: Vec<&str> = desc.iter().map(|a| a.agent_id.as_str()).collect();
+    assert_eq!(desc_ids, vec!["ag_sub_1", "ag_sub_2"]);
+
+    // 2. Running tool call skips FTS5 insertion; settling to Completed indexes cleanly once.
+    let _running_ev = store
+        .append_timeline_event(
+            "ag_root",
+            1,
+            Some("t1"),
+            TimelinePayload::ToolCall {
+                call_id: "call_fts_opt".into(),
+                status: ToolCallStatus::Running,
+                detail: ToolCallDetail::Shell {
+                    command: "echo unique_wave2_fts_probe".into(),
+                    cwd: None,
+                    exit_code: None,
+                    output_preview: None,
+                },
+                background_task: None,
+            },
+        )
+        .expect("append running tool");
+    assert!(
+        store
+            .search_daemon_messages_scoped("unique_wave2_fts_probe", Some("ag_root"), 5)
+            .expect("search while running")
+            .is_empty(),
+        "transient Running tool call must not write into FTS5"
+    );
+    let settled_ev = store
+        .append_timeline_event(
+            "ag_root",
+            1,
+            Some("t1"),
+            TimelinePayload::ToolCall {
+                call_id: "call_fts_opt".into(),
+                status: ToolCallStatus::Completed,
+                detail: ToolCallDetail::Shell {
+                    command: "echo unique_wave2_fts_probe".into(),
+                    cwd: None,
+                    exit_code: Some(0),
+                    output_preview: Some("done".into()),
+                },
+                background_task: None,
+            },
+        )
+        .expect("settle tool");
+    let hits = store
+        .search_daemon_messages_scoped("unique_wave2_fts_probe", Some("ag_root"), 5)
+        .expect("search after completion");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].seq, settled_ev.seq);
+
+    // 2b. Simulate a legacy pre-v0.16.17 Running tool call already present in `timeline_events_fts`
+    // and ensure deleting/settling it cleans up FTS5 without SQLITE_CORRUPT_VTAB.
+    let legacy_ev = store
+        .append_timeline_event(
+            "ag_root",
+            1,
+            Some("t1"),
+            TimelinePayload::ToolCall {
+                call_id: "call_legacy_running".into(),
+                status: ToolCallStatus::Running,
+                detail: ToolCallDetail::Shell {
+                    command: "echo legacy_preindexed_running_probe".into(),
+                    cwd: None,
+                    exit_code: None,
+                    output_preview: None,
+                },
+                background_task: None,
+            },
+        )
+        .expect("append legacy running");
+    store
+        .execute_raw_sql_batch(&format!(
+            "INSERT INTO timeline_events_fts (rowid, agent_id, body, cjk_tokens)
+             VALUES ({}, 'ag_root', 'echo legacy_preindexed_running_probe', '');",
+            legacy_ev.seq
+        ))
+        .expect("seed legacy fts entry");
+    store
+        .append_timeline_event(
+            "ag_root",
+            1,
+            Some("t1"),
+            TimelinePayload::ToolCall {
+                call_id: "call_legacy_running".into(),
+                status: ToolCallStatus::Completed,
+                detail: ToolCallDetail::Shell {
+                    command: "echo legacy_settled_probe".into(),
+                    cwd: None,
+                    exit_code: Some(0),
+                    output_preview: None,
+                },
+                background_task: None,
+            },
+        )
+        .expect("settle legacy running");
+    assert!(
+        store
+            .search_daemon_messages_scoped("legacy_preindexed_running_probe", Some("ag_root"), 5)
+            .expect("old legacy token removed cleanly")
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .search_daemon_messages_scoped("legacy_settled_probe", Some("ag_root"), 5)
+            .expect("new settled token indexed")
+            .len(),
+        1
+    );
+
+    // 3. `idx_psub_events_updated` range seek & orphan sweep in `run_idle_maintenance`
+    store
+        .append_provider_subagent_event(
+            "ag_orphan_deleted",
+            "ps_1",
+            TimelinePayload::Notice {
+                level: "info".into(),
+                message: "orphan".into(),
+            },
+        )
+        .expect("seed orphan psub event");
+    assert_eq!(
+        store
+            .provider_subagent_event_count("ag_orphan_deleted", "ps_1")
+            .expect("count before"),
+        1
+    );
+    store.run_idle_maintenance(500);
+    assert_eq!(
+        store
+            .provider_subagent_event_count("ag_orphan_deleted", "ps_1")
+            .expect("count after idle maintenance"),
+        0,
+        "run_idle_maintenance must prune orphan provider_subagent_events"
+    );
+}

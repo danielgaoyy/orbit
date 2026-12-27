@@ -2621,15 +2621,21 @@ private fun buildStagePreviewHighlightedLine(
     fallbackFg: Color,
 ): AnnotatedString = buildAnnotatedString {
     line.tokens.forEach { tok ->
-        val lightHex = tok.lightFgHex
-        val rawHex = if (!isDark && !lightHex.isNullOrBlank()) {
-            lightHex
+        val packed = if (!isDark && tok.lightFgRgb != 0u) tok.lightFgRgb else tok.fgRgb
+        val tokenColor = if (packed != 0u) {
+            packedRgbToComposeColor(packed)
         } else {
-            tok.fgHex
+            val lightHex = tok.lightFgHex
+            val rawHex = if (!isDark && !lightHex.isNullOrBlank()) {
+                lightHex
+            } else {
+                tok.fgHex
+            }
+            parseStageHighlightHex(rawHex, fallbackFg)
         }
         pushStyle(
             SpanStyle(
-                color = parseStageHighlightHex(rawHex, fallbackFg),
+                color = tokenColor,
                 fontWeight = if (tok.bold) FontWeight.SemiBold else FontWeight.Normal,
                 fontStyle = if (tok.italic) FontStyle.Italic else FontStyle.Normal,
             ),

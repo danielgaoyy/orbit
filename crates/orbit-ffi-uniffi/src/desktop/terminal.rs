@@ -218,10 +218,12 @@ impl OrbitDesktopCore {
         if bytes.is_empty() {
             return Ok(());
         }
-        self.rpc_ok(
-            self.inner
-                .write_terminal_input_slot_checked(host, slot, &bytes),
-        )
+        let host_owned = host.to_string();
+        let core = Arc::clone(&self.inner);
+        self.rpc_ok_static(async move {
+            core.write_terminal_input_slot_checked(&host_owned, slot, &bytes)
+                .await
+        })
     }
 
     /// Write raw PTY input bytes addressed by `(host_id, terminal_id)`, auto-attaching a known
@@ -241,12 +243,12 @@ impl OrbitDesktopCore {
         if bytes.is_empty() {
             return Ok(());
         }
-        self.rpc_ok(write_terminal_input_by_id_bytes_impl(
-            &self.inner,
-            host,
-            tid,
-            &bytes,
-        ))
+        let host_owned = host.to_string();
+        let tid_owned = tid.to_string();
+        let core = Arc::clone(&self.inner);
+        self.rpc_ok_static(async move {
+            write_terminal_input_by_id_bytes_impl(&core, &host_owned, &tid_owned, &bytes).await
+        })
     }
 
     /// Propagate viewport dimensions (`cols x rows`) addressed by `(host_id, terminal_id)`.

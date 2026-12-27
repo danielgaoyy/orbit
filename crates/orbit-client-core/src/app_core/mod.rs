@@ -133,6 +133,32 @@ const KV_PENDING_MESH_MIGRATIONS: &str = "orbit_pending_mesh_migrations_v1";
 const MESH_RECONCILE_DEBOUNCE_MS: u64 = 350;
 const MESH_AUTH_HEAL_COOLDOWN_SECS: u64 = 15;
 
+pub(super) struct InFlightOutboxEnqueueGuard<'a> {
+    core: &'a OrbitAppCore,
+    host_ids: Vec<String>,
+}
+
+impl<'a> InFlightOutboxEnqueueGuard<'a> {
+    pub(super) fn new(core: &'a OrbitAppCore, host_ids: Vec<String>) -> Self {
+        Self { core, host_ids }
+    }
+}
+
+impl Drop for InFlightOutboxEnqueueGuard<'_> {
+    fn drop(&mut self) {
+        if self.host_ids.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.core.hosts.write() {
+            for hid in &self.host_ids {
+                if let Some(h) = guard.get_mut(hid) {
+                    h.in_flight_outbox_enqueues = h.in_flight_outbox_enqueues.saturating_sub(1);
+                }
+            }
+        }
+    }
+}
+
 #[macro_use]
 mod rpc_mux;
 mod attachments;
@@ -572,6 +598,22 @@ impl Drop for MobileLargeStackPoolGuard {
         let prev = self.0;
         IN_MOBILE_LARGE_STACK_POOL.with(|flag| flag.set(prev));
     }
+}
+
+/// Permanently marks the current worker thread as owning a `>= 2 MiB` stack (e.g. a dedicated
+/// Apple `OrbitCoreExecutor` lane thread configured with `Thread.stackSize = 2 MiB`) so
+/// [`OrbitAppCore::run_mobile_rpc`] polls futures in-place with zero per-RPC OS thread spawns.
+pub fn mark_current_thread_has_large_stack() {
+    IN_MOBILE_LARGE_STACK_POOL.with(|flag| flag.set(true));
+}
+
+pub(crate) fn default_effective_provider_catalogs()
+-> &'static [orbit_protocol::ProviderModelCatalog] {
+    static DEFAULT_CATALOGS: std::sync::OnceLock<Vec<orbit_protocol::ProviderModelCatalog>> =
+        std::sync::OnceLock::new();
+    DEFAULT_CATALOGS
+        .get_or_init(|| crate::catalog::effective_provider_catalogs(&[]))
+        .as_slice()
 }
 
 /// Owns the backing multi-thread Tokio runtime and shuts it down cleanly without panicking
@@ -1738,17 +1780,28 @@ impl OrbitAppCore {
         let state = guard.get(host_id)?;
         let prefs_guard = self.thread_prefs.read().ok();
         let active_subagent_parents = collect_parents_with_running_subagents(&guard);
+        let active_parents_for_host: std::collections::HashSet<&str> = active_subagent_parents
+            .iter()
+            .filter_map(|(hid, aid)| (hid == host_id).then_some(aid.as_str()))
+            .collect();
+        let prefs_for_host: std::collections::HashMap<&str, &ClientThreadPref> = prefs_guard
+            .as_ref()
+            .map(|p| {
+                p.iter()
+                    .filter_map(|((hid, aid), pref)| {
+                        (hid == host_id).then_some((aid.as_str(), pref))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let armed_timer_agents = collect_agents_with_armed_timers(state);
         let active_goal_agents = collect_agents_with_active_goals(state);
         let mut agents: Vec<AgentCardView> = state
             .agents
             .values()
             .map(|a| {
-                let pref = prefs_guard
-                    .as_ref()
-                    .and_then(|p| p.get(&(host_id.to_string(), a.agent_id.clone())));
-                let has_running_subagents =
-                    active_subagent_parents.contains(&(host_id.to_string(), a.agent_id.clone()));
+                let pref = prefs_for_host.get(a.agent_id.as_str()).copied();
+                let has_running_subagents = active_parents_for_host.contains(a.agent_id.as_str());
                 let has_armed_cond_timer = armed_timer_agents.contains(&a.agent_id);
                 let has_active_goal = active_goal_agents.contains(&a.agent_id);
                 let mut card = agent_to_card_view_with_async_state(
@@ -1763,6 +1816,13 @@ impl OrbitAppCore {
             })
             .collect();
         agents.sort_by(crate::sidebar::compare_agent_cards_by_recent_human_prompt);
+        let provider_catalogs = if let Some(ref cached) = state.cached_effective_provider_catalogs {
+            (**cached).clone()
+        } else if state.provider_catalogs.is_empty() {
+            default_effective_provider_catalogs().to_vec()
+        } else {
+            crate::catalog::effective_provider_catalogs(&state.provider_catalogs)
+        };
         Some(HostDetailView {
             revision: rev,
             host: state.to_card(),
@@ -1774,9 +1834,7 @@ impl OrbitAppCore {
             last_created_agent_id: state.last_created_agent_id.clone(),
             replaced_optimistic_agents: state.replaced_optimistic_agents.clone(),
             quotas: state.quotas.clone(),
-            provider_catalogs: crate::catalog::effective_provider_catalogs(
-                &state.provider_catalogs,
-            ),
+            provider_catalogs,
             terminals: state.terminals.clone(),
             active_terminal_id: state.active_terminal_id.clone(),
             active_terminal_slot: state.active_terminal_slot,
@@ -3690,6 +3748,28 @@ impl OrbitAppCore {
             return self.runtime.block_on(fut);
         }
         self.runtime.block_on(rpc)
+    }
+
+    /// Drive a `'static` bridge RPC directly on `OrbitAppCore`'s existing `2 MiB`-stack
+    /// multi-thread Tokio runtime without spawning a transient OS thread per call.
+    /// Returns `Err` cleanly (never panicking across FFI) if the Tokio runtime shuts down mid-RPC.
+    pub fn try_run_mobile_rpc_static<F>(&self, rpc: F) -> Result<F::Output, String>
+    where
+        F: std::future::Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        if IN_MOBILE_LARGE_STACK_POOL.with(std::cell::Cell::get) {
+            return Ok(self.runtime.block_on(rpc));
+        }
+        let on_tokio = tokio::runtime::Handle::try_current().is_ok();
+        if !on_tokio {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            self.runtime.spawn(async move {
+                let _ = tx.send(rpc.await);
+            });
+            return rx.recv().map_err(|_| "Tokio runtime shut down".to_string());
+        }
+        Ok(self.run_mobile_rpc(rpc))
     }
 
     /// Poll a lightweight, bounded-stack future (such as `TerminalBinaryReceiver::recv_chunk` +

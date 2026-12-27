@@ -67,6 +67,79 @@ export const PENDING_DRAFT_CREATE_TTL_MS = 30_000;
 export const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 export const MAX_FILE_CACHE_ENTRIES = 20;
 export const MAX_FILE_CACHE_BYTES = 64 * 1024 * 1024;
+export const MAX_GIT_REVIEW_CACHE_ENTRIES = 24;
+export const MAX_WORKSPACE_FILES_CACHE_ENTRIES = 24;
+export const MAX_SESSION_TELEMETRY_ENTRIES = 96;
+
+/**
+ * Bound a string-keyed dictionary to at most `maxEntries` entries in insertion order
+ * (promoting `touchedKey` to most-recent and preserving any `pinnedKeys`).
+ */
+export function capRecordEntries<T>(
+  rec: Record<string, T>,
+  maxEntries: number,
+  touchedKey?: string | null,
+  pinnedKeys?: ReadonlySet<string>,
+): Record<string, T> {
+  const keys = Object.keys(rec);
+  if (keys.length <= maxEntries) {
+    return rec;
+  }
+  const out: Record<string, T> = {};
+  const excess = keys.length - maxEntries;
+  let evicted = 0;
+  for (const k of keys) {
+    if (
+      evicted < excess &&
+      k !== touchedKey &&
+      !(pinnedKeys && pinnedKeys.has(k))
+    ) {
+      evicted += 1;
+      continue;
+    }
+    if (k !== touchedKey) {
+      out[k] = rec[k];
+    }
+  }
+  if (touchedKey && Object.prototype.hasOwnProperty.call(rec, touchedKey)) {
+    out[touchedKey] = rec[touchedKey];
+  }
+  return out;
+}
+
+/**
+ * Structural comparator for `hostDetails` slices consumed by `FleetSidebar` & `TopBar`:
+ * ignores `HostDetailView.revision` / `quotas` / `terminals` / `artifacts` / `schedules`
+ * heartbeats whenever all sidebar/navigation-relevant stabilized sub-fields are `===`.
+ */
+export function areSidebarHostDetailsEqual(
+  a: Record<string, HostDetailView>,
+  b: Record<string, HostDetailView>,
+): boolean {
+  if (a === b) return true;
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i += 1) {
+    const k = keysA[i];
+    const da = a[k];
+    const db = b[k];
+    if (!db) return false;
+    if (da === db) continue;
+    if (
+      da.host !== db.host ||
+      da.agents !== db.agents ||
+      da.workspaces !== db.workspaces ||
+      da.discovered_projects !== db.discovered_projects ||
+      da.git_repos_by_cwd !== db.git_repos_by_cwd ||
+      da.provider_subagents !== db.provider_subagents ||
+      da.workspace_organize_status !== db.workspace_organize_status
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
 
 export function resolveFleetTargetVersion(
   appVersion: string | null | undefined,

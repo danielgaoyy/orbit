@@ -26,11 +26,21 @@ ffi_from_struct!(HighlightedTokenView => FfiHighlightedToken |v| {
     bold,
     italic,
     light_fg_hex: (!v.light_fg_hex.is_empty()).then(|| v.light_fg_hex.to_string()),
+    fg_rgb: v.fg_hex.to_packed_rgb_u32(),
+    light_fg_rgb: v.light_fg_hex.to_packed_rgb_u32(),
 });
 ffi_from_struct!(FfiHighlightedToken => HighlightedTokenView |v| {
     text,
-    fg_hex: v.fg_hex.into(),
-    light_fg_hex: v.light_fg_hex.map(Into::into).unwrap_or_default(),
+    fg_hex: if v.fg_rgb != 0 {
+        orbit_client_core::render::HexColor::from_packed_rgb_u32(v.fg_rgb)
+    } else {
+        v.fg_hex.into()
+    },
+    light_fg_hex: if v.light_fg_rgb != 0 {
+        orbit_client_core::render::HexColor::from_packed_rgb_u32(v.light_fg_rgb)
+    } else {
+        v.light_fg_hex.map(Into::into).unwrap_or_default()
+    },
     bold,
     italic
 });

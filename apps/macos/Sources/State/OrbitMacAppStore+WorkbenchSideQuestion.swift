@@ -18,19 +18,76 @@ extension OrbitMacAppStore {
         return "\(hostId)::\(cleanAgent)::\(cleanThread.isEmpty ? "default" : cleanThread)"
     }
 
+    private func scheduleSideQuestionDeltaFlushIfNeeded(storageKey: String) {
+        guard workbench.sideQuestionFlushTaskByThreadKey[storageKey] == nil else { return }
+        let token = (workbench.sideQuestionFlushTokenByThreadKey[storageKey] ?? 0) &+ 1
+        workbench.sideQuestionFlushTokenByThreadKey[storageKey] = token
+        workbench.sideQuestionFlushTaskByThreadKey[storageKey] = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: 32_000_000)
+            } catch {
+                return
+            }
+            guard let self,
+                  !Task.isCancelled,
+                  self.workbench.sideQuestionFlushTokenByThreadKey[storageKey] == token else { return }
+            self.workbench.sideQuestionFlushTaskByThreadKey.removeValue(forKey: storageKey)
+            self.flushPendingScopedSideQuestionDeltas(storageKey: storageKey)
+        }
+    }
+
     private func flushPendingScopedSideQuestionDeltas(storageKey: String) {
-        guard let pending = workbench.sideQuestionDeltaPendingByThreadKey.removeValue(forKey: storageKey),
-              !pending.isEmpty else { return }
-        var list = ui.sideQuestionsByThreadKey[storageKey] ?? []
-        var changed = false
-        for (id, chunk) in pending {
-            if let idx = list.firstIndex(where: { $0.id == id }) {
-                list[idx].text.append(chunk)
-                changed = true
+        let pendingText = workbench.sideQuestionDeltaPendingByThreadKey.removeValue(forKey: storageKey)
+        let pendingThinking = workbench.sideQuestionThinkingPendingByThreadKey.removeValue(forKey: storageKey)
+
+        var didMutate = false
+        if let pendingThinking, !pendingThinking.isEmpty {
+            for (entryId, chunk) in pendingThinking where !chunk.isEmpty {
+                var steps = ui.sideQuestionStepsByEntryId[entryId] ?? []
+                let thinkingStepId = "\(entryId)::thinking"
+                if let idx = steps.firstIndex(where: { $0.id == thinkingStepId || $0.id == "thinking" }) {
+                    let prev = steps[idx]
+                    steps[idx] = OrbitSideQuestionTraceStep(
+                        id: prev.id,
+                        kind: "thinking",
+                        label: OrbitL10n.tr("Thinking"),
+                        detail: (prev.detail ?? "") + chunk,
+                        isRunning: true,
+                        isError: false
+                    )
+                } else {
+                    steps.append(
+                        OrbitSideQuestionTraceStep(
+                            id: thinkingStepId,
+                            kind: "thinking",
+                            label: OrbitL10n.tr("Thinking"),
+                            detail: chunk,
+                            isRunning: true,
+                            isError: false
+                        )
+                    )
+                }
+                updateSideQuestionEntrySteps(steps, entryId: entryId, storageKey: storageKey)
+                didMutate = true
             }
         }
-        if changed {
-            ui.sideQuestionsByThreadKey[storageKey] = list
+
+        if let pendingText, !pendingText.isEmpty {
+            var list = ui.sideQuestionsByThreadKey[storageKey] ?? []
+            var listChanged = false
+            for (id, chunk) in pendingText {
+                if let idx = list.firstIndex(where: { $0.id == id }) {
+                    list[idx].text.append(chunk)
+                    listChanged = true
+                }
+            }
+            if listChanged {
+                ui.sideQuestionsByThreadKey[storageKey] = list
+                didMutate = true
+            }
+        }
+
+        if didMutate {
             mirrorActiveLegacySideQuestionIfNeeded(storageKey: storageKey)
         }
     }
@@ -402,23 +459,7 @@ extension OrbitMacAppStore {
             var bucket = workbench.sideQuestionDeltaPendingByThreadKey[storageKey] ?? [:]
             bucket[assistantId, default: ""].append(textDelta)
             workbench.sideQuestionDeltaPendingByThreadKey[storageKey] = bucket
-
-            if workbench.sideQuestionFlushTaskByThreadKey[storageKey] == nil {
-                let token = (workbench.sideQuestionFlushTokenByThreadKey[storageKey] ?? 0) &+ 1
-                workbench.sideQuestionFlushTokenByThreadKey[storageKey] = token
-                workbench.sideQuestionFlushTaskByThreadKey[storageKey] = Task { @MainActor [weak self] in
-                    do {
-                        try await Task.sleep(nanoseconds: 32_000_000)
-                    } catch {
-                        return
-                    }
-                    guard let self,
-                          !Task.isCancelled,
-                          self.workbench.sideQuestionFlushTokenByThreadKey[storageKey] == token else { return }
-                    self.workbench.sideQuestionFlushTaskByThreadKey.removeValue(forKey: storageKey)
-                    self.flushPendingScopedSideQuestionDeltas(storageKey: storageKey)
-                }
-            }
+            scheduleSideQuestionDeltaFlushIfNeeded(storageKey: storageKey)
 
         case let .rich(_, eventJson):
             applySideQuestionRichEvent(
@@ -507,33 +548,13 @@ extension OrbitMacAppStore {
 
         case "thinking_delta":
             guard let delta = obj["text_delta"] as? String, !delta.isEmpty else { return }
-            var steps = ui.sideQuestionStepsByEntryId[entryId] ?? []
-            let thinkingStepId = "\(entryId)::thinking"
-            if let idx = steps.firstIndex(where: { $0.id == thinkingStepId || $0.id == "thinking" }) {
-                let prev = steps[idx]
-                steps[idx] = OrbitSideQuestionTraceStep(
-                    id: prev.id,
-                    kind: "thinking",
-                    label: OrbitL10n.tr("Thinking"),
-                    detail: (prev.detail ?? "") + delta,
-                    isRunning: true,
-                    isError: false
-                )
-            } else {
-                steps.append(
-                    OrbitSideQuestionTraceStep(
-                        id: thinkingStepId,
-                        kind: "thinking",
-                        label: OrbitL10n.tr("Thinking"),
-                        detail: delta,
-                        isRunning: true,
-                        isError: false
-                    )
-                )
-            }
-            updateSideQuestionEntrySteps(steps, entryId: entryId, storageKey: storageKey)
+            var bucket = workbench.sideQuestionThinkingPendingByThreadKey[storageKey] ?? [:]
+            bucket[entryId, default: ""].append(delta)
+            workbench.sideQuestionThinkingPendingByThreadKey[storageKey] = bucket
+            scheduleSideQuestionDeltaFlushIfNeeded(storageKey: storageKey)
 
         case "step_started", "step_updated":
+            flushPendingScopedSideQuestionDeltas(storageKey: storageKey)
             guard let stepDict = obj["step"] as? [String: Any],
                   let stepId = stepDict["step_id"] as? String,
                   let label = stepDict["label"] as? String else { return }
@@ -575,6 +596,44 @@ extension OrbitMacAppStore {
         default:
             break
         }
+    }
+
+    /// Cancels any active `/btw` stream and reclaims all in-memory UI & workbench dictionary entries
+    /// for a closed `/btw` tab without wiping persisted daemon thread history.
+    public func evictClosedSideQuestionTabState(hostId: String, agentId: String, threadKey: String) {
+        let wireAgentId = Self.normalizedSideQuestionWireAgentId(agentId) ?? ""
+        let cleanThread = threadKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedThread = cleanThread.isEmpty ? "default" : cleanThread
+        let storageKey = sideQuestionStorageKey(hostId: hostId, agentId: wireAgentId, threadKey: normalizedThread)
+
+        cancelSideQuestionScoped(hostId: hostId, agentId: wireAgentId, threadKey: normalizedThread)
+        workbench.sideQuestionFlushTaskByThreadKey.removeValue(forKey: storageKey)?.cancel()
+        workbench.sideQuestionFlushTokenByThreadKey.removeValue(forKey: storageKey)
+        workbench.sideQuestionDeltaPendingByThreadKey.removeValue(forKey: storageKey)
+        workbench.sideQuestionThinkingPendingByThreadKey.removeValue(forKey: storageKey)
+        workbench.sideQuestionGenerationByThreadKey.removeValue(forKey: storageKey)
+        workbench.sideQuestionMetaByThreadKey.removeValue(forKey: storageKey)
+        workbench.pendingSideQuestionContextByThreadKey.removeValue(forKey: storageKey)
+        workbench.sideQuestionPendingQuotesByThreadKey.removeValue(forKey: storageKey)
+        workbench.sideQuestionPendingAttachmentsByThreadKey.removeValue(forKey: storageKey)
+        workbench.sideQuestionModelOverrideByThreadKey.removeValue(forKey: storageKey)
+        workbench.sideQuestionDraftByThreadKey.removeValue(forKey: storageKey)
+
+        if let existingMessages = ui.sideQuestionsByThreadKey.removeValue(forKey: storageKey) {
+            for msg in existingMessages {
+                ui.sideQuestionStepsByEntryId.removeValue(forKey: msg.id)
+                ui.sideQuestionWriteBlockedByEntryId.removeValue(forKey: msg.id)
+                if let eid = msg.entryId {
+                    ui.sideQuestionStepsByEntryId.removeValue(forKey: eid)
+                    ui.sideQuestionWriteBlockedByEntryId.removeValue(forKey: eid)
+                }
+            }
+        }
+        ui.sideQuestionStepsByThreadKey.removeValue(forKey: storageKey)
+        ui.sideQuestionWriteBlockedByThreadKey.removeValue(forKey: storageKey)
+        ui.sideQuestionStreamingByThreadKey.removeValue(forKey: storageKey)
+        ui.sideQuestionRequestIdByThreadKey.removeValue(forKey: storageKey)
+        mirrorActiveLegacySideQuestionIfNeeded(storageKey: storageKey)
     }
 
     public func cancelSideQuestionScoped(hostId: String, agentId: String, threadKey: String) {

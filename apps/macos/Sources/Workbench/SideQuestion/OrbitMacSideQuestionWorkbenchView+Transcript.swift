@@ -37,30 +37,52 @@ extension OrbitMacSideQuestionWorkbenchView {
             centersEmptyOverlay: false,
             anchorRegistry: turnAnchorRegistry
         ) {
+            let mountedRange = OrbitMacStreamTurnWindowing.mountedIndexRange(
+                orderedTurnKeys: orderedTurnKeys,
+                visibleWindow: conversationController.visibleTurnWindow,
+                isNearBottom: conversationController.isNearBottom,
+                scrollToTurnKey: conversationController.scrollToTurnKey
+            )
             ForEach(Array(turns.enumerated()), id: \.element.id) { idx, turn in
                 let isLastTurn = idx == turns.count - 1
                 let topGap: CGFloat = idx == 0 ? 0 : 20
 
-                OrbitSideQuestionTurnRowView(
-                    turn: turn,
+                if let collapsed = OrbitMacStreamTurnWindowing.collapsedHeight(
+                    forIndex: idx,
+                    turnKey: turn.id,
                     isLastTurn: isLastTurn,
-                    scope: scope,
-                    cwd: effectiveCwd,
-                    agentId: agentId,
-                    store: store,
-                    density: preferences.density,
-                    stepDisplayMode: preferences.stepDisplayMode,
-                    router: stageActionRouter,
-                    palette: palette
-                )
-                .equatable()
-                .background(
-                    OrbitMacTurnFrameReporter(
+                    mountedRange: mountedRange,
+                    anchorRegistry: turnAnchorRegistry
+                ) {
+                    OrbitMacStreamOffscreenTurnPlaceholder(
                         turnKey: turn.id,
+                        height: collapsed,
+                        topGap: topGap,
                         anchorRegistry: turnAnchorRegistry
                     )
-                )
-                .padding(.top, topGap)
+                    .equatable()
+                } else {
+                    OrbitSideQuestionTurnRowView(
+                        turn: turn,
+                        isLastTurn: isLastTurn,
+                        scope: scope,
+                        cwd: effectiveCwd,
+                        agentId: agentId,
+                        store: store,
+                        density: preferences.density,
+                        stepDisplayMode: preferences.stepDisplayMode,
+                        router: stageActionRouter,
+                        palette: palette
+                    )
+                    .equatable()
+                    .background(
+                        OrbitMacTurnFrameReporter(
+                            turnKey: turn.id,
+                            anchorRegistry: turnAnchorRegistry
+                        )
+                    )
+                    .padding(.top, topGap)
+                }
             }
         } emptyOverlay: {
             EmptyView()

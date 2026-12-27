@@ -423,13 +423,10 @@ async fn connect_direct_peer(
     tokio::spawn(async move {
         let _keep_ssh = ssh_guard;
         while let Some(msg) = out_rx.recv().await {
-            if let Ok(z) = msg.encode_zstd(3) {
-                let mut frame = Vec::with_capacity(1 + z.len());
-                frame.push(DIRECT_BIN_ZSTD_WIRE);
-                frame.extend_from_slice(&z);
-                if sink.send(TungMsg::Binary(frame.into())).await.is_err() {
-                    break;
-                }
+            if let Ok(frame) = msg.encode_zstd_prefixed(3, DIRECT_BIN_ZSTD_WIRE)
+                && sink.send(TungMsg::Binary(frame.into())).await.is_err()
+            {
+                break;
             }
         }
     });

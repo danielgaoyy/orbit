@@ -1187,20 +1187,17 @@ async fn connect_direct_with_mesh_and_timeouts(
                     let Some(item) = maybe_item else { break; };
                     let (data, receipt) = item.into_parts();
                     let ws_msg = match data {
-                        OutboundFrame::Wire(w) => match w.encode_zstd(3) {
-                            Ok(z) => {
-                                let mut framed = Vec::with_capacity(1 + z.len());
-                                framed.push(DIRECT_BIN_ZSTD_WIRE);
-                                framed.extend_from_slice(&z);
-                                Message::Binary(framed.into())
-                            }
-                            Err(_) => {
-                                if let Some(receipt) = receipt {
-                                    let _ = receipt.send(Err(OutboxSendError::EncodeFailed));
+                        OutboundFrame::Wire(w) => {
+                            match w.encode_zstd_prefixed(3, DIRECT_BIN_ZSTD_WIRE) {
+                                Ok(framed) => Message::Binary(framed.into()),
+                                Err(_) => {
+                                    if let Some(receipt) = receipt {
+                                        let _ = receipt.send(Err(OutboxSendError::EncodeFailed));
+                                    }
+                                    continue;
                                 }
-                                continue;
                             }
-                        },
+                        }
                         OutboundFrame::Terminal(t) => Message::Binary(t.encode().into()),
                     };
                     if sink.send(ws_msg).await.is_err() {
@@ -1251,12 +1248,27 @@ async fn connect_direct_with_mesh_and_timeouts(
                             },
                             Message::Binary(bin) if !bin.is_empty() => {
                                 if bin[0] == DIRECT_BIN_ZSTD_WIRE {
-                                    match WireMessage::decode_zstd(&bin[1..]) {
+                                    let compressed_len = bin.len();
+                                    let decoded = if compressed_len >= 64 * 1024 {
+                                        tokio::task::spawn_blocking(move || {
+                                            WireMessage::decode_zstd(&bin[1..])
+                                        })
+                                        .await
+                                        .map_err(|e| {
+                                            orbit_protocol::ProtocolError::Compression(
+                                                std::io::Error::other(e),
+                                            )
+                                        })
+                                        .and_then(|r| r)
+                                    } else {
+                                        WireMessage::decode_zstd(&bin[1..])
+                                    };
+                                    match decoded {
                                         Ok(wire) => {
                                             read_bus.deliver_wire(wire);
                                         }
                                         Err(err) => {
-                                            tracing::warn!(host_id = %owned_host_id, error = %err, compressed_bytes = bin.len(), "failed to decode direct zstd wire message");
+                                            tracing::warn!(host_id = %owned_host_id, error = %err, compressed_bytes = compressed_len, "failed to decode direct zstd wire message");
                                         }
                                     }
                                 } else if bin[0] == DIRECT_BIN_MEDIA {
@@ -2021,12 +2033,27 @@ async fn complete_e2ee_session_tasks(
                             }
                             match plain[0] {
                                 E2EE_FRAME_WIRE | E2EE_FRAME_WIRE_JSON => {
-                                    match WireMessage::decode_e2ee(&plain) {
+                                    let plain_len = plain.len();
+                                    let decoded = if plain_len >= 64 * 1024 {
+                                        tokio::task::spawn_blocking(move || {
+                                            WireMessage::decode_e2ee(&plain)
+                                        })
+                                        .await
+                                        .map_err(|e| {
+                                            orbit_protocol::ProtocolError::Compression(
+                                                std::io::Error::other(e),
+                                            )
+                                        })
+                                        .and_then(|r| r)
+                                    } else {
+                                        WireMessage::decode_e2ee(&plain)
+                                    };
+                                    match decoded {
                                         Ok(wire) => {
                                             read_bus.deliver_wire(wire);
                                         }
                                         Err(err) => {
-                                            tracing::warn!(host_id = %owned_host_id, error = %err, compressed_bytes = plain.len(), "failed to decode E2EE wire message");
+                                            tracing::warn!(host_id = %owned_host_id, error = %err, compressed_bytes = plain_len, "failed to decode E2EE wire message");
                                         }
                                     }
                                 }

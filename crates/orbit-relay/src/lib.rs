@@ -24,7 +24,7 @@ use axum::{
     response::IntoResponse,
     routing::get,
 };
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use orbit_crypto::{
     RELAY_POP_MSG_LEN, RelayPopInitiator, SecureChannel, TUNNEL_ATTACH_MAC_LEN,
     TUNNEL_ATTACH_NONCE_LEN, decode_key_32, encode_key_32, verify_tunnel_attach_mac,
@@ -1110,27 +1110,52 @@ async fn ws_client_connect(
         })
 }
 
+async fn pump_ws_batched(
+    stream: &mut futures_util::stream::SplitStream<WebSocket>,
+    sink: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+) {
+    const MAX_BATCH_FRAMES: usize = 32;
+    while let Some(Ok(first)) = stream.next().await {
+        let mut saw_close = matches!(first, Message::Close(_));
+        if sink.feed(first).await.is_err() {
+            break;
+        }
+        if !saw_close {
+            for _ in 1..MAX_BATCH_FRAMES {
+                let Some(next_item) = stream.next().now_or_never() else {
+                    break;
+                };
+                match next_item {
+                    Some(Ok(msg)) => {
+                        let is_close = matches!(msg, Message::Close(_));
+                        if sink.feed(msg).await.is_err() {
+                            return;
+                        }
+                        if is_close {
+                            saw_close = true;
+                            break;
+                        }
+                    }
+                    Some(Err(_)) | None => {
+                        let _ = sink.flush().await;
+                        return;
+                    }
+                }
+            }
+        }
+        if sink.flush().await.is_err() || saw_close {
+            break;
+        }
+    }
+}
+
 async fn bridge_ciphertext_streams(client_ws: WebSocket, daemon_ws: WebSocket) {
     let (mut c_sink, mut c_stream) = client_ws.split();
     let (mut d_sink, mut d_stream) = daemon_ws.split();
 
     {
-        let c_to_d = async {
-            while let Some(Ok(msg)) = c_stream.next().await {
-                let is_close = matches!(msg, Message::Close(_));
-                if d_sink.send(msg).await.is_err() || is_close {
-                    break;
-                }
-            }
-        };
-        let d_to_c = async {
-            while let Some(Ok(msg)) = d_stream.next().await {
-                let is_close = matches!(msg, Message::Close(_));
-                if c_sink.send(msg).await.is_err() || is_close {
-                    break;
-                }
-            }
-        };
+        let c_to_d = pump_ws_batched(&mut c_stream, &mut d_sink);
+        let d_to_c = pump_ws_batched(&mut d_stream, &mut c_sink);
         tokio::select! {
             _ = c_to_d => {}
             _ = d_to_c => {}

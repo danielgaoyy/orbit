@@ -4462,3 +4462,38 @@ fn provider_subagent_keys_preserve_stored_tags_and_opaque_ids() {
     };
     assert_eq!(notice.provider_subagent_key(), None);
 }
+
+#[cfg(feature = "zstd-compression")]
+#[test]
+fn encode_e2ee_fast_paths_small_control_frames_and_compresses_large_frames() {
+    let ping = WireMessage::Ping { ts_ms: 123_456_789 };
+    let ping_e2ee = ping.encode_e2ee(true).expect("encode small ping");
+    assert_eq!(
+        ping_e2ee.first().copied(),
+        Some(E2EE_FRAME_WIRE_JSON),
+        "small <192B control frames must bypass Zstd header inflation via E2EE_FRAME_WIRE_JSON"
+    );
+    match WireMessage::decode_e2ee(&ping_e2ee).expect("decode small ping") {
+        WireMessage::Ping { ts_ms } => assert_eq!(ts_ms, 123_456_789),
+        other => panic!("unexpected decoded ping: {other:?}"),
+    }
+
+    let large = WireMessage::Hello {
+        client_id: "x".repeat(512),
+        client_name: "large_payload_check".into(),
+        protocol_version: PROTOCOL_VERSION,
+        supports_zstd: true,
+        mesh_id: None,
+        mesh_hosts: None,
+    };
+    let large_e2ee = large.encode_e2ee(true).expect("encode large hello");
+    assert_eq!(
+        large_e2ee.first().copied(),
+        Some(E2EE_FRAME_WIRE),
+        ">=192B wire frames must compress with Zstd E2EE_FRAME_WIRE"
+    );
+    match WireMessage::decode_e2ee(&large_e2ee).expect("decode large hello") {
+        WireMessage::Hello { client_id, .. } => assert_eq!(client_id.len(), 512),
+        other => panic!("unexpected decoded large frame: {other:?}"),
+    }
+}

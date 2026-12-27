@@ -562,7 +562,6 @@ pub struct DaemonHandshake;
 pub struct SecureSender {
     transport: Arc<StatelessTransportState>,
     nonce: u64,
-    scratch: Zeroizing<Vec<u8>>,
 }
 
 /// Independent receive half of an established [`SecureChannel`], enabling full-duplex
@@ -570,20 +569,12 @@ pub struct SecureSender {
 pub struct SecureReceiver {
     transport: Arc<StatelessTransportState>,
     nonce: u64,
-    scratch: Zeroizing<Vec<u8>>,
 }
 
 /// Established authenticated E2EE session with replay-protected counters and automatic chunking.
 pub struct SecureChannel {
     sender: SecureSender,
     receiver: SecureReceiver,
-}
-
-fn grow_zeroizing_scratch(scratch: &mut Zeroizing<Vec<u8>>, min_len: usize) {
-    if min_len > scratch.capacity() {
-        scratch.as_mut_slice().zeroize();
-    }
-    scratch.resize(min_len, 0);
 }
 
 impl SecureChannel {
@@ -593,12 +584,10 @@ impl SecureChannel {
             sender: SecureSender {
                 transport: Arc::clone(&shared),
                 nonce: 0,
-                scratch: Zeroizing::new(Vec::new()),
             },
             receiver: SecureReceiver {
                 transport: shared,
                 nonce: 0,
-                scratch: Zeroizing::new(Vec::new()),
             },
         }
     }
@@ -685,7 +674,8 @@ impl DaemonHandshake {
 }
 
 impl SecureSender {
-    /// Encrypt an arbitrarily sized frame into length-prefixed Noise transport chunks.
+    /// Encrypt an arbitrarily sized frame into length-prefixed Noise transport chunks in-place
+    /// without retaining per-connection scratch buffers or performing intermediate `memcpy`s.
     pub fn seal_record(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
         let chunk_count = if plaintext.is_empty() {
             1usize
@@ -693,45 +683,40 @@ impl SecureSender {
             plaintext.len().div_ceil(MAX_NOISE_CHUNK_PLAINTEXT)
         };
         let count = u32::try_from(chunk_count).map_err(|_| CryptoError::MalformedRecord)?;
+        if u64::MAX - self.nonce < u64::from(count) {
+            return Err(CryptoError::Noise(snow::Error::State(
+                snow::error::StateProblem::Exhausted,
+            )));
+        }
 
-        let mut out = Vec::with_capacity(plaintext.len() + chunk_count * 18 + 4);
+        // Reserve exact framed ciphertext size plus 48B tail headroom so `snow::write_message`'s
+        // `chunk.len() + 64` output slice check never triggers a second allocation.
+        let mut out = Vec::with_capacity(plaintext.len() + chunk_count * 18 + 4 + 48);
         out.extend_from_slice(&count.to_be_bytes());
 
-        if plaintext.is_empty() {
-            if self.nonce == u64::MAX {
-                return Err(CryptoError::Noise(snow::Error::State(
-                    snow::error::StateProblem::Exhausted,
-                )));
-            }
-            let needed = 64;
-            if self.scratch.len() < needed {
-                grow_zeroizing_scratch(&mut self.scratch, needed);
-            }
-            let n = self
-                .transport
-                .write_message(self.nonce, &[], &mut self.scratch[..needed])?;
+        let mut seal_chunk = |chunk: &[u8]| -> Result<(), CryptoError> {
+            let len_pos = out.len();
+            let body_pos = len_pos + 2;
+            let needed = chunk.len() + 64;
+            debug_assert!(out.capacity() >= body_pos + needed);
+            out.resize(body_pos + needed, 0);
+            let n = self.transport.write_message(
+                self.nonce,
+                chunk,
+                &mut out[body_pos..body_pos + needed],
+            )?;
             self.nonce = self.nonce.wrapping_add(1);
             let len_u16 = u16::try_from(n).map_err(|_| CryptoError::MalformedRecord)?;
-            out.extend_from_slice(&len_u16.to_be_bytes());
-            out.extend_from_slice(&self.scratch[..n]);
+            out[len_pos..body_pos].copy_from_slice(&len_u16.to_be_bytes());
+            out.truncate(body_pos + n);
+            Ok(())
+        };
+
+        if plaintext.is_empty() {
+            seal_chunk(&[])?;
         } else {
             for chunk in plaintext.chunks(MAX_NOISE_CHUNK_PLAINTEXT) {
-                if self.nonce == u64::MAX {
-                    return Err(CryptoError::Noise(snow::Error::State(
-                        snow::error::StateProblem::Exhausted,
-                    )));
-                }
-                let needed = chunk.len() + 64;
-                if self.scratch.len() < needed {
-                    grow_zeroizing_scratch(&mut self.scratch, needed);
-                }
-                let n =
-                    self.transport
-                        .write_message(self.nonce, chunk, &mut self.scratch[..needed])?;
-                self.nonce = self.nonce.wrapping_add(1);
-                let len_u16 = u16::try_from(n).map_err(|_| CryptoError::MalformedRecord)?;
-                out.extend_from_slice(&len_u16.to_be_bytes());
-                out.extend_from_slice(&self.scratch[..n]);
+                seal_chunk(chunk)?;
             }
         }
         Ok(out)
@@ -739,8 +724,12 @@ impl SecureSender {
 }
 
 impl SecureReceiver {
-    /// Decrypt and verify a length-prefixed Noise record, rejecting tampering or replays.
+    /// Decrypt and verify a length-prefixed Noise record directly in-place, pre-validating all
+    /// chunk headers before decrypting so `Zeroizing<Vec<u8>>` never reallocates mid-record and
+    /// `self.nonce` never advances on malformed framing.
     pub fn open_record(&mut self, record: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        const NOISE_AEAD_TAG_LEN: usize = 16;
+
         if record.len() < 4 {
             return Err(CryptoError::MalformedRecord);
         }
@@ -748,43 +737,53 @@ impl SecureReceiver {
         if chunk_count == 0 || chunk_count > 1024 {
             return Err(CryptoError::MalformedRecord);
         }
+        if u64::MAX - self.nonce < chunk_count as u64 {
+            return Err(CryptoError::Noise(snow::Error::State(
+                snow::error::StateProblem::Exhausted,
+            )));
+        }
 
-        let mut cursor = 4;
-        let est_plain = record.len().saturating_sub(4 + chunk_count * 18);
-        let mut plaintext = Vec::with_capacity(est_plain);
+        // Pre-validate every chunk header (`ct_len >= 16`, bounds, and exact record end) BEFORE
+        // allocating or decrypting so `exact_plain + 64` strictly bounds every in-place `resize`
+        // (preventing `Zeroizing<Vec<u8>>` heap reallocation) and malformed framing never burns nonces.
+        let mut scan = 4usize;
+        for _ in 0..chunk_count {
+            if scan + 2 > record.len() {
+                return Err(CryptoError::MalformedRecord);
+            }
+            let ct_len = u16::from_be_bytes([record[scan], record[scan + 1]]) as usize;
+            scan += 2;
+            if ct_len < NOISE_AEAD_TAG_LEN || scan + ct_len > record.len() {
+                return Err(CryptoError::MalformedRecord);
+            }
+            scan += ct_len;
+        }
+        if scan != record.len() {
+            return Err(CryptoError::MalformedRecord);
+        }
+
+        let exact_plain = record.len() - 4 - chunk_count * (2 + NOISE_AEAD_TAG_LEN);
+        let mut plaintext = Zeroizing::new(Vec::with_capacity(exact_plain.saturating_add(64)));
+        let mut cursor = 4usize;
 
         for _ in 0..chunk_count {
-            if self.nonce == u64::MAX {
-                return Err(CryptoError::Noise(snow::Error::State(
-                    snow::error::StateProblem::Exhausted,
-                )));
-            }
-            if cursor + 2 > record.len() {
-                return Err(CryptoError::MalformedRecord);
-            }
             let ct_len = u16::from_be_bytes([record[cursor], record[cursor + 1]]) as usize;
             cursor += 2;
-            if cursor + ct_len > record.len() {
-                return Err(CryptoError::MalformedRecord);
-            }
+            let plain_pos = plaintext.len();
             let needed = ct_len.max(64);
-            if self.scratch.len() < needed {
-                grow_zeroizing_scratch(&mut self.scratch, needed);
-            }
+            debug_assert!(plaintext.capacity() >= plain_pos + needed);
+            plaintext.resize(plain_pos + needed, 0);
             let n = self.transport.read_message(
                 self.nonce,
                 &record[cursor..cursor + ct_len],
-                &mut self.scratch[..needed],
+                &mut plaintext[plain_pos..plain_pos + needed],
             )?;
             self.nonce = self.nonce.wrapping_add(1);
-            plaintext.extend_from_slice(&self.scratch[..n]);
+            plaintext.truncate(plain_pos + n);
             cursor += ct_len;
         }
 
-        if cursor != record.len() {
-            return Err(CryptoError::MalformedRecord);
-        }
-        Ok(plaintext)
+        Ok(std::mem::take(&mut *plaintext))
     }
 }
 
@@ -1283,31 +1282,41 @@ mod tests {
             DaemonHandshake::accept(&priv_bytes, &secret, &msg1).expect("daemon accept");
         let mut client_chan = client_hs.finalize(&msg2).expect("client finalize");
 
-        // Warm up with a multi-chunk record (> MAX_NOISE_CHUNK_PLAINTEXT) so both channels reach peak chunk size
+        // Warm up with a multi-chunk record (> MAX_NOISE_CHUNK_PLAINTEXT) and verify zero retained
+        // per-connection scratch buffers (`SecureSender` / `SecureReceiver` are just `(Arc, u64)`)
+        // and zero Vec reallocations during in-place multi-chunk sealing.
+        assert_eq!(
+            std::mem::size_of::<SecureSender>(),
+            std::mem::size_of::<(Arc<StatelessTransportState>, u64)>()
+        );
+        assert_eq!(
+            std::mem::size_of::<SecureReceiver>(),
+            std::mem::size_of::<(Arc<StatelessTransportState>, u64)>()
+        );
+
         let multi = vec![0x5Au8; MAX_NOISE_CHUNK_PLAINTEXT * 2 + 123];
         let ct = client_chan.seal_record(&multi).expect("warm seal");
         assert_eq!(daemon_chan.open_record(&ct).expect("warm open"), multi);
 
-        let client_ptr = client_chan.sender.scratch.as_ptr();
-        let client_cap = client_chan.sender.scratch.capacity();
-        let daemon_ptr = daemon_chan.receiver.scratch.as_ptr();
-        let daemon_cap = daemon_chan.receiver.scratch.capacity();
-        assert!(client_cap >= MAX_NOISE_CHUNK_PLAINTEXT + 64);
-        assert!(daemon_cap >= MAX_NOISE_CHUNK_PLAINTEXT + 16);
-
-        // Repeated empty, small, exact-boundary, and multi-chunk records must reuse the exact same scratch allocation
         let exact_chunk = vec![0xABu8; MAX_NOISE_CHUNK_PLAINTEXT];
         let small = b"small-control-frame";
         let payloads: [&[u8]; 4] = [&[], small.as_slice(), &exact_chunk, &multi];
         for _ in 0..25 {
             for payload in payloads {
+                let chunk_count = if payload.is_empty() {
+                    1usize
+                } else {
+                    payload.len().div_ceil(MAX_NOISE_CHUNK_PLAINTEXT)
+                };
+                let expected_cap = payload.len() + chunk_count * 18 + 4 + 48;
                 let sealed = client_chan.seal_record(payload).expect("seal");
+                assert_eq!(
+                    sealed.capacity(),
+                    expected_cap,
+                    "seal_record must seal in-place within its single pre-sized allocation"
+                );
                 let opened = daemon_chan.open_record(&sealed).expect("open");
                 assert_eq!(opened.as_slice(), payload);
-                assert_eq!(client_chan.sender.scratch.as_ptr(), client_ptr);
-                assert_eq!(client_chan.sender.scratch.capacity(), client_cap);
-                assert_eq!(daemon_chan.receiver.scratch.as_ptr(), daemon_ptr);
-                assert_eq!(daemon_chan.receiver.scratch.capacity(), daemon_cap);
             }
         }
     }
@@ -1442,5 +1451,71 @@ mod tests {
         assert!(offer_dbg.contains("wss://relay.example.com?<redacted>"));
         assert!(!offer_dbg.contains(secret));
         assert!(!offer_dbg.contains(relay_tok));
+    }
+
+    #[test]
+    fn in_place_seal_and_open_record_roundtrips_multi_chunk_and_rejects_tampered_tail() {
+        let kp = HostIdentityKeypair::generate().expect("keygen");
+        let pub_bytes = kp.public_bytes().expect("pub");
+        let priv_bytes = kp.private_bytes().expect("priv");
+        let secret = "pairing_secret_in_place_test";
+
+        let (client_hs, msg1) = ClientHandshake::new(&pub_bytes, secret).expect("client hs");
+        let (mut daemon_ch, msg2) =
+            DaemonHandshake::accept(&priv_bytes, secret, &msg1).expect("daemon accept");
+        let mut client_ch = client_hs.finalize(&msg2).expect("client finalize");
+
+        for len in [
+            0usize,
+            1,
+            37,
+            MAX_NOISE_CHUNK_PLAINTEXT,
+            MAX_NOISE_CHUNK_PLAINTEXT * 2 + 513,
+        ] {
+            let payload: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let ct = client_ch.seal_record(&payload).expect("seal");
+            let opened = daemon_ch.open_record(&ct).expect("open");
+            assert_eq!(opened, payload, "mismatch at len={len}");
+        }
+
+        // Malformed 2-chunk record (valid Chunk 0 + `ct_len = 0` Chunk 1) and trailing-byte record
+        // must fail pre-validation with `MalformedRecord` BEFORE decrypting Chunk 0 or advancing `nonce`.
+        let valid_single = client_ch.seal_record(&[0x42; 84]).expect("seal 84B");
+        let nonce_before = daemon_ch.receiver.nonce;
+        let mut malformed_two_chunk = Vec::new();
+        malformed_two_chunk.extend_from_slice(&2u32.to_be_bytes());
+        malformed_two_chunk.extend_from_slice(&valid_single[4..]);
+        malformed_two_chunk.extend_from_slice(&0u16.to_be_bytes());
+        assert!(matches!(
+            daemon_ch.open_record(&malformed_two_chunk),
+            Err(CryptoError::MalformedRecord)
+        ));
+        assert_eq!(
+            daemon_ch.receiver.nonce, nonce_before,
+            "malformed multi-chunk framing must not advance receiver nonce"
+        );
+
+        let mut trailing_garbage = valid_single.clone();
+        trailing_garbage.push(0xFF);
+        assert!(matches!(
+            daemon_ch.open_record(&trailing_garbage),
+            Err(CryptoError::MalformedRecord)
+        ));
+        assert_eq!(daemon_ch.receiver.nonce, nonce_before);
+        assert_eq!(
+            daemon_ch
+                .open_record(&valid_single)
+                .expect("open after malformed"),
+            vec![0x42; 84]
+        );
+
+        // Tamper with the second chunk of a 2-chunk record and ensure open_record rejects cleanly.
+        let two_chunk: Vec<u8> = (0..(MAX_NOISE_CHUNK_PLAINTEXT + 128))
+            .map(|i| (i % 199) as u8)
+            .collect();
+        let mut tampered = client_ch.seal_record(&two_chunk).expect("seal 2-chunk");
+        let last_idx = tampered.len() - 1;
+        tampered[last_idx] ^= 0x55;
+        assert!(daemon_ch.open_record(&tampered).is_err());
     }
 }

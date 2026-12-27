@@ -8,7 +8,11 @@ license.workspace = true
 workspace = true
 
 [features]
-default = ["native"]
+default = ["native", "diagram-renderer"]
+diagram-renderer = [
+    "dep:layout-rs",
+    "dep:mermaid-rs-renderer",
+]
 native = [
     "orbit-protocol/zstd-compression",
     "dep:orbit-crypto",
@@ -46,8 +50,8 @@ pulldown-cmark.workspace = true
 syntect.workspace = true
 similar.workspace = true
 vt100.workspace = true
-layout-rs.workspace = true
-mermaid-rs-renderer.workspace = true
+layout-rs = { workspace = true, optional = true }
+mermaid-rs-renderer = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 open.workspace = true

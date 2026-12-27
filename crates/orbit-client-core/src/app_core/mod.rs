@@ -2101,6 +2101,7 @@ impl OrbitAppCore {
                 "multislot_terminal".into(),
                 "side_question".into(),
                 "rewind".into(),
+                #[cfg(feature = "diagram-renderer")]
                 "native_diagrams".into(),
                 "fts5_search".into(),
                 "transcript_export".into(),

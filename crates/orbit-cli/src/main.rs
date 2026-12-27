@@ -316,18 +316,18 @@ fn main_impl() -> anyhow::Result<()> {
     let cli = Cli::from_arg_matches(&matches)?;
 
     // Only spawn the multi-threaded server runtime for foreground `orbit daemon` / `orbit relay`.
-    let needs_server_rt = matches!(
-        &cli.command,
-        Commands::Daemon(DaemonArgs { action: None, .. })
-            | Commands::Relay(RelayArgs { action: None, .. })
-    );
-    let rt = if needs_server_rt {
+    let server_stack_bytes = match &cli.command {
+        Commands::Daemon(DaemonArgs { action: None, .. }) => Some(8 * 1024 * 1024),
+        Commands::Relay(RelayArgs { action: None, .. }) => Some(2 * 1024 * 1024),
+        _ => None,
+    };
+    let rt = if let Some(stack_bytes) = server_stack_bytes {
         let workers = std::thread::available_parallelism()
             .map(|n| n.get().clamp(2, 4))
             .unwrap_or(4);
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(workers)
-            .thread_stack_size(8 * 1024 * 1024)
+            .thread_stack_size(stack_bytes)
             .enable_all()
             .build()?
     } else {

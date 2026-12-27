@@ -2003,7 +2003,6 @@ impl AgentOrchestrator {
         status: AgentStatus,
     ) -> anyhow::Result<Option<(TimelinePayload, StatusTransitionEffects)>> {
         let mut effects = StatusTransitionEffects::default();
-        self.keep_awake.notify_agent_status(agent_id, &status);
         let aid_prev = agent_id.to_string();
         let prev = self
             .try_store(move |s| s.get_agent(&aid_prev))
@@ -2016,6 +2015,29 @@ impl AgentOrchestrator {
         let was_initializing = prev
             .as_ref()
             .is_some_and(|a| matches!(a.status, AgentStatus::Initializing));
+        if matches!(status, AgentStatus::Idle) {
+            if was_initializing {
+                let suppress_startup_idle = self
+                    .slots
+                    .with_existing_state_mut(agent_id, |st| {
+                        let awaiting =
+                            std::mem::replace(&mut st.awaiting_initial_turn_start, false);
+                        st.pending_initial_prompt || awaiting
+                    })
+                    .unwrap_or(false);
+                if suppress_startup_idle {
+                    // Suppress the driver's single startup `StatusChanged(Idle)` handshake both
+                    // before and after `cmd_tx.send(SendPrompt)` so callers never observe a
+                    // transient false-`Idle` flicker before Turn 1 transitions to `Running`.
+                    return Ok(None);
+                }
+            }
+        } else {
+            self.slots.with_existing_state_mut(agent_id, |st| {
+                st.awaiting_initial_turn_start = false;
+            });
+        }
+        self.keep_awake.notify_agent_status(agent_id, &status);
         let was_foreground_busy = prev.as_ref().is_some_and(|a| a.status.is_foreground_busy());
         let was_awaiting_permission = prev
             .as_ref()
@@ -2764,7 +2786,10 @@ impl AgentOrchestrator {
         };
         let has_pending_initial_prompt = self
             .slots
-            .with_existing_state(agent_id, |st| st.pending_initial_prompt)
+            .with_existing_state_mut(agent_id, |st| {
+                let awaiting = std::mem::replace(&mut st.awaiting_initial_turn_start, false);
+                st.pending_initial_prompt || awaiting
+            })
             .unwrap_or(false);
         let aid_ex = agent_id.to_string();
         let mut resolved_status = AgentStatus::Closed;

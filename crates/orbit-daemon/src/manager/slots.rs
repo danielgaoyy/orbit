@@ -300,6 +300,11 @@ pub(super) struct AgentSlotState {
     pub(super) suppress_auto_drain: bool,
     /// Agent created with an initial prompt not yet dispatched to a driver.
     pub(super) pending_initial_prompt: bool,
+    /// True from agent creation with a non-empty `initial_prompt` until the driver's single
+    /// startup `StatusChanged(Idle)` handshake is consumed or Turn 1 transitions out of `Idle`,
+    /// preventing false `Initializing -> Idle -> Running` flickers even when prompt enrichment
+    /// pushes `SendPrompt` into `cmd_tx` before the driver finishes booting.
+    pub(super) awaiting_initial_turn_start: bool,
     /// Agent already persisted provider-reported `DriverEvent::TurnUsage` for the active turn.
     pub(super) turn_usage_recorded: bool,
     /// True when the active turn emitted an entitlement quota exhaustion signal (e.g. Antigravity

@@ -2210,7 +2210,9 @@ impl AgentOrchestrator {
             }
             if self
                 .slots
-                .with_existing_state(agent_id, |st| st.pending_initial_prompt)
+                .with_existing_state(agent_id, |st| {
+                    st.pending_initial_prompt || st.awaiting_initial_turn_start
+                })
                 .unwrap_or(false)
             {
                 return false;
@@ -2247,6 +2249,7 @@ impl AgentOrchestrator {
         self.clear_pending_requests(agent_id).await;
         self.slots.with_existing_state_mut(agent_id, |st| {
             st.pending_initial_prompt = false;
+            st.awaiting_initial_turn_start = false;
         });
         self.keep_awake.mark_agent_idle(agent_id);
         self.subagent_scheduler.release_slot(agent_id);

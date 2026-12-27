@@ -1030,6 +1030,11 @@ pub(super) struct HostMemoryState {
     pub(super) pending_delete_guards: HashMap<String, PendingAgentDeleteGuard>,
     pub(super) pending_archive_guards: HashMap<String, PendingAgentArchiveGuard>,
     pub(super) pending_workspace_archive_guards: HashMap<String, PendingWorkspaceArchiveGuard>,
+    /// Count of mutations that inserted a `pending_*_guard` under `hosts.write()` and are currently
+    /// persisting their matching `WireMessage` into SQLite `outbox` via `dispatch_wire_queued`,
+    /// preventing concurrent reconnect/disconnect teardown from observing `has_outbox == false` in
+    /// the intervening window and prematurely wiping active guards.
+    pub(super) in_flight_outbox_enqueues: usize,
     pub(super) pending_project_upserts: HashMap<String, PendingProjectUpsertGuard>,
     pub(super) pending_project_deletes: HashMap<String, PendingProjectDeleteGuard>,
     pub(super) pending_project_order: Option<PendingProjectOrderGuard>,
@@ -1419,6 +1424,7 @@ impl HostMemoryState {
             pending_delete_guards: HashMap::new(),
             pending_archive_guards: HashMap::new(),
             pending_workspace_archive_guards: HashMap::new(),
+            in_flight_outbox_enqueues: 0,
             pending_project_upserts: HashMap::new(),
             pending_project_deletes: HashMap::new(),
             pending_project_order: None,

@@ -133,6 +133,32 @@ const KV_PENDING_MESH_MIGRATIONS: &str = "orbit_pending_mesh_migrations_v1";
 const MESH_RECONCILE_DEBOUNCE_MS: u64 = 350;
 const MESH_AUTH_HEAL_COOLDOWN_SECS: u64 = 15;
 
+pub(super) struct InFlightOutboxEnqueueGuard<'a> {
+    core: &'a OrbitAppCore,
+    host_ids: Vec<String>,
+}
+
+impl<'a> InFlightOutboxEnqueueGuard<'a> {
+    pub(super) fn new(core: &'a OrbitAppCore, host_ids: Vec<String>) -> Self {
+        Self { core, host_ids }
+    }
+}
+
+impl Drop for InFlightOutboxEnqueueGuard<'_> {
+    fn drop(&mut self) {
+        if self.host_ids.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.core.hosts.write() {
+            for hid in &self.host_ids {
+                if let Some(h) = guard.get_mut(hid) {
+                    h.in_flight_outbox_enqueues = h.in_flight_outbox_enqueues.saturating_sub(1);
+                }
+            }
+        }
+    }
+}
+
 #[macro_use]
 mod rpc_mux;
 mod attachments;

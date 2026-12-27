@@ -1065,18 +1065,30 @@ impl DaemonRuntime {
         self.im_channels.start().await;
         // 3e. Start Native Mobile Background Push dispatcher (APNs / FCM / HarmonyOS Push Kit)
         self.push.start().await;
-        // 4. Start event-driven Cron/Heartbeat scheduler, Idle Runtime Cleanup, LSP & Browser Reapers
+        // 4. Start event-driven Cron/Heartbeat scheduler, Idle Runtime Cleanup, Attachment Sweeper, LSP & Browser Reapers
         drop(self.scheduler.spawn_background());
         drop(self.idle_cleanup.spawn_background());
+        drop(self.attachments.spawn_background_sweeper());
         drop(self.lsp.spawn_idle_reaper());
         drop(self.browser.spawn_idle_reaper());
 
-        // 4a. Start OS-native debounced file watching for all active (non-archived) workspace roots
+        // 4a. Start OS-native debounced file watching for existing non-background active workspace roots
         if let Ok(active_workspaces) = crate::manager::with_store(&self.store, |s| {
+            let active_agent_ws: std::collections::HashSet<String> = s
+                .list_agents_filtered(None, false, true, None)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|a| !matches!(a.status, orbit_protocol::AgentStatus::Closed))
+                .map(|a| a.workspace_id)
+                .collect();
             s.list_workspaces_filtered(false, true)
                 .unwrap_or_default()
                 .into_iter()
-                .map(|w| (w.workspace_id, PathBuf::from(w.cwd)))
+                .filter(|w| !w.background || active_agent_ws.contains(&w.workspace_id))
+                .filter_map(|w| {
+                    let p = PathBuf::from(&w.cwd);
+                    p.is_dir().then_some((w.workspace_id, p))
+                })
                 .collect::<Vec<_>>()
         })
         .await
@@ -2280,7 +2292,6 @@ fn spawn_provider_auth_watcher(runtime: Arc<DaemonRuntime>) -> Option<notify::Re
         ".bash_login",
         ".profile",
         ".claude",
-        ".claude.json",
         ".codex",
         ".gemini",
         ".hermes",
@@ -2304,9 +2315,15 @@ fn spawn_provider_auth_watcher(runtime: Arc<DaemonRuntime>) -> Option<notify::Re
         }
         let touches_cred = ev.paths.is_empty()
             || ev.paths.iter().any(|p| {
-                let in_auth_dir = p
-                    .parent()
-                    .is_some_and(|parent| auth_dirs_for_cb.contains(parent));
+                let Some(parent) = p.parent() else {
+                    return false;
+                };
+                if parent == user_home_for_cb
+                    && p.file_name().and_then(|n| n.to_str()) == Some(".claude.json")
+                {
+                    return true;
+                }
+                let in_auth_dir = auth_dirs_for_cb.contains(parent);
                 in_auth_dir
                     && p.file_name()
                         .and_then(|n| n.to_str())

@@ -169,17 +169,23 @@ impl SideSessionManager {
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(30));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut tick_count = 0u64;
             loop {
                 interval.tick().await;
                 let Some(mgr) = manager.upgrade() else {
                     break;
                 };
-                mgr.reap_idle_workers().await;
+                // Prune expired (>7d) persisted side threads on the first sweep after boot and
+                // once per hour thereafter (every 120 × 30s ticks) instead of issuing an idle
+                // SQLite write transaction every 30 seconds.
+                let prune_db = tick_count.is_multiple_of(120);
+                tick_count = tick_count.wrapping_add(1);
+                mgr.reap_idle_workers(prune_db).await;
             }
         });
     }
 
-    async fn reap_idle_workers(&self) {
+    async fn reap_idle_workers(&self, prune_expired_db_rows: bool) {
         let mut evicted: Vec<Arc<WarmSideSessionHandle>> = Vec::new();
         {
             let mut pool = self.sessions.lock().await;
@@ -240,13 +246,15 @@ impl SideSessionManager {
             locks.retain(|k, lock| active_scopes.contains(k) || Arc::strong_count(lock) > 1);
         }
 
-        // Best-effort prune of expired (>7d) persisted side threads outside timeline_events.
-        let cutoff = Utc::now().timestamp_millis() - SIDE_QUESTION_RETENTION_MS;
-        let store = Arc::clone(&self.store);
-        let _ = tokio::task::spawn_blocking(move || {
-            let _ = store.prune_expired_side_question_threads(cutoff);
-        })
-        .await;
+        if prune_expired_db_rows {
+            // Best-effort prune of expired (>7d) persisted side threads outside timeline_events.
+            let cutoff = Utc::now().timestamp_millis() - SIDE_QUESTION_RETENTION_MS;
+            let store = Arc::clone(&self.store);
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = store.prune_expired_side_question_threads(cutoff);
+            })
+            .await;
+        }
     }
 
     async fn get_or_spawn_codex_server(

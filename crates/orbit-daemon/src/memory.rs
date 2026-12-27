@@ -894,30 +894,106 @@ impl MemoryEngine {
     }
 
     pub async fn changed(&self, cwd: &str, paths: Vec<String>) -> Result<()> {
+        let force_rescan = paths.iter().any(|p| p.trim() == ".");
+        let normalized: Vec<String> = paths
+            .into_iter()
+            .filter_map(|p| orbit_store::memory::normalize_rel_path(&p))
+            .collect();
+        if normalized.is_empty() && !force_rescan {
+            return Ok(());
+        }
         let mut hasher = DefaultHasher::new();
         cwd.hash(&mut hasher);
         let _gate = self.watcher_gates[hasher.finish() as usize % self.watcher_gates.len()]
             .lock()
             .await;
-        let normalized: Vec<String> = paths
-            .into_iter()
-            .filter_map(|p| orbit_store::memory::normalize_rel_path(&p))
-            .collect();
         let memory_events: Vec<String> = normalized
             .iter()
             .filter(|p| p.starts_with(PREFIX))
             .cloned()
             .collect();
-        let res = self
-            .workspace_after_events(cwd, memory_events, move |e, root| {
-                let changed: Vec<_> = normalized
-                    .into_iter()
-                    .filter(|p| !p.starts_with(PREFIX))
-                    .collect();
-                if changed.is_empty() {
+        let non_memory_paths: Vec<String> = normalized
+            .into_iter()
+            .filter(|p| !p.starts_with(PREFIX))
+            .collect();
+        if memory_events.is_empty() && !force_rescan {
+            // Fast path for normal source-file edits: skip full `.orbit/memory/*.md` + legacy
+            // `~/.hermes/memories/*.md` directory scans when the workspace shard cache is already
+            // warm, and only check SQLite `confirmed_memories_for_paths`.
+            let engine = self.clone();
+            let cwd_owned = cwd.to_owned();
+            let res = tokio::task::spawn_blocking(move || -> Result<Vec<ProjectMemoryItem>> {
+                let path = crate::platform::canonicalize_clean(Path::new(&cwd_owned))?;
+                let root = path.to_str().context("workspace path must be UTF-8")?;
+                let mut h = DefaultHasher::new();
+                root.hash(&mut h);
+                let mut cache = engine.locks[h.finish() as usize % engine.locks.len()]
+                    .lock()
+                    .map_err(|_| anyhow!("memory lock poisoned"))?;
+                let mut to_embed = Vec::new();
+                if !cache.workspaces.contains_key(root) {
+                    to_embed = engine.reconcile(root, &mut cache, &[])?;
+                }
+                if non_memory_paths.is_empty() {
+                    return Ok(to_embed);
+                }
+                let confirmed = engine
+                    .store
+                    .confirmed_memories_for_paths(root, &non_memory_paths)?;
+                if confirmed.is_empty() {
+                    return Ok(to_embed);
+                }
+                let now = Utc::now().timestamp_millis();
+                for mut item in confirmed {
+                    item.status = MemoryStatus::NeedsRevalidation;
+                    item.updated_at_ms = now;
+                    if let Err(error) = write_md(root, &item, false) {
+                        tracing::warn!(id = %item.id, %error, "failed to update memory file status to needs_revalidation");
+                        continue;
+                    }
+                    if let Err(error) = engine.store.index_project_memory(&item) {
+                        tracing::warn!(id = %item.id, %error, "failed to reindex memory after revalidation");
+                    }
+                }
+                Ok(to_embed)
+            })
+            .await?;
+            match res {
+                Ok(changed) => {
+                    if !changed.is_empty() {
+                        let engine = self.clone();
+                        tokio::spawn(async move {
+                            for item in changed {
+                                engine.embed_item(item).await;
+                            }
+                        });
+                    }
                     return Ok(());
                 }
-                let confirmed = e.store.confirmed_memories_for_paths(root, &changed)?;
+                Err(err)
+                    if err
+                        .chain()
+                        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+                        .any(|io_err| io_err.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    tracing::debug!(
+                        cwd = %cwd,
+                        %err,
+                        "ignoring project memory change event for deleted workspace directory"
+                    );
+                    return Ok(());
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        let res = self
+            .workspace_after_events(cwd, memory_events, move |e, root| {
+                if non_memory_paths.is_empty() {
+                    return Ok(());
+                }
+                let confirmed = e
+                    .store
+                    .confirmed_memories_for_paths(root, &non_memory_paths)?;
                 if confirmed.is_empty() {
                     return Ok(());
                 }

@@ -302,6 +302,7 @@ enum OrbitMacStreamTurnWindowing {
         return lo...max(lo, hi)
     }
 
+    @MainActor
     static func collapsedHeight(
         forIndex index: Int,
         turnKey: String,

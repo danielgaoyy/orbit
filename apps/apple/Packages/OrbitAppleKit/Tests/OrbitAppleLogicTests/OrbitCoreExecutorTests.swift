@@ -198,19 +198,16 @@ final class OrbitCoreExecutorTests: XCTestCase {
         let recorded = OSAllocatedUnfairLock(initialState: [Int]())
         let stackSizeSeen = OSAllocatedUnfairLock(initialState: 0)
 
-        let tasks = (0..<24).map { idx in
-            Task {
-                await executor.run(lane: .terminalInput) {
-                    if idx == 0 {
-                        stackSizeSeen.withLock { $0 = Thread.current.stackSize }
-                    }
-                    recorded.withLock { $0.append(idx) }
+        for idx in 0..<24 {
+            executor.enqueue(lane: .terminalInput) {
+                if idx == 0 {
+                    stackSizeSeen.withLock { $0 = Thread.current.stackSize }
                 }
+                recorded.withLock { $0.append(idx) }
             }
         }
-        for t in tasks {
-            await t.value
-        }
+        // Drain the single-worker FIFO lane cleanly via a tail barrier job.
+        await executor.run(lane: .terminalInput) {}
 
         XCTAssertEqual(recorded.withLock { $0 }, Array(0..<24))
         XCTAssertGreaterThanOrEqual(stackSizeSeen.withLock { $0 }, OrbitCoreExecutor.workerStackSizeBytes)

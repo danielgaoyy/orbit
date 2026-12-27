@@ -154,6 +154,23 @@ private final class OrbitNonCancellableLaneJob<T: Sendable>: OrbitLaneJob, @unch
     }
 }
 
+/// Synchronous fire-and-forget FIFO lane job for `enqueue(lane:_:)` so callers (such as PTY
+/// keystroke streams) insert work directly into the lane's locked queue in exact call order
+/// without an intermediate unstructured Swift `Task` hop that could reorder consecutive calls.
+private final class OrbitFireAndForgetLaneJob: OrbitLaneJob, @unchecked Sendable {
+    private let work: @Sendable () -> Void
+
+    init(work: @escaping @Sendable () -> Void) {
+        self.work = work
+    }
+
+    func cancelBeforeStart() {}
+
+    func execute() {
+        work()
+    }
+}
+
 /// Lazy-spawned fixed-width pool of persistent `2 MiB`-stack `Foundation.Thread` workers.
 ///
 /// Unlike `OperationQueue` (which borrows transient `512 KiB`-stack GCD threads and forced Rust's
@@ -343,6 +360,16 @@ public final class OrbitCoreExecutor: @unchecked Sendable {
             qos: .utility,
             maxWorkers: utilityWidth
         )
+    }
+
+    /// Synchronously enqueues fire-and-forget work onto `lane` in strict caller order without
+    /// spawning an intermediate Swift `Task` (guaranteeing deterministic FIFO ordering for
+    /// back-to-back `.terminalInput` keystrokes).
+    public func enqueue(
+        lane: OrbitCoreLane = .terminalInput,
+        _ work: @escaping @Sendable () -> Void
+    ) {
+        pool(for: lane).enqueue(OrbitFireAndForgetLaneJob(work: work))
     }
 
     /// Runs non-throwing work on `lane`. Guaranteed to resume once; not aborted by `cancelQueued(on:)`.

@@ -275,20 +275,22 @@ extension OrbitMacAppStore {
 
     public func writeTerminalBytes(hostId: String, terminalId: String, data: Data) {
         guard !data.isEmpty, let desktop = session?.desktop else { return }
-        Task { @MainActor [weak self] in
+        let useDirectId = !terminalId.isEmpty && !terminalId.hasPrefix("slot-")
+        let slotNum: UInt8 = useDirectId
+            ? 1
+            : (UInt8(terminalId.replacingOccurrences(of: "slot-", with: "")) ?? 1)
+        OrbitCoreExecutor.shared.enqueue(lane: .terminalInput) { [weak self] in
             do {
-                if !terminalId.isEmpty && !terminalId.hasPrefix("slot-") {
-                    try await OrbitCoreExecutor.shared.runThrowing(lane: .terminalInput) {
-                        try desktop.writeTerminalInputByIdBytes(hostId: hostId, terminalId: terminalId, bytes: data)
-                    }
+                if useDirectId {
+                    try desktop.writeTerminalInputByIdBytes(hostId: hostId, terminalId: terminalId, bytes: data)
                 } else {
-                    let slotNum = UInt8(terminalId.replacingOccurrences(of: "slot-", with: "")) ?? 1
-                    try await OrbitCoreExecutor.shared.runThrowing(lane: .terminalInput) {
-                        try desktop.writeTerminalInputBytes(hostId: hostId, slot: slotNum, bytes: data)
-                    }
+                    try desktop.writeTerminalInputBytes(hostId: hostId, slot: slotNum, bytes: data)
                 }
             } catch {
-                self?.lastActionError = error.localizedDescription
+                let msg = error.localizedDescription
+                Task { @MainActor [weak self] in
+                    self?.lastActionError = msg
+                }
             }
         }
     }

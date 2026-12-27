@@ -699,8 +699,7 @@ struct OrbitCodeEditorTextViewBridge: NSViewRepresentable {
                         let clampedLen = min(tokLen, lineLimit - cursor)
                         guard clampedLen > 0 else { break }
 
-                        let hex = OrbitSyntaxHighlightRenderer.resolveTokenHex(OrbitSyntaxToken(ffi: token), palette: palette)
-                        let fg = hex.map { NSColor.orbitHex($0) } ?? defaultFg
+                        let fg = NSColor.orbitTokenColor(token, isDark: palette.isDark, fallback: defaultFg)
                         let font: NSFont
                         if token.bold && token.italic {
                             font = boldItalicFont

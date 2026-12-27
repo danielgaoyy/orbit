@@ -114,7 +114,7 @@ pub struct ToolStepDescriptorView {
     pub has_expandable_detail: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TurnLiveSegmentView {
     StepGroup {
@@ -249,7 +249,11 @@ pub struct TurnFoldHintView {
     pub trailing_failure_start: Option<u32>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StageTurnView {
     pub key: String,
     pub turn_index: u32,
@@ -337,6 +341,10 @@ pub struct StageTurnView {
     /// Best resolved work duration in milliseconds (`>= 1000`) across turn/step-group timing.
     #[serde(default)]
     pub effective_work_duration_ms: Option<i64>,
+    /// Monotonic per-turn revision stamped by `CachedAgentStage` (`0` when unstamped) so FFI
+    /// clients short-circuit deep `StageTurnView` equality checks in O(1).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub turn_revision: u64,
 }
 
 /// Controls outbound projection cloning from cached `Arc<StageTurnView>` entries so FFI and Tauri
@@ -447,6 +455,75 @@ impl StageTurnView {
             fork_up_to_seq: self.fork_up_to_seq,
             footer_reply_text: self.footer_reply_text.clone(),
             effective_work_duration_ms: self.effective_work_duration_ms,
+            turn_revision: self.turn_revision,
+        }
+    }
+
+    /// Clone only the mutated trailing segment suffix (`live_segments[keep_live_prefix..]`,
+    /// `display_segments[keep_display_prefix..]`) and updated scalar summary/duration fields for
+    /// 30Hz streaming deltas on long multi-step turns, eliding already-settled prefix step groups.
+    pub fn clone_tail_patched_with_mode(
+        &self,
+        turn_index: u32,
+        keep_live_prefix: usize,
+        keep_display_prefix: Option<usize>,
+        preserve_opening_items: bool,
+    ) -> Self {
+        let live_slice = self
+            .live_segments
+            .get(keep_live_prefix..)
+            .unwrap_or(&[])
+            .to_vec();
+        let display_slice = match (&self.display_segments, keep_display_prefix) {
+            (Some(ds), Some(k)) => Some(ds.get(k..).unwrap_or(&[]).to_vec()),
+            (Some(ds), None) => Some(ds.clone()),
+            (None, _) => None,
+        };
+        Self {
+            key: self.key.clone(),
+            turn_index,
+            anchor_seq: self.anchor_seq,
+            user_prompt: if preserve_opening_items {
+                None
+            } else {
+                self.user_prompt.clone()
+            },
+            agent_message: if preserve_opening_items {
+                None
+            } else {
+                self.agent_message.clone()
+            },
+            is_compaction_command: self.is_compaction_command,
+            folded_steps: Vec::new(),
+            work_counts: self.work_counts.clone(),
+            work_summary_label: self.work_summary_label.clone(),
+            work_summary_live_label: self.work_summary_live_label.clone(),
+            work_summary_live_detail: self.work_summary_live_detail.clone(),
+            work_summary_includes_failure: self.work_summary_includes_failure,
+            thought_duration_ms: self.thought_duration_ms,
+            work_duration_ms: self.work_duration_ms,
+            turn_duration_ms: self.turn_duration_ms,
+            terminal_reply: None,
+            last_assistant_reply: self.last_assistant_reply.clone(),
+            notices: self.notices.clone(),
+            compactions: self.compactions.clone(),
+            live_segments: live_slice,
+            turn_diffs: self.turn_diffs.clone(),
+            has_error: self.has_error,
+            has_unrecovered_error: self.has_unrecovered_error,
+            has_active_item: self.has_active_item,
+            started_at_ms: self.started_at_ms,
+            completed_at_ms: self.completed_at_ms,
+            latest_activity_ms: self.latest_activity_ms,
+            latest_visible_progress_ms: self.latest_visible_progress_ms,
+            trailing_activity_started_at_ms: self.trailing_activity_started_at_ms,
+            fold_hint: self.fold_hint.clone(),
+            display_segments: display_slice,
+            has_visible_body: self.has_visible_body,
+            fork_up_to_seq: self.fork_up_to_seq,
+            footer_reply_text: self.footer_reply_text.clone(),
+            effective_work_duration_ms: self.effective_work_duration_ms,
+            turn_revision: self.turn_revision,
         }
     }
 
@@ -980,6 +1057,16 @@ pub struct AgentStageView {
     pub latest_seq: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageTailSegmentPatchView {
+    pub turn_key: String,
+    pub keep_live_prefix: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_display_prefix: Option<u32>,
+    #[serde(default)]
+    pub preserve_opening_items: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentStageDeltaView {
     pub revision: u64,
@@ -1014,6 +1101,10 @@ pub struct AgentStageDeltaView {
     /// Computed centrally so Desktop, iOS, Android, and HarmonyOS never flicker `TurnFooter`.
     #[serde(default)]
     pub active_turn_key: Option<String>,
+    /// Present when `changed_turns` contains a single tail-patched turn whose settled prefix
+    /// segments (`0..keep_live_prefix`) and opening items were elided for O(delta) streaming.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tail_segment_patch: Option<StageTailSegmentPatchView>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

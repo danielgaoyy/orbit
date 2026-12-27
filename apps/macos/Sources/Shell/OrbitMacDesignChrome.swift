@@ -257,6 +257,25 @@ extension NSColor {
         }
         return base.withAlphaComponent(base.alphaComponent * alpha)
     }
+
+    /// Resolves a syntax token's foreground `NSColor` in `O(1)` using packed `0x01RRGGBB` integers
+    /// (`fgRgb` / `lightFgRgb`), falling back to `orbitHex` only when `rgb == 0`.
+    @inline(__always)
+    static func orbitTokenColor(
+        _ token: FfiHighlightedToken,
+        isDark: Bool,
+        fallback: NSColor = .labelColor
+    ) -> NSColor {
+        let rgb = isDark ? token.fgRgb : (token.lightFgRgb != 0 ? token.lightFgRgb : token.fgRgb)
+        if rgb != 0, let fast = OrbitSyntaxHighlightRenderer.packedRgbNSColor(rgb) {
+            return fast
+        }
+        let hex = isDark ? token.fgHex : (token.lightFgHex ?? token.fgHex)
+        guard !hex.isEmpty, let base = OrbitHexColorCache.baseColor(for: hex) else {
+            return fallback
+        }
+        return base
+    }
 }
 
 /// Groups adjacent macOS 26+ Liquid Glass floating cards (e.g., pending approval cards + Composer bar)

@@ -967,6 +967,7 @@ fn finalize_turn(
         fork_up_to_seq,
         footer_reply_text,
         effective_work_duration_ms,
+        turn_revision: 0,
     }
 }
 

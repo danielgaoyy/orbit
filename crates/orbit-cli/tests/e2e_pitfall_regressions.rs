@@ -546,6 +546,7 @@ async fn pitfall_03_tail_first_pagination_fetch_before_and_lazy_tool_diff() {
         since_aux_revision: None,
         turn_limit: Some(40),
         since_window_start_turn_index: None,
+        ..Default::default()
     };
     assert_wait_sync(
         Duration::from_secs(10),
@@ -3304,6 +3305,7 @@ async fn pitfall_15_stale_cursor_subscribe_timeline_tail_jumps_and_pages_backwar
                     since_aux_revision: None,
                     turn_limit: Some(20),
                     since_window_start_turn_index: None,
+                    ..Default::default()
                 })
                 .latest_seq
                 >= 10
@@ -3340,6 +3342,7 @@ async fn pitfall_15_stale_cursor_subscribe_timeline_tail_jumps_and_pages_backwar
                 since_aux_revision: None,
                 turn_limit: Some(50),
                 since_window_start_turn_index: None,
+                ..Default::default()
             });
             d.latest_seq == 810 && d.has_older_history && d.oldest_loaded_seq >= 500
         },
@@ -3355,6 +3358,7 @@ async fn pitfall_15_stale_cursor_subscribe_timeline_tail_jumps_and_pages_backwar
             since_aux_revision: None,
             turn_limit: Some(200),
             since_window_start_turn_index: None,
+            ..Default::default()
         })
         .oldest_loaded_seq;
     assert!(
@@ -3372,6 +3376,7 @@ async fn pitfall_15_stale_cursor_subscribe_timeline_tail_jumps_and_pages_backwar
                 since_aux_revision: None,
                 turn_limit: Some(400),
                 since_window_start_turn_index: None,
+                ..Default::default()
             });
             d.oldest_loaded_seq > 0 && d.oldest_loaded_seq < before_oldest
         },

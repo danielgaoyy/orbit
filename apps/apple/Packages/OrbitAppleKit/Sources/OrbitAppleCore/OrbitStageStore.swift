@@ -55,7 +55,7 @@ public final class OrbitStageTurnSlot: Identifiable {
     ) -> Bool {
         let chromeChanged = (layoutChromeSignature != nextChromeSig)
         layoutChromeSignature = nextChromeSig
-        if rawTurnVersion != nextVersion || rawTurn != nextTurn {
+        if rawTurnVersion != nextVersion || !OrbitStageStore.turnsEqualFast(rawTurn, nextTurn) {
             rawTurn = nextTurn
             rawTurnVersion = nextVersion
             slotRevision &+= 1
@@ -267,6 +267,19 @@ public final class OrbitStageStore {
 
     public var effectiveHasOlderHistory: Bool {
         hasOlderTurns || hasOlderHistory
+    }
+
+    /// O(1) revision-first turn comparison: when Rust stamps monotonic `turnRevision > 0` on both
+    /// turns, compares `(turnRevision, key, turnIndex, trailingActivityStartedAtMs)` without
+    /// recursively walking potentially dozens of `StepGroup`s and thousands of highlighted tokens.
+    public static func turnsEqualFast(_ lhs: FfiStageTurn, _ rhs: FfiStageTurn) -> Bool {
+        if lhs.turnRevision > 0 && rhs.turnRevision > 0 {
+            return lhs.turnRevision == rhs.turnRevision
+                && lhs.key == rhs.key
+                && lhs.turnIndex == rhs.turnIndex
+                && lhs.trailingActivityStartedAtMs == rhs.trailingActivityStartedAtMs
+        }
+        return lhs == rhs
     }
 
     /// Compares two `FfiAgentCard` values ignoring pure per-token `latestSeq` / `updatedAtRfc3339`
@@ -781,6 +794,57 @@ public final class OrbitStageStore {
         let canIncremental = !isFullRead && !delta.reset && existingMeta != nil
             && replaceFrom <= turns.count
 
+        // Reconstruct any intra-turn tail segment patch (`tailSegmentPatch`) in-place before
+        // running the tail reducer so 30Hz streaming deltas on long multi-step turns avoid
+        // crossing FFI with 40+ settled prefix `StepGroup`s. Fails closed (`return false`) on any
+        // prefix mismatch so `pullDeltaInternal` recovers cleanly via a full snapshot pull.
+        var resolvedChangedTurns = delta.changedTurns
+        if let patch = delta.tailSegmentPatch {
+            guard canIncremental,
+                  replaceFrom + 1 == turns.count,
+                  resolvedChangedTurns.count == 1,
+                  turns[replaceFrom].key == patch.turnKey,
+                  resolvedChangedTurns[0].key == patch.turnKey else {
+                needsRefresh = true
+                return false
+            }
+            let existingTail = turns[replaceFrom]
+            let keepLive = Int(patch.keepLivePrefix)
+            guard keepLive <= existingTail.liveSegments.count else {
+                needsRefresh = true
+                return false
+            }
+            var patched = resolvedChangedTurns[0]
+            if patch.preserveOpeningItems {
+                patched.userPrompt = existingTail.userPrompt
+                patched.agentMessage = existingTail.agentMessage
+            }
+            if keepLive > 0 {
+                var mergedLive: [FfiTurnLiveSegment] = []
+                mergedLive.reserveCapacity(keepLive + patched.liveSegments.count)
+                mergedLive.append(contentsOf: existingTail.liveSegments.prefix(keepLive))
+                mergedLive.append(contentsOf: patched.liveSegments)
+                patched.liveSegments = mergedLive
+            }
+            if let keepDisp32 = patch.keepDisplayPrefix {
+                let keepDisp = Int(keepDisp32)
+                guard let existingDisp = existingTail.displaySegments,
+                      let incomingDisp = patched.displaySegments,
+                      keepDisp <= existingDisp.count else {
+                    needsRefresh = true
+                    return false
+                }
+                if keepDisp > 0 {
+                    var mergedDisp: [FfiTurnLiveSegment] = []
+                    mergedDisp.reserveCapacity(keepDisp + incomingDisp.count)
+                    mergedDisp.append(contentsOf: existingDisp.prefix(keepDisp))
+                    mergedDisp.append(contentsOf: incomingDisp)
+                    patched.displaySegments = mergedDisp
+                }
+            }
+            resolvedChangedTurns[0] = patched
+        }
+
         // Detect head-prepend that arrived via a full/reset delta (e.g., async remote
         // `FetchTimelineBefore` page or drift fallback) so scroll anchor compensation always runs.
         var detectedPrependCount = 0
@@ -789,13 +853,14 @@ public final class OrbitStageStore {
             let mutation = OrbitStageStoreReducer.applyTailSliceInPlace(
                 turns: &turns,
                 replaceFrom: replaceFrom,
-                changedTurns: delta.changedTurns,
-                keyOf: \.key
+                changedTurns: resolvedChangedTurns,
+                keyOf: \.key,
+                areEqual: Self.turnsEqualFast
             )
             if mutation.turnsChanged {
                 indexMaps.applyIncrementalTail(
                     mergedTurns: turns,
-                    changedTurns: delta.changedTurns,
+                    changedTurns: resolvedChangedTurns,
                     mutation: mutation,
                     keyOf: \.key,
                     needsLiveSubagents: Self.computeTurnNeedsLiveSubagents,
@@ -805,7 +870,7 @@ public final class OrbitStageStore {
                 syncIndexVersions()
                 reconcileTurnSlotsIncrementalTail(
                     replaceFrom: replaceFrom,
-                    changedTurns: delta.changedTurns,
+                    changedTurns: resolvedChangedTurns,
                     mutation: mutation,
                     previousCount: previousTurnCount
                 )
@@ -814,13 +879,13 @@ public final class OrbitStageStore {
             if existingMeta != nil, !turns.isEmpty {
                 let firstKey = turns[0].key
                 if !firstKey.isEmpty,
-                   let shiftIndex = delta.changedTurns.firstIndex(where: { $0.key == firstKey }),
+                   let shiftIndex = resolvedChangedTurns.firstIndex(where: { $0.key == firstKey }),
                    shiftIndex > 0 {
                     detectedPrependCount = shiftIndex
                 } else if turns.count > 1 {
                     let secondKey = turns[1].key
                     if !secondKey.isEmpty,
-                       let secondIndex = delta.changedTurns.firstIndex(where: { $0.key == secondKey }),
+                       let secondIndex = resolvedChangedTurns.firstIndex(where: { $0.key == secondKey }),
                        secondIndex > 1 {
                         detectedPrependCount = secondIndex - 1
                     }
@@ -828,14 +893,15 @@ public final class OrbitStageStore {
             }
             let turnsChanged = indexMaps.applyFullOrReset(
                 previousTurns: turns,
-                nextTurns: delta.changedTurns,
+                nextTurns: resolvedChangedTurns,
                 keyOf: \.key,
+                areEqual: Self.turnsEqualFast,
                 needsLiveSubagents: Self.computeTurnNeedsLiveSubagents,
                 hasInlineAgentEmbed: Self.computeTurnHasInlineAgentEmbed,
                 outlineSignature: Self.outlineSignature
             )
             if turnsChanged {
-                turns = delta.changedTurns
+                turns = resolvedChangedTurns
             }
             if existingMeta == nil || turnsChanged {
                 syncIndexVersions()
@@ -1109,6 +1175,9 @@ public final class OrbitStageStore {
         let capturedWindowStart = windowStartTurnIndex
         let capturedAuxRevision = auxRevision
         let capturedPrependVersion = prependCommitVersion
+        let capturedTailTurnKey: String? = isFull ? nil : turns.last?.key
+        let capturedTailLiveCount: UInt32? = isFull ? nil : turns.last.map { UInt32($0.liveSegments.count) }
+        let capturedTailDisplayCount: UInt32? = isFull ? nil : turns.last?.displaySegments.map { UInt32($0.count) }
 
         let req = FfiAgentStageDeltaRequest(
             hostId: hostId,
@@ -1116,7 +1185,10 @@ public final class OrbitStageStore {
             sinceRevision: isFull ? 0 : capturedRevision,
             sinceAuxRevision: (!isFull && capturedAuxRevision > 0) ? capturedAuxRevision : nil,
             turnLimit: effectiveLimit,
-            sinceWindowStartTurnIndex: isFull ? nil : capturedWindowStart
+            sinceWindowStartTurnIndex: isFull ? nil : capturedWindowStart,
+            knownTailTurnKey: capturedTailTurnKey,
+            knownTailLiveSegmentCount: capturedTailLiveCount,
+            knownTailDisplaySegmentCount: capturedTailDisplayCount
         )
         let fetchedDelta: FfiAgentStageDelta?
         if isFull {

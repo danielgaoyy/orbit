@@ -29,19 +29,41 @@ impl OrbitAppCore {
         &self,
         req: &crate::contract::ModelSelectionRequest,
     ) -> crate::catalog::ResolvedModelSelectionView {
-        let live_catalogs = req
-            .host_id
-            .as_deref()
-            .and_then(|hid| {
-                self.hosts
-                    .read()
-                    .ok()
-                    .and_then(|g| g.get(hid).map(|h| h.provider_catalogs.clone()))
-            })
-            .unwrap_or_default();
-        let effective = crate::catalog::effective_provider_catalogs(&live_catalogs);
+        if let Some(hid) = req.host_id.as_deref()
+            && let Ok(guard) = self.hosts.read()
+            && let Some(host_state) = guard.get(hid)
+        {
+            let cached = host_state.cached_effective_provider_catalogs.clone();
+            if let Some(eff) = cached {
+                drop(guard);
+                return crate::catalog::resolve_model_selection(
+                    &eff,
+                    req.provider,
+                    req.desired_model.as_deref(),
+                    req.desired_effort,
+                );
+            }
+            if host_state.provider_catalogs.is_empty() {
+                drop(guard);
+                return crate::catalog::resolve_model_selection(
+                    crate::app_core::default_effective_provider_catalogs(),
+                    req.provider,
+                    req.desired_model.as_deref(),
+                    req.desired_effort,
+                );
+            }
+            let live_catalogs = host_state.provider_catalogs.clone();
+            drop(guard);
+            let effective = crate::catalog::effective_provider_catalogs(&live_catalogs);
+            return crate::catalog::resolve_model_selection(
+                &effective,
+                req.provider,
+                req.desired_model.as_deref(),
+                req.desired_effort,
+            );
+        }
         crate::catalog::resolve_model_selection(
-            &effective,
+            crate::app_core::default_effective_provider_catalogs(),
             req.provider,
             req.desired_model.as_deref(),
             req.desired_effort,

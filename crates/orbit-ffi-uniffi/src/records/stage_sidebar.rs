@@ -134,6 +134,8 @@ pub struct FfiStageTurn {
     pub effective_work_duration_ms: Option<i64>,
     #[uniffi(default = None)]
     pub trailing_activity_started_at_ms: Option<i64>,
+    #[uniffi(default = 0)]
+    pub turn_revision: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -313,6 +315,16 @@ pub struct FfiPendingPlanApproval {
     pub timestamp_ms: Option<i64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiStageTailSegmentPatch {
+    pub turn_key: String,
+    pub keep_live_prefix: u32,
+    #[uniffi(default = None)]
+    pub keep_display_prefix: Option<u32>,
+    #[uniffi(default = false)]
+    pub preserve_opening_items: bool,
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiAgentStageDelta {
     pub revision: u64,
@@ -338,6 +350,8 @@ pub struct FfiAgentStageDelta {
     pub active_turn_key: Option<String>,
     #[uniffi(default = None)]
     pub pending_plan_approval: Option<FfiPendingPlanApproval>,
+    #[uniffi(default = None)]
+    pub tail_segment_patch: Option<FfiStageTailSegmentPatch>,
 }
 
 // --- Unified Fleet Sidebar, Thread Prefs & Cross-Platform RPC FFI Types ---

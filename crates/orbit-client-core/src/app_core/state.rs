@@ -563,6 +563,17 @@ pub(super) struct StageDirtyState {
     pub(super) aux_dirty: bool,
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct TailSegmentDeltaRecord {
+    pub(super) revision: u64,
+    pub(super) turn_key: String,
+    pub(super) prev_live_count: usize,
+    pub(super) prev_display_count: Option<usize>,
+    pub(super) keep_live_prefix: usize,
+    pub(super) keep_display_prefix: Option<usize>,
+    pub(super) opening_items_unchanged: bool,
+}
+
 #[derive(Clone)]
 pub(super) struct CachedAgentStage {
     pub(super) rendered_by_event: Vec<Option<Arc<TimelineItemView>>>,
@@ -590,6 +601,7 @@ pub(super) struct CachedAgentStage {
     pub(super) history_floor_revision: u64,
     pub(super) tail_content_revision: u64,
     pub(super) delta_history: VecDeque<(u64, usize)>,
+    pub(super) tail_segment_history: VecDeque<TailSegmentDeltaRecord>,
     pub(super) latest_seq: u64,
     /// Snapshot `stage_input_epoch` from which this stage was projected.
     /// Used to guarantee monotonic forward progress under concurrent streaming deltas.
@@ -1127,6 +1139,7 @@ pub(super) struct HostMemoryState {
     pub(super) quotas: Vec<ProviderQuotaSnapshot>,
     pub(super) last_quota_refresh_sent_at: Option<std::time::Instant>,
     pub(super) provider_catalogs: Vec<ProviderModelCatalog>,
+    pub(super) cached_effective_provider_catalogs: Option<Arc<Vec<ProviderModelCatalog>>>,
     pub(super) terminals: Vec<TerminalSummary>,
     pub(super) active_terminal_id: Option<String>,
     pub(super) active_terminal_slot: u8,
@@ -1500,6 +1513,7 @@ impl HostMemoryState {
             quotas: Vec::new(),
             last_quota_refresh_sent_at: None,
             provider_catalogs: Vec::new(),
+            cached_effective_provider_catalogs: None,
             terminals: Vec::new(),
             active_terminal_id: None,
             active_terminal_slot: 1,

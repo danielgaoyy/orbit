@@ -58,6 +58,16 @@ impl OrbitDesktopCore {
     {
         self.inner.run_mobile_rpc(fut).map_err(ffi_err)
     }
+
+    pub(crate) fn rpc_ok_static<F>(&self, fut: F) -> Result<(), FfiOrbitError>
+    where
+        F: std::future::Future<Output = Result<(), String>> + Send + 'static,
+    {
+        self.inner
+            .try_run_mobile_rpc_static(fut)
+            .and_then(|r| r)
+            .map_err(ffi_err)
+    }
 }
 
 /// Reject pure-desktop host operations at runtime on iOS/Android while keeping exported Swift

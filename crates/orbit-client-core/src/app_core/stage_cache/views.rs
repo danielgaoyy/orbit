@@ -12,7 +12,110 @@ enum DeltaWindow {
     },
 }
 
+struct TailPatchHint<'a> {
+    turn_key: &'a str,
+    live_count: u32,
+    display_count: Option<u32>,
+}
+
+struct StageDeltaQuery<'a> {
+    since_revision: u64,
+    since_aux_revision: Option<u64>,
+    window: DeltaWindow,
+    mode: stage::StageTurnCloneMode,
+    tail_hint: Option<&'a TailPatchHint<'a>>,
+}
+
 impl CachedAgentStage {
+    fn resolve_tail_segment_patch(
+        &self,
+        since_revision: u64,
+        hint: &TailPatchHint<'_>,
+        tail_turn: &stage::StageTurnView,
+    ) -> Option<stage::StageTailSegmentPatchView> {
+        if since_revision == 0
+            || since_revision >= self.stage_revision
+            || self.turns.is_empty()
+            || tail_turn.key != hint.turn_key
+        {
+            return None;
+        }
+        let tail_idx = self.turns.len() - 1;
+        let mut min_live_keep = usize::MAX;
+        let mut min_disp_keep: Option<usize> = None;
+        let mut expect_disp = tail_turn.display_segments.is_some();
+        if expect_disp != hint.display_count.is_some() {
+            return None;
+        }
+        let mut all_opening_unchanged = true;
+        let mut matched_any = false;
+
+        for &(rev, changed_idx) in &self.delta_history {
+            if rev <= since_revision || changed_idx >= self.turns.len() {
+                continue;
+            }
+            if changed_idx != tail_idx {
+                return None;
+            }
+            let rec = self
+                .tail_segment_history
+                .iter()
+                .find(|r| r.revision == rev)?;
+            if rec.turn_key != hint.turn_key {
+                return None;
+            }
+            if !matched_any
+                && (rec.prev_live_count != hint.live_count as usize
+                    || rec.prev_display_count != hint.display_count.map(|c| c as usize))
+            {
+                return None;
+            }
+            min_live_keep = min_live_keep.min(rec.keep_live_prefix);
+            match (expect_disp, rec.keep_display_prefix) {
+                (false, None) => {}
+                (true, Some(dk)) => {
+                    min_disp_keep = Some(min_disp_keep.map_or(dk, |cur| cur.min(dk)));
+                }
+                _ => {
+                    expect_disp = false;
+                    let _ = expect_disp;
+                    return None;
+                }
+            }
+            all_opening_unchanged &= rec.opening_items_unchanged;
+            matched_any = true;
+        }
+
+        if !matched_any || min_live_keep == 0 || min_live_keep == usize::MAX {
+            return None;
+        }
+        if min_live_keep > hint.live_count as usize || min_live_keep > tail_turn.live_segments.len()
+        {
+            return None;
+        }
+        let resolved_disp_keep = match (
+            &tail_turn.display_segments,
+            hint.display_count,
+            min_disp_keep,
+        ) {
+            (None, None, None) => None,
+            (Some(cur_ds), Some(hint_ds), Some(dk)) => {
+                if dk == 0 || dk > hint_ds as usize || dk > cur_ds.len() {
+                    return None;
+                }
+                Some(dk as u32)
+            }
+            _ => return None,
+        };
+
+        Some(stage::StageTailSegmentPatchView {
+            turn_key: tail_turn.key.clone(),
+            keep_live_prefix: min_live_keep as u32,
+            keep_display_prefix: resolved_disp_keep,
+            preserve_opening_items: all_opening_unchanged,
+        })
+    }
+
     fn active_turn_key(&self, agent: Option<&AgentCardView>) -> Option<String> {
         stage::resolve_active_turn_key_borrowed(
             &self.turns,
@@ -161,10 +264,13 @@ impl OrbitAppCore {
         self.read_stage_delta(
             host_id,
             agent_id,
-            since_revision,
-            None,
-            DeltaWindow::Absolute { tail_limit: None },
-            stage::StageTurnCloneMode::MobileSegmented,
+            StageDeltaQuery {
+                since_revision,
+                since_aux_revision: None,
+                window: DeltaWindow::Absolute { tail_limit: None },
+                mode: stage::StageTurnCloneMode::MobileSegmented,
+                tail_hint: None,
+            },
         )
     }
 
@@ -194,10 +300,13 @@ impl OrbitAppCore {
         self.read_stage_delta(
             host_id,
             agent_id,
-            since_revision,
-            since_aux_revision,
-            DeltaWindow::Absolute { tail_limit: None },
-            stage::StageTurnCloneMode::MobileSegmented,
+            StageDeltaQuery {
+                since_revision,
+                since_aux_revision,
+                window: DeltaWindow::Absolute { tail_limit: None },
+                mode: stage::StageTurnCloneMode::MobileSegmented,
+                tail_hint: None,
+            },
         )
     }
 
@@ -212,12 +321,15 @@ impl OrbitAppCore {
         self.read_stage_delta(
             host_id,
             agent_id,
-            since_revision,
-            since_aux_revision,
-            DeltaWindow::Absolute {
-                tail_limit: tail_turn_limit.filter(|&n| n > 0),
+            StageDeltaQuery {
+                since_revision,
+                since_aux_revision,
+                window: DeltaWindow::Absolute {
+                    tail_limit: tail_turn_limit.filter(|&n| n > 0),
+                },
+                mode: stage::StageTurnCloneMode::Full,
+                tail_hint: None,
             },
-            stage::StageTurnCloneMode::Full,
         )
     }
 
@@ -232,12 +344,15 @@ impl OrbitAppCore {
         self.read_stage_delta(
             host_id,
             agent_id,
-            since_revision,
-            since_aux_revision,
-            DeltaWindow::Absolute {
-                tail_limit: tail_turn_limit.filter(|&n| n > 0),
+            StageDeltaQuery {
+                since_revision,
+                since_aux_revision,
+                window: DeltaWindow::Absolute {
+                    tail_limit: tail_turn_limit.filter(|&n| n > 0),
+                },
+                mode: stage::StageTurnCloneMode::DesktopSegmented,
+                tail_hint: None,
             },
-            stage::StageTurnCloneMode::DesktopSegmented,
         )
     }
 
@@ -245,6 +360,15 @@ impl OrbitAppCore {
         &self,
         req: &crate::contract::AgentStageDeltaRequest,
     ) -> stage::AgentStageDeltaView {
+        let hint = req
+            .known_tail_turn_key
+            .as_deref()
+            .zip(req.known_tail_live_segment_count)
+            .map(|(turn_key, live_count)| TailPatchHint {
+                turn_key,
+                live_count,
+                display_count: req.known_tail_display_segment_count,
+            });
         self.agent_stage_delta_windowed_with_mode(
             &req.host_id,
             &req.agent_id,
@@ -253,6 +377,7 @@ impl OrbitAppCore {
             req.turn_limit,
             req.since_window_start_turn_index,
             stage::StageTurnCloneMode::Full,
+            hint.as_ref(),
         )
     }
 
@@ -260,6 +385,15 @@ impl OrbitAppCore {
         &self,
         req: &crate::contract::AgentStageDeltaRequest,
     ) -> stage::AgentStageDeltaView {
+        let hint = req
+            .known_tail_turn_key
+            .as_deref()
+            .zip(req.known_tail_live_segment_count)
+            .map(|(turn_key, live_count)| TailPatchHint {
+                turn_key,
+                live_count,
+                display_count: req.known_tail_display_segment_count,
+            });
         self.agent_stage_delta_windowed_with_mode(
             &req.host_id,
             &req.agent_id,
@@ -268,6 +402,7 @@ impl OrbitAppCore {
             req.turn_limit,
             req.since_window_start_turn_index,
             stage::StageTurnCloneMode::MobileSegmented,
+            hint.as_ref(),
         )
     }
 
@@ -288,6 +423,7 @@ impl OrbitAppCore {
             turn_limit,
             since_window_start_turn_index,
             stage::StageTurnCloneMode::Full,
+            None,
         )
     }
 
@@ -301,27 +437,34 @@ impl OrbitAppCore {
         turn_limit: Option<u32>,
         since_window_start_turn_index: Option<u32>,
         mode: stage::StageTurnCloneMode,
+        tail_hint: Option<&TailPatchHint<'_>>,
     ) -> stage::AgentStageDeltaView {
         let Some(limit) = turn_limit.filter(|&n| n > 0) else {
             return self.read_stage_delta(
                 host_id,
                 agent_id,
-                since_revision,
-                since_aux_revision,
-                DeltaWindow::Absolute { tail_limit: None },
-                mode,
+                StageDeltaQuery {
+                    since_revision,
+                    since_aux_revision,
+                    window: DeltaWindow::Absolute { tail_limit: None },
+                    mode,
+                    tail_hint,
+                },
             );
         };
         self.read_stage_delta(
             host_id,
             agent_id,
-            since_revision,
-            since_aux_revision,
-            DeltaWindow::Relative {
-                limit: limit as usize,
-                previous_start: since_window_start_turn_index.map(|n| n as usize),
+            StageDeltaQuery {
+                since_revision,
+                since_aux_revision,
+                window: DeltaWindow::Relative {
+                    limit: limit as usize,
+                    previous_start: since_window_start_turn_index.map(|n| n as usize),
+                },
+                mode,
+                tail_hint,
             },
-            mode,
         )
     }
 
@@ -329,11 +472,15 @@ impl OrbitAppCore {
         &self,
         host_id: &str,
         agent_id: &str,
-        since_revision: u64,
-        since_aux_revision: Option<u64>,
-        window: DeltaWindow,
-        mode: stage::StageTurnCloneMode,
+        query: StageDeltaQuery<'_>,
     ) -> stage::AgentStageDeltaView {
+        let StageDeltaQuery {
+            since_revision,
+            since_aux_revision,
+            window,
+            mode,
+            tail_hint,
+        } = query;
         let mut delta = self.ensure_stage_fresh_and_read(host_id, agent_id, |agent, cached| {
             let Some(c) = cached else {
                 return stage::AgentStageDeltaView {
@@ -357,6 +504,7 @@ impl OrbitAppCore {
                     has_older_history: false,
                     oldest_loaded_seq: 0,
                     active_turn_key: None,
+                    tail_segment_patch: None,
                 };
             };
 
@@ -400,7 +548,23 @@ impl OrbitAppCore {
             };
             let aux_unchanged = !reset && since_aux_revision == Some(c.aux_revision);
             let active_turn_key = c.active_turn_key(agent);
-            let mut changed_turns = c.indexed_turns_with_mode(changed_from..total, mode);
+            let tail_segment_patch = if !reset && changed_from + 1 == total {
+                tail_hint.and_then(|hint| {
+                    c.resolve_tail_segment_patch(since_revision, hint, &c.turns[changed_from])
+                })
+            } else {
+                None
+            };
+            let mut changed_turns = if let Some(ref patch) = tail_segment_patch {
+                vec![c.turns[changed_from].clone_tail_patched_with_mode(
+                    changed_from as u32,
+                    patch.keep_live_prefix as usize,
+                    patch.keep_display_prefix.map(|k| k as usize),
+                    patch.preserve_opening_items,
+                )]
+            } else {
+                c.indexed_turns_with_mode(changed_from..total, mode)
+            };
             Self::apply_foreground_trailing_anchor(
                 &mut changed_turns,
                 active_turn_key.as_deref(),
@@ -437,6 +601,7 @@ impl OrbitAppCore {
                 has_older_history: false,
                 oldest_loaded_seq: 0,
                 active_turn_key,
+                tail_segment_patch,
             }
         });
         if delta.revision > 0

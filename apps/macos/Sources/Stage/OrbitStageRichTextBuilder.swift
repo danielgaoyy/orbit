@@ -577,7 +577,6 @@ public enum OrbitStageRichTextBuilder {
                 ))
             }
             for token in line.tokens {
-                let hex = style.isDark ? token.fgHex : (token.lightFgHex ?? token.fgHex)
                 let font: NSFont
                 if token.bold && token.italic {
                     font = style.codeBoldItalicFont
@@ -593,7 +592,11 @@ public enum OrbitStageRichTextBuilder {
                         string: token.text,
                         attributes: [
                             .font: font,
-                            .foregroundColor: NSColor.orbitHex(hex),
+                            .foregroundColor: NSColor.orbitTokenColor(
+                                token,
+                                isDark: style.isDark,
+                                fallback: style.primaryTextColor
+                            ),
                             .paragraphStyle: paragraph,
                         ]
                     )

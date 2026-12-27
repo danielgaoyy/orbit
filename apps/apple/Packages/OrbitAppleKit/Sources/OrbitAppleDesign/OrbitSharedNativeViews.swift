@@ -153,19 +153,25 @@ public struct OrbitSyntaxToken: Equatable, Hashable, Sendable {
     public let bold: Bool
     public let italic: Bool
     public let lightFgHex: String?
+    public let fgRgb: UInt32
+    public let lightFgRgb: UInt32
 
     public init(
         text: String,
         fgHex: String,
         bold: Bool = false,
         italic: Bool = false,
-        lightFgHex: String? = nil
+        lightFgHex: String? = nil,
+        fgRgb: UInt32 = 0,
+        lightFgRgb: UInt32 = 0
     ) {
         self.text = text
         self.fgHex = fgHex
         self.bold = bold
         self.italic = italic
         self.lightFgHex = lightFgHex
+        self.fgRgb = fgRgb
+        self.lightFgRgb = lightFgRgb
     }
 }
 
@@ -304,13 +310,16 @@ public enum OrbitSyntaxHighlightRenderer {
         private struct State {
             var swiftUIFonts: [FontQuadKey: SwiftUICodeFonts] = [:]
             var swiftUIColors: [String: Color] = [:]
+            var swiftUIRgbColors: [UInt32: Color] = [:]
             #if canImport(AppKit) && !canImport(UIKit)
             var nsFonts: [FontQuadKey: AppKitCodeFonts] = [:]
             var nsColors: [String: NSColor] = [:]
+            var nsRgbColors: [UInt32: NSColor] = [:]
             var nsParagraphStyles: [UInt64: ParagraphStyleBox] = [:]
             #elseif canImport(UIKit)
             var uiFonts: [FontQuadKey: UIKitCodeFonts] = [:]
             var uiColors: [String: UIColor] = [:]
+            var uiRgbColors: [UInt32: UIColor] = [:]
             var uiParagraphStyles: [UInt64: ParagraphStyleBox] = [:]
             #endif
         }
@@ -336,6 +345,24 @@ public enum OrbitSyntaxHighlightRenderer {
                 st.swiftUIFonts[key] = built
             }
             return built
+        }
+
+        func swiftUIColor(forPackedRgb rgb: UInt32) -> Color? {
+            guard rgb != 0 else { return nil }
+            if let hit = lock.withLock({ $0.swiftUIRgbColors[rgb] }) {
+                return hit
+            }
+            let r = Double((rgb >> 16) & 0xFF) / 255.0
+            let g = Double((rgb >> 8) & 0xFF) / 255.0
+            let b = Double(rgb & 0xFF) / 255.0
+            let color = Color(.sRGB, red: r, green: g, blue: b, opacity: 1.0)
+            lock.withLock { st in
+                if st.swiftUIRgbColors.count >= Self.maxColors {
+                    st.swiftUIRgbColors.removeAll(keepingCapacity: true)
+                }
+                st.swiftUIRgbColors[rgb] = color
+            }
+            return color
         }
 
         func swiftUIColor(forHex hex: String) -> Color? {
@@ -367,6 +394,26 @@ public enum OrbitSyntaxHighlightRenderer {
                 st.nsFonts[key] = built
             }
             return built
+        }
+
+        func nsColor(forPackedRgb rgb: UInt32) -> NSColor? {
+            guard rgb != 0 else { return nil }
+            if let hit = lock.withLock({ $0.nsRgbColors[rgb] }) {
+                return hit
+            }
+            let color = NSColor(
+                srgbRed: CGFloat((rgb >> 16) & 0xFF) / 255.0,
+                green: CGFloat((rgb >> 8) & 0xFF) / 255.0,
+                blue: CGFloat(rgb & 0xFF) / 255.0,
+                alpha: 1.0
+            )
+            lock.withLock { st in
+                if st.nsRgbColors.count >= Self.maxColors {
+                    st.nsRgbColors.removeAll(keepingCapacity: true)
+                }
+                st.nsRgbColors[rgb] = color
+            }
+            return color
         }
 
         func nsColor(forHex hex: String) -> NSColor? {
@@ -423,6 +470,26 @@ public enum OrbitSyntaxHighlightRenderer {
             return built
         }
 
+        func uiColor(forPackedRgb rgb: UInt32) -> UIColor? {
+            guard rgb != 0 else { return nil }
+            if let hit = lock.withLock({ $0.uiRgbColors[rgb] }) {
+                return hit
+            }
+            let color = UIColor(
+                red: CGFloat((rgb >> 16) & 0xFF) / 255.0,
+                green: CGFloat((rgb >> 8) & 0xFF) / 255.0,
+                blue: CGFloat(rgb & 0xFF) / 255.0,
+                alpha: 1.0
+            )
+            lock.withLock { st in
+                if st.uiRgbColors.count >= Self.maxColors {
+                    st.uiRgbColors.removeAll(keepingCapacity: true)
+                }
+                st.uiRgbColors[rgb] = color
+            }
+            return color
+        }
+
         func uiColor(forHex hex: String) -> UIColor? {
             if let hit = lock.withLock({ $0.uiColors[hex] }) {
                 return hit
@@ -467,13 +534,16 @@ public enum OrbitSyntaxHighlightRenderer {
             lock.withLock { st in
                 st.swiftUIFonts.removeAll(keepingCapacity: false)
                 st.swiftUIColors.removeAll(keepingCapacity: false)
+                st.swiftUIRgbColors.removeAll(keepingCapacity: false)
                 #if canImport(AppKit) && !canImport(UIKit)
                 st.nsFonts.removeAll(keepingCapacity: false)
                 st.nsColors.removeAll(keepingCapacity: false)
+                st.nsRgbColors.removeAll(keepingCapacity: false)
                 st.nsParagraphStyles.removeAll(keepingCapacity: false)
                 #elseif canImport(UIKit)
                 st.uiFonts.removeAll(keepingCapacity: false)
                 st.uiColors.removeAll(keepingCapacity: false)
+                st.uiRgbColors.removeAll(keepingCapacity: false)
                 st.uiParagraphStyles.removeAll(keepingCapacity: false)
                 #endif
             }
@@ -484,17 +554,17 @@ public enum OrbitSyntaxHighlightRenderer {
                 #if canImport(AppKit) && !canImport(UIKit)
                 return (
                     st.swiftUIFonts.count + st.nsFonts.count,
-                    st.swiftUIColors.count + st.nsColors.count,
+                    st.swiftUIColors.count + st.swiftUIRgbColors.count + st.nsColors.count + st.nsRgbColors.count,
                     st.nsParagraphStyles.count
                 )
                 #elseif canImport(UIKit)
                 return (
                     st.swiftUIFonts.count + st.uiFonts.count,
-                    st.swiftUIColors.count + st.uiColors.count,
+                    st.swiftUIColors.count + st.swiftUIRgbColors.count + st.uiColors.count + st.uiRgbColors.count,
                     st.uiParagraphStyles.count
                 )
                 #else
-                return (st.swiftUIFonts.count, st.swiftUIColors.count, 0)
+                return (st.swiftUIFonts.count, st.swiftUIColors.count + st.swiftUIRgbColors.count, 0)
                 #endif
             }
         }
@@ -507,6 +577,32 @@ public enum OrbitSyntaxHighlightRenderer {
     internal static var _debugCacheCounts: (fontQuads: Int, colors: Int, paragraphStyles: Int) {
         RenderCache.shared.debugCounts
     }
+
+    /// Resolves the theme-appropriate packed `0x01RRGGBB` color for `token`, or `0` when absent.
+    @inline(__always)
+    public static func resolveTokenPackedRgb(
+        _ token: OrbitSyntaxToken,
+        isDark: Bool
+    ) -> UInt32 {
+        if isDark {
+            return token.fgRgb
+        }
+        return token.lightFgRgb != 0 ? token.lightFgRgb : token.fgRgb
+    }
+
+    public static func packedRgbSwiftUIColor(_ rgb: UInt32) -> Color? {
+        RenderCache.shared.swiftUIColor(forPackedRgb: rgb)
+    }
+
+    #if canImport(AppKit) && !canImport(UIKit)
+    public static func packedRgbNSColor(_ rgb: UInt32) -> NSColor? {
+        RenderCache.shared.nsColor(forPackedRgb: rgb)
+    }
+    #elseif canImport(UIKit)
+    public static func packedRgbUIColor(_ rgb: UInt32) -> UIColor? {
+        RenderCache.shared.uiColor(forPackedRgb: rgb)
+    }
+    #endif
 
     /// Resolves the theme-appropriate foreground hex color for `token`, returning `nil` when empty
     /// so callers fall back to `palette.fgPrimary`.
@@ -526,6 +622,10 @@ public enum OrbitSyntaxHighlightRenderer {
         palette: OrbitPalette,
         cache: inout [String: Color]
     ) -> Color {
+        let rgb = resolveTokenPackedRgb(token, isDark: palette.isDark)
+        if rgb != 0, let fast = RenderCache.shared.swiftUIColor(forPackedRgb: rgb) {
+            return fast
+        }
         guard let hex = resolveTokenHex(token, palette: palette) else {
             return palette.fgPrimary
         }
@@ -615,6 +715,10 @@ public enum OrbitSyntaxHighlightRenderer {
         defaultColor: NSColor,
         cache: inout [String: NSColor]
     ) -> NSColor {
+        let rgb = resolveTokenPackedRgb(token, isDark: palette.isDark)
+        if rgb != 0, let fast = RenderCache.shared.nsColor(forPackedRgb: rgb) {
+            return fast
+        }
         guard let hex = resolveTokenHex(token, palette: palette) else {
             return defaultColor
         }
@@ -758,6 +862,10 @@ public enum OrbitSyntaxHighlightRenderer {
         defaultColor: UIColor,
         cache: inout [String: UIColor]
     ) -> UIColor {
+        let rgb = resolveTokenPackedRgb(token, isDark: palette.isDark)
+        if rgb != 0, let fast = RenderCache.shared.uiColor(forPackedRgb: rgb) {
+            return fast
+        }
         guard let hex = resolveTokenHex(token, palette: palette) else {
             return defaultColor
         }

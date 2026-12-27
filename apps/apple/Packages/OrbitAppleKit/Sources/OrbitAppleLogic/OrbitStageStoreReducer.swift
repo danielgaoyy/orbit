@@ -93,6 +93,7 @@ public struct OrbitStageTurnIndexMaps: Equatable, Sendable {
         previousTurns: [Turn],
         nextTurns: [Turn],
         keyOf: (Turn) -> String,
+        areEqual: (Turn, Turn) -> Bool = (==),
         needsLiveSubagents: (Turn) -> Bool,
         hasInlineAgentEmbed: (Turn) -> Bool = { _ in false },
         outlineSignature: (Turn) -> Int
@@ -131,7 +132,7 @@ public struct OrbitStageTurnIndexMaps: Equatable, Sendable {
                 turnsChanged = true
             }
 
-            if let prev = lookupPrevious(at: idx, key: key), prev == turn, let ver = turnVersionByKey[key] {
+            if let prev = lookupPrevious(at: idx, key: key), areEqual(prev, turn), let ver = turnVersionByKey[key] {
                 nextVersions[key] = ver
                 if subagentBearingTurnKeys.contains(key) {
                     nextSubagentKeys.insert(key)
@@ -338,7 +339,8 @@ public enum OrbitStageStoreReducer {
         turns: inout [Turn],
         replaceFrom: Int,
         changedTurns: [Turn],
-        keyOf: (Turn) -> String
+        keyOf: (Turn) -> String,
+        areEqual: (Turn, Turn) -> Bool = (==)
     ) -> OrbitTailSliceMutationResult {
         if changedTurns.isEmpty && replaceFrom == turns.count {
             return OrbitTailSliceMutationResult(turnsChanged: false, keysChanged: false, itemChanged: [])
@@ -355,7 +357,7 @@ public enum OrbitStageStoreReducer {
             if !keysChanged && keyOf(turns[existingIdx]) != keyOf(changedTurns[i]) {
                 keysChanged = true
             }
-            let differs = turns[existingIdx] != changedTurns[i]
+            let differs = !areEqual(turns[existingIdx], changedTurns[i])
             itemChanged[i] = differs
             if differs {
                 anyDiffers = true

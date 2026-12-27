@@ -278,12 +278,12 @@ extension OrbitMacAppStore {
         Task { @MainActor [weak self] in
             do {
                 if !terminalId.isEmpty && !terminalId.hasPrefix("slot-") {
-                    try await OrbitCoreExecutor.shared.runThrowing(lane: .userInteractive) {
+                    try await OrbitCoreExecutor.shared.runThrowing(lane: .terminalInput) {
                         try desktop.writeTerminalInputByIdBytes(hostId: hostId, terminalId: terminalId, bytes: data)
                     }
                 } else {
                     let slotNum = UInt8(terminalId.replacingOccurrences(of: "slot-", with: "")) ?? 1
-                    try await OrbitCoreExecutor.shared.runThrowing(lane: .userInteractive) {
+                    try await OrbitCoreExecutor.shared.runThrowing(lane: .terminalInput) {
                         try desktop.writeTerminalInputBytes(hostId: hostId, slot: slotNum, bytes: data)
                     }
                 }

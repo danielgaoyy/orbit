@@ -285,8 +285,12 @@ enum OrbitStageMarkdownCache {
                 fp.mixUInt64(UInt64(line.tokens.count))
                 for tok in line.tokens {
                     fp.mixString(tok.text)
-                    fp.mixString(tok.fgHex)
-                    fp.mixOptString(tok.lightFgHex)
+                    if tok.fgRgb != 0 || tok.lightFgRgb != 0 {
+                        fp.mixUInt64((UInt64(tok.fgRgb) << 32) | UInt64(tok.lightFgRgb))
+                    } else {
+                        fp.mixString(tok.fgHex)
+                        fp.mixOptString(tok.lightFgHex)
+                    }
                     fp.mixByte((tok.bold ? 1 : 0) | (tok.italic ? 2 : 0))
                 }
             }
@@ -881,10 +885,17 @@ enum OrbitStageMarkdownCache {
                     let font = (token.bold || token.italic)
                         ? resolveFont(bold: token.bold, italic: token.italic)
                         : baseFont
-                    let hex = isDark ? token.fgHex : (token.lightFgHex ?? token.fgHex)
+                    let packed = isDark ? token.fgRgb : (token.lightFgRgb != 0 ? token.lightFgRgb : token.fgRgb)
+                    let fgColor: NSColor
+                    if packed != 0, let fast = OrbitSyntaxHighlightRenderer.packedRgbNSColor(packed) {
+                        fgColor = fast
+                    } else {
+                        let hex = isDark ? token.fgHex : (token.lightFgHex ?? token.fgHex)
+                        fgColor = parseHex(hex)
+                    }
                     var tokenAttrs: [NSAttributedString.Key: Any] = [
                         .font: font,
-                        .foregroundColor: parseHex(hex),
+                        .foregroundColor: fgColor,
                         .paragraphStyle: para,
                     ]
                     if baselineOffset > 0.01 {
@@ -1029,10 +1040,9 @@ enum OrbitStageMarkdownCache {
                 let font = (token.bold || token.italic)
                     ? monospacedFont(size: codeFontSize, bold: token.bold, italic: token.italic)
                     : baseFont
-                let hex = isDark ? token.fgHex : (token.lightFgHex ?? token.fgHex)
                 var tokenAttrs: [NSAttributedString.Key: Any] = [
                     .font: font,
-                    .foregroundColor: NSColor.orbitHex(hex),
+                    .foregroundColor: NSColor.orbitTokenColor(token, isDark: isDark, fallback: defaultInkColor),
                     .paragraphStyle: para,
                 ]
                 if metrics.baselineOffset > 0.01 {

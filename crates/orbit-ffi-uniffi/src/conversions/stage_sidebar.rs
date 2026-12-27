@@ -96,6 +96,7 @@ impl From<StageTurnView> for FfiStageTurn {
             footer_reply_text: v.footer_reply_text,
             effective_work_duration_ms: v.effective_work_duration_ms,
             trailing_activity_started_at_ms: v.trailing_activity_started_at_ms,
+            turn_revision: v.turn_revision,
         }
     }
 }
@@ -138,11 +139,15 @@ ffi_from_struct!(PendingPlanApprovalView => FfiPendingPlanApproval {
     seq, request_id, title, plan_markdown, plan_title, plan_file_path, summary,
     allowed_prompts, source, vec blocks, timestamp_ms
 });
+ffi_from_struct!(orbit_client_core::stage::StageTailSegmentPatchView => FfiStageTailSegmentPatch {
+    turn_key, keep_live_prefix, keep_display_prefix, preserve_opening_items
+});
 ffi_from_struct!(AgentStageDeltaView => FfiAgentStageDelta {
     revision, host_id, opt agent, replace_from_turn_index, vec changed_turns, total_turn_count,
     vec pending_permissions, vec pending_questions, vec session_turn_diffs, insights, latest_seq,
     reset, aux_revision, aux_unchanged, window_start_turn_index, has_older_turns,
-    oldest_loaded_seq, has_older_history, active_turn_key, opt pending_plan_approval
+    oldest_loaded_seq, has_older_history, active_turn_key, opt pending_plan_approval,
+    opt tail_segment_patch
 });
 ffi_bi_enum!(SidebarProjectSort <=> FfiSidebarProjectSort { Recent, Alphabetical, Manual });
 ffi_bi_enum!(SidebarThreadFilter <=> FfiSidebarThreadFilter { All, ActiveUnread });

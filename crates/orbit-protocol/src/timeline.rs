@@ -10,7 +10,7 @@ use crate::{
 };
 
 /// Normalized tool call category for mobile-friendly rendering (cards, diffs, shell blocks).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ToolCallDetail {
     Shell {
@@ -172,7 +172,7 @@ pub struct BackgroundTaskInfo {
 }
 
 /// Interactive multiple-choice question prompt (`ask_question` / elicitation).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuestionItem {
     pub id: String,
     pub header: Option<String>,

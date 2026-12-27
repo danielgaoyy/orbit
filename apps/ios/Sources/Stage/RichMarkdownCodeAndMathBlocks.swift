@@ -596,6 +596,7 @@ struct CodeBlockView: View, Equatable {
             let uiPrimary = UIColor(palette.fgPrimary)
             let newlineAttr = NSAttributedString(string: "\n", attributes: [.font: regularFont, .paragraphStyle: p])
             var localUIColors: [String: UIColor] = [:]
+            var localRgbUIColors: [UInt32: UIColor] = [:]
 
             for idx in 0..<visibleCount {
                 let line = lines[idx]
@@ -603,25 +604,44 @@ struct CodeBlockView: View, Equatable {
                     out.append(newlineAttr)
                 }
                 for token in line.tokens {
-                    let lightHex: String?
-                    if !palette.isDark,
-                       let trimmedLight = token.lightFgHex?.trimmingCharacters(in: .whitespacesAndNewlines),
-                       !trimmedLight.isEmpty {
-                        lightHex = trimmedLight
-                    } else {
-                        lightHex = nil
-                    }
+                    let directRgb: UInt32 = palette.isDark ? token.fgRgb : token.lightFgRgb
                     let fg: UIColor
-                    if lightHex == nil && token.fgHex.isEmpty {
-                        fg = uiPrimary
-                    } else {
-                        let colorKey = lightHex.map { "L:\($0)" } ?? token.fgHex
-                        if let cached = localUIColors[colorKey] {
+                    if directRgb != 0 {
+                        if let cached = localRgbUIColors[directRgb] {
                             fg = cached
+                        } else if let shared = OrbitSyntaxHighlightRenderer.packedRgbUIColor(directRgb) {
+                            localRgbUIColors[directRgb] = shared
+                            fg = shared
                         } else {
-                            let resolved = UIColor(adjustedTokenColor(hex: token.fgHex, lightHex: lightHex))
-                            localUIColors[colorKey] = resolved
-                            fg = resolved
+                            let built = UIColor(
+                                red: CGFloat((directRgb >> 16) & 0xFF) / 255.0,
+                                green: CGFloat((directRgb >> 8) & 0xFF) / 255.0,
+                                blue: CGFloat(directRgb & 0xFF) / 255.0,
+                                alpha: 1.0
+                            )
+                            localRgbUIColors[directRgb] = built
+                            fg = built
+                        }
+                    } else {
+                        let lightHex: String?
+                        if !palette.isDark,
+                           let trimmedLight = token.lightFgHex?.trimmingCharacters(in: .whitespacesAndNewlines),
+                           !trimmedLight.isEmpty {
+                            lightHex = trimmedLight
+                        } else {
+                            lightHex = nil
+                        }
+                        if lightHex == nil && token.fgHex.isEmpty {
+                            fg = uiPrimary
+                        } else {
+                            let colorKey = lightHex.map { "L:\($0)" } ?? token.fgHex
+                            if let cached = localUIColors[colorKey] {
+                                fg = cached
+                            } else {
+                                let resolved = UIColor(adjustedTokenColor(hex: token.fgHex, lightHex: lightHex))
+                                localUIColors[colorKey] = resolved
+                                fg = resolved
+                            }
                         }
                     }
                     let font: UIFont

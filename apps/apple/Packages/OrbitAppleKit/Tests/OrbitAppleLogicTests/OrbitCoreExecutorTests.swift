@@ -1,6 +1,19 @@
 import Foundation
 import OrbitAppleLogic
+#if canImport(os)
 import os
+#else
+private final class OSAllocatedUnfairLock<State>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var state: State
+    init(initialState: State) { self.state = initialState }
+    func withLock<R>(_ body: (inout State) throws -> R) rethrows -> R {
+        lock.lock()
+        defer { lock.unlock() }
+        return try body(&state)
+    }
+}
+#endif
 import XCTest
 
 final class OrbitCoreExecutorTests: XCTestCase {
@@ -168,5 +181,133 @@ final class OrbitCoreExecutorTests: XCTestCase {
         releaseUtility.signal()
         let utilityResult = await slowUtilityProbe.value
         XCTAssertEqual(utilityResult, "utility-done")
+    }
+
+    func testTerminalInputLanePreservesStrictFifoOrderAndRuns2MiBThreadWithInitHook() async {
+        let hookThreadNames = OSAllocatedUnfairLock(initialState: Set<String>())
+        OrbitCoreExecutor.registerThreadInitHook {
+            hookThreadNames.withLock { _ = $0.insert(Thread.current.name ?? "") }
+        }
+
+        let executor = OrbitCoreExecutor(
+            interactiveWidth: 2,
+            initiatedWidth: 1,
+            utilityWidth: 1,
+            localStoreWidth: 1
+        )
+        let recorded = OSAllocatedUnfairLock(initialState: [Int]())
+        let stackSizeSeen = OSAllocatedUnfairLock(initialState: 0)
+
+        let tasks = (0..<24).map { idx in
+            Task {
+                await executor.run(lane: .terminalInput) {
+                    if idx == 0 {
+                        stackSizeSeen.withLock { $0 = Thread.current.stackSize }
+                    }
+                    recorded.withLock { $0.append(idx) }
+                }
+            }
+        }
+        for t in tasks {
+            await t.value
+        }
+
+        XCTAssertEqual(recorded.withLock { $0 }, Array(0..<24))
+        XCTAssertGreaterThanOrEqual(stackSizeSeen.withLock { $0 }, OrbitCoreExecutor.workerStackSizeBytes)
+        XCTAssertTrue(
+            hookThreadNames.withLock { names in
+                names.contains(where: { $0.hasPrefix("dev.orbit.core.terminalInput.") })
+            },
+            "Worker thread init hook must fire on dedicated 2 MiB worker startup"
+        )
+    }
+
+    func testConcurrentBurstScalesUpToMaxWorkersWhenFirstWorkerIsIdle() async {
+        let executor = OrbitCoreExecutor(
+            interactiveWidth: 1,
+            initiatedWidth: 4,
+            utilityWidth: 1,
+            localStoreWidth: 1
+        )
+        // Warm worker 1 and let it go idle.
+        let warm = await executor.run(lane: .userInitiated) { "warmed" }
+        XCTAssertEqual(warm, "warmed")
+        try? await Task.sleep(nanoseconds: 25_000_000)
+
+        // Dispatch a simultaneous burst of 4 jobs that each wait for all 4 workers to enter concurrently.
+        let allFourEntered = DispatchSemaphore(value: 0)
+        let releaseAll = DispatchSemaphore(value: 0)
+        let enteredCount = OSAllocatedUnfairLock(initialState: 0)
+
+        let burst = (0..<4).map { idx in
+            Task {
+                await executor.run(lane: .userInitiated) {
+                    let nowCount = enteredCount.withLock { count -> Int in
+                        count += 1
+                        return count
+                    }
+                    if nowCount == 4 {
+                        allFourEntered.signal()
+                    }
+                    _ = releaseAll.wait(timeout: .now() + 3)
+                    return idx
+                }
+            }
+        }
+
+        XCTAssertEqual(
+            allFourEntered.wait(timeout: .now() + 2),
+            .success,
+            "All 4 workers must spawn and execute concurrently during a burst from idle-1 state"
+        )
+        for _ in 0..<4 {
+            releaseAll.signal()
+        }
+        for task in burst {
+            _ = await task.value
+        }
+    }
+
+    func testReducerCustomFastEqualityShortCircuitsUnchangedTurnRevision() {
+        struct RevisionedTurn: Equatable {
+            let key: String
+            let turnRevision: UInt64
+            var heavyPayloadChecks: Int
+        }
+
+        var deepEqualityCount = 0
+        func fastEqual(_ lhs: RevisionedTurn, _ rhs: RevisionedTurn) -> Bool {
+            if lhs.turnRevision != 0 && rhs.turnRevision != 0 {
+                return lhs.key == rhs.key && lhs.turnRevision == rhs.turnRevision
+            }
+            deepEqualityCount += 1
+            return lhs == rhs
+        }
+
+        var turns = [
+            RevisionedTurn(key: "t1", turnRevision: 10, heavyPayloadChecks: 1),
+            RevisionedTurn(key: "t2", turnRevision: 20, heavyPayloadChecks: 2),
+        ]
+        let sameRevResult = OrbitStageStoreReducer.applyTailSliceInPlace(
+            turns: &turns,
+            replaceFrom: 1,
+            changedTurns: [RevisionedTurn(key: "t2", turnRevision: 20, heavyPayloadChecks: 999)],
+            keyOf: \.key,
+            areEqual: fastEqual
+        )
+        XCTAssertFalse(sameRevResult.turnsChanged)
+        XCTAssertEqual(deepEqualityCount, 0)
+        XCTAssertEqual(turns[1].heavyPayloadChecks, 2)
+
+        let bumpedRevResult = OrbitStageStoreReducer.applyTailSliceInPlace(
+            turns: &turns,
+            replaceFrom: 1,
+            changedTurns: [RevisionedTurn(key: "t2", turnRevision: 21, heavyPayloadChecks: 999)],
+            keyOf: \.key,
+            areEqual: fastEqual
+        )
+        XCTAssertTrue(bumpedRevResult.turnsChanged)
+        XCTAssertEqual(turns[1].turnRevision, 21)
+        XCTAssertEqual(turns[1].heavyPayloadChecks, 999)
     }
 }

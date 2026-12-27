@@ -813,6 +813,7 @@ impl OrbitAppCore {
                     history_floor_revision: next_rev,
                     tail_content_revision,
                     delta_history: VecDeque::new(),
+                    tail_segment_history: VecDeque::new(),
                     latest_seq,
                     built_epoch: snapshot_epoch,
                     agent_message_context,
@@ -857,12 +858,41 @@ impl OrbitAppCore {
                         cached.rendered_by_event.push(rendered);
                     }
 
+                    let prev_tail_snapshot =
+                        prev_cached.as_deref().and_then(|p| p.turns.last().cloned());
+                    let next_stage_rev = cached.stage_revision.saturating_add(1);
+                    let dirty_min_seq = cached
+                        .items
+                        .get(base_item_idx..)
+                        .and_then(|s| s.iter().map(|it| it.seq()).filter(|&sq| sq > 0).min())
+                        .unwrap_or(0);
                     replace_from_turn_idx = turns::reproject_changed_turns(
                         &mut cached,
                         base_item_idx,
                         cwd,
                         split_finish_reports,
                     );
+                    if replace_from_turn_idx + 1 == prev_turns_len
+                        && cached.turns.len() == prev_turns_len
+                        && let (Some(old_tail), Some(new_tail)) = (
+                            prev_tail_snapshot.as_deref(),
+                            cached.turns.last().map(Arc::as_ref),
+                        )
+                        && let Some(rec) = turns::compute_tail_segment_delta_record(
+                            next_stage_rev,
+                            old_tail,
+                            new_tail,
+                            dirty_min_seq,
+                        )
+                    {
+                        cached.tail_segment_history.push_back(rec);
+                        while cached.tail_segment_history.len() > 64 {
+                            cached.tail_segment_history.pop_front();
+                        }
+                    } else {
+                        // Structural multi-turn replacement or tail turn key switch breaks segment prefix chain.
+                        cached.tail_segment_history.clear();
+                    }
                 }
 
                 if dirty_state.aux_dirty {

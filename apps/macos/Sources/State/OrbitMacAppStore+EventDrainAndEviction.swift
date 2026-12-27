@@ -819,6 +819,9 @@ extension OrbitMacAppStore {
             pendingInvalidationBatch = OrbitCoreInvalidationBatch()
 
             let fleetTouched = batch.fleetRevision != nil || !batch.hosts.isEmpty
+            let prevHostsVer = fleet.hostsVersion
+            let prevHostDetailsVer = fleet.hostDetailsVersion
+            let prevSidebarVer = fleet.sidebarSnapshotVersion
 
             var sidebarQueryParamsChanged = false
             if batch.uiPreferencesRevision != nil {
@@ -843,7 +846,14 @@ extension OrbitMacAppStore {
                 }
             }
             guard !Task.isCancelled, session != nil else { return }
-            if fleetTouched {
+
+            let fleetActuallyMutated = fleetTouched && (
+                fleet.hostsVersion != prevHostsVer
+                || fleet.hostDetailsVersion != prevHostDetailsVer
+                || fleet.sidebarSnapshotVersion != prevSidebarVer
+            )
+
+            if fleetActuallyMutated {
                 markActiveVisibleSessionReadIfNeeded()
             }
 
@@ -857,7 +867,7 @@ extension OrbitMacAppStore {
                 }
             }
 
-            if fleetTouched {
+            if fleetActuallyMutated {
                 let liveHostIds = Set(fleet.hosts.map(\.hostId))
                 pruneRemovedHosts(keeping: liveHostIds)
 
@@ -901,7 +911,8 @@ extension OrbitMacAppStore {
                 revealSessionInSidebar(hostId: scope.hostId, agentId: scope.agentId, persistExpansion: false)
             }
 
-            if let scope = activeScope,
+            if fleetActuallyMutated,
+               let scope = activeScope,
                batch.hosts[scope.hostId] != nil,
                pendingTimelineInvalidations[OrbitCoreInvalidationBatch.TimelineKey(hostId: scope.hostId, agentId: scope.agentId)] == nil,
                let activeStage = stagePool.existingStoreUntracked(for: scope) {
@@ -917,12 +928,19 @@ extension OrbitMacAppStore {
                 guard !Task.isCancelled, session != nil else { return }
             }
 
-            syncDerivedActiveState()
+            if fleetActuallyMutated
+                || sidebarQueryParamsChanged
+                || !batch.composerDrafts.isEmpty
+                || !batch.terminals.isEmpty
+                || !batch.gitWorkspaces.isEmpty
+                || batch.uiPreferencesRevision != nil {
+                syncDerivedActiveState()
+            }
 
-            if fleetTouched && (fleet.totalPendingApprovals > 0 || activeStageStore?.pendingPermissions.isEmpty == false) {
+            if fleetActuallyMutated && (fleet.totalPendingApprovals > 0 || activeStageStore?.pendingPermissions.isEmpty == false) {
                 dispatchNewApprovalNotificationsIfNeeded()
             }
-            if fleetTouched {
+            if fleetActuallyMutated {
                 scanNonApprovalNotificationTransitions()
             }
         }

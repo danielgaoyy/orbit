@@ -733,6 +733,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_func_format_effort_label(
     ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_func_orbit_mark_current_thread_large_stack(
+    ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_func_parse_markdown_preview(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_func_resolve_supported_effort_for_model(
@@ -2039,6 +2041,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_func_format_effort_label(`effort`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_func_orbit_mark_current_thread_large_stack(uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
     external fun uniffi_orbit_ffi_uniffi_fn_func_parse_markdown_preview(`markdown`: RustBuffer.ByValue,`streaming`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_func_resolve_supported_effort_for_model(`spec`: RustBuffer.ByValue,`desired`: RustBuffer.ByValue,`catalogDefault`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -2178,6 +2182,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_format_effort_label() and 0xFFFF) != 50207) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_orbit_mark_current_thread_large_stack() and 0xFFFF) != 5872) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_parse_markdown_preview() and 0xFFFF) != 53723) {
@@ -11196,6 +11203,8 @@ data class FfiAgentStageDelta (
     var `activeTurnKey`: kotlin.String? = null 
     , 
     var `pendingPlanApproval`: FfiPendingPlanApproval? = null 
+    , 
+    var `tailSegmentPatch`: FfiStageTailSegmentPatch? = null 
     
 ){
     
@@ -11232,6 +11241,7 @@ public object FfiConverterTypeFfiAgentStageDelta: FfiConverterRustBuffer<FfiAgen
             FfiConverterBoolean.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterOptionalTypeFfiPendingPlanApproval.read(buf),
+            FfiConverterOptionalTypeFfiStageTailSegmentPatch.read(buf),
         )
     }
 
@@ -11255,7 +11265,8 @@ public object FfiConverterTypeFfiAgentStageDelta: FfiConverterRustBuffer<FfiAgen
             FfiConverterULong.allocationSize(value.`oldestLoadedSeq`) +
             FfiConverterBoolean.allocationSize(value.`hasOlderHistory`) +
             FfiConverterOptionalString.allocationSize(value.`activeTurnKey`) +
-            FfiConverterOptionalTypeFfiPendingPlanApproval.allocationSize(value.`pendingPlanApproval`)
+            FfiConverterOptionalTypeFfiPendingPlanApproval.allocationSize(value.`pendingPlanApproval`) +
+            FfiConverterOptionalTypeFfiStageTailSegmentPatch.allocationSize(value.`tailSegmentPatch`)
     )
 
     override fun write(value: FfiAgentStageDelta, buf: ByteBuffer) {
@@ -11279,6 +11290,7 @@ public object FfiConverterTypeFfiAgentStageDelta: FfiConverterRustBuffer<FfiAgen
             FfiConverterBoolean.write(value.`hasOlderHistory`, buf)
             FfiConverterOptionalString.write(value.`activeTurnKey`, buf)
             FfiConverterOptionalTypeFfiPendingPlanApproval.write(value.`pendingPlanApproval`, buf)
+            FfiConverterOptionalTypeFfiStageTailSegmentPatch.write(value.`tailSegmentPatch`, buf)
     }
 }
 
@@ -11296,6 +11308,12 @@ data class FfiAgentStageDeltaRequest (
     var `turnLimit`: kotlin.UInt?
     , 
     var `sinceWindowStartTurnIndex`: kotlin.UInt?
+    , 
+    var `knownTailTurnKey`: kotlin.String? = null 
+    , 
+    var `knownTailLiveSegmentCount`: kotlin.UInt? = null 
+    , 
+    var `knownTailDisplaySegmentCount`: kotlin.UInt? = null 
     
 ){
     
@@ -11318,6 +11336,9 @@ public object FfiConverterTypeFfiAgentStageDeltaRequest: FfiConverterRustBuffer<
             FfiConverterOptionalULong.read(buf),
             FfiConverterOptionalUInt.read(buf),
             FfiConverterOptionalUInt.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalUInt.read(buf),
+            FfiConverterOptionalUInt.read(buf),
         )
     }
 
@@ -11327,7 +11348,10 @@ public object FfiConverterTypeFfiAgentStageDeltaRequest: FfiConverterRustBuffer<
             FfiConverterULong.allocationSize(value.`sinceRevision`) +
             FfiConverterOptionalULong.allocationSize(value.`sinceAuxRevision`) +
             FfiConverterOptionalUInt.allocationSize(value.`turnLimit`) +
-            FfiConverterOptionalUInt.allocationSize(value.`sinceWindowStartTurnIndex`)
+            FfiConverterOptionalUInt.allocationSize(value.`sinceWindowStartTurnIndex`) +
+            FfiConverterOptionalString.allocationSize(value.`knownTailTurnKey`) +
+            FfiConverterOptionalUInt.allocationSize(value.`knownTailLiveSegmentCount`) +
+            FfiConverterOptionalUInt.allocationSize(value.`knownTailDisplaySegmentCount`)
     )
 
     override fun write(value: FfiAgentStageDeltaRequest, buf: ByteBuffer) {
@@ -11337,6 +11361,9 @@ public object FfiConverterTypeFfiAgentStageDeltaRequest: FfiConverterRustBuffer<
             FfiConverterOptionalULong.write(value.`sinceAuxRevision`, buf)
             FfiConverterOptionalUInt.write(value.`turnLimit`, buf)
             FfiConverterOptionalUInt.write(value.`sinceWindowStartTurnIndex`, buf)
+            FfiConverterOptionalString.write(value.`knownTailTurnKey`, buf)
+            FfiConverterOptionalUInt.write(value.`knownTailLiveSegmentCount`, buf)
+            FfiConverterOptionalUInt.write(value.`knownTailDisplaySegmentCount`, buf)
     }
 }
 
@@ -16077,6 +16104,16 @@ data class FfiHighlightedToken (
     var `italic`: kotlin.Boolean
     , 
     var `lightFgHex`: kotlin.String? = null 
+    , 
+    /**
+     * Packed `0x01RRGGBB` foreground color (`0` when absent or synthetic-hex fallback).
+     */
+    var `fgRgb`: kotlin.UInt = 0u 
+    , 
+    /**
+     * Packed `0x01RRGGBB` light-theme foreground color (`0` when absent).
+     */
+    var `lightFgRgb`: kotlin.UInt = 0u 
     
 ){
     
@@ -16098,6 +16135,8 @@ public object FfiConverterTypeFfiHighlightedToken: FfiConverterRustBuffer<FfiHig
             FfiConverterBoolean.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterOptionalString.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
         )
     }
 
@@ -16106,7 +16145,9 @@ public object FfiConverterTypeFfiHighlightedToken: FfiConverterRustBuffer<FfiHig
             FfiConverterString.allocationSize(value.`fgHex`) +
             FfiConverterBoolean.allocationSize(value.`bold`) +
             FfiConverterBoolean.allocationSize(value.`italic`) +
-            FfiConverterOptionalString.allocationSize(value.`lightFgHex`)
+            FfiConverterOptionalString.allocationSize(value.`lightFgHex`) +
+            FfiConverterUInt.allocationSize(value.`fgRgb`) +
+            FfiConverterUInt.allocationSize(value.`lightFgRgb`)
     )
 
     override fun write(value: FfiHighlightedToken, buf: ByteBuffer) {
@@ -16115,6 +16156,8 @@ public object FfiConverterTypeFfiHighlightedToken: FfiConverterRustBuffer<FfiHig
             FfiConverterBoolean.write(value.`bold`, buf)
             FfiConverterBoolean.write(value.`italic`, buf)
             FfiConverterOptionalString.write(value.`lightFgHex`, buf)
+            FfiConverterUInt.write(value.`fgRgb`, buf)
+            FfiConverterUInt.write(value.`lightFgRgb`, buf)
     }
 }
 
@@ -21294,6 +21337,54 @@ public object FfiConverterTypeFfiSpawnWorkspacePeerRequest: FfiConverterRustBuff
 
 
 
+data class FfiStageTailSegmentPatch (
+    var `turnKey`: kotlin.String
+    , 
+    var `keepLivePrefix`: kotlin.UInt
+    , 
+    var `keepDisplayPrefix`: kotlin.UInt? = null 
+    , 
+    var `preserveOpeningItems`: kotlin.Boolean = false 
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiStageTailSegmentPatch: FfiConverterRustBuffer<FfiStageTailSegmentPatch> {
+    override fun read(buf: ByteBuffer): FfiStageTailSegmentPatch {
+        return FfiStageTailSegmentPatch(
+            FfiConverterString.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterOptionalUInt.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiStageTailSegmentPatch) = (
+            FfiConverterString.allocationSize(value.`turnKey`) +
+            FfiConverterUInt.allocationSize(value.`keepLivePrefix`) +
+            FfiConverterOptionalUInt.allocationSize(value.`keepDisplayPrefix`) +
+            FfiConverterBoolean.allocationSize(value.`preserveOpeningItems`)
+    )
+
+    override fun write(value: FfiStageTailSegmentPatch, buf: ByteBuffer) {
+            FfiConverterString.write(value.`turnKey`, buf)
+            FfiConverterUInt.write(value.`keepLivePrefix`, buf)
+            FfiConverterOptionalUInt.write(value.`keepDisplayPrefix`, buf)
+            FfiConverterBoolean.write(value.`preserveOpeningItems`, buf)
+    }
+}
+
+
+
 data class FfiStageTurn (
     var `key`: kotlin.String
     , 
@@ -21364,6 +21455,8 @@ data class FfiStageTurn (
     var `effectiveWorkDurationMs`: kotlin.Long? = null 
     , 
     var `trailingActivityStartedAtMs`: kotlin.Long? = null 
+    , 
+    var `turnRevision`: kotlin.ULong = 0uL 
     
 ){
     
@@ -21415,6 +21508,7 @@ public object FfiConverterTypeFfiStageTurn: FfiConverterRustBuffer<FfiStageTurn>
             FfiConverterOptionalString.read(buf),
             FfiConverterOptionalLong.read(buf),
             FfiConverterOptionalLong.read(buf),
+            FfiConverterULong.read(buf),
         )
     }
 
@@ -21453,7 +21547,8 @@ public object FfiConverterTypeFfiStageTurn: FfiConverterRustBuffer<FfiStageTurn>
             FfiConverterOptionalULong.allocationSize(value.`forkUpToSeq`) +
             FfiConverterOptionalString.allocationSize(value.`footerReplyText`) +
             FfiConverterOptionalLong.allocationSize(value.`effectiveWorkDurationMs`) +
-            FfiConverterOptionalLong.allocationSize(value.`trailingActivityStartedAtMs`)
+            FfiConverterOptionalLong.allocationSize(value.`trailingActivityStartedAtMs`) +
+            FfiConverterULong.allocationSize(value.`turnRevision`)
     )
 
     override fun write(value: FfiStageTurn, buf: ByteBuffer) {
@@ -21492,6 +21587,7 @@ public object FfiConverterTypeFfiStageTurn: FfiConverterRustBuffer<FfiStageTurn>
             FfiConverterOptionalString.write(value.`footerReplyText`, buf)
             FfiConverterOptionalLong.write(value.`effectiveWorkDurationMs`, buf)
             FfiConverterOptionalLong.write(value.`trailingActivityStartedAtMs`, buf)
+            FfiConverterULong.write(value.`turnRevision`, buf)
     }
 }
 
@@ -34988,6 +35084,38 @@ public object FfiConverterOptionalTypeFfiSandboxPolicy: FfiConverterRustBuffer<F
 /**
  * @suppress
  */
+public object FfiConverterOptionalTypeFfiStageTailSegmentPatch: FfiConverterRustBuffer<FfiStageTailSegmentPatch?> {
+    override fun read(buf: ByteBuffer): FfiStageTailSegmentPatch? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeFfiStageTailSegmentPatch.read(buf)
+    }
+
+    override fun allocationSize(value: FfiStageTailSegmentPatch?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeFfiStageTailSegmentPatch.allocationSize(value)
+        }
+    }
+
+    override fun write(value: FfiStageTailSegmentPatch?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeFfiStageTailSegmentPatch.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterOptionalTypeFfiTerminalScreen: FfiConverterRustBuffer<FfiTerminalScreen?> {
     override fun read(buf: ByteBuffer): FfiTerminalScreen? {
         if (buf.get().toInt() == 0) {
@@ -40207,6 +40335,20 @@ public typealias FfiConverterTypeRfc3339Timestamp = FfiConverterString fun `defa
 }
     )
     }
+    
+
+        /**
+         * Marks the calling persistent `>= 2 MiB`-stack worker thread (e.g. an Apple `OrbitCoreExecutor`
+         * lane thread) so `OrbitAppCore::run_mobile_rpc` executes directly in-place with zero per-call
+         * OS thread creation.
+         */ fun `orbitMarkCurrentThreadLargeStack`()
+        = 
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_func_orbit_mark_current_thread_large_stack(
+    
+        _status)
+}
+    
     
  fun `parseMarkdownPreview`(`markdown`: kotlin.String, `streaming`: kotlin.Boolean): List<FfiRichBlock> {
             return FfiConverterSequenceTypeFfiRichBlock.lift(

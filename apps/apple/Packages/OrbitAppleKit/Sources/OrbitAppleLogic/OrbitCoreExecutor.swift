@@ -1,13 +1,46 @@
 import Foundation
+#if canImport(os)
 import os
+#endif
+#if canImport(ObjectiveC)
+import ObjectiveC
+#endif
 
-// MARK: - Fixed-Concurrency Core Executor (`apple-native-client-rfc.md` §3.3)
+// MARK: - Fixed-Concurrency 2 MiB-Stack Core Executor (`apple-native-client-rfc.md` §3.3)
 
-/// Priority lane segregating blocking UniFFI calls so background prewarms or heavy diffs
-/// can never starve interactive delta pulls or user prompt submissions.
+/// Portable unfair/mutex lock wrapper using `OSAllocatedUnfairLock` on Apple platforms and
+/// `NSLock` on Linux SwiftPM so `OrbitAppleLogicTests` run cleanly on both macOS and Linux.
+private final class OrbitFastLock<State>: @unchecked Sendable {
+    #if canImport(os)
+    private let inner: OSAllocatedUnfairLock<State>
+    init(initialState: State) {
+        self.inner = OSAllocatedUnfairLock(initialState: initialState)
+    }
+    func withLock<R>(_ body: (inout State) throws -> R) rethrows -> R {
+        try inner.withLockUnchecked(body)
+    }
+    #else
+    private let lock = NSLock()
+    private var state: State
+    init(initialState: State) {
+        self.state = initialState
+    }
+    func withLock<R>(_ body: (inout State) throws -> R) rethrows -> R {
+        lock.lock()
+        defer { lock.unlock() }
+        return try body(&state)
+    }
+    #endif
+}
+
+/// Priority lane segregating blocking UniFFI calls so background prewarms, high-RTT terminal
+/// writes, or heavy diffs can never starve interactive delta pulls or user prompt submissions.
 public enum OrbitCoreLane: String, Equatable, Hashable, Sendable {
-    /// Latency-critical stage delta pulls, typing/terminal input, and live steering (`maxConcurrent = 2`).
+    /// Latency-critical stage delta pulls and live steering (`maxConcurrent = 2`).
     case userInteractive
+    /// Dedicated strict-FIFO lane for raw PTY terminal input writes (`maxConcurrent = 1`) so
+    /// high-RTT Relay terminal keystrokes preserve exact byte order and never block 30Hz Stage deltas.
+    case terminalInput
     /// Explicit user RPCs (send prompt, git review, settings mutations, search; `maxConcurrent = 4`).
     case userInitiated
     /// Fast local SQLite persistence & reads (composer drafts, local prefs; `maxConcurrent = 2`),
@@ -17,30 +50,30 @@ public enum OrbitCoreLane: String, Equatable, Hashable, Sendable {
     case utility
 }
 
-/// Custom `Operation` for throwing work with strictly linearized, exactly-once continuation resumption.
-///
-/// Unlike `BlockOperation.addExecutionBlock`, cancelling this operation *before* `OperationQueue`
-/// schedules `main()` immediately resumes the awaiting continuation with `CancellationError()`
-/// so queued callers (and `cancelQueued(on:)`) NEVER hang or leak continuations.
-private final class OrbitCancellableOperation<T: Sendable>: Operation, @unchecked Sendable {
+private protocol OrbitLaneJob: AnyObject, Sendable {
+    func cancelBeforeStart()
+    func execute()
+}
+
+/// Cancellable throwing lane job with strictly linearized, exactly-once continuation resumption.
+/// Cancelling before worker pickup immediately resumes the awaiting caller with `CancellationError()`.
+private final class OrbitCancellableLaneJob<T: Sendable>: OrbitLaneJob, @unchecked Sendable {
     private struct State {
         var continuation: CheckedContinuation<T, Error>?
         var started = false
         var cancelledBeforeStart = false
     }
 
-    private let state = OSAllocatedUnfairLock(initialState: State())
+    private let state = OrbitFastLock(initialState: State())
     private let work: @Sendable () throws -> T
 
     init(work: @escaping @Sendable () throws -> T) {
         self.work = work
-        super.init()
     }
 
     func attachContinuation(_ continuation: CheckedContinuation<T, Error>) {
         let shouldResumeCancelled: CheckedContinuation<T, Error>? = state.withLock { st in
-            if st.cancelledBeforeStart || self.isCancelled {
-                st.cancelledBeforeStart = true
+            if st.cancelledBeforeStart {
                 return continuation
             }
             st.continuation = continuation
@@ -49,7 +82,7 @@ private final class OrbitCancellableOperation<T: Sendable>: Operation, @unchecke
         shouldResumeCancelled?.resume(throwing: CancellationError())
     }
 
-    override func cancel() {
+    func cancelBeforeStart() {
         let pendingToFail: CheckedContinuation<T, Error>? = state.withLock { st in
             guard !st.started else { return nil }
             st.cancelledBeforeStart = true
@@ -57,13 +90,12 @@ private final class OrbitCancellableOperation<T: Sendable>: Operation, @unchecke
             st.continuation = nil
             return cont
         }
-        super.cancel()
         pendingToFail?.resume(throwing: CancellationError())
     }
 
-    override func main() {
+    func execute() {
         let shouldRun: Bool = state.withLock { st in
-            guard !st.cancelledBeforeStart, !self.isCancelled, st.continuation != nil else {
+            guard !st.cancelledBeforeStart, st.continuation != nil else {
                 return false
             }
             st.started = true
@@ -93,27 +125,25 @@ private final class OrbitCancellableOperation<T: Sendable>: Operation, @unchecke
     }
 }
 
-/// Non-cancellable `Operation` for non-throwing work (`run(lane:_:)`) that cannot surface
-/// `CancellationError`; guaranteed to execute and resume its continuation exactly once even
-/// when `cancelQueued(on:)` drops cancellable throwing operations on the same lane.
-private final class OrbitNonCancellableOperation<T: Sendable>: Operation, @unchecked Sendable {
+/// Non-cancellable lane job for `run(lane:_:)` guaranteed to execute and resume once even when
+/// `cancelQueued(on:)` drops cancellable jobs on the same lane.
+private final class OrbitNonCancellableLaneJob<T: Sendable>: OrbitLaneJob, @unchecked Sendable {
     private let work: @Sendable () -> T
-    private let state = OSAllocatedUnfairLock<CheckedContinuation<T, Never>?>(initialState: nil)
+    private let state = OrbitFastLock<CheckedContinuation<T, Never>?>(initialState: nil)
 
     init(work: @escaping @Sendable () -> T) {
         self.work = work
-        super.init()
     }
 
     func attachContinuation(_ continuation: CheckedContinuation<T, Never>) {
         state.withLock { $0 = continuation }
     }
 
-    override func cancel() {
-        // Intentionally ignore cancel() so non-throwing `run` callers never leak continuations.
+    func cancelBeforeStart() {
+        // Intentionally ignore cancelBeforeStart() so non-throwing `run` callers never drop.
     }
 
-    override func main() {
+    func execute() {
         let value = work()
         let cont: CheckedContinuation<T, Never>? = state.withLock { existing in
             let current = existing
@@ -124,47 +154,194 @@ private final class OrbitNonCancellableOperation<T: Sendable>: Operation, @unche
     }
 }
 
-/// Fixed-width `OperationQueue` executor replacing unbounded `Task.detached` / GCD concurrent fan-out
-/// for synchronous UniFFI `OrbitMobileCore` / `OrbitDesktopCore` calls.
+/// Lazy-spawned fixed-width pool of persistent `2 MiB`-stack `Foundation.Thread` workers.
+///
+/// Unlike `OperationQueue` (which borrows transient `512 KiB`-stack GCD threads and forced Rust's
+/// `OrbitAppCore::run_mobile_rpc` to `pthread_create` + `vm_allocate(2 MiB)` a brand-new OS thread
+/// on every single UniFFI call), each worker thread here allocates a `2 MiB` stack once and invokes
+/// `OrbitCoreExecutor`'s thread-init hook (`orbitMarkCurrentThreadLargeStack()`), eliminating 100%
+/// of per-RPC OS thread creation across macOS and iOS.
+private final class OrbitFixedStackLanePool: @unchecked Sendable {
+    private let name: String
+    private let qos: QualityOfService
+    private let maxWorkers: Int
+    private let condition = NSCondition()
+    private var queue: [any OrbitLaneJob] = []
+    private var headIndex: Int = 0
+    private var spawnedWorkers: Int = 0
+    private var idleWorkers: Int = 0
+    private var executingWorkers: Int = 0
+    private var isShutdown: Bool = false
+
+    init(name: String, qos: QualityOfService, maxWorkers: Int) {
+        self.name = name
+        self.qos = qos
+        self.maxWorkers = max(1, maxWorkers)
+    }
+
+    deinit {
+        condition.lock()
+        isShutdown = true
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    func enqueue(_ job: any OrbitLaneJob) {
+        var workerNumberToSpawn: Int? = nil
+        condition.lock()
+        queue.append(job)
+        let pendingJobs = queue.count - headIndex
+        let availableWorkers = spawnedWorkers - executingWorkers
+        if idleWorkers > 0 {
+            condition.signal()
+        }
+        if pendingJobs > availableWorkers && spawnedWorkers < maxWorkers {
+            spawnedWorkers += 1
+            workerNumberToSpawn = spawnedWorkers
+        }
+        condition.unlock()
+
+        if let workerIdx = workerNumberToSpawn {
+            let thread = Thread { [weak self] in
+                self?.workerLoop()
+            }
+            thread.name = "\(name).\(workerIdx)"
+            thread.stackSize = OrbitCoreExecutor.workerStackSizeBytes
+            thread.qualityOfService = qos
+            thread.start()
+        }
+    }
+
+    func cancelQueued() {
+        condition.lock()
+        let pendingSlice = headIndex < queue.count ? Array(queue[headIndex..<queue.count]) : []
+        condition.unlock()
+        for job in pendingSlice {
+            job.cancelBeforeStart()
+        }
+    }
+
+    private func workerLoop() {
+        var appliedHookCount = 0
+        condition.lock()
+        while true {
+            while headIndex >= queue.count && !isShutdown {
+                idleWorkers += 1
+                condition.wait()
+                idleWorkers -= 1
+            }
+            if isShutdown && headIndex >= queue.count {
+                condition.unlock()
+                return
+            }
+            let job = queue[headIndex]
+            headIndex += 1
+            if headIndex >= 64 && headIndex * 2 >= queue.count {
+                queue.removeFirst(headIndex)
+                headIndex = 0
+            } else if headIndex == queue.count {
+                queue.removeAll(keepingCapacity: true)
+                headIndex = 0
+            }
+            executingWorkers += 1
+            condition.unlock()
+
+            let pendingHooks = OrbitCoreExecutor.pendingThreadInitHooks(since: appliedHookCount)
+            if !pendingHooks.isEmpty {
+                appliedHookCount += pendingHooks.count
+                for hook in pendingHooks {
+                    hook()
+                }
+            }
+
+            #if canImport(ObjectiveC)
+            autoreleasepool {
+                job.execute()
+            }
+            #else
+            job.execute()
+            #endif
+
+            condition.lock()
+            executingWorkers -= 1
+        }
+    }
+}
+
+/// Fixed-width persistent `2 MiB`-stack executor for synchronous UniFFI `OrbitMobileCore` /
+/// `OrbitDesktopCore` calls.
 ///
 /// Guarantees:
 /// - Never executes Rust FFI on `@MainActor`.
-/// - Strictly caps concurrency per lane to prevent thread explosion against Swift's cooperative pool.
+/// - Zero per-RPC `2 MiB` OS thread creation once `registerThreadInitHook` wires
+///   `orbitMarkCurrentThreadLargeStack()`.
+/// - Strictly caps concurrency per lane (with an isolated strict-FIFO `.terminalInput` lane) to
+///   prevent thread explosion or high-RTT Relay head-of-line blocking.
 /// - `runThrowing` & `cancelQueued(on:)` resume queued waiters immediately with `CancellationError`
 ///   without ever leaking or hanging a checked continuation.
 public final class OrbitCoreExecutor: @unchecked Sendable {
     public static let shared = OrbitCoreExecutor()
+    public static let workerStackSizeBytes: Int = 2 * 1024 * 1024
 
-    private let interactiveQueue: OperationQueue
-    private let initiatedQueue: OperationQueue
-    private let localStoreQueue: OperationQueue
-    private let utilityQueue: OperationQueue
+    private struct ThreadInitHookState {
+        var hooks: [@Sendable () -> Void] = []
+    }
+
+    private static let threadInitHookLock = OrbitFastLock(initialState: ThreadInitHookState())
+
+    /// Registers a per-worker-thread startup hook (e.g. `orbitMarkCurrentThreadLargeStack()`).
+    /// Safe to call before or after worker threads have spawned; each worker executes every
+    /// registered hook once in registration order without dropping subsequent hooks.
+    public static func registerThreadInitHook(_ hook: @escaping @Sendable () -> Void) {
+        threadInitHookLock.withLock { st in
+            st.hooks.append(hook)
+        }
+    }
+
+    fileprivate static func pendingThreadInitHooks(since appliedCount: Int) -> [@Sendable () -> Void] {
+        threadInitHookLock.withLock { st in
+            guard appliedCount < st.hooks.count else { return [] }
+            return Array(st.hooks[appliedCount..<st.hooks.count])
+        }
+    }
+
+    private let interactivePool: OrbitFixedStackLanePool
+    private let terminalInputPool: OrbitFixedStackLanePool
+    private let initiatedPool: OrbitFixedStackLanePool
+    private let localStorePool: OrbitFixedStackLanePool
+    private let utilityPool: OrbitFixedStackLanePool
 
     public init(
         interactiveWidth: Int = 2,
+        terminalInputWidth: Int = 1,
         initiatedWidth: Int = 4,
         utilityWidth: Int = 2,
         localStoreWidth: Int = 2
     ) {
-        self.interactiveQueue = Self.makeQueue(
+        self.interactivePool = OrbitFixedStackLanePool(
             name: "dev.orbit.core.interactive",
             qos: .userInteractive,
-            maxConcurrent: max(1, interactiveWidth)
+            maxWorkers: interactiveWidth
         )
-        self.initiatedQueue = Self.makeQueue(
+        self.terminalInputPool = OrbitFixedStackLanePool(
+            name: "dev.orbit.core.terminalInput",
+            qos: .userInteractive,
+            maxWorkers: terminalInputWidth
+        )
+        self.initiatedPool = OrbitFixedStackLanePool(
             name: "dev.orbit.core.initiated",
             qos: .userInitiated,
-            maxConcurrent: max(1, initiatedWidth)
+            maxWorkers: initiatedWidth
         )
-        self.localStoreQueue = Self.makeQueue(
+        self.localStorePool = OrbitFixedStackLanePool(
             name: "dev.orbit.core.localStore",
             qos: .userInitiated,
-            maxConcurrent: max(1, localStoreWidth)
+            maxWorkers: localStoreWidth
         )
-        self.utilityQueue = Self.makeQueue(
+        self.utilityPool = OrbitFixedStackLanePool(
             name: "dev.orbit.core.utility",
             qos: .utility,
-            maxConcurrent: max(1, utilityWidth)
+            maxWorkers: utilityWidth
         )
     }
 
@@ -173,11 +350,11 @@ public final class OrbitCoreExecutor: @unchecked Sendable {
         lane: OrbitCoreLane = .userInitiated,
         _ work: @escaping @Sendable () -> T
     ) async -> T {
-        let queue = queue(for: lane)
-        let op = OrbitNonCancellableOperation(work: work)
+        let pool = pool(for: lane)
+        let job = OrbitNonCancellableLaneJob(work: work)
         return await withCheckedContinuation { continuation in
-            op.attachContinuation(continuation)
-            queue.addOperation(op)
+            job.attachContinuation(continuation)
+            pool.enqueue(job)
         }
     }
 
@@ -199,7 +376,7 @@ public final class OrbitCoreExecutor: @unchecked Sendable {
     }
 
     /// Runs cancellable throwing work on `lane`. If the Swift `Task` is cancelled or
-    /// `cancelQueued(on:)` is invoked before the operation starts, resumes immediately with
+    /// `cancelQueued(on:)` is invoked before the job starts, resumes immediately with
     /// `CancellationError()` without executing `work`.
     public func runThrowing<T: Sendable>(
         lane: OrbitCoreLane = .userInitiated,
@@ -208,43 +385,32 @@ public final class OrbitCoreExecutor: @unchecked Sendable {
         if Task.isCancelled {
             throw CancellationError()
         }
-        let queue = queue(for: lane)
-        let op = OrbitCancellableOperation(work: work)
+        let pool = pool(for: lane)
+        let job = OrbitCancellableLaneJob(work: work)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                op.attachContinuation(continuation)
-                queue.addOperation(op)
+                job.attachContinuation(continuation)
+                pool.enqueue(job)
             }
         } onCancel: {
-            op.cancel()
+            job.cancelBeforeStart()
         }
     }
 
-    /// Cancels all queued (not-yet-started) cancellable operations on `lane`, waking every
-    /// pending `runThrowing` caller immediately with `CancellationError`. Non-throwing `run`
-    /// operations on the same lane are preserved and still complete cleanly.
+    /// Cancels all queued (not-yet-started) cancellable jobs on `lane`, waking every pending
+    /// `runThrowing` caller immediately with `CancellationError`. Non-throwing `run` jobs on the
+    /// same lane are preserved and still complete cleanly.
     public func cancelQueued(on lane: OrbitCoreLane) {
-        queue(for: lane).cancelAllOperations()
+        pool(for: lane).cancelQueued()
     }
 
-    private func queue(for lane: OrbitCoreLane) -> OperationQueue {
+    private func pool(for lane: OrbitCoreLane) -> OrbitFixedStackLanePool {
         switch lane {
-        case .userInteractive: return interactiveQueue
-        case .userInitiated: return initiatedQueue
-        case .localStore: return localStoreQueue
-        case .utility: return utilityQueue
+        case .userInteractive: return interactivePool
+        case .terminalInput: return terminalInputPool
+        case .userInitiated: return initiatedPool
+        case .localStore: return localStorePool
+        case .utility: return utilityPool
         }
-    }
-
-    private static func makeQueue(
-        name: String,
-        qos: QualityOfService,
-        maxConcurrent: Int
-    ) -> OperationQueue {
-        let q = OperationQueue()
-        q.name = name
-        q.qualityOfService = qos
-        q.maxConcurrentOperationCount = maxConcurrent
-        return q
     }
 }

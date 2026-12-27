@@ -510,6 +510,11 @@ extension OrbitMacAppStore {
         for key in workbench.workspaceBoardPhaseByKey.keys where key.hasPrefix(hostPrefix) {
             boardWorkspaceIds.insert(String(key.dropFirst(hostPrefix.count)))
         }
+        let activeHost = activeScope?.hostId ?? fleet.selectedHostId ?? fleet.hosts.first?.hostId
+        if activeHost == hostId, let activeWs = activeWorkspaceId, !activeWs.isEmpty {
+            boardWorkspaceIds.insert(activeWs)
+        }
+        var hydratedFromDetailBoards = Set<String>()
         if let detailBoards = hostDetail?.workspaceBoards {
             for (wsId, snap) in detailBoards where !wsId.isEmpty {
                 let bKey = OrbitMacWorkbenchDomainStore.boardCacheKey(hostId: hostId, workspaceId: wsId)
@@ -517,13 +522,10 @@ extension OrbitMacAppStore {
                 if workbench.workspaceBoardPhaseByKey[bKey] != .loaded {
                     workbench.workspaceBoardPhaseByKey[bKey] = .loaded
                 }
-                boardWorkspaceIds.insert(wsId)
+                hydratedFromDetailBoards.insert(wsId)
             }
         }
-        let activeHost = activeScope?.hostId ?? fleet.selectedHostId ?? fleet.hosts.first?.hostId
-        if activeHost == hostId, let activeWs = activeWorkspaceId, !activeWs.isEmpty {
-            boardWorkspaceIds.insert(activeWs)
-        }
+        boardWorkspaceIds.subtract(hydratedFromDetailBoards)
         boardWorkspaceIds.remove("")
 
         if let scriptsMap = hostDetail?.workspaceScripts {
@@ -535,17 +537,19 @@ extension OrbitMacAppStore {
             }
         }
 
+        if let detail = hostDetail {
+            applyHostArtifactsAndInvalidateStaleDetails(hostId: hostId, allArtifacts: detail.artifacts)
+        }
+
         let boardIdsToRead = Array(boardWorkspaceIds)
-        let fallbackArtifacts = hostDetail?.artifacts ?? []
-        let detailArtifactsUnchanged = hostDetail != nil
-            && workbench.artifactsByHost[hostId] == fallbackArtifacts
-        let shouldQueryListArtifacts = sidePanel.isOpen || !detailArtifactsUnchanged
+        let shouldQueryListArtifacts = (hostDetail == nil)
 
         if boardIdsToRead.isEmpty && !shouldQueryListArtifacts {
             syncActiveWorkbenchSingletonsFromCaches()
             return
         }
 
+        let fallbackArtifacts = hostDetail?.artifacts ?? []
         let fetched: (boards: [String: FfiWorkspaceBoardSnapshot], artifacts: [FfiArtifactSummary]) =
             await OrbitCoreExecutor.shared.run(lane: .utility) {
                 var boardsOut: [String: FfiWorkspaceBoardSnapshot] = [:]

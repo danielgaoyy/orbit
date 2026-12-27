@@ -115,7 +115,9 @@ enum OrbitStreamingPacerLogic {
                                 fgHex: token.fgHex,
                                 bold: token.bold,
                                 italic: token.italic,
-                                lightFgHex: token.lightFgHex
+                                lightFgHex: token.lightFgHex,
+                                fgRgb: token.fgRgb,
+                                lightFgRgb: token.lightFgRgb
                             )
                         )
                     }

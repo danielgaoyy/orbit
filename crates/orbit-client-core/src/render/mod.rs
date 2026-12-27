@@ -139,6 +139,51 @@ impl HexColor {
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
+
+    #[inline]
+    const fn hex_nibble(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+
+    /// Packs a `#RRGGBB` color into `0x01RRGGBB` (`0` when empty or non-6-digit hex) so FFI
+    /// bridges transfer token colors in 4 bytes with zero heap `String` allocations while
+    /// distinguishing pure black (`0x0100_0000`) from absent (`0`).
+    #[inline]
+    pub const fn to_packed_rgb_u32(self) -> u32 {
+        if self.len != 7 || self.bytes[0] != b'#' {
+            return 0;
+        }
+        let (Some(r1), Some(r0), Some(g1), Some(g0), Some(b1), Some(b0)) = (
+            Self::hex_nibble(self.bytes[1]),
+            Self::hex_nibble(self.bytes[2]),
+            Self::hex_nibble(self.bytes[3]),
+            Self::hex_nibble(self.bytes[4]),
+            Self::hex_nibble(self.bytes[5]),
+            Self::hex_nibble(self.bytes[6]),
+        ) else {
+            return 0;
+        };
+        let r = ((r1 as u32) << 4) | (r0 as u32);
+        let g = ((g1 as u32) << 4) | (g0 as u32);
+        let b = ((b1 as u32) << 4) | (b0 as u32);
+        0x0100_0000 | (r << 16) | (g << 8) | b
+    }
+
+    #[inline]
+    pub const fn from_packed_rgb_u32(packed: u32) -> Self {
+        if (packed & 0xFF00_0000) == 0 {
+            return Self::EMPTY;
+        }
+        let r = ((packed >> 16) & 0xFF) as u8;
+        let g = ((packed >> 8) & 0xFF) as u8;
+        let b = (packed & 0xFF) as u8;
+        Self::from_rgb(r, g, b)
+    }
 }
 
 impl Default for HexColor {

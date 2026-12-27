@@ -73,6 +73,12 @@ pub struct AgentStageDeltaRequest {
     pub turn_limit: Option<u32>,
     #[serde(default)]
     pub since_window_start_turn_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known_tail_turn_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known_tail_live_segment_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known_tail_display_segment_count: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

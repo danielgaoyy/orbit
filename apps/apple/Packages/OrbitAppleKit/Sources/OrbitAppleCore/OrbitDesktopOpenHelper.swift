@@ -41,6 +41,12 @@ public enum OrbitDesktopBootstrapError: LocalizedError, Equatable, Sendable {
 /// Keychain master key, online backup seeding from legacy `desktop-client.sqlite`, and desktop
 /// Tokio worker threads (`4..=8` with Darwin QoS).
 public enum OrbitDesktopBootstrap {
+    private static let registerLargeStackWorkersOnce: Void = {
+        OrbitCoreExecutor.registerThreadInitHook {
+            orbitMarkCurrentThreadLargeStack()
+        }
+    }()
+
     public static func openDesktopCore(
         dbURL: URL,
         legacySeedURL: URL? = nil,
@@ -50,7 +56,8 @@ public enum OrbitDesktopBootstrap {
         workerThreads: UInt32? = nil,
         executor: OrbitCoreExecutor = .shared
     ) async throws -> OrbitDesktopCoreSession {
-        try await executor.runThrowing(lane: .userInitiated) {
+        _ = registerLargeStackWorkersOnce
+        return try await executor.runThrowing(lane: .userInitiated) {
             let keyResult: OrbitKeychain.MasterKeyResult
             do {
                 keyResult = try keychain.loadOrCreateMasterKey(fallbackDirectory: nil)

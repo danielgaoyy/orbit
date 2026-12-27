@@ -8931,10 +8931,11 @@ public struct FfiAgentStageDelta: Equatable, Hashable {
     public var hasOlderHistory: Bool
     public var activeTurnKey: String?
     public var pendingPlanApproval: FfiPendingPlanApproval?
+    public var tailSegmentPatch: FfiStageTailSegmentPatch?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(revision: UInt64, hostId: String, agent: FfiAgentCard?, replaceFromTurnIndex: UInt32, changedTurns: [FfiStageTurn], totalTurnCount: UInt32, pendingPermissions: [FfiTimelineItem], pendingQuestions: [FfiTimelineItem], sessionTurnDiffs: [FfiDiffFile], insights: FfiSessionInsights, latestSeq: UInt64, reset: Bool, auxRevision: UInt64, auxUnchanged: Bool, windowStartTurnIndex: UInt32, hasOlderTurns: Bool, oldestLoadedSeq: UInt64, hasOlderHistory: Bool = false, activeTurnKey: String? = nil, pendingPlanApproval: FfiPendingPlanApproval? = nil) {
+    public init(revision: UInt64, hostId: String, agent: FfiAgentCard?, replaceFromTurnIndex: UInt32, changedTurns: [FfiStageTurn], totalTurnCount: UInt32, pendingPermissions: [FfiTimelineItem], pendingQuestions: [FfiTimelineItem], sessionTurnDiffs: [FfiDiffFile], insights: FfiSessionInsights, latestSeq: UInt64, reset: Bool, auxRevision: UInt64, auxUnchanged: Bool, windowStartTurnIndex: UInt32, hasOlderTurns: Bool, oldestLoadedSeq: UInt64, hasOlderHistory: Bool = false, activeTurnKey: String? = nil, pendingPlanApproval: FfiPendingPlanApproval? = nil, tailSegmentPatch: FfiStageTailSegmentPatch? = nil) {
         self.revision = revision
         self.hostId = hostId
         self.agent = agent
@@ -8955,6 +8956,7 @@ public struct FfiAgentStageDelta: Equatable, Hashable {
         self.hasOlderHistory = hasOlderHistory
         self.activeTurnKey = activeTurnKey
         self.pendingPlanApproval = pendingPlanApproval
+        self.tailSegmentPatch = tailSegmentPatch
     }
 
     
@@ -8992,7 +8994,8 @@ public struct FfiConverterTypeFfiAgentStageDelta: FfiConverterRustBuffer {
                 oldestLoadedSeq: FfiConverterUInt64.read(from: &buf), 
                 hasOlderHistory: FfiConverterBool.read(from: &buf), 
                 activeTurnKey: FfiConverterOptionString.read(from: &buf), 
-                pendingPlanApproval: FfiConverterOptionTypeFfiPendingPlanApproval.read(from: &buf)
+                pendingPlanApproval: FfiConverterOptionTypeFfiPendingPlanApproval.read(from: &buf), 
+                tailSegmentPatch: FfiConverterOptionTypeFfiStageTailSegmentPatch.read(from: &buf)
         )
     }
 
@@ -9017,6 +9020,7 @@ public struct FfiConverterTypeFfiAgentStageDelta: FfiConverterRustBuffer {
         FfiConverterBool.write(value.hasOlderHistory, into: &buf)
         FfiConverterOptionString.write(value.activeTurnKey, into: &buf)
         FfiConverterOptionTypeFfiPendingPlanApproval.write(value.pendingPlanApproval, into: &buf)
+        FfiConverterOptionTypeFfiStageTailSegmentPatch.write(value.tailSegmentPatch, into: &buf)
     }
 }
 
@@ -9043,16 +9047,22 @@ public struct FfiAgentStageDeltaRequest: Equatable, Hashable {
     public var sinceAuxRevision: UInt64?
     public var turnLimit: UInt32?
     public var sinceWindowStartTurnIndex: UInt32?
+    public var knownTailTurnKey: String?
+    public var knownTailLiveSegmentCount: UInt32?
+    public var knownTailDisplaySegmentCount: UInt32?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(hostId: String, agentId: String, sinceRevision: UInt64, sinceAuxRevision: UInt64?, turnLimit: UInt32?, sinceWindowStartTurnIndex: UInt32?) {
+    public init(hostId: String, agentId: String, sinceRevision: UInt64, sinceAuxRevision: UInt64?, turnLimit: UInt32?, sinceWindowStartTurnIndex: UInt32?, knownTailTurnKey: String? = nil, knownTailLiveSegmentCount: UInt32? = nil, knownTailDisplaySegmentCount: UInt32? = nil) {
         self.hostId = hostId
         self.agentId = agentId
         self.sinceRevision = sinceRevision
         self.sinceAuxRevision = sinceAuxRevision
         self.turnLimit = turnLimit
         self.sinceWindowStartTurnIndex = sinceWindowStartTurnIndex
+        self.knownTailTurnKey = knownTailTurnKey
+        self.knownTailLiveSegmentCount = knownTailLiveSegmentCount
+        self.knownTailDisplaySegmentCount = knownTailDisplaySegmentCount
     }
 
     
@@ -9076,7 +9086,10 @@ public struct FfiConverterTypeFfiAgentStageDeltaRequest: FfiConverterRustBuffer 
                 sinceRevision: FfiConverterUInt64.read(from: &buf), 
                 sinceAuxRevision: FfiConverterOptionUInt64.read(from: &buf), 
                 turnLimit: FfiConverterOptionUInt32.read(from: &buf), 
-                sinceWindowStartTurnIndex: FfiConverterOptionUInt32.read(from: &buf)
+                sinceWindowStartTurnIndex: FfiConverterOptionUInt32.read(from: &buf), 
+                knownTailTurnKey: FfiConverterOptionString.read(from: &buf), 
+                knownTailLiveSegmentCount: FfiConverterOptionUInt32.read(from: &buf), 
+                knownTailDisplaySegmentCount: FfiConverterOptionUInt32.read(from: &buf)
         )
     }
 
@@ -9087,6 +9100,9 @@ public struct FfiConverterTypeFfiAgentStageDeltaRequest: FfiConverterRustBuffer 
         FfiConverterOptionUInt64.write(value.sinceAuxRevision, into: &buf)
         FfiConverterOptionUInt32.write(value.turnLimit, into: &buf)
         FfiConverterOptionUInt32.write(value.sinceWindowStartTurnIndex, into: &buf)
+        FfiConverterOptionString.write(value.knownTailTurnKey, into: &buf)
+        FfiConverterOptionUInt32.write(value.knownTailLiveSegmentCount, into: &buf)
+        FfiConverterOptionUInt32.write(value.knownTailDisplaySegmentCount, into: &buf)
     }
 }
 
@@ -14679,15 +14695,31 @@ public struct FfiHighlightedToken: Equatable, Hashable {
     public var bold: Bool
     public var italic: Bool
     public var lightFgHex: String?
+    /**
+     * Packed `0x01RRGGBB` foreground color (`0` when absent or synthetic-hex fallback).
+     */
+    public var fgRgb: UInt32
+    /**
+     * Packed `0x01RRGGBB` light-theme foreground color (`0` when absent).
+     */
+    public var lightFgRgb: UInt32
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(text: String, fgHex: String, bold: Bool, italic: Bool, lightFgHex: String? = nil) {
+    public init(text: String, fgHex: String, bold: Bool, italic: Bool, lightFgHex: String? = nil, 
+        /**
+         * Packed `0x01RRGGBB` foreground color (`0` when absent or synthetic-hex fallback).
+         */fgRgb: UInt32 = UInt32(0), 
+        /**
+         * Packed `0x01RRGGBB` light-theme foreground color (`0` when absent).
+         */lightFgRgb: UInt32 = UInt32(0)) {
         self.text = text
         self.fgHex = fgHex
         self.bold = bold
         self.italic = italic
         self.lightFgHex = lightFgHex
+        self.fgRgb = fgRgb
+        self.lightFgRgb = lightFgRgb
     }
 
     
@@ -14710,7 +14742,9 @@ public struct FfiConverterTypeFfiHighlightedToken: FfiConverterRustBuffer {
                 fgHex: FfiConverterString.read(from: &buf), 
                 bold: FfiConverterBool.read(from: &buf), 
                 italic: FfiConverterBool.read(from: &buf), 
-                lightFgHex: FfiConverterOptionString.read(from: &buf)
+                lightFgHex: FfiConverterOptionString.read(from: &buf), 
+                fgRgb: FfiConverterUInt32.read(from: &buf), 
+                lightFgRgb: FfiConverterUInt32.read(from: &buf)
         )
     }
 
@@ -14720,6 +14754,8 @@ public struct FfiConverterTypeFfiHighlightedToken: FfiConverterRustBuffer {
         FfiConverterBool.write(value.bold, into: &buf)
         FfiConverterBool.write(value.italic, into: &buf)
         FfiConverterOptionString.write(value.lightFgHex, into: &buf)
+        FfiConverterUInt32.write(value.fgRgb, into: &buf)
+        FfiConverterUInt32.write(value.lightFgRgb, into: &buf)
     }
 }
 
@@ -20959,6 +20995,68 @@ public func FfiConverterTypeFfiSshHostItem_lower(_ value: FfiSshHostItem) -> Rus
 }
 
 
+public struct FfiStageTailSegmentPatch: Equatable, Hashable {
+    public var turnKey: String
+    public var keepLivePrefix: UInt32
+    public var keepDisplayPrefix: UInt32?
+    public var preserveOpeningItems: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(turnKey: String, keepLivePrefix: UInt32, keepDisplayPrefix: UInt32? = nil, preserveOpeningItems: Bool = false) {
+        self.turnKey = turnKey
+        self.keepLivePrefix = keepLivePrefix
+        self.keepDisplayPrefix = keepDisplayPrefix
+        self.preserveOpeningItems = preserveOpeningItems
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiStageTailSegmentPatch: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiStageTailSegmentPatch: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiStageTailSegmentPatch {
+        return
+            try FfiStageTailSegmentPatch(
+                turnKey: FfiConverterString.read(from: &buf), 
+                keepLivePrefix: FfiConverterUInt32.read(from: &buf), 
+                keepDisplayPrefix: FfiConverterOptionUInt32.read(from: &buf), 
+                preserveOpeningItems: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiStageTailSegmentPatch, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.turnKey, into: &buf)
+        FfiConverterUInt32.write(value.keepLivePrefix, into: &buf)
+        FfiConverterOptionUInt32.write(value.keepDisplayPrefix, into: &buf)
+        FfiConverterBool.write(value.preserveOpeningItems, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiStageTailSegmentPatch_lift(_ buf: RustBuffer) throws -> FfiStageTailSegmentPatch {
+    return try FfiConverterTypeFfiStageTailSegmentPatch.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiStageTailSegmentPatch_lower(_ value: FfiStageTailSegmentPatch) -> RustBuffer {
+    return FfiConverterTypeFfiStageTailSegmentPatch.lower(value)
+}
+
+
 public struct FfiStageTurn: Equatable, Hashable {
     public var key: String
     public var turnIndex: UInt32
@@ -20995,10 +21093,11 @@ public struct FfiStageTurn: Equatable, Hashable {
     public var footerReplyText: String?
     public var effectiveWorkDurationMs: Int64?
     public var trailingActivityStartedAtMs: Int64?
+    public var turnRevision: UInt64
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(key: String, turnIndex: UInt32, anchorSeq: UInt64, userPrompt: FfiTimelineItem?, agentMessage: FfiTimelineItem?, isCompactionCommand: Bool, foldedSteps: [FfiTimelineItem], workCounts: FfiTurnWorkCounts, workSummaryLabel: String, workSummaryLiveLabel: String, workSummaryLiveDetail: String?, workSummaryIncludesFailure: Bool, thoughtDurationMs: Int64?, workDurationMs: Int64?, turnDurationMs: Int64?, terminalReply: FfiTimelineItem?, lastAssistantReply: FfiTimelineItem?, notices: [FfiTimelineItem], compactions: [FfiTurnCompactionItem], liveSegments: [FfiTurnLiveSegment], turnDiffs: [FfiTurnFileDiffSummary], hasError: Bool, hasUnrecoveredError: Bool, hasActiveItem: Bool, startedAtMs: Int64?, completedAtMs: Int64?, latestActivityMs: Int64?, latestVisibleProgressMs: Int64?, foldHint: FfiTurnFoldHint? = nil, displaySegments: [FfiTurnLiveSegment]? = nil, hasVisibleBody: Bool = false, forkUpToSeq: UInt64? = nil, footerReplyText: String? = nil, effectiveWorkDurationMs: Int64? = nil, trailingActivityStartedAtMs: Int64? = nil) {
+    public init(key: String, turnIndex: UInt32, anchorSeq: UInt64, userPrompt: FfiTimelineItem?, agentMessage: FfiTimelineItem?, isCompactionCommand: Bool, foldedSteps: [FfiTimelineItem], workCounts: FfiTurnWorkCounts, workSummaryLabel: String, workSummaryLiveLabel: String, workSummaryLiveDetail: String?, workSummaryIncludesFailure: Bool, thoughtDurationMs: Int64?, workDurationMs: Int64?, turnDurationMs: Int64?, terminalReply: FfiTimelineItem?, lastAssistantReply: FfiTimelineItem?, notices: [FfiTimelineItem], compactions: [FfiTurnCompactionItem], liveSegments: [FfiTurnLiveSegment], turnDiffs: [FfiTurnFileDiffSummary], hasError: Bool, hasUnrecoveredError: Bool, hasActiveItem: Bool, startedAtMs: Int64?, completedAtMs: Int64?, latestActivityMs: Int64?, latestVisibleProgressMs: Int64?, foldHint: FfiTurnFoldHint? = nil, displaySegments: [FfiTurnLiveSegment]? = nil, hasVisibleBody: Bool = false, forkUpToSeq: UInt64? = nil, footerReplyText: String? = nil, effectiveWorkDurationMs: Int64? = nil, trailingActivityStartedAtMs: Int64? = nil, turnRevision: UInt64 = UInt64(0)) {
         self.key = key
         self.turnIndex = turnIndex
         self.anchorSeq = anchorSeq
@@ -21034,6 +21133,7 @@ public struct FfiStageTurn: Equatable, Hashable {
         self.footerReplyText = footerReplyText
         self.effectiveWorkDurationMs = effectiveWorkDurationMs
         self.trailingActivityStartedAtMs = trailingActivityStartedAtMs
+        self.turnRevision = turnRevision
     }
 
     
@@ -21086,7 +21186,8 @@ public struct FfiConverterTypeFfiStageTurn: FfiConverterRustBuffer {
                 forkUpToSeq: FfiConverterOptionUInt64.read(from: &buf), 
                 footerReplyText: FfiConverterOptionString.read(from: &buf), 
                 effectiveWorkDurationMs: FfiConverterOptionInt64.read(from: &buf), 
-                trailingActivityStartedAtMs: FfiConverterOptionInt64.read(from: &buf)
+                trailingActivityStartedAtMs: FfiConverterOptionInt64.read(from: &buf), 
+                turnRevision: FfiConverterUInt64.read(from: &buf)
         )
     }
 
@@ -21126,6 +21227,7 @@ public struct FfiConverterTypeFfiStageTurn: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.footerReplyText, into: &buf)
         FfiConverterOptionInt64.write(value.effectiveWorkDurationMs, into: &buf)
         FfiConverterOptionInt64.write(value.trailingActivityStartedAtMs, into: &buf)
+        FfiConverterUInt64.write(value.turnRevision, into: &buf)
     }
 }
 
@@ -38401,6 +38503,30 @@ fileprivate struct FfiConverterOptionTypeFfiSessionTelemetrySnapshot: FfiConvert
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeFfiStageTailSegmentPatch: FfiConverterRustBuffer {
+    typealias SwiftType = FfiStageTailSegmentPatch?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiStageTailSegmentPatch.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiStageTailSegmentPatch.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeFfiTerminalByteChunk: FfiConverterRustBuffer {
     typealias SwiftType = FfiTerminalByteChunk?
 
@@ -42897,6 +43023,17 @@ public func formatEffortLabel(effort: FfiReasoningEffort) -> String  {
     )
 })
 }
+/**
+ * Marks the calling persistent `>= 2 MiB`-stack worker thread (e.g. an Apple `OrbitCoreExecutor`
+ * lane thread) so `OrbitAppCore::run_mobile_rpc` executes directly in-place with zero per-call
+ * OS thread creation.
+ */
+public func orbitMarkCurrentThreadLargeStack()  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_func_orbit_mark_current_thread_large_stack(uniffiCallStatus
+    )
+}
+}
 public func parseMarkdownPreview(markdown: String, streaming: Bool) -> [FfiRichBlock]  {
     return try!  FfiConverterSequenceTypeFfiRichBlock.lift(try! rustCall() {
         uniffiCallStatus in
@@ -42948,6 +43085,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_func_format_effort_label() != 50207) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_func_orbit_mark_current_thread_large_stack() != 5872) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_func_parse_markdown_preview() != 53723) {

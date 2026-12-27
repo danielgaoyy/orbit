@@ -257,13 +257,13 @@ public final class OrbitFleetStore {
         return a == b
     }
 
-    private static func overviewEqualsIgnoringRevision(_ lhs: FfiFleetOverview?, _ rhs: FfiFleetOverview) -> Bool {
+    public static func overviewEqualsIgnoringRevision(_ lhs: FfiFleetOverview?, _ rhs: FfiFleetOverview) -> Bool {
         guard var old = lhs else { return false }
         old.revision = rhs.revision
         return old == rhs
     }
 
-    private static func sidebarEqualsIgnoringRevision(_ lhs: FfiFleetSidebar?, _ rhs: FfiFleetSidebar) -> Bool {
+    public static func sidebarEqualsIgnoringRevision(_ lhs: FfiFleetSidebar?, _ rhs: FfiFleetSidebar) -> Bool {
         guard let old = lhs else { return false }
         guard old.sort == rhs.sort,
               old.filter == rhs.filter,
@@ -279,7 +279,7 @@ public final class OrbitFleetStore {
         return true
     }
 
-    private static func hostDetailEqualsIgnoringRevision(_ lhs: FfiHostDetail?, _ rhs: FfiHostDetail) -> Bool {
+    public static func hostDetailEqualsIgnoringRevision(_ lhs: FfiHostDetail?, _ rhs: FfiHostDetail) -> Bool {
         guard let old = lhs else { return false }
         guard agentCardsEqualStructurally(old.agents, rhs.agents),
               agentCardsEqualStructurally(old.archivedAgents, rhs.archivedAgents) else {

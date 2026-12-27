@@ -78,6 +78,9 @@ fn uniffi_mobile_core_stage_project_and_lifecycle_roundtrip() {
         since_aux_revision: None,
         turn_limit: None,
         since_window_start_turn_index: None,
+        known_tail_turn_key: None,
+        known_tail_live_segment_count: None,
+        known_tail_display_segment_count: None,
     });
     assert_eq!(delta0.host_id, "host_1");
     assert_eq!(delta0.total_turn_count, 1);
@@ -845,6 +848,7 @@ fn stage_turn_ffi_compaction_and_on_memory_pressure_contract() {
         footer_reply_text: Some("Hello **world**".into()),
         effective_work_duration_ms: Some(1_000),
         trailing_activity_started_at_ms: None,
+        turn_revision: 7,
     };
 
     // 1. Segmented turn drops duplicate folded_steps & terminal_reply across FFI while keeping
@@ -854,6 +858,7 @@ fn stage_turn_ffi_compaction_and_on_memory_pressure_contract() {
     assert!(compacted.terminal_reply.is_none());
     assert_eq!(compacted.live_segments.len(), 2);
     assert!(compacted.last_assistant_reply.is_some());
+    assert_eq!(compacted.turn_revision, 7);
 
     // 2. Legacy turn without segments preserves folded_steps & terminal_reply intact.
     turn.live_segments.clear();
@@ -866,4 +871,26 @@ fn stage_turn_ffi_compaction_and_on_memory_pressure_contract() {
     let core = OrbitMobileCore::open_in_memory().expect("open");
     core.on_memory_pressure(0);
     core.on_memory_pressure(2);
+
+    // 4. Wave-2: FfiHighlightedToken transfers packed `0x01RRGGBB` u32 colors alongside parity hex
+    //    fields, distinguishing pure black (`#000000`) from empty (`0`), and round-trips cleanly.
+    let tok_view = orbit_client_core::render::HighlightedTokenView {
+        text: "fn".into(),
+        fg_hex: "#C678DD".into(),
+        light_fg_hex: "#000000".into(),
+        bold: true,
+        italic: false,
+    };
+    let ffi_tok: FfiHighlightedToken = tok_view.clone().into();
+    assert_eq!(ffi_tok.fg_hex, "#C678DD");
+    assert_eq!(ffi_tok.light_fg_hex.as_deref(), Some("#000000"));
+    assert_eq!(ffi_tok.fg_rgb, 0x01C6_78DD);
+    assert_eq!(ffi_tok.light_fg_rgb, 0x0100_0000);
+    let roundtrip: orbit_client_core::render::HighlightedTokenView = ffi_tok.into();
+    assert_eq!(roundtrip.fg_hex.as_str(), "#C678DD");
+    assert_eq!(roundtrip.light_fg_hex.as_str(), "#000000");
+
+    // 5. Wave-2: `try_run_mobile_rpc_static` executes without spawning per-call OS threads.
+    let static_res = core.inner.try_run_mobile_rpc_static(async { 1234u64 });
+    assert_eq!(static_res, Ok(1234));
 }

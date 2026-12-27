@@ -80,7 +80,8 @@ ffi_from_struct!(FfiFleetSidebarRequest => FleetSidebarRequest {
     sort, filter, use_persisted_prefs, query, active_host_id, active_agent_id, active_cwd
 });
 ffi_from_struct!(FfiAgentStageDeltaRequest => AgentStageDeltaRequest {
-    host_id, agent_id, since_revision, since_aux_revision, turn_limit, since_window_start_turn_index
+    host_id, agent_id, since_revision, since_aux_revision, turn_limit, since_window_start_turn_index,
+    known_tail_turn_key, known_tail_live_segment_count, known_tail_display_segment_count
 });
 ffi_from_struct!(FfiRewindAgentRequest => RewindAgentRequest {
     host_id, agent_id, to_before_seq, restore_files, restore_paths

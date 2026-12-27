@@ -1,4 +1,5 @@
 import Foundation
+import OrbitAppleLogic
 import OrbitCoreFFI
 import os
 
@@ -121,10 +122,17 @@ public final class OrbitCoreEventBridge: MobileCoreListener, @unchecked Sendable
     private let state = OSAllocatedUnfairLock(initialState: State())
     private let onDrain: @MainActor @Sendable (OrbitCoreInvalidationBatch) -> Void
 
+    private static let registerLargeStackWorkersOnce: Void = {
+        OrbitCoreExecutor.registerThreadInitHook {
+            orbitMarkCurrentThreadLargeStack()
+        }
+    }()
+
     public init(
         coalesceWindowNs: UInt64 = OrbitCoreEventBridge.defaultCoalesceWindowNs,
         onDrain: @escaping @MainActor @Sendable (OrbitCoreInvalidationBatch) -> Void
     ) {
+        _ = Self.registerLargeStackWorkersOnce
         self.coalesceWindowNs = coalesceWindowNs
         self.onDrain = onDrain
     }

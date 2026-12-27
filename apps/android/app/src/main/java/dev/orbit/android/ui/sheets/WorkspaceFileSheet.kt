@@ -758,12 +758,23 @@ private fun resolveHighlightTokenColor(
     surfaceBg: Color,
     isDark: Boolean,
 ): Color {
-    val rawHex = if (isDark) {
-        token.fgHex
+    val packed = if (isDark) {
+        token.fgRgb
+    } else if (token.lightFgRgb != 0u) {
+        token.lightFgRgb
     } else {
-        token.lightFgHex?.takeIf { it.isNotBlank() } ?: token.fgHex
+        token.fgRgb
     }
-    val parsed = parseHexColor(rawHex, fallbackFg)
+    val parsed = if (packed != 0u) {
+        Color(0xFF000000L or (packed.toLong() and 0x00FFFFFFL))
+    } else {
+        val rawHex = if (isDark) {
+            token.fgHex
+        } else {
+            token.lightFgHex?.takeIf { it.isNotBlank() } ?: token.fgHex
+        }
+        parseHexColor(rawHex, fallbackFg)
+    }
     if (wcagContrastRatio(parsed, surfaceBg) >= 4.5f) {
         return parsed
     }

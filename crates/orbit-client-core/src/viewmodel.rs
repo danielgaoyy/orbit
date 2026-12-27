@@ -558,7 +558,7 @@ pub struct HostDetailView {
     pub cli_install_jobs: Vec<CliHarnessInstallJob>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "item_type", rename_all = "snake_case")]
 pub enum TimelineItemView {
     UserPrompt {
@@ -702,6 +702,20 @@ pub enum TimelineItemView {
 }
 
 impl TimelineItemView {
+    /// Returns the timeline sequence number of this item (`0` when synthetic/unset).
+    pub fn seq(&self) -> u64 {
+        match self {
+            Self::UserPrompt { seq, .. }
+            | Self::AssistantThinking { seq, .. }
+            | Self::AssistantMessage { seq, .. }
+            | Self::ToolCall { seq, .. }
+            | Self::PermissionRequest { seq, .. }
+            | Self::QuestionRequest { seq, .. }
+            | Self::Notice { seq, .. }
+            | Self::AgentMessage { seq, .. } => *seq,
+        }
+    }
+
     /// Returns the authoritative daemon/driver `turn_id` associated with this timeline item,
     /// if present (R8-02).
     pub fn turn_id(&self) -> Option<&str> {

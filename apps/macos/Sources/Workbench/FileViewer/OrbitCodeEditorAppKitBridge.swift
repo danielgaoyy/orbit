@@ -123,7 +123,7 @@ struct OrbitCodeEditorTextViewBridge: NSViewRepresentable {
         coordinator.isApplyingUpdate = false
         coordinator.syncViewportSizing(for: textView, scrollView: scrollView, wordWrap: wordWrap)
         coordinator.applySyntaxHighlightingAndDiagnostics(
-            lines: documentBox.highlightedLines,
+            lineSlots: documentBox.highlightedLineSlots,
             diagnostics: diagnostics,
             palette: palette,
             density: density,
@@ -266,7 +266,7 @@ struct OrbitCodeEditorTextViewBridge: NSViewRepresentable {
         if documentReplaced || styleChanged || diagsChanged || coordinator.lastAppliedHighlightRevision != highlightRevision {
             coordinator.lastAppliedHighlightRevision = highlightRevision
             coordinator.applySyntaxHighlightingAndDiagnostics(
-                lines: documentBox.highlightedLines,
+                lineSlots: documentBox.highlightedLineSlots,
                 diagnostics: diagnostics,
                 palette: palette,
                 density: density,
@@ -418,7 +418,7 @@ struct OrbitCodeEditorTextViewBridge: NSViewRepresentable {
                 }
                 guard let self, !Task.isCancelled else { return }
                 self.applySyntaxHighlightingAndDiagnostics(
-                    lines: self.parent.documentBox.highlightedLines,
+                    lineSlots: self.parent.documentBox.highlightedLineSlots,
                     diagnostics: self.parent.diagnostics,
                     palette: self.parent.palette,
                     density: self.parent.density,
@@ -493,7 +493,11 @@ struct OrbitCodeEditorTextViewBridge: NSViewRepresentable {
         }
 
         func rebuildLineOffsets(for ns: NSString) {
+            let prevCount = parent.documentBox.lineStartOffsets.count
             let starts = OrbitCodeEditorLogic.computeLineStartOffsets(in: ns)
+            if !isApplyingUpdate && starts.count != prevCount {
+                parent.documentBox.hasPendingLineCountShift = true
+            }
             lastTrackedTextLength = ns.length
             parent.documentBox.lineStartOffsets = starts
             textView?.lineStartOffsets = starts
@@ -518,12 +522,16 @@ struct OrbitCodeEditorTextViewBridge: NSViewRepresentable {
                 rebuildLineOffsets(for: ns)
                 return
             }
+            let prevCount = parent.documentBox.lineStartOffsets.count
             let updated = OrbitCodeEditorLogic.updateLineStartOffsets(
                 tv.lineStartOffsets,
                 editedRange: edit.range,
                 replacement: rep,
                 newTextLength: ns.length
             )
+            if updated.count != prevCount {
+                parent.documentBox.hasPendingLineCountShift = true
+            }
             lastTrackedTextLength = ns.length
             parent.documentBox.lineStartOffsets = updated
             tv.lineStartOffsets = updated
@@ -615,7 +623,7 @@ struct OrbitCodeEditorTextViewBridge: NSViewRepresentable {
         }
 
         func applySyntaxHighlightingAndDiagnostics(
-            lines: [FfiHighlightedLine],
+            lineSlots: [FfiHighlightedLine?],
             diagnostics: [OrbitEditorDiagnostic],
             palette: OrbitPalette,
             density: OrbitPlatformDensity,
@@ -664,57 +672,41 @@ struct OrbitCodeEditorTextViewBridge: NSViewRepresentable {
                 storage.setAttributes([.font: baseFont, .foregroundColor: defaultFg], range: windowRange)
             }
 
-            if !lines.isEmpty {
-                var startIdx = 0
-                if isLargeFile && lines.count > 64 {
-                    var lo = 0
-                    var hi = lines.count - 1
-                    while lo <= hi {
-                        let mid = (lo + hi) >> 1
-                        if Int(lines[mid].lineNumber) < window.lowerBound {
-                            lo = mid + 1
-                        } else {
-                            hi = mid - 1
-                        }
-                    }
-                    startIdx = min(lo, lines.count)
-                }
+            if !lineSlots.isEmpty {
+                let loLine = max(1, window.lowerBound)
+                let hiLine = min(min(totalLines, lineSlots.count), window.upperBound)
+                if loLine <= hiLine {
+                    for lineNum in loLine...hiLine {
+                        let lineIdx = lineNum - 1
+                        guard lineIdx >= 0, lineIdx < starts.count, let hLine = lineSlots[lineIdx] else { continue }
+                        var cursor = starts[lineIdx]
+                        let lineLimit: Int = (lineIdx + 1 < starts.count)
+                            ? max(cursor, starts[lineIdx + 1] - 1)
+                            : totalLen
+                        for token in hLine.tokens {
+                            let tokLen = (token.text as NSString).length
+                            guard tokLen > 0 else { continue }
+                            if cursor >= totalLen || cursor >= lineLimit { break }
+                            let clampedLen = min(tokLen, lineLimit - cursor)
+                            guard clampedLen > 0 else { break }
 
-                for idx in startIdx..<lines.count {
-                    let hLine = lines[idx]
-                    let lineNum = Int(hLine.lineNumber)
-                    if isLargeFile && lineNum > window.upperBound {
-                        break
-                    }
-                    let lineIdx = lineNum - 1
-                    guard lineIdx >= 0, lineIdx < starts.count, window.contains(lineNum) else { continue }
-                    var cursor = starts[lineIdx]
-                    let lineLimit: Int = (lineIdx + 1 < starts.count)
-                        ? max(cursor, starts[lineIdx + 1] - 1)
-                        : totalLen
-                    for token in hLine.tokens {
-                        let tokLen = (token.text as NSString).length
-                        guard tokLen > 0 else { continue }
-                        if cursor >= totalLen || cursor >= lineLimit { break }
-                        let clampedLen = min(tokLen, lineLimit - cursor)
-                        guard clampedLen > 0 else { break }
-
-                        let fg = NSColor.orbitTokenColor(token, isDark: palette.isDark, fallback: defaultFg)
-                        let font: NSFont
-                        if token.bold && token.italic {
-                            font = boldItalicFont
-                        } else if token.bold {
-                            font = boldFont
-                        } else if token.italic {
-                            font = italicFont
-                        } else {
-                            font = baseFont
+                            let fg = NSColor.orbitTokenColor(token, isDark: palette.isDark, fallback: defaultFg)
+                            let font: NSFont
+                            if token.bold && token.italic {
+                                font = boldItalicFont
+                            } else if token.bold {
+                                font = boldFont
+                            } else if token.italic {
+                                font = italicFont
+                            } else {
+                                font = baseFont
+                            }
+                            storage.addAttributes(
+                                [.foregroundColor: fg, .font: font],
+                                range: NSRange(location: cursor, length: clampedLen)
+                            )
+                            cursor += tokLen
                         }
-                        storage.addAttributes(
-                            [.foregroundColor: fg, .font: font],
-                            range: NSRange(location: cursor, length: clampedLen)
-                        )
-                        cursor += tokLen
                     }
                 }
             }

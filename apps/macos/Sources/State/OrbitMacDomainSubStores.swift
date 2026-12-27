@@ -628,6 +628,8 @@ public final class OrbitMacWorkbenchDomainStore {
     @ObservationIgnored
     var sideQuestionDeltaPendingByThreadKey: [String: [String: String]] = [:]
     @ObservationIgnored
+    var sideQuestionThinkingPendingByThreadKey: [String: [String: String]] = [:]
+    @ObservationIgnored
     var sideQuestionFlushTaskByThreadKey: [String: Task<Void, Never>] = [:]
     @ObservationIgnored
     var sideQuestionFlushTokenByThreadKey: [String: UInt64] = [:]
@@ -920,6 +922,7 @@ public final class OrbitMacWorkbenchDomainStore {
         for k in sideQuestionModelOverrideByThreadKey.keys where k.hasPrefix(threadPrefix) { threadKeys.insert(k) }
         for k in sideQuestionDraftByThreadKey.keys where k.hasPrefix(threadPrefix) { threadKeys.insert(k) }
         for k in sideQuestionDeltaPendingByThreadKey.keys where k.hasPrefix(threadPrefix) { threadKeys.insert(k) }
+        for k in sideQuestionThinkingPendingByThreadKey.keys where k.hasPrefix(threadPrefix) { threadKeys.insert(k) }
         for k in sideQuestionFlushTaskByThreadKey.keys where k.hasPrefix(threadPrefix) { threadKeys.insert(k) }
         for k in sideQuestionFlushTokenByThreadKey.keys where k.hasPrefix(threadPrefix) { threadKeys.insert(k) }
         for k in sideQuestionGenerationByThreadKey.keys where k.hasPrefix(threadPrefix) { threadKeys.insert(k) }
@@ -933,6 +936,7 @@ public final class OrbitMacWorkbenchDomainStore {
             sideQuestionModelOverrideByThreadKey.removeValue(forKey: key)
             sideQuestionDraftByThreadKey.removeValue(forKey: key)
             sideQuestionDeltaPendingByThreadKey.removeValue(forKey: key)
+            sideQuestionThinkingPendingByThreadKey.removeValue(forKey: key)
             sideQuestionFlushTokenByThreadKey.removeValue(forKey: key)
             sideQuestionGenerationByThreadKey.removeValue(forKey: key)
         }
@@ -1019,6 +1023,7 @@ public final class OrbitMacWorkbenchDomainStore {
         }
         sideQuestionFlushTaskByThreadKey.removeAll()
         sideQuestionDeltaPendingByThreadKey.removeAll()
+        sideQuestionThinkingPendingByThreadKey.removeAll()
         sideQuestionFlushTokenByThreadKey.removeAll()
         sideQuestionGenerationByThreadKey.removeAll()
         sideQuestionDraftByThreadKey.removeAll()

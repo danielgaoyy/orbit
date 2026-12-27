@@ -222,7 +222,7 @@ extension OrbitMacTerminalWorkbenchView {
         let isFocused = (focusedPaneId == pane.id) || (focusedPaneId == nil && activeTabId == shellTab.id)
         let isDetached = shellTab.isDetached || OrbitTerminalSurfaceRegistry.shared.isDetached(hostId: hostId, terminalId: shellTab.terminalId)
         let surfaceKey = OrbitTerminalSurfaceRegistry.shared.surfaceKey(hostId: hostId, terminalId: shellTab.terminalId)
-        let existingSurface = mountedSurfacesByKey[surfaceKey]
+        let existingSurface = mountedSurfacesByKey[surfaceKey].flatMap { $0.isTornDown ? nil : $0 }
             ?? OrbitTerminalSurfaceRegistry.shared.existingSurface(hostId: hostId, terminalId: shellTab.terminalId)
 
         VStack(spacing: 0) {

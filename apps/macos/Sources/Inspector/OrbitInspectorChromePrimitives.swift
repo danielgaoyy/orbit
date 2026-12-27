@@ -488,6 +488,7 @@ struct OrbitInspectorAsyncMarkdownView: View {
     @State private var parsedRevision: UInt64 = 0
     @State private var fallbackDirectivesText: String = ""
     @State private var lastParsedKey: String = ""
+    @State private var lastStreamingParseAt: CFAbsoluteTime = 0
     @State private var router: OrbitMacStageActionRouter
 
     init(
@@ -561,13 +562,21 @@ struct OrbitInspectorAsyncMarkdownView: View {
                 lastParsedKey = taskKey
                 return
             }
-            if isStreaming {
-                do {
-                    try await Task.sleep(nanoseconds: 50_000_000)
-                } catch {
-                    return
+            if isStreaming && !parsedBlocks.isEmpty {
+                let throttleInterval: CFAbsoluteTime = 0.060
+                let elapsed = CFAbsoluteTimeGetCurrent() - lastStreamingParseAt
+                if elapsed < throttleInterval {
+                    let sleepNs = UInt64(max(1.0, (throttleInterval - elapsed) * 1_000_000_000))
+                    do {
+                        try await Task.sleep(nanoseconds: sleepNs)
+                    } catch {
+                        return
+                    }
+                    guard !Task.isCancelled else { return }
                 }
-                guard !Task.isCancelled else { return }
+            }
+            if isStreaming {
+                lastStreamingParseAt = CFAbsoluteTimeGetCurrent()
             }
             let blocks: [FfiRichBlock] = await OrbitCoreExecutor.shared.run(lane: .utility) {
                 parseMarkdownPreview(markdown: raw, streaming: isStreaming)

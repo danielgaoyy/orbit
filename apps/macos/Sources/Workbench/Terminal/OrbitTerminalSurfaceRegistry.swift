@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import OrbitAppleDesign
 import OrbitAppleLogic
 
 // MARK: - Sendable Async Close Box (Swift 6 `deinit` & Background Close Safety)
@@ -39,7 +40,23 @@ public final class OrbitTerminalSurfaceRegistry {
     private var accessSequence: UInt64 = 0
     private var detachedWindows: [String: OrbitDetachedTerminalWindowController] = [:]
 
-    private init() {}
+    private init() {
+        OrbitDesignCacheManager.registerPurgeHook("OrbitTerminalSurfaceRegistry") { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.purgeUnmountedIdleSurfaces()
+            }
+        }
+    }
+
+    public func purgeUnmountedIdleSurfaces() {
+        let idleKeys = surfaces.keys.filter { key in
+            detachedWindows[key] == nil && surfaces[key]?.window == nil
+        }
+        for key in idleKeys {
+            lastAccessSeqByKey.removeValue(forKey: key)
+            surfaces.removeValue(forKey: key)?.teardown()
+        }
+    }
 
     public var activeSurfaceCount: Int {
         surfaces.count
@@ -460,6 +477,22 @@ final class OrbitTerminalLifecycleHandle: @unchecked Sendable {
 
 // MARK: - Theme Context & NSTextStorage VT100 Backing
 
+final class OrbitTerminalStyleAttributeCache {
+    private static let maxEntries = 512
+    private var entries: [OrbitTerminalRichStyle: [NSAttributedString.Key: Any]] = [:]
+
+    func lookup(_ style: OrbitTerminalRichStyle) -> [NSAttributedString.Key: Any]? {
+        entries[style]
+    }
+
+    func store(_ attrs: [NSAttributedString.Key: Any], for style: OrbitTerminalRichStyle) {
+        if entries.count >= Self.maxEntries {
+            entries.removeAll(keepingCapacity: true)
+        }
+        entries[style] = attrs
+    }
+}
+
 struct OrbitTerminalThemeStyleContext {
     let isDark: Bool
     let themeBgColor: NSColor
@@ -472,10 +505,14 @@ struct OrbitTerminalThemeStyleContext {
     let defaultTextAttributes: [NSAttributedString.Key: Any]
     let defaultFgAttrKey: NSAttributedString.Key
     let defaultDimFgAttrKey: NSAttributedString.Key
+    let attributeCache: OrbitTerminalStyleAttributeCache
 
     func attributes(for style: OrbitTerminalRichStyle) -> [NSAttributedString.Key: Any] {
         if style.isDefault {
             return defaultTextAttributes
+        }
+        if let cached = attributeCache.lookup(style) {
+            return cached
         }
         let baseFg: NSColor
         if let fgColor = style.span.fg {
@@ -529,6 +566,7 @@ struct OrbitTerminalThemeStyleContext {
         if style.span.strike {
             attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
         }
+        attributeCache.store(attrs, for: style)
         return attrs
     }
 }
@@ -586,6 +624,6 @@ struct OrbitTerminalTextStorageBacking: OrbitTerminalTextBacking {
     }
 
     mutating func restoreSnapshot(_ snapshot: NSAttributedString) {
-        storage.setAttributedString(snapshot)
+        storage.replaceCharacters(in: NSRange(location: 0, length: storage.length), with: snapshot)
     }
 }

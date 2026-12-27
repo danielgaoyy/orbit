@@ -442,31 +442,53 @@ private struct OrbitProviderNativeSubagentTranscriptView: View {
             hasTurns: !providerTurns.isEmpty,
             anchorRegistry: turnAnchorRegistry
         ) {
+            let mountedRange = OrbitMacStreamTurnWindowing.mountedIndexRange(
+                orderedTurnKeys: orderedTurnKeys,
+                visibleWindow: stageController.visibleTurnWindow,
+                isNearBottom: stageController.isNearBottom,
+                scrollToTurnKey: stageController.scrollToTurnKey
+            )
             ForEach(Array(providerTurns.enumerated()), id: \.element.key) { idx, turn in
                 let isLast = idx == providerTurns.count - 1
                 let topGap = idx < turnTopGaps.count ? turnTopGaps[idx] : 0
-                OrbitMacStageTurnCardView(
-                    turn: turn,
-                    cwd: cwd,
-                    density: preferences.density,
-                    isTurnActive: isSubagentRunning && isLast,
+                if let collapsed = OrbitMacStreamTurnWindowing.collapsedHeight(
+                    forIndex: idx,
+                    turnKey: turn.key,
                     isLastTurn: isLast,
-                    isHighlighted: false,
-                    canForkWorktree: false,
-                    highlightQuery: "",
-                    router: router,
-                    agentId: parentAgentId,
-                    stepDisplayMode: preferences.stepDisplayMode,
-                    hasParentAgent: true
-                )
-                .equatable()
-                .background(
-                    OrbitMacTurnFrameReporter(
+                    mountedRange: mountedRange,
+                    anchorRegistry: turnAnchorRegistry
+                ) {
+                    OrbitMacStreamOffscreenTurnPlaceholder(
                         turnKey: turn.key,
+                        height: collapsed,
+                        topGap: topGap,
                         anchorRegistry: turnAnchorRegistry
                     )
-                )
-                .padding(.top, topGap)
+                    .equatable()
+                } else {
+                    OrbitMacStageTurnCardView(
+                        turn: turn,
+                        cwd: cwd,
+                        density: preferences.density,
+                        isTurnActive: isSubagentRunning && isLast,
+                        isLastTurn: isLast,
+                        isHighlighted: false,
+                        canForkWorktree: false,
+                        highlightQuery: "",
+                        router: router,
+                        agentId: parentAgentId,
+                        stepDisplayMode: preferences.stepDisplayMode,
+                        hasParentAgent: true
+                    )
+                    .equatable()
+                    .background(
+                        OrbitMacTurnFrameReporter(
+                            turnKey: turn.key,
+                            anchorRegistry: turnAnchorRegistry
+                        )
+                    )
+                    .padding(.top, topGap)
+                }
             }
         } emptyOverlay: {
             if isLoadingProviderTurns {

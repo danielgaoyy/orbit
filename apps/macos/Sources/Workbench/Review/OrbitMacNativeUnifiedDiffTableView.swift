@@ -5,6 +5,37 @@ import SwiftUI
 
 // MARK: - Genuine AppKit NSTableView Unified Diff Viewport (120Hz Cell Reuse, Sticky Gutter & Viewport-Pinned Chrome)
 
+/// Deferred styling parameters so `nativeUnifiedDiffTableBody` builds 5,000+ diff rows in O(N)
+/// without formatting off-screen `NSAttributedString`s; `NSTableView` materializes only visible cells.
+struct OrbitNativeDiffLazyStyleSpec {
+    let renderCache: OrbitReviewDiffRenderCache
+    let fileCacheKey: String
+    let cacheLineIndex: Int
+    let fileExtension: String
+    let stylePrefix: String
+    let intralineSpans: [OrbitDiffIntralineSpan]
+    let findMatches: [OrbitDiffFindMatch]
+    let activeFindMatchId: String?
+    let codeFontSize: CGFloat
+    let palette: OrbitPalette
+
+    @MainActor
+    func resolve(for line: FfiDiffLine) -> NSAttributedString {
+        renderCache.styledNSAttributedLine(
+            fileCacheKey: fileCacheKey,
+            lineIndex: cacheLineIndex,
+            line: line,
+            fileExtension: fileExtension,
+            prefix: stylePrefix,
+            intralineSpans: intralineSpans,
+            findMatches: findMatches,
+            activeFindMatchId: activeFindMatchId,
+            codeFontSize: codeFontSize,
+            palette: palette
+        )
+    }
+}
+
 enum OrbitNativeDiffTableRow {
     case contextGap(
         id: String,
@@ -28,7 +59,8 @@ enum OrbitNativeDiffTableRow {
         lineIndex: Int,
         line: FfiDiffLine,
         prefix: String,
-        attributed: NSAttributedString,
+        attributed: NSAttributedString?,
+        lazyStyle: OrbitNativeDiffLazyStyleSpec? = nil,
         isSelectedForComment: Bool,
         isActiveFindMatch: Bool,
         isExpandedContext: Bool
@@ -39,22 +71,51 @@ enum OrbitNativeDiffTableRow {
         estimatedHeight: CGFloat
     )
 
+    var rowIdentityKey: String {
+        switch self {
+        case let .contextGap(id, _, _, _, _):
+            return "gap::\(id)"
+        case let .hunkHeader(id, _, _, headerText, _, _, _):
+            return "hunk::\(id)::\(headerText)"
+        case let .codeLine(id, _, _, line, _, prestyled, lazyStyle, _, _, _):
+            let len = prestyled?.length ?? line.content.utf16.count
+            return "code::\(id)::\(lazyStyle?.fileCacheKey ?? ""):\(line.kind):\(line.oldLine ?? 0):\(line.newLine ?? 0):\(len)"
+        case let .hostedCard(id, _, _):
+            return "card::\(id)"
+        }
+    }
+
     var anchorId: String? {
         switch self {
         case .contextGap: return nil
         case let .hunkHeader(_, anchorId, _, _, _, _, _): return anchorId
-        case let .codeLine(_, anchorId, _, _, _, _, _, _, _): return anchorId
+        case let .codeLine(_, anchorId, _, _, _, _, _, _, _, _): return anchorId
         case .hostedCard: return nil
         }
     }
 
     var copyableCodeText: String? {
         switch self {
-        case let .codeLine(_, _, _, line, _, _, _, _, _):
+        case let .codeLine(_, _, _, line, _, _, _, _, _, _):
             return line.content
         default:
             return nil
         }
+    }
+
+    @MainActor
+    static func resolveCodeAttributed(
+        line: FfiDiffLine,
+        prestyled: NSAttributedString?,
+        lazyStyle: OrbitNativeDiffLazyStyleSpec?
+    ) -> NSAttributedString {
+        if let prestyled {
+            return prestyled
+        }
+        if let lazyStyle {
+            return lazyStyle.resolve(for: line)
+        }
+        return NSAttributedString(string: line.content)
     }
 }
 
@@ -270,7 +331,7 @@ struct OrbitMacNativeUnifiedDiffTableView: NSViewRepresentable {
         private var lastReloadToken: Int = 0
         private var lastWrapLines: Bool = false
         private var lastCodeFontSize: CGFloat = 0
-        private var lastPaletteDark: Bool = false
+        private var lastPalette: OrbitPalette? = nil
         private var lastMaxLineChars: Int = 0
         private var lastScrollTarget: OrbitNativeDiffScrollTarget? = nil
         private var wrappedHeightCache: [String: CGFloat] = [:]
@@ -354,19 +415,19 @@ struct OrbitMacNativeUnifiedDiffTableView: NSViewRepresentable {
             codeFontSize: CGFloat
         ) -> (OrbitNativeDiffGutterMetrics, CGFloat) {
             var maxLineNum = 0
-            // Track the top 8 longest attributed code lines by UTF-16 length and measure their
-            // exact rendered width (handles CJK double-width glyphs, tabs, and bold keywords accurately).
-            var longestCandidates: [(utf16Len: Int, attributed: NSAttributedString)] = []
+            // Track the top 8 longest code lines by raw UTF-16 length (O(N) with zero off-screen
+            // NSAttributedString formatting) and measure exact rendered width only on those 8 candidates!
+            var longestCandidates: [(utf16Len: Int, line: FfiDiffLine, prestyled: NSAttributedString?, lazyStyle: OrbitNativeDiffLazyStyleSpec?)] = []
             longestCandidates.reserveCapacity(9)
             var minCandidateLen = 0
 
             for row in rows {
-                guard case let .codeLine(_, _, _, line, _, attributed, _, _, _) = row else { continue }
+                guard case let .codeLine(_, _, _, line, _, prestyled, lazyStyle, _, _, _) = row else { continue }
                 if let old = line.oldLine { maxLineNum = max(maxLineNum, Int(old)) }
                 if let new = line.newLine { maxLineNum = max(maxLineNum, Int(new)) }
-                let len = attributed.length
+                let len = prestyled?.length ?? line.content.utf16.count
                 if longestCandidates.count < 8 || len > minCandidateLen {
-                    longestCandidates.append((len, attributed))
+                    longestCandidates.append((len, line, prestyled, lazyStyle))
                     if longestCandidates.count > 8 {
                         longestCandidates.sort { $0.utf16Len > $1.utf16Len }
                         longestCandidates.removeLast()
@@ -381,7 +442,12 @@ struct OrbitMacNativeUnifiedDiffTableView: NSViewRepresentable {
             let metrics = OrbitNativeDiffGutterMetrics.compute(maxLineNumber: maxLineNum)
             var widest: CGFloat = 0
             for entry in longestCandidates {
-                let measured = ceil(entry.attributed.size().width)
+                let resolved = OrbitNativeDiffTableRow.resolveCodeAttributed(
+                    line: entry.line,
+                    prestyled: entry.prestyled,
+                    lazyStyle: entry.lazyStyle
+                )
+                let measured = ceil(resolved.size().width)
                 if measured > widest { widest = measured }
             }
             if widest <= 0 && fallbackMaxChars > 0 {
@@ -390,24 +456,40 @@ struct OrbitMacNativeUnifiedDiffTableView: NSViewRepresentable {
             return (metrics, widest)
         }
 
+        private static func canUpdateVisibleCellsInPlace(
+            previous: [OrbitNativeDiffTableRow],
+            next: [OrbitNativeDiffTableRow]
+        ) -> Bool {
+            guard !previous.isEmpty, previous.count == next.count else { return false }
+            for i in previous.indices where previous[i].rowIdentityKey != next[i].rowIdentityKey {
+                return false
+            }
+            return true
+        }
+
         func applyUpdate(from next: OrbitMacNativeUnifiedDiffTableView, forceReload: Bool) {
             let fileChanged = lastFilePath != next.filePath
             let wrapChanged = lastWrapLines != next.wrapLines
-            let needsReload = forceReload
+            let geometryOrThemeChanged = forceReload
                 || fileChanged
-                || lastReloadToken != next.reloadToken
                 || wrapChanged
                 || abs(lastCodeFontSize - next.codeFontSize) > 0.25
-                || lastPaletteDark != next.palette.isDark
+                || lastPalette != next.palette
                 || lastMaxLineChars != next.maxLineChars
+            let tokenChanged = lastReloadToken != next.reloadToken
+            let canPatchInPlace = !geometryOrThemeChanged
+                && tokenChanged
+                && Self.canUpdateVisibleCellsInPlace(previous: rows, next: next.rows)
+            let needsReload = geometryOrThemeChanged
                 || rows.count != next.rows.count
+                || (tokenChanged && !canPatchInPlace)
 
             rows = next.rows
             lastFilePath = next.filePath
             lastReloadToken = next.reloadToken
             lastWrapLines = next.wrapLines
             lastCodeFontSize = next.codeFontSize
-            lastPaletteDark = next.palette.isDark
+            lastPalette = next.palette
             lastMaxLineChars = next.maxLineChars
 
             if needsReload {
@@ -456,6 +538,8 @@ struct OrbitMacNativeUnifiedDiffTableView: NSViewRepresentable {
                     }
                 }
                 applyViewportPinToVisibleRows()
+            } else if canPatchInPlace {
+                refreshVisibleRowsInPlace(palette: next.palette)
             } else {
                 refreshVisibleHostedCardsInPlace(palette: next.palette)
             }
@@ -463,6 +547,82 @@ struct OrbitMacNativeUnifiedDiffTableView: NSViewRepresentable {
             if let target = next.scrollTarget, target != lastScrollTarget {
                 lastScrollTarget = target
                 scrollToAnchor(target.anchorId)
+            }
+        }
+
+        private func refreshVisibleRowsInPlace(palette: OrbitPalette) {
+            guard let tableView else { return }
+            let cardWidth = max(220, currentViewportWidth > 1 ? currentViewportWidth : tableView.bounds.width)
+            var changedHeights = IndexSet()
+            tableView.enumerateAvailableRowViews { rowView, rowIndex in
+                guard rows.indices.contains(rowIndex), rowView.numberOfColumns > 0 else { return }
+                let cellView = rowView.view(atColumn: 0)
+                switch rows[rowIndex] {
+                case let .codeLine(_, _, lineIndex, line, prefix, prestyled, lazyStyle, isSelectedForComment, isActiveFindMatch, isExpandedContext):
+                    guard let cell = cellView as? OrbitNativeDiffCodeCellView else { return }
+                    let attributed = OrbitNativeDiffTableRow.resolveCodeAttributed(
+                        line: line,
+                        prestyled: prestyled,
+                        lazyStyle: lazyStyle
+                    )
+                    cell.configure(
+                        filePath: parent.filePath,
+                        lineIndex: lineIndex,
+                        line: line,
+                        prefix: prefix,
+                        attributed: attributed,
+                        gutterMetrics: gutterMetrics,
+                        wrapLines: parent.wrapLines,
+                        isSelectedForComment: isSelectedForComment,
+                        isActiveFindMatch: isActiveFindMatch,
+                        isExpandedContext: isExpandedContext,
+                        palette: palette,
+                        onAction: parent.onRowAction
+                    )
+                    cell.applyViewportPin(scrollX: currentScrollX, viewportWidth: currentViewportWidth)
+
+                case let .hunkHeader(_, _, hunk, headerText, canMutate, isStaged, isMutating):
+                    guard let cell = cellView as? OrbitNativeDiffHunkHeaderCellView else { return }
+                    cell.configure(
+                        headerText: headerText,
+                        hunk: hunk,
+                        canMutate: canMutate,
+                        isStaged: isStaged,
+                        isMutating: isMutating,
+                        palette: palette,
+                        onAction: parent.onHunkAction
+                    )
+                    cell.applyViewportPin(scrollX: currentScrollX, viewportWidth: currentViewportWidth)
+
+                case let .contextGap(_, gap, gapId, remainingHidden, isLoading):
+                    guard let cell = cellView as? OrbitNativeDiffGapCellView else { return }
+                    cell.configure(
+                        gap: gap,
+                        gapId: gapId,
+                        remainingHidden: remainingHidden,
+                        isLoading: isLoading,
+                        palette: palette,
+                        onExpand: parent.onExpandGap
+                    )
+                    cell.applyViewportPin(scrollX: currentScrollX, viewportWidth: currentViewportWidth)
+
+                case let .hostedCard(cardId, view, estimatedHeight):
+                    guard let cell = cellView as? OrbitNativeDiffHostedCardCellView else { return }
+                    cell.configure(view: view, palette: palette)
+                    cell.applyViewportPin(scrollX: currentScrollX, viewportWidth: currentViewportWidth)
+                    let measured = cell.measureIdealHeight(forWidth: cardWidth, fallback: estimatedHeight)
+                    let previous = hostedCardHeightCache[cardId] ?? max(44, estimatedHeight)
+                    if abs(measured - previous) > 1.0 {
+                        hostedCardHeightCache[cardId] = measured
+                        changedHeights.insert(rowIndex)
+                    }
+                }
+            }
+            if !changedHeights.isEmpty {
+                NSAnimationContext.beginGrouping()
+                NSAnimationContext.current.duration = 0
+                tableView.noteHeightOfRows(withIndexesChanged: changedHeights)
+                NSAnimationContext.endGrouping()
             }
         }
 
@@ -560,7 +720,7 @@ struct OrbitMacNativeUnifiedDiffTableView: NSViewRepresentable {
                 return 28
             case let .hostedCard(cardId, _, estimatedHeight):
                 return max(44, hostedCardHeightCache[cardId] ?? estimatedHeight)
-            case let .codeLine(id, _, _, _, _, attributed, _, _, _):
+            case let .codeLine(id, _, _, line, _, prestyled, lazyStyle, _, _, _):
                 guard parent.wrapLines else {
                     return fixedSingleLineHeight
                 }
@@ -573,6 +733,11 @@ struct OrbitMacNativeUnifiedDiffTableView: NSViewRepresentable {
                 if let cached = wrappedHeightCache[id] {
                     return cached
                 }
+                let attributed = OrbitNativeDiffTableRow.resolveCodeAttributed(
+                    line: line,
+                    prestyled: prestyled,
+                    lazyStyle: lazyStyle
+                )
                 let rect = attributed.boundingRect(
                     with: NSSize(width: colWidth, height: 10_000),
                     options: [.usesLineFragmentOrigin, .usesFontLeading]
@@ -596,7 +761,12 @@ struct OrbitMacNativeUnifiedDiffTableView: NSViewRepresentable {
             let palette = parent.palette
 
             switch rows[rowIndex] {
-            case let .codeLine(_, _, lineIndex, line, prefix, attributed, isSelectedForComment, isActiveFindMatch, isExpandedContext):
+            case let .codeLine(_, _, lineIndex, line, prefix, prestyled, lazyStyle, isSelectedForComment, isActiveFindMatch, isExpandedContext):
+                let attributed = OrbitNativeDiffTableRow.resolveCodeAttributed(
+                    line: line,
+                    prestyled: prestyled,
+                    lazyStyle: lazyStyle
+                )
                 let cell = (tableView.makeView(withIdentifier: Self.codeCellID, owner: nil) as? OrbitNativeDiffCodeCellView)
                     ?? OrbitNativeDiffCodeCellView(identifier: Self.codeCellID)
                 cell.configure(

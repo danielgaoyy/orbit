@@ -316,6 +316,58 @@ extension OrbitMacInspectorView {
                 tabId: tab.id,
                 scopeKey: scope.inspectorScopeKey
             )
+        } else if tab.kind == .sideQuestion {
+            let cleanThread = (tab.threadKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalizedThread = cleanThread.isEmpty ? "default" : cleanThread
+            let closingKey = store.sideQuestionStorageKey(
+                hostId: hostId,
+                agentId: scope.agentId,
+                threadKey: normalizedThread
+            )
+            let activeScope = store.activeInspectorScope
+            var referencedElsewhere = false
+
+            for sibling in store.sidePanel.tabs where sibling.id != tab.id && sibling.kind == .sideQuestion {
+                let sibScope = OrbitInspectorTabScopeContext.resolve(tab: sibling, store: store)
+                let sibThread = (sibling.threadKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let sibKey = store.sideQuestionStorageKey(
+                    hostId: sibScope.hostId,
+                    agentId: sibScope.agentId,
+                    threadKey: sibThread.isEmpty ? "default" : sibThread
+                )
+                if sibKey == closingKey {
+                    referencedElsewhere = true
+                    break
+                }
+            }
+            if !referencedElsewhere {
+                for (entryScope, snapshot) in store.sidePanel.model.scopes where entryScope != activeScope {
+                    for otherTab in snapshot.tabs where otherTab.kind == .sideQuestion {
+                        let otherHost = otherTab.hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let resolvedOtherHost = (otherHost?.isEmpty == false ? otherHost : nil) ?? entryScope.hostId
+                        let resolvedOtherAgent = OrbitMacAppStore.normalizedSideQuestionWireAgentId(otherTab.parentAgentId)
+                            ?? entryScope.agentId
+                        let otherThread = (otherTab.threadKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        let otherKey = store.sideQuestionStorageKey(
+                            hostId: resolvedOtherHost,
+                            agentId: resolvedOtherAgent,
+                            threadKey: otherThread.isEmpty ? "default" : otherThread
+                        )
+                        if otherKey == closingKey {
+                            referencedElsewhere = true
+                            break
+                        }
+                    }
+                    if referencedElsewhere { break }
+                }
+            }
+            if !referencedElsewhere {
+                store.evictClosedSideQuestionTabState(
+                    hostId: hostId,
+                    agentId: scope.agentId,
+                    threadKey: normalizedThread
+                )
+            }
         }
     }
 

@@ -98,6 +98,7 @@ public final class OrbitTerminalHostNSView: NSView, NSTextViewDelegate {
     var cachedLineHeight: CGFloat = 17.0
     var cachedParagraphStyle: NSParagraphStyle = .default
     var cachedTextAttributes: [NSAttributedString.Key: Any] = [:]
+    var cachedStyleAttributeCache = OrbitTerminalStyleAttributeCache()
 
     // Debounced off-main-thread link scanning state
     var linkScanGeneration: UInt64 = 0
@@ -371,6 +372,7 @@ public final class OrbitTerminalHostNSView: NSView, NSTextViewDelegate {
             .paragraphStyle: cachedParagraphStyle,
             Self.defaultFgAttrKey: true,
         ]
+        cachedStyleAttributeCache = OrbitTerminalStyleAttributeCache()
         scrollView.backgroundColor = bg
         textView.backgroundColor = bg
         textView.textColor = fg
@@ -449,7 +451,8 @@ public final class OrbitTerminalHostNSView: NSView, NSTextViewDelegate {
             paragraphStyle: cachedParagraphStyle,
             defaultTextAttributes: cachedTextAttributes,
             defaultFgAttrKey: Self.defaultFgAttrKey,
-            defaultDimFgAttrKey: Self.defaultDimFgAttrKey
+            defaultDimFgAttrKey: Self.defaultDimFgAttrKey,
+            attributeCache: cachedStyleAttributeCache
         )
     }
 
@@ -786,6 +789,11 @@ public final class OrbitTerminalHostNSView: NSView, NSTextViewDelegate {
         liveOutputSearchDebounceTask = nil
         searchGeneration &+= 1
         textView.discardInlineMarkedText()
+        pendingHiddenOps.removeAll(keepingCapacity: false)
+        cachedStyleAttributeCache = OrbitTerminalStyleAttributeCache()
+        if let storage = textView.textStorage, storage.length > 0 {
+            storage.deleteCharacters(in: NSRange(location: 0, length: storage.length))
+        }
         let relayIdToClose = relaySession?.relayId
         relaySession = nil
         if let closeBox = lifecycle.stopAndExtractCloseBox(desktop: desktop, relayId: relayIdToClose) {

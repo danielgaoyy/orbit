@@ -21,7 +21,11 @@ extension OrbitMacCodeEditorView {
                 cwd: sc.effectiveCwd
             ) else { return }
             guard !Task.isCancelled, documentBox.activePath == activeDocPath else { return }
-            diagnostics = OrbitEditorDiagnostic.parse(fromLspJson: json)
+            let parsed = await OrbitCoreExecutor.shared.run(lane: .utility) {
+                OrbitEditorDiagnostic.parse(fromLspJson: json)
+            }
+            guard !Task.isCancelled, documentBox.activePath == activeDocPath else { return }
+            diagnostics = parsed
         }
     }
 
@@ -36,7 +40,11 @@ extension OrbitMacCodeEditorView {
                 cwd: sc.effectiveCwd
             ) else { return }
             guard !Task.isCancelled else { return }
-            lspServers = OrbitLspServerStatusItem.parse(fromJson: json)
+            let parsed = await OrbitCoreExecutor.shared.run(lane: .utility) {
+                OrbitLspServerStatusItem.parse(fromJson: json)
+            }
+            guard !Task.isCancelled else { return }
+            lspServers = parsed
         }
     }
 
@@ -90,7 +98,15 @@ extension OrbitMacCodeEditorView {
                 cwd: sc.effectiveCwd
             )
             guard !Task.isCancelled, documentBox.activePath == activeDocPath else { return }
-            let actions = json.map(OrbitLspCodeActionItem.parse(fromJson:)) ?? []
+            let actions: [OrbitLspCodeActionItem]
+            if let json {
+                actions = await OrbitCoreExecutor.shared.run(lane: .utility) {
+                    OrbitLspCodeActionItem.parse(fromJson: json)
+                }
+            } else {
+                actions = []
+            }
+            guard !Task.isCancelled, documentBox.activePath == activeDocPath else { return }
             lspCodeActions = actions
             if actions.isEmpty {
                 isCodeActionsOpen = false
@@ -144,7 +160,16 @@ extension OrbitMacCodeEditorView {
                 cwd: sc.effectiveCwd
             )
             guard !Task.isCancelled, documentBox.activePath == activeDocPath else { return }
-            if let json, let parsed = OrbitLspHoverResult.parse(fromJson: json) {
+            let parsed: OrbitLspHoverResult?
+            if let json {
+                parsed = await OrbitCoreExecutor.shared.run(lane: .utility) {
+                    OrbitLspHoverResult.parse(fromJson: json)
+                }
+            } else {
+                parsed = nil
+            }
+            guard !Task.isCancelled, documentBox.activePath == activeDocPath else { return }
+            if let parsed {
                 lspHoverResult = parsed
             } else {
                 lspHoverResult = nil
@@ -171,7 +196,15 @@ extension OrbitMacCodeEditorView {
                 cwd: sc.effectiveCwd
             )
             guard !Task.isCancelled, documentBox.activePath == activeDocPath else { return }
-            let locations = json.map(OrbitLspLocationResult.parseLocations(fromJson:)) ?? []
+            let locations: [OrbitLspLocationResult]
+            if let json {
+                locations = await OrbitCoreExecutor.shared.run(lane: .utility) {
+                    OrbitLspLocationResult.parseLocations(fromJson: json)
+                }
+            } else {
+                locations = []
+            }
+            guard !Task.isCancelled, documentBox.activePath == activeDocPath else { return }
             if locations.isEmpty {
                 store.showToast(OrbitL10n.tr("No definition found"), style: .info)
             } else if locations.count == 1, let single = locations.first {
@@ -200,7 +233,16 @@ extension OrbitMacCodeEditorView {
                 cwd: sc.effectiveCwd
             )
             guard !Task.isCancelled, documentBox.activePath == activeDocPath else { return }
-            lspReferences = json.map(OrbitLspLocationResult.parseLocations(fromJson:)) ?? []
+            let refs: [OrbitLspLocationResult]
+            if let json {
+                refs = await OrbitCoreExecutor.shared.run(lane: .utility) {
+                    OrbitLspLocationResult.parseLocations(fromJson: json)
+                }
+            } else {
+                refs = []
+            }
+            guard !Task.isCancelled, documentBox.activePath == activeDocPath else { return }
+            lspReferences = refs
             isReferencesOverlayOpen = true
         }
     }
@@ -223,7 +265,15 @@ extension OrbitMacCodeEditorView {
                 cwd: sc.effectiveCwd
             )
             guard !Task.isCancelled, documentBox.activePath == activeDocPath else { return }
-            let items = json.map(OrbitLspCompletionResult.parse(fromJson:)) ?? []
+            let items: [OrbitLspCompletionResult]
+            if let json {
+                items = await OrbitCoreExecutor.shared.run(lane: .utility) {
+                    OrbitLspCompletionResult.parse(fromJson: json)
+                }
+            } else {
+                items = []
+            }
+            guard !Task.isCancelled, documentBox.activePath == activeDocPath else { return }
             lspCompletions = items
             if items.isEmpty {
                 isCompletionsOverlayOpen = false

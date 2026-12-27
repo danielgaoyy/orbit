@@ -8,7 +8,27 @@ import SwiftUI
 final class OrbitReviewDiffRenderCache {
     private static let maxFileEntries = 48
     private static let maxFileTextEntries = 24
-    private static let maxStyledLineEntries = 512
+    private static let maxStyledLineEntries = 4096
+
+    private struct StampedAttributedLine {
+        let value: AttributedString
+        var stamp: UInt64
+    }
+
+    private struct StampedNSAttributedLine {
+        let value: NSAttributedString
+        var stamp: UInt64
+    }
+
+    private struct NSFontBundle {
+        let regular: NSFont
+        let bold: NSFont
+        let italic: NSFont
+        let boldItalic: NSFont
+        let tabStyle: NSParagraphStyle
+    }
+
+    private static var nsFontBundleBySizeTenths: [Int: NSFontBundle] = [:]
 
     private var hunksByKey: [String: [Int: OrbitDiffHunk]] = [:]
     private var hunkOrder: [String] = []
@@ -31,11 +51,20 @@ final class OrbitReviewDiffRenderCache {
     private var patrolByLineIndexByKey: [String: [Int: [OrbitPatrolFinding]]] = [:]
     private var patrolOrder: [String] = []
 
-    private var attributedLineByKey: [String: AttributedString] = [:]
-    private var attributedLineOrder: [String] = []
-    private var nsAttributedLineByKey: [String: NSAttributedString] = [:]
-    private var nsAttributedLineOrder: [String] = []
+    private var attributedLineByKey: [String: StampedAttributedLine] = [:]
+    private var attributedLineClock: UInt64 = 0
+    private var nsAttributedLineByKey: [String: StampedNSAttributedLine] = [:]
+    private var nsAttributedLineClock: UInt64 = 0
     private var inFlightArtifactKeys: Set<String> = []
+
+    func purgeStyledLines() {
+        attributedLineByKey.removeAll(keepingCapacity: false)
+        nsAttributedLineByKey.removeAll(keepingCapacity: false)
+    }
+
+    var cachedNSLineCount: Int {
+        nsAttributedLineByKey.count
+    }
 
     func beginArtifactBuild(forKey key: String) -> Bool {
         inFlightArtifactKeys.insert(key).inserted
@@ -168,7 +197,7 @@ final class OrbitReviewDiffRenderCache {
         return hasher.finalize()
     }
 
-    private static func paletteIdentityHash(for palette: OrbitPalette) -> Int {
+    static func paletteIdentityHash(for palette: OrbitPalette) -> Int {
         var hasher = Hasher()
         hasher.combine(palette.isDark)
         hasher.combine(palette.canvas)
@@ -212,8 +241,11 @@ final class OrbitReviewDiffRenderCache {
         let fontInt = Int((codeFontSize * 10).rounded())
         let paletteHash = Self.paletteIdentityHash(for: palette)
         let cacheKey = "\(fileCacheKey)::\(lineIndex)::\(paletteHash)::\(fontInt)::\(prefix.isEmpty ? 0 : 1)::\(intralineSpans.count)"
-        if let cached = attributedLineByKey[cacheKey] {
-            return cached
+        if var cached = attributedLineByKey[cacheKey] {
+            attributedLineClock &+= 1
+            cached.stamp = attributedLineClock
+            attributedLineByKey[cacheKey] = cached
+            return cached.value
         }
         let built = Self.buildStyledLine(
             line: line,
@@ -225,10 +257,11 @@ final class OrbitReviewDiffRenderCache {
             codeFontSize: codeFontSize,
             palette: palette
         )
-        attributedLineByKey[cacheKey] = built
-        touch(cacheKey, order: &attributedLineOrder, limit: Self.maxStyledLineEntries) { evicted in
-            self.attributedLineByKey.removeValue(forKey: evicted)
+        if attributedLineByKey.count >= Self.maxStyledLineEntries {
+            evictOldestQuarter(&attributedLineByKey, stampOf: \.stamp)
         }
+        attributedLineClock &+= 1
+        attributedLineByKey[cacheKey] = StampedAttributedLine(value: built, stamp: attributedLineClock)
         return built
     }
 
@@ -387,8 +420,11 @@ final class OrbitReviewDiffRenderCache {
         let fontInt = Int((codeFontSize * 10).rounded())
         let paletteHash = Self.paletteIdentityHash(for: palette)
         let cacheKey = "\(fileCacheKey)::\(lineIndex)::\(paletteHash)::\(fontInt)::\(prefix.isEmpty ? 0 : 1)::\(intralineSpans.count)"
-        if let cached = nsAttributedLineByKey[cacheKey] {
-            return cached
+        if var cached = nsAttributedLineByKey[cacheKey] {
+            nsAttributedLineClock &+= 1
+            cached.stamp = nsAttributedLineClock
+            nsAttributedLineByKey[cacheKey] = cached
+            return cached.value
         }
         let built = Self.buildStyledNSLine(
             line: line,
@@ -400,11 +436,39 @@ final class OrbitReviewDiffRenderCache {
             codeFontSize: codeFontSize,
             palette: palette
         )
-        nsAttributedLineByKey[cacheKey] = built
-        touch(cacheKey, order: &nsAttributedLineOrder, limit: Self.maxStyledLineEntries * 2) { evicted in
-            self.nsAttributedLineByKey.removeValue(forKey: evicted)
+        if nsAttributedLineByKey.count >= Self.maxStyledLineEntries {
+            evictOldestQuarter(&nsAttributedLineByKey, stampOf: \.stamp)
         }
+        nsAttributedLineClock &+= 1
+        nsAttributedLineByKey[cacheKey] = StampedNSAttributedLine(value: built, stamp: nsAttributedLineClock)
         return built
+    }
+
+    private static func resolvedNSFontBundle(for codeFontSize: CGFloat) -> NSFontBundle {
+        let key = Int((codeFontSize * 10).rounded())
+        if let cached = nsFontBundleBySizeTenths[key] {
+            return cached
+        }
+        let regularFont = OrbitPlatformDensity.resolveNSFont(family: nil, size: codeFontSize, weight: .regular, italic: false, monospaced: true)
+        let boldFont = OrbitPlatformDensity.resolveNSFont(family: nil, size: codeFontSize, weight: .semibold, italic: false, monospaced: true)
+        let italicFont = OrbitPlatformDensity.resolveNSFont(family: nil, size: codeFontSize, weight: .regular, italic: true, monospaced: true)
+        let boldItalicFont = OrbitPlatformDensity.resolveNSFont(family: nil, size: codeFontSize, weight: .semibold, italic: true, monospaced: true)
+        let tabStyle = NSMutableParagraphStyle()
+        let spaceAdvance = (" " as NSString).size(withAttributes: [.font: regularFont]).width
+        tabStyle.defaultTabInterval = max(16, spaceAdvance * 4)
+        tabStyle.tabStops = []
+        let bundle = NSFontBundle(
+            regular: regularFont,
+            bold: boldFont,
+            italic: italicFont,
+            boldItalic: boldItalicFont,
+            tabStyle: (tabStyle.copy() as? NSParagraphStyle) ?? tabStyle
+        )
+        if nsFontBundleBySizeTenths.count >= 32 {
+            nsFontBundleBySizeTenths.removeAll(keepingCapacity: true)
+        }
+        nsFontBundleBySizeTenths[key] = bundle
+        return bundle
     }
 
     private static func buildStyledNSLine(
@@ -417,14 +481,12 @@ final class OrbitReviewDiffRenderCache {
         codeFontSize: CGFloat,
         palette: OrbitPalette
     ) -> NSAttributedString {
-        let regularFont = OrbitPlatformDensity.resolveNSFont(family: nil, size: codeFontSize, weight: .regular, italic: false, monospaced: true)
-        let boldFont = OrbitPlatformDensity.resolveNSFont(family: nil, size: codeFontSize, weight: .semibold, italic: false, monospaced: true)
-        let italicFont = OrbitPlatformDensity.resolveNSFont(family: nil, size: codeFontSize, weight: .regular, italic: true, monospaced: true)
-        let boldItalicFont = OrbitPlatformDensity.resolveNSFont(family: nil, size: codeFontSize, weight: .semibold, italic: true, monospaced: true)
-        let tabStyle = NSMutableParagraphStyle()
-        let spaceAdvance = (" " as NSString).size(withAttributes: [.font: regularFont]).width
-        tabStyle.defaultTabInterval = max(16, spaceAdvance * 4)
-        tabStyle.tabStops = []
+        let fonts = resolvedNSFontBundle(for: codeFontSize)
+        let regularFont = fonts.regular
+        let boldFont = fonts.bold
+        let italicFont = fonts.italic
+        let boldItalicFont = fonts.boldItalic
+        let tabStyle = fonts.tabStyle
 
         let out = NSMutableAttributedString()
         out.beginEditing()
@@ -556,6 +618,14 @@ final class OrbitReviewDiffRenderCache {
             return palette.fgSecondary
         case .meta:
             return palette.fgMuted
+        }
+    }
+
+    private func evictOldestQuarter<Entry>(_ dict: inout [String: Entry], stampOf: (Entry) -> UInt64) {
+        let evictCount = max(1, dict.count / 4)
+        let victims = dict.sorted { stampOf($0.value) < stampOf($1.value) }.prefix(evictCount)
+        for (k, _) in victims {
+            dict.removeValue(forKey: k)
         }
     }
 

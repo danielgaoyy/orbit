@@ -21592,6 +21592,117 @@ final class OrbitMacTests: XCTestCase {
         XCTAssertEqual(tv.textContainerOrigin.x, 34, accuracy: 0.01)
         XCTAssertEqual(tv.textStorage?.string, "alpha\nbeta")
     }
+
+    @MainActor
+    func testWave2WorkbenchLazyDiffCacheSideQuestionEvictionAndStreamWindowing() throws {
+        // 1. Lazy diff row spec defers NSAttributedString construction until resolved and caches >= 2,000 lines without 512-entry thrashing.
+        let renderCache = OrbitReviewDiffRenderCache()
+        let lazyRows: [OrbitNativeDiffTableRow] = (0..<1_600).map { idx in
+            let line = FfiDiffLine(
+                kind: .added,
+                oldLine: nil,
+                newLine: UInt32(idx + 1),
+                content: "let computedValue\(idx) = fastTransform(\(idx))"
+            )
+            let spec = OrbitNativeDiffLazyStyleSpec(
+                renderCache: renderCache,
+                fileCacheKey: "perf-file",
+                cacheLineIndex: idx,
+                fileExtension: "swift",
+                stylePrefix: "",
+                intralineSpans: [],
+                findMatches: [],
+                activeFindMatchId: nil,
+                codeFontSize: 12,
+                palette: .raycastObsidian
+            )
+            return .codeLine(
+                id: "u::Perf.swift::\(idx)",
+                anchorId: "u::Perf.swift::\(idx)",
+                lineIndex: idx,
+                line: line,
+                prefix: "+",
+                attributed: nil,
+                lazyStyle: spec,
+                isSelectedForComment: false,
+                isActiveFindMatch: false,
+                isExpandedContext: false
+            )
+        }
+        XCTAssertEqual(
+            renderCache.cachedNSLineCount,
+            0,
+            "Constructing 1,600 lazy diff rows must allocate 0 NSAttributedString instances before cell display"
+        )
+        for idx in 0..<1_600 {
+            if case let .codeLine(_, _, _, line, _, prestyled, lazyStyle, _, _, _) = lazyRows[idx] {
+                let resolved = OrbitNativeDiffTableRow.resolveCodeAttributed(
+                    line: line,
+                    prestyled: prestyled,
+                    lazyStyle: lazyStyle
+                )
+                XCTAssertFalse(resolved.string.isEmpty)
+            }
+        }
+        XCTAssertEqual(
+            renderCache.cachedNSLineCount,
+            1_600,
+            "4,096-entry diff render cache must retain all 1,600 lines without 512-entry thrashing"
+        )
+
+        // 2. Closing a `/btw` tab reclaims all in-memory UI & workbench dictionaries for that threadKey.
+        let store = OrbitMacAppStore()
+        let storageKey = store.sideQuestionStorageKey(hostId: "h1", agentId: "ag1", threadKey: "btw-temp-1")
+        store.ui.sideQuestionsByThreadKey[storageKey] = [
+            OrbitSideQuestionMessage(id: "entry-1-q", isUser: true, text: "Why?", entryId: "entry-1"),
+            OrbitSideQuestionMessage(id: "entry-1", isUser: false, text: "Because.", entryId: "entry-1"),
+        ]
+        store.ui.sideQuestionStepsByEntryId["entry-1"] = [
+            OrbitSideQuestionTraceStep(id: "s1", kind: "thinking", label: "Thinking", detail: "...", isRunning: false, isError: false),
+        ]
+        store.ui.sideQuestionWriteBlockedByEntryId["entry-1"] = "edit_file: blocked"
+        store.workbench.sideQuestionDraftByThreadKey[storageKey] = "draft text"
+        store.workbench.pendingSideQuestionContextByThreadKey[storageKey] = "snippet"
+
+        store.evictClosedSideQuestionTabState(hostId: "h1", agentId: "ag1", threadKey: "btw-temp-1")
+        XCTAssertNil(store.ui.sideQuestionsByThreadKey[storageKey])
+        XCTAssertNil(store.ui.sideQuestionStepsByEntryId["entry-1"])
+        XCTAssertNil(store.ui.sideQuestionWriteBlockedByEntryId["entry-1"])
+        XCTAssertNil(store.workbench.sideQuestionDraftByThreadKey[storageKey])
+        XCTAssertNil(store.workbench.pendingSideQuestionContextByThreadKey[storageKey])
+
+        // 3. Shared stream turn windowing collapses only already-measured distant turns to exact anchor height.
+        let keys = (0..<40).map { "turn-\($0)" }
+        let registry = OrbitMacStageTurnAnchorRegistry()
+        registry.update(turnKey: "turn-2", frame: CGRect(x: 0, y: 80, width: 520, height: 146))
+        let mounted = OrbitMacStreamTurnWindowing.mountedIndexRange(
+            orderedTurnKeys: keys,
+            visibleWindow: OrbitVisibleTurnWindow(firstKey: "turn-32", lastKey: "turn-39"),
+            isNearBottom: true,
+            scrollToTurnKey: nil
+        )
+        XCTAssertNotNil(mounted)
+        XCTAssertEqual(
+            OrbitMacStreamTurnWindowing.collapsedHeight(
+                forIndex: 2,
+                turnKey: "turn-2",
+                isLastTurn: false,
+                mountedRange: mounted,
+                anchorRegistry: registry
+            ),
+            146
+        )
+        XCTAssertNil(
+            OrbitMacStreamTurnWindowing.collapsedHeight(
+                forIndex: 3,
+                turnKey: "turn-3",
+                isLastTurn: false,
+                mountedRange: mounted,
+                anchorRegistry: registry
+            ),
+            "Unmeasured off-screen turns must never collapse to synthetic guessed heights"
+        )
+    }
 }
 
 private final class OrbitMockLinkURLProtocol: URLProtocol {

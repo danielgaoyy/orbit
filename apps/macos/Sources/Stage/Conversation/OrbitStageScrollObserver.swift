@@ -13,21 +13,23 @@ struct OrbitMacStageScrollObserverBridge: View {
     let compactMode: Bool
     var isTurnWindowingActive: Bool = false
     var shouldPreExpandWindowAtBottom: Bool = false
-    var visibleTurnsOverride: [FfiStageTurn]? = nil
+    var visibleTurnKeysOverride: [String]? = nil
     let anchorRegistry: OrbitMacStageTurnAnchorRegistry
     let onFallbackScrollToTurn: (String) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        let currentTurns = visibleTurnsOverride ?? (stageStore?.turns ?? [])
+        let baseOrderVersion = stageStore?.turnsOrderVersion ?? 0
+        let chromeOrderSalt = visibleTurnKeysOverride != nil ? (stageStore?.turnLayoutChromeVersion ?? 0) : 0
+        let turnsOrderVersion = baseOrderVersion &+ chromeOrderSalt
         let orderedKeys: [String] = {
-            if let override = visibleTurnsOverride {
-                return override.map(\.key)
+            if let override = visibleTurnKeysOverride {
+                return override
             }
-            return stageStore?.cachedOrderedTurnKeys ?? currentTurns.map(\.key)
+            _ = baseOrderVersion
+            return stageStore?.cachedOrderedTurnKeys ?? []
         }()
-        let turnsOrderVersion = stageStore?.turnsOrderVersion ?? 0
         let revision = stageStore?.revision ?? 0
         let latestSeq = stageStore?.latestSeq ?? 0
         let oldestLoadedSeq = stageStore?.oldestLoadedSeq ?? 0
@@ -37,7 +39,7 @@ struct OrbitMacStageScrollObserverBridge: View {
 
         OrbitMacScrollViewObserver(
             scopeKey: scopeKey,
-            turnsCount: currentTurns.count,
+            turnsCount: orderedKeys.count,
             turnsOrderVersion: turnsOrderVersion,
             contentRevision: revision,
             latestSeq: latestSeq,

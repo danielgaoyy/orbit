@@ -148,15 +148,16 @@ enum OrbitStreamingPacerLogic {
             )
         case let .blockQuote(spans):
             return .blockQuote(spans: sliceSpans(spans, charBudget: budget))
-        case let .codeBlock(language, rawCode, lines, diagramKind, _):
+        case let .codeBlock(language, rawCode, lines, diagramKind, contentHash):
             let slicedCode = String(rawCode.prefix(budget))
             let slicedLines = sliceHighlightedLines(lines, charBudget: budget)
+            let slicedHash = contentHash.isEmpty ? "" : "\(contentHash)@\(budget)"
             return .codeBlock(
                 language: language,
                 rawCode: slicedCode,
                 lines: slicedLines,
                 diagramKind: diagramKind,
-                contentHash: ""
+                contentHash: slicedHash
             )
         case let .table(alignments, headers, rows):
             var rem = budget
@@ -214,6 +215,25 @@ enum OrbitStreamingPacerLogic {
         let proportional = backlog * min(1.0, clampedDt / horizon)
         let minProgress = min(backlog, max(1.0, backlog * 0.20))
         return min(targetDouble, current + max(proportional, minProgress))
+    }
+
+    /// Returns the character count covering the first `maxLines` lines of `rawCode`, or `nil`
+    /// if `rawCode` has `<= maxLines` lines. Used to stop 120Hz invisible pacing once a collapsed
+    /// code block has already revealed its visible 12-line preview.
+    static func charOffsetAfterVisibleLines(_ maxLines: Int, in rawCode: String) -> Int? {
+        guard maxLines > 0, !rawCode.isEmpty else { return nil }
+        var newlines = 0
+        var charOffset = 0
+        for ch in rawCode {
+            charOffset += 1
+            if ch == "\n" {
+                newlines += 1
+                if newlines >= maxLines {
+                    return charOffset
+                }
+            }
+        }
+        return nil
     }
 }
 
@@ -325,10 +345,23 @@ struct OrbitMacPacedStreamingBlockRow: View {
     let router: OrbitMacStageActionRouter
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var revealedChars: Double
-    @State private var targetChars: Int
-    @State private var trackedBlockIndex: Int
-    @State private var tickerToken: UUID?
+    /// Integer character budget driving SwiftUI view invalidation (mutated ONLY when the integer
+    /// character boundary advances so fractional sub-character ticks trigger 0 redundant body passes).
+    @State private var revealedCharBudget: Int
+    @State private var pacerAccumulator: PacerAccumulatorBox
+
+    private final class PacerAccumulatorBox {
+        var exactRevealed: Double
+        var targetChars: Int
+        var trackedBlockIndex: Int
+        var tickerToken: UUID?
+
+        init(initialCount: Int, blockIndex: Int) {
+            self.exactRevealed = Double(initialCount)
+            self.targetChars = initialCount
+            self.trackedBlockIndex = blockIndex
+        }
+    }
 
     init(
         block: FfiRichBlock,
@@ -368,20 +401,48 @@ struct OrbitMacPacedStreamingBlockRow: View {
         let initialCount = OrbitStreamingPacerLogic.countChars(in: block)
         // Switching into an already-streaming conversation shows existing text immediately;
         // only fresh incremental deltas arriving after mount are paced.
-        _revealedChars = State(initialValue: Double(initialCount))
-        _targetChars = State(initialValue: initialCount)
-        _trackedBlockIndex = State(initialValue: blockIndex)
+        _revealedCharBudget = State(initialValue: initialCount)
+        _pacerAccumulator = State(initialValue: PacerAccumulatorBox(initialCount: initialCount, blockIndex: blockIndex))
     }
 
     private var shouldPace: Bool {
         isStreamingTail && !reduceMotion && OrbitMacAppVisibilityState.shared.isVisible
     }
 
+    /// True when `block` is a regular (non-diagram) code block currently collapsed behind the
+    /// 12-line fold and its first 12 visible lines have already finished pacing onto screen.
+    private func isCollapsedCodeBlockPastFold(liveTotal: Int) -> Bool {
+        guard highlightQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              case let .codeBlock(language, rawCode, _, diagramKind, contentHash) = block else {
+            return false
+        }
+        let effectiveLang = (diagramKind?.isEmpty == false ? diagramKind : nil) ?? language
+        if OrbitMacDiagramLanguage.detect(language: effectiveLang, source: rawCode) != nil {
+            return false
+        }
+        let storageKey = OrbitMacStageCodeBlockView.stableExpansionKey(
+            contentHash: contentHash,
+            language: effectiveLang,
+            rawCode: rawCode
+        )
+        if OrbitStageCodeBlockExpansionStore.shared.peek(for: storageKey) == true {
+            return false
+        }
+        guard let foldCharEnd = OrbitStreamingPacerLogic.charOffsetAfterVisibleLines(
+            OrbitMacStageCodeBlockView.collapsedVisibleLines,
+            in: rawCode
+        ) else {
+            return false
+        }
+        return liveTotal > foldCharEnd && revealedCharBudget >= foldCharEnd
+    }
+
     var body: some View {
         let liveTotal = OrbitStreamingPacerLogic.countChars(in: block)
+        let bypassHiddenTailPacing = shouldPace && isCollapsedCodeBlockPastFold(liveTotal: liveTotal)
         let displayedBlock: FfiRichBlock = {
-            guard shouldPace else { return block }
-            let budget = Int(revealedChars.rounded(.down))
+            guard shouldPace && !bypassHiddenTailPacing else { return block }
+            let budget = revealedCharBudget
             if budget >= liveTotal {
                 return block
             }
@@ -430,9 +491,9 @@ struct OrbitMacPacedStreamingBlockRow: View {
     }
 
     private func handleTargetChanged(nextTotal: Int, nextBlockIndex: Int) {
-        let advancedToNewBlock = nextBlockIndex != trackedBlockIndex
-        trackedBlockIndex = nextBlockIndex
-        targetChars = nextTotal
+        let advancedToNewBlock = nextBlockIndex != pacerAccumulator.trackedBlockIndex
+        pacerAccumulator.trackedBlockIndex = nextBlockIndex
+        pacerAccumulator.targetChars = nextTotal
 
         guard shouldPace else {
             snapAndStop(target: nextTotal)
@@ -441,15 +502,23 @@ struct OrbitMacPacedStreamingBlockRow: View {
 
         if advancedToNewBlock {
             // A freshly created streaming tail block glides in smoothly from char 0.
-            revealedChars = 0
-        } else if Double(nextTotal) <= revealedChars {
+            pacerAccumulator.exactRevealed = 0
+            if revealedCharBudget != 0 {
+                revealedCharBudget = 0
+            }
+        } else if Double(nextTotal) <= pacerAccumulator.exactRevealed {
             // Content shrunk (e.g. holdback/edit) — snap cleanly without stale overhang.
-            revealedChars = Double(nextTotal)
-            stopTicker()
+            snapAndStop(target: nextTotal)
+            return
+        } else if isCollapsedCodeBlockPastFold(liveTotal: nextTotal) {
+            // Visible 12-line preview is already completely revealed on screen while lines 13..N
+            // are collapsed behind the fold — advance cleanly at 30Hz delta cadence without running
+            // 120Hz `CADisplayLink` slicing over invisible lines.
+            snapAndStop(target: nextTotal)
             return
         }
 
-        if revealedChars < Double(nextTotal) {
+        if pacerAccumulator.exactRevealed < Double(nextTotal) {
             ensureTickerRunning()
         } else {
             stopTicker()
@@ -457,30 +526,38 @@ struct OrbitMacPacedStreamingBlockRow: View {
     }
 
     private func ensureTickerRunning() {
-        guard tickerToken == nil else { return }
-        tickerToken = OrbitStreamingDisplayTicker.shared.subscribe { dt in
+        guard pacerAccumulator.tickerToken == nil else { return }
+        let box = pacerAccumulator
+        box.tickerToken = OrbitStreamingDisplayTicker.shared.subscribe { dt in
             let next = OrbitStreamingPacerLogic.advanceRevealedChars(
-                current: revealedChars,
-                target: targetChars,
+                current: box.exactRevealed,
+                target: box.targetChars,
                 dtSeconds: dt
             )
-            revealedChars = next
-            if next >= Double(targetChars) {
+            box.exactRevealed = next
+            let nextBudget = Int(next.rounded(.down))
+            if nextBudget != revealedCharBudget {
+                revealedCharBudget = nextBudget
+            }
+            if next >= Double(box.targetChars) {
                 stopTicker()
             }
         }
     }
 
     private func snapAndStop(target: Int) {
-        targetChars = target
-        revealedChars = Double(target)
+        pacerAccumulator.targetChars = target
+        pacerAccumulator.exactRevealed = Double(target)
+        if revealedCharBudget != target {
+            revealedCharBudget = target
+        }
         stopTicker()
     }
 
     private func stopTicker() {
-        if let token = tickerToken {
+        if let token = pacerAccumulator.tickerToken {
             OrbitStreamingDisplayTicker.shared.unsubscribe(token)
-            tickerToken = nil
+            pacerAccumulator.tickerToken = nil
         }
     }
 }

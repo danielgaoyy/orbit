@@ -98,7 +98,8 @@ enum OrbitInlineSpanTokenizer {
                 continue
             }
 
-            if (text.contains("agent://") || text.contains("@")), let regex = inlineAgentSchemeRegex {
+            if (text.contains("agent://") || (subagentMatcher != nil && text.contains("@"))),
+               let regex = inlineAgentSchemeRegex {
                 let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
                 let matches = regex.matches(in: text, options: [], range: nsRange)
                 if !matches.isEmpty {

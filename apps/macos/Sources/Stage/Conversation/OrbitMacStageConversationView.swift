@@ -1,4 +1,5 @@
 import AppKit
+import ImageIO
 import OrbitAppleDesign
 import SwiftUI
 import UniformTypeIdentifiers
@@ -140,8 +141,8 @@ struct OrbitMacStageConversationView: View {
         return store.activeStageStore
     }
 
-    private var turns: [FfiStageTurn] {
-        stageStore?.turns ?? []
+    private var turnSlots: [OrbitStageTurnSlot] {
+        stageStore?.turnSlots ?? []
     }
 
     private var effectiveAgent: FfiAgentCard? {
@@ -217,24 +218,25 @@ struct OrbitMacStageConversationView: View {
             ? OrbitStageLaneMetrics.compactHorizontalInset
             : OrbitStageLaneMetrics.regularHorizontalInset
         let scopeKey = effectiveScope?.storageKey ?? "__none__"
-        let rawTurns = turns
-        let currentTurns: [FfiStageTurn] = {
-            let hasSuppressedTurn = rawTurns.contains { OrbitMacStageLogic.isSuppressedEmptyStageTurn($0) }
-            guard hasSuppressedTurn else { return rawTurns }
-            return rawTurns.filter { !OrbitMacStageLogic.isSuppressedEmptyStageTurn($0) }
+        let _ = stageStore?.turnLayoutChromeVersion ?? 0
+        let rawSlots = turnSlots
+        let currentSlots: [OrbitStageTurnSlot] = {
+            let hasSuppressedTurn = rawSlots.contains { OrbitMacStageLogic.isSuppressedEmptyStageTurn($0.turnUntracked) }
+            guard hasSuppressedTurn else { return rawSlots }
+            return rawSlots.filter { !OrbitMacStageLogic.isSuppressedEmptyStageTurn($0.turnUntracked) }
         }()
-        let didFilterSuppressedTurns = currentTurns.count != rawTurns.count
+        let didFilterSuppressedTurns = currentSlots.count != rawSlots.count
         let filteredTurnIndexByKey: [String: Int]? = didFilterSuppressedTurns
-            ? Dictionary(uniqueKeysWithValues: currentTurns.enumerated().map { ($0.element.key, $0.offset) })
+            ? Dictionary(uniqueKeysWithValues: currentSlots.enumerated().map { ($0.element.key, $0.offset) })
             : nil
         let indexOfVisibleTurnKey: (String) -> Int? = { key in
             if let filteredTurnIndexByKey {
                 return filteredTurnIndexByKey[key]
             }
             return stageStore?.turnIndex(forKey: key)
-                ?? currentTurns.firstIndex(where: { $0.key == key })
+                ?? currentSlots.firstIndex(where: { $0.key == key })
         }
-        let lastTurnKey = currentTurns.last?.key
+        let lastTurnKey = currentSlots.last?.key
         let activeHighlightQuery = controller.effectiveHighlightQuery
         let matchingFindKeys = controller.matchingFindTurnKeys
         let agentId = effectiveScope?.agentId ?? ""
@@ -282,9 +284,9 @@ struct OrbitMacStageConversationView: View {
         let resolvedCwd = effectiveCwd
         let widthBucket = OrbitStageTurnHeightCache.widthBucket(for: effectiveColumnWidth)
         let fontBucket = OrbitStageTurnHeightCache.fontBucket(for: density)
-        let totalTopLevelSegments = compactMode ? 0 : Self.totalTopLevelSegmentCount(for: currentTurns)
+        let totalTopLevelSegments = compactMode ? 0 : Self.totalTopLevelSegmentCount(forSlots: currentSlots)
         let hasHeavyMultiSegmentTranscript = !compactMode
-            && currentTurns.count >= 4
+            && currentSlots.count >= 4
             && totalTopLevelSegments > Self.heavyTranscriptSegmentThreshold
         // Decouple Frame-0 progressive tail mounting from destructive sliding-window unmounting:
         // - Normal loaded conversations (`<= 32` turns, strictly above `defaultTurnLimit = 24`)
@@ -293,9 +295,9 @@ struct OrbitMacStageConversationView: View {
         // - Only very long paginated transcripts (`> 32` turns) activate sliding-window unmounting,
         //   driven by `OrbitStageViewportWindowPlanner` with multi-viewport pixel + velocity lookahead.
         let shouldWindowLongTranscript = !compactMode
-            && currentTurns.count > Self.longTranscriptWindowThreshold
+            && currentSlots.count > Self.longTranscriptWindowThreshold
         let needsProgressiveTailMount = !compactMode && (
-            currentTurns.count > Self.windowingTurnThreshold
+            currentSlots.count > Self.windowingTurnThreshold
                 || hasHeavyMultiSegmentTranscript
         )
         let activeProgressiveStart: Int? = {
@@ -310,14 +312,14 @@ struct OrbitMacStageConversationView: View {
         let placeholderHeights: [CGFloat] = {
             guard shouldComputePlaceholders else { return [] }
             var heights: [CGFloat] = []
-            heights.reserveCapacity(currentTurns.count)
-            for turn in currentTurns {
-                if let liveHeight = turnAnchorRegistry.frame(for: turn.key)?.height, liveHeight > 1.0 {
+            heights.reserveCapacity(currentSlots.count)
+            for slot in currentSlots {
+                if let liveHeight = turnAnchorRegistry.frame(for: slot.key)?.height, liveHeight > 1.0 {
                     heights.append(liveHeight)
                 } else if let cached = OrbitStageTurnHeightCache.shared.peek(
                     scopeKey: scopeKey,
-                    turnKey: turn.key,
-                    turnVersion: stageStore?.turnVersion(for: turn.key) ?? 0,
+                    turnKey: slot.key,
+                    turnVersion: slot.turnVersionUntracked,
                     widthBucket: widthBucket,
                     fontBucket: fontBucket
                 ) {
@@ -325,7 +327,7 @@ struct OrbitMacStageConversationView: View {
                 } else {
                     heights.append(
                         OrbitMacStageLogic.estimateTurnHeight(
-                            turn: turn,
+                            turn: slot.turnUntracked,
                             columnWidth: effectiveColumnWidth,
                             density: density
                         )
@@ -366,7 +368,7 @@ struct OrbitMacStageConversationView: View {
                 return nil
             }
             let lower = max(0, jumpIdx - Self.scrollingOverscanAbove)
-            let upper = min(currentTurns.count - 1, jumpIdx + Self.scrollingOverscanBelow)
+            let upper = min(currentSlots.count - 1, jumpIdx + Self.scrollingOverscanBelow)
             return lower <= upper ? (lower...upper) : nil
         }()
         // CRITICAL 120Hz SCROLL ISOLATION:
@@ -388,7 +390,7 @@ struct OrbitMacStageConversationView: View {
             }()
             return Self.resolveMountedWindowRange(
                 visibleTurnWindow: effectiveWindow,
-                turnCount: currentTurns.count,
+                turnCount: currentSlots.count,
                 overscanAbove: hasHeavyMultiSegmentTranscript
                     ? Self.heavyTranscriptOverscanAbove
                     : Self.restingBottomOverscanAbove,
@@ -400,18 +402,19 @@ struct OrbitMacStageConversationView: View {
         }()
 
         // O(1) short-circuit when no mounted turn contains subagent steps, agent messages, or embeds.
+        let _ = stageStore?.subagentPresenceVersion ?? 0
         let anyMountedTurnNeedsLiveSubagents: Bool = {
             if let stageStore,
                stageStore.subagentBearingTurnKeys.isEmpty,
                stageStore.inlineAgentEmbedTurnKeys.isEmpty {
                 return false
             }
-            return currentTurns.enumerated().contains { idx, turn in
-                let isHighlighted = controller.highlightedTurnKey == turn.key
-                let isJumpTarget = controller.scrollToTurnKey == turn.key
+            return currentSlots.enumerated().contains { idx, slot in
+                let isHighlighted = controller.highlightedTurnKey == slot.key
+                let isJumpTarget = controller.scrollToTurnKey == slot.key
                 let inWindow = Self.isTurnWithinMountedWindow(
                     index: idx,
-                    totalCount: currentTurns.count,
+                    totalCount: currentSlots.count,
                     shouldWindowTurns: shouldWindowTurns,
                     isNearBottom: true,
                     initialTailStartIndex: effectiveTailStartIndex,
@@ -420,8 +423,8 @@ struct OrbitMacStageConversationView: View {
                     isJumpTarget: isJumpTarget || (jumpTargetWindowRange?.contains(idx) == true)
                 )
                 guard inWindow else { return false }
-                let hasSubagent = stageStore?.turnNeedsLiveSubagents(for: turn.key) ?? Self.turnNeedsLiveSubagents(turn)
-                let hasEmbed = stageStore?.turnHasInlineAgentEmbed(for: turn.key) ?? Self.turnHasInlineAgentEmbed(turn)
+                let hasSubagent = stageStore?.turnNeedsLiveSubagents(for: slot.key) ?? Self.turnNeedsLiveSubagents(slot.turnUntracked)
+                let hasEmbed = stageStore?.turnHasInlineAgentEmbed(for: slot.key) ?? Self.turnHasInlineAgentEmbed(slot.turnUntracked)
                 return hasSubagent || hasEmbed
             }
         }()
@@ -450,12 +453,13 @@ struct OrbitMacStageConversationView: View {
             || (!compactMode && effectiveScope != nil && (effectiveAgent?.forkedFromAgentId?.isEmpty == false))
         let canForkTurn = actionRouter.onRequestFork != nil
         let turnTopGaps: [CGFloat] = {
-            guard !currentTurns.isEmpty else { return [] }
+            guard !currentSlots.isEmpty else { return [] }
             var gaps: [CGFloat] = []
-            gaps.reserveCapacity(currentTurns.count)
+            gaps.reserveCapacity(currentSlots.count)
             var prevHasFooter: Bool?
-            let lastIdx = currentTurns.count - 1
-            for (idx, turn) in currentTurns.enumerated() {
+            let lastIdx = currentSlots.count - 1
+            for (idx, slot) in currentSlots.enumerated() {
+                let turn = slot.turnUntracked
                 if idx == 0 {
                     gaps.append(hasLeadingBanner ? (compactMode ? 14 : 18) : 0)
                 } else {
@@ -469,7 +473,7 @@ struct OrbitMacStageConversationView: View {
                 }
                 guard idx < lastIdx else { break }
                 let isActive = OrbitMacStageLogic.isTurnLiveActive(
-                    turnKey: turn.key,
+                    turnKey: slot.key,
                     isLastTurn: false,
                     activeTurnKey: activeTurnKey,
                     isForegroundRunning: foregroundRunning,
@@ -486,7 +490,7 @@ struct OrbitMacStageConversationView: View {
             }
             return gaps
         }()
-        let isLastTurnStreamingWithoutFooter = !compactMode && !currentTurns.isEmpty && foregroundRunning
+        let isLastTurnStreamingWithoutFooter = !compactMode && !currentSlots.isEmpty && foregroundRunning
 
         VStack(spacing: 0) {
             ZStack(alignment: .top) {
@@ -507,7 +511,7 @@ struct OrbitMacStageConversationView: View {
                                 compactMode: compactMode,
                                 isTurnWindowingActive: shouldWindowTurns,
                                 shouldPreExpandWindowAtBottom: shouldWindowLongTranscript,
-                                visibleTurnsOverride: didFilterSuppressedTurns ? currentTurns : nil,
+                                visibleTurnKeysOverride: didFilterSuppressedTurns ? currentSlots.map(\.key) : nil,
                                 anchorRegistry: turnAnchorRegistry,
                                 onFallbackScrollToTurn: { key in
                                     withAnimation(.easeOut(duration: 0.2)) {
@@ -537,21 +541,21 @@ struct OrbitMacStageConversationView: View {
                                     .padding(.top, isPersonalAgent ? 14 : 0)
                                 }
 
-                                ForEach(Array(currentTurns.enumerated()), id: \.element.key) { idx, turn in
-                                    let isLast = turn.key == lastTurnKey
+                                ForEach(Array(currentSlots.enumerated()), id: \.element.key) { idx, slot in
+                                    let isLast = slot.key == lastTurnKey
                                     let isActive = OrbitMacStageLogic.isTurnLiveActive(
-                                        turnKey: turn.key,
+                                        turnKey: slot.key,
                                         isLastTurn: isLast,
                                         activeTurnKey: activeTurnKey,
                                         isForegroundRunning: foregroundRunning,
                                         isAwaitingPermission: isAwaitingPermission,
                                         hasPendingDecisions: hasPendingDecisions
                                     )
-                                    let isHighlighted = controller.highlightedTurnKey == turn.key
-                                    let isJumpTarget = controller.scrollToTurnKey == turn.key
+                                    let isHighlighted = controller.highlightedTurnKey == slot.key
+                                    let isJumpTarget = controller.scrollToTurnKey == slot.key
                                     let isWithinMountedWindow = Self.isTurnWithinMountedWindow(
                                         index: idx,
-                                        totalCount: currentTurns.count,
+                                        totalCount: currentSlots.count,
                                         shouldWindowTurns: shouldWindowTurns,
                                         isNearBottom: true,
                                         initialTailStartIndex: effectiveTailStartIndex,
@@ -562,25 +566,23 @@ struct OrbitMacStageConversationView: View {
                                     let collapsedHeight: CGFloat? = (!isWithinMountedWindow && idx < placeholderHeights.count)
                                         ? placeholderHeights[idx]
                                         : nil
-                                    let turnHighlightQuery = (!activeHighlightQuery.isEmpty && matchingFindKeys.contains(turn.key))
+                                    let turnHighlightQuery = (!activeHighlightQuery.isEmpty && matchingFindKeys.contains(slot.key))
                                         ? activeHighlightQuery
                                         : ""
                                     let needsLiveSubagents = collapsedHeight == nil && (
-                                        (stageStore?.turnNeedsLiveSubagents(for: turn.key)
-                                            ?? Self.turnNeedsLiveSubagents(turn))
-                                            || (stageStore?.turnHasInlineAgentEmbed(for: turn.key)
-                                                ?? Self.turnHasInlineAgentEmbed(turn))
+                                        (stageStore?.turnNeedsLiveSubagents(for: slot.key)
+                                            ?? Self.turnNeedsLiveSubagents(slot.turnUntracked))
+                                            || (stageStore?.turnHasInlineAgentEmbed(for: slot.key)
+                                                ?? Self.turnHasInlineAgentEmbed(slot.turnUntracked))
                                     )
                                     let needsMutableSubagentEntries = needsLiveSubagents
-                                    let turnVersion = stageStore?.turnVersion(for: turn.key) ?? 0
                                     let topGap = idx < turnTopGaps.count ? turnTopGaps[idx] : 0
 
-                                    OrbitMacStageUnifiedTurnRow(
+                                    OrbitMacStageTurnSlotRow(
+                                        slot: slot,
                                         scopeKey: scopeKey,
                                         widthBucket: widthBucket,
                                         fontBucket: fontBucket,
-                                        turn: turn,
-                                        turnVersion: turnVersion,
                                         topGap: topGap,
                                         collapsedHeight: collapsedHeight,
                                         anchorRegistry: turnAnchorRegistry,
@@ -604,7 +606,6 @@ struct OrbitMacStageConversationView: View {
                                         liveSubagents: needsLiveSubagents ? sharedLiveSubagents : [],
                                         subagentEntries: needsMutableSubagentEntries ? stageSubagents : stableSubagentIdentities
                                     )
-                                    .equatable()
                                 }
                             }
                             .id(scopeKey)
@@ -656,13 +657,13 @@ struct OrbitMacStageConversationView: View {
                         progressiveMountState = nil
                         controller.isNearBottom = true
                         controller.visibleTurnWindow = nil
-                        controller.activeVisibleTurnKey = currentTurns.last?.key
+                        controller.activeVisibleTurnKey = currentSlots.last?.key
                         isPaginatingJump = false
                     }
                     .onChange(of: resolvedCwd) { _, nextCwd in
                         actionRouter.explicitCwd = nextCwd
                     }
-                    .onChange(of: currentTurns.isEmpty) { _, isEmpty in
+                    .onChange(of: currentSlots.isEmpty) { _, isEmpty in
                         if !isEmpty, let scope = effectiveScope {
                             store.ui.rewoundToZeroScopes.remove(scope.storageKey)
                         }
@@ -674,11 +675,11 @@ struct OrbitMacStageConversationView: View {
                     }
                 }
 
-                if (!compactMode || hasFloatingBottomDock) && !currentTurns.isEmpty {
+                if (!compactMode || hasFloatingBottomDock) && !currentSlots.isEmpty {
                     OrbitMacStageBottomFadeMaskOverlay(controller: controller, canvasColor: palette.canvas)
                 }
 
-                if let scope = effectiveScope, currentTurns.isEmpty {
+                if let scope = effectiveScope, currentSlots.isEmpty {
                     OrbitMacStageWithOverviewReserve(controller: controller, compactMode: compactMode) { trailingReserve in
                         OrbitMacStageRewoundEmptyOverlay(
                             store: store,
@@ -698,7 +699,7 @@ struct OrbitMacStageConversationView: View {
                             stageStore: stageStore,
                             scopeKey: scope.storageKey,
                             hasKnownHistory: (effectiveAgent?.latestSeq ?? 0) > 0,
-                            hasTurns: !currentTurns.isEmpty,
+                            hasTurns: !currentSlots.isEmpty,
                             trailingReserve: trailingReserve
                         )
                     }
@@ -792,7 +793,7 @@ struct OrbitMacStageConversationView: View {
         .task(id: deepLinkJumpTaskId) {
             await handlePendingJumpIfNeeded()
         }
-        .onChange(of: currentTurns.count) { oldCount, newCount in
+        .onChange(of: currentSlots.count) { oldCount, newCount in
             // If an active conversation grows across `windowingTurnThreshold` (e.g. 8 -> 9 turns)
             // during live chat, all earlier turns are already mounted — mark progressive backfill
             // complete so turns 0..N never collapse back into placeholders mid-session.
@@ -821,7 +822,7 @@ struct OrbitMacStageConversationView: View {
             guard currentStart > 0 else { return }
             if let expandedRange = Self.resolveMountedWindowRange(
                 visibleTurnWindow: nextWindow,
-                turnCount: currentTurns.count,
+                turnCount: currentSlots.count,
                 overscanAbove: hasHeavyMultiSegmentTranscript
                     ? Self.heavyTranscriptOverscanAbove
                     : Self.restingBottomOverscanAbove,
@@ -921,14 +922,14 @@ struct OrbitMacStageConversationView: View {
         .task(id: longTranscriptLookaheadPrewarmTaskId(
             scopeKey: scopeKey,
             shouldWindowLongTranscript: shouldWindowLongTranscript,
-            turnCount: currentTurns.count,
+            turnCount: currentSlots.count,
             mountedLower: mountedWindowRange?.lowerBound ?? initialTailStartIndex,
             isDark: colorScheme == .dark
         )) {
             guard !compactMode, shouldWindowLongTranscript else { return }
             let targetScope = scopeKey
             let mountedLower = mountedWindowRange?.lowerBound ?? initialTailStartIndex
-            let mountedUpper = mountedWindowRange?.upperBound ?? (currentTurns.count - 1)
+            let mountedUpper = mountedWindowRange?.upperBound ?? (currentSlots.count - 1)
             let proseWidth = max(200, floor(effectiveColumnWidth - 16))
             do {
                 try await Task.sleep(nanoseconds: 55_000_000)
@@ -1120,16 +1121,30 @@ struct OrbitMacStageConversationView: View {
     static func totalTopLevelSegmentCount(for turns: [FfiStageTurn]) -> Int {
         var total = 0
         for turn in turns {
-            if let display = turn.displaySegments, !display.isEmpty {
-                total += display.count
-            } else if !turn.liveSegments.isEmpty {
-                total += turn.liveSegments.count
-            } else {
-                if !turn.foldedSteps.isEmpty { total += 1 }
-                total += turn.compactions.count + turn.notices.count
-                if turn.terminalReply != nil || turn.lastAssistantReply != nil { total += 1 }
-            }
+            total += topLevelSegmentCount(of: turn)
         }
+        return total
+    }
+
+    static func totalTopLevelSegmentCount(forSlots slots: [OrbitStageTurnSlot]) -> Int {
+        var total = 0
+        for slot in slots {
+            total += topLevelSegmentCount(of: slot.turnUntracked)
+        }
+        return total
+    }
+
+    private static func topLevelSegmentCount(of turn: FfiStageTurn) -> Int {
+        if let display = turn.displaySegments, !display.isEmpty {
+            return display.count
+        }
+        if !turn.liveSegments.isEmpty {
+            return turn.liveSegments.count
+        }
+        var total = 0
+        if !turn.foldedSteps.isEmpty { total += 1 }
+        total += turn.compactions.count + turn.notices.count
+        if turn.terminalReply != nil || turn.lastAssistantReply != nil { total += 1 }
         return total
     }
 
@@ -1287,8 +1302,55 @@ struct OrbitMacStageConversationView: View {
     private static func loadDroppedImagePngData(from provider: NSItemProvider) async -> Data? {
         await withCheckedContinuation { continuation in
             provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
-                guard let data,
-                      let image = NSImage(data: data),
+                guard let data, !data.isEmpty else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                // Fast-path: pass native PNG bytes directly without decoding into a 35–65 MB TIFF buffer.
+                let pngMagic: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+                if data.count > pngMagic.count && data.prefix(pngMagic.count).elementsEqual(pngMagic) {
+                    continuation.resume(returning: data)
+                    return
+                }
+                // Stream-transcode via ImageIO (`CGImageSource` -> `CGImageDestination`) without
+                // intermediate uncompressed `NSImage.tiffRepresentation` materialization, while
+                // preserving non-upright EXIF orientations (`kCGImagePropertyOrientation != 1`).
+                if let source = CGImageSourceCreateWithData(data as CFData, nil) {
+                    let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+                    let orientation = (props?[kCGImagePropertyOrientation] as? Int) ?? 1
+                    let resolvedCGImage: CGImage? = {
+                        if orientation == 1 {
+                            return CGImageSourceCreateImageAtIndex(source, 0, nil)
+                        }
+                        let w = (props?[kCGImagePropertyPixelWidth] as? Int) ?? 0
+                        let h = (props?[kCGImagePropertyPixelHeight] as? Int) ?? 0
+                        let maxDim = max(w, h)
+                        guard maxDim > 0 else { return nil }
+                        let thumbOpts: [CFString: Any] = [
+                            kCGImageSourceCreateThumbnailFromImageAlways: true,
+                            kCGImageSourceCreateThumbnailWithTransform: true,
+                            kCGImageSourceShouldCacheImmediately: false,
+                            kCGImageSourceThumbnailMaxPixelSize: maxDim,
+                        ]
+                        return CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOpts as CFDictionary)
+                    }()
+                    if let cgImage = resolvedCGImage {
+                        let out = NSMutableData()
+                        if let dest = CGImageDestinationCreateWithData(
+                            out as CFMutableData,
+                            UTType.png.identifier as CFString,
+                            1,
+                            nil
+                        ) {
+                            CGImageDestinationAddImage(dest, cgImage, nil)
+                            if CGImageDestinationFinalize(dest) {
+                                continuation.resume(returning: out as Data)
+                                return
+                            }
+                        }
+                    }
+                }
+                guard let image = NSImage(data: data),
                       let tiff = image.tiffRepresentation,
                       let rep = NSBitmapImageRep(data: tiff),
                       let png = rep.representation(using: .png, properties: [:]) else {

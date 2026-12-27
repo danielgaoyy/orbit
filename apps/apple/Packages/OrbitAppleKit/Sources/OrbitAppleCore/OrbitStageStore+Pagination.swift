@@ -61,6 +61,7 @@ extension OrbitStageStore {
                 outlineSignature: Self.outlineSignature
             )
             syncIndexVersions()
+            reconcileTurnSlotsFull()
         }
 
         let auxRes = OrbitStageStoreReducer.resolvePrependAux(
@@ -230,6 +231,7 @@ extension OrbitStageStore {
                     outlineSignature: Self.outlineSignature
                 )
                 syncIndexVersions()
+                reconcileTurnSlotsFull()
                 if !hasTurns { hasTurns = !turns.isEmpty }
                 windowStartTurnIndex = nextStart
                 hasOlderTurns = (nextStart > 0) || hasOlderHistory

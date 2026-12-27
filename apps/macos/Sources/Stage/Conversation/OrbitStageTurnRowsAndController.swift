@@ -269,6 +269,88 @@ struct OrbitMacStageForkedFromContainer: View {
     }
 }
 
+/// Per-slot `@Observable` wrapper that defers reading `slot.turn` & `slot.turnVersion` until
+/// inside this individual row's `body` (and skips reading `slot.turn` completely while offscreen
+/// virtualized behind `collapsedHeight`), preventing 32ms tail streaming deltas from invalidating
+/// `OrbitMacStageConversationView.body` or any of the `N - 1` historical turns.
+struct OrbitMacStageTurnSlotRow: View {
+    let slot: OrbitStageTurnSlot
+    let scopeKey: String
+    let widthBucket: Int
+    let fontBucket: Int
+    let topGap: CGFloat
+    let collapsedHeight: CGFloat?
+    let anchorRegistry: OrbitMacStageTurnAnchorRegistry
+    let cwd: String
+    let density: OrbitPlatformDensity
+    let isTurnActive: Bool
+    let isLastTurn: Bool
+    let isHighlighted: Bool
+    let canForkWorktree: Bool
+    let highlightQuery: String
+    let router: OrbitMacStageActionRouter
+    let agentId: String
+    let stepDisplayMode: OrbitMacWindowPreferences.StepDisplayMode
+    let isPersonalAgent: Bool
+    let hasParentAgent: Bool
+    let hasPlanSteps: Bool
+    let isWaitingOnlyOnBackgroundTasks: Bool
+    var isAwaitingStaleRefresh: Bool = false
+    var lifecyclePhase: OrbitStageTurnLifecyclePhase = .settled
+    let foregroundPhase: FfiForegroundTurnPhase?
+    let liveSubagents: [OrbitOverviewSubagentItem]
+    let subagentEntries: [FfiSessionSubagentEntry]
+
+    var body: some View {
+        if let measuredHeight = collapsedHeight {
+            Color.clear
+                .frame(maxWidth: .infinity)
+                .frame(height: measuredHeight)
+                .background(
+                    OrbitMacTurnFrameReporter(
+                        turnKey: slot.key,
+                        anchorRegistry: anchorRegistry,
+                        heightCacheContext: nil
+                    )
+                )
+                .padding(.top, topGap)
+        } else {
+            let liveTurn = slot.turn
+            let liveTurnVersion = slot.turnVersion
+            OrbitMacStageUnifiedTurnRow(
+                scopeKey: scopeKey,
+                widthBucket: widthBucket,
+                fontBucket: fontBucket,
+                turn: liveTurn,
+                turnVersion: liveTurnVersion,
+                topGap: topGap,
+                collapsedHeight: nil,
+                anchorRegistry: anchorRegistry,
+                cwd: cwd,
+                density: density,
+                isTurnActive: isTurnActive,
+                isLastTurn: isLastTurn,
+                isHighlighted: isHighlighted,
+                canForkWorktree: canForkWorktree,
+                highlightQuery: highlightQuery,
+                router: router,
+                agentId: agentId,
+                stepDisplayMode: stepDisplayMode,
+                isPersonalAgent: isPersonalAgent,
+                hasParentAgent: hasParentAgent,
+                hasPlanSteps: hasPlanSteps,
+                isWaitingOnlyOnBackgroundTasks: isWaitingOnlyOnBackgroundTasks,
+                isAwaitingStaleRefresh: isAwaitingStaleRefresh,
+                lifecyclePhase: lifecyclePhase,
+                foregroundPhase: foregroundPhase,
+                liveSubagents: liveSubagents,
+                subagentEntries: subagentEntries
+            )
+            .equatable()
+        }
+    }
+}
+
 /// Unified turn wrapper embedding `OrbitMacTurnFrameReporter` INSIDE the `.equatable()` boundary
 /// so unchanged historical turns short-circuit the entire row + `GeometryReader` subtree in O(1)!
 struct OrbitMacStageUnifiedTurnRow: View, Equatable {

@@ -798,15 +798,10 @@ extension OrbitMacAppStore {
     }
 
     func recordLatestCompactionSeq(for scope: OrbitSessionScopeKey) {
-        guard let turns = stagePool.existingStoreUntracked(for: scope)?.turns else { return }
-        var maxCompactionSeq: UInt64 = 0
-        for turn in turns.reversed() {
-            if let latest = turn.compactions.map(\.seq).max(), latest > 0 {
-                maxCompactionSeq = latest
-                break
-            }
+        guard let maxCompactionSeq = stagePool.existingStoreUntracked(for: scope)?.latestCompactionSeq,
+              maxCompactionSeq > 0 else {
+            return
         }
-        guard maxCompactionSeq > 0 else { return }
         let key = scope.storageKey
         if maxCompactionSeq > (latestCompactionSeqByScopeKey[key] ?? 0) {
             latestCompactionSeqByScopeKey[key] = maxCompactionSeq

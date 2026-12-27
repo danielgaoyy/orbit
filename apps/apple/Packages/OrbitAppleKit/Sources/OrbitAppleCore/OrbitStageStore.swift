@@ -5,6 +5,65 @@ import OrbitCoreFFI
 
 // MARK: - Pooled Per-Session Observable Stage Store (Concurrent Stage + Subagent/Peer Isolation)
 
+/// Per-turn `@Observable` box isolating 30Hz streaming tail mutations to ONLY the mounted view
+/// row observing that specific turn (`OrbitMacStageConversationView.body` and `N - 1` historical
+/// turn rows read `turnSlots` / `turnUntracked` and stay at 0 re-evaluations per streaming delta).
+@MainActor
+@Observable
+public final class OrbitStageTurnSlot: Identifiable {
+    public let key: String
+    @ObservationIgnored
+    private var rawTurn: FfiStageTurn
+    @ObservationIgnored
+    private var rawTurnVersion: UInt64
+    @ObservationIgnored
+    internal var layoutChromeSignature: Int
+    public private(set) var slotRevision: UInt64 = 0
+
+    public nonisolated var id: String { key }
+
+    public var turn: FfiStageTurn {
+        _ = slotRevision
+        return rawTurn
+    }
+
+    public var turnVersion: UInt64 {
+        _ = slotRevision
+        return rawTurnVersion
+    }
+
+    public var turnUntracked: FfiStageTurn {
+        rawTurn
+    }
+
+    public var turnVersionUntracked: UInt64 {
+        rawTurnVersion
+    }
+
+    public init(turn: FfiStageTurn, turnVersion: UInt64, layoutChromeSignature: Int) {
+        self.key = turn.key
+        self.rawTurn = turn
+        self.rawTurnVersion = turnVersion
+        self.layoutChromeSignature = layoutChromeSignature
+    }
+
+    @discardableResult
+    internal func update(
+        turn nextTurn: FfiStageTurn,
+        turnVersion nextVersion: UInt64,
+        layoutChromeSignature nextChromeSig: Int
+    ) -> Bool {
+        let chromeChanged = (layoutChromeSignature != nextChromeSig)
+        layoutChromeSignature = nextChromeSig
+        if rawTurnVersion != nextVersion || rawTurn != nextTurn {
+            rawTurn = nextTurn
+            rawTurnVersion = nextVersion
+            slotRevision &+= 1
+        }
+        return chromeChanged
+    }
+}
+
 /// `@MainActor @Observable` transcript & decision store scoped strictly to a single
 /// `(hostId, agentId)` session. Multiple `OrbitStageStore` instances can stay live concurrently
 /// (e.g., Main Stage + inline Subagent/Peer pane on iPhone Duo, iPad Split, or macOS) without
@@ -30,6 +89,26 @@ public final class OrbitStageStore {
     /// Monotonic counter bumped strictly when turn keys are added, removed, or reordered —
     /// NEVER on tail streaming text deltas — so scroll observers avoid O(N) `[String]` diffs at 30Hz.
     public private(set) var turnsOrderVersion: UInt64 = 0
+    /// Per-turn observable slot boxes updated strictly when `turnsOrderVersion` advances (or initial
+    /// hydration); in-place tail streaming updates mutate `slot.turn` directly without touching this array.
+    public private(set) var turnSlots: [OrbitStageTurnSlot] = []
+    /// Bumped strictly when a turn's outer layout chrome (visibility/suppression, opening bubble,
+    /// footer eligibility, or heavy-transcript segment threshold) changes — NEVER on routine 30Hz tokens.
+    public private(set) var turnLayoutChromeVersion: UInt64 = 0
+    /// Bumped strictly when `subagentBearingTurnKeys` or `inlineAgentEmbedTurnKeys` gains/loses a turn.
+    public private(set) var subagentPresenceVersion: UInt64 = 0
+    @ObservationIgnored
+    private var turnSlotByKey: [String: OrbitStageTurnSlot] = [:]
+    @ObservationIgnored
+    private var lastTrackedSubagentKeys: Set<String> = []
+    @ObservationIgnored
+    private var lastTrackedInlineEmbedKeys: Set<String> = []
+    @ObservationIgnored
+    private var lastHeavyTranscriptFlag: Bool = false
+    /// Incremental O(1) compaction watermark updated only when turns mutate (eliminating 31.25Hz
+    /// full-transcript reverse scans in `recordLatestCompactionSeq`).
+    @ObservationIgnored
+    public internal(set) var latestCompactionSeq: UInt64 = 0
     public internal(set) var agentCard: FfiAgentCard?
     public internal(set) var pendingPermissions: [FfiTimelineItem] = []
     public internal(set) var pendingQuestions: [FfiTimelineItem] = []
@@ -213,6 +292,256 @@ public final class OrbitStageStore {
         if turnsOrderVersion != indexMaps.turnsOrderVersion {
             turnsOrderVersion = indexMaps.turnsOrderVersion
         }
+        if indexMaps.subagentBearingTurnKeys != lastTrackedSubagentKeys
+            || indexMaps.inlineAgentEmbedTurnKeys != lastTrackedInlineEmbedKeys {
+            lastTrackedSubagentKeys = indexMaps.subagentBearingTurnKeys
+            lastTrackedInlineEmbedKeys = indexMaps.inlineAgentEmbedTurnKeys
+            subagentPresenceVersion &+= 1
+        }
+    }
+
+    internal static func turnTopLevelSegmentCount(_ turn: FfiStageTurn) -> Int {
+        if let display = turn.displaySegments, !display.isEmpty {
+            return display.count
+        }
+        if !turn.liveSegments.isEmpty {
+            return turn.liveSegments.count
+        }
+        var total = 0
+        if !turn.foldedSteps.isEmpty { total += 1 }
+        total += turn.compactions.count + turn.notices.count
+        if turn.terminalReply != nil || turn.lastAssistantReply != nil { total += 1 }
+        return total
+    }
+
+    internal static func isUnsuppressedStageAgentMessage(_ item: FfiTimelineItem) -> Bool {
+        guard case let .agentMessage(_, _, kind, _, _, _, _, _, _, _, _, _, permCtx, _, _, _, _, _, _, visibility, _, _, _) = item else {
+            return false
+        }
+        if visibility == .directPromptBubble {
+            return true
+        }
+        if visibility == .inlineCard && kind == .heartbeat && permCtx == nil {
+            return true
+        }
+        return false
+    }
+
+    internal static func computeTurnLayoutChromeSignature(_ turn: FfiStageTurn) -> Int {
+        var h = Hasher()
+        if let prompt = turn.userPrompt,
+           case let .userPrompt(_, _, text, displayText, _, badges, _, blocks, _) = prompt {
+            h.combine(1)
+            let hasContent = !blocks.isEmpty
+                || !badges.isEmpty
+                || displayText.contains(where: { !$0.isWhitespace })
+                || text.contains(where: { !$0.isWhitespace })
+            h.combine(hasContent)
+        } else {
+            h.combine(0)
+        }
+        h.combine(turn.isCompactionCommand)
+        h.combine(!turn.compactions.isEmpty)
+        h.combine(!turn.turnDiffs.isEmpty)
+        h.combine(!turn.foldedSteps.isEmpty)
+        h.combine(!turn.notices.isEmpty)
+        h.combine(turn.hasVisibleBody)
+        h.combine((turn.forkUpToSeq ?? 0) > 0)
+        if let msg = turn.agentMessage,
+           case let .agentMessage(_, _, kind, _, _, _, _, _, _, _, _, text, permCtx, _, _, _, _, _, _, visibility, cleanText, blocks, _) = msg {
+            h.combine(1)
+            h.combine(kind)
+            h.combine(visibility)
+            h.combine(permCtx != nil)
+            h.combine(text.contains(where: { !$0.isWhitespace }))
+            h.combine((cleanText ?? "").contains(where: { !$0.isWhitespace }))
+            h.combine(!blocks.isEmpty)
+        } else {
+            h.combine(0)
+        }
+        let segments: [FfiTurnLiveSegment] = (turn.displaySegments?.isEmpty == false)
+            ? (turn.displaySegments ?? [])
+            : turn.liveSegments
+        h.combine(!segments.isEmpty)
+        var allCompactions = !segments.isEmpty
+        var hasUnsuppressedSegment = false
+        var hasVisibleBodySegment = false
+        for seg in segments {
+            switch seg {
+            case .compaction:
+                hasUnsuppressedSegment = true
+                hasVisibleBodySegment = true
+            case .wakeup:
+                allCompactions = false
+                hasUnsuppressedSegment = true
+                hasVisibleBodySegment = true
+            case let .assistantMessage(_, item):
+                allCompactions = false
+                hasUnsuppressedSegment = true
+                if case let .assistantMessage(_, _, text, _, blocks, _) = item,
+                   (!blocks.isEmpty || text.contains(where: { !$0.isWhitespace })) {
+                    hasVisibleBodySegment = true
+                }
+            case let .stepGroup(_, _, items, _, _, _, _, _, _, _, _, _):
+                allCompactions = false
+                hasUnsuppressedSegment = true
+                if !items.isEmpty {
+                    hasVisibleBodySegment = true
+                }
+            case let .notice(_, item):
+                allCompactions = false
+                hasUnsuppressedSegment = true
+                if case let .notice(_, _, message, _, _) = item,
+                   message.contains(where: { !$0.isWhitespace }) {
+                    hasVisibleBodySegment = true
+                }
+            case let .agentMessage(_, item):
+                allCompactions = false
+                if isUnsuppressedStageAgentMessage(item) {
+                    hasUnsuppressedSegment = true
+                    if case let .agentMessage(_, _, _, _, _, _, _, _, _, _, _, text, _, _, _, _, _, _, _, visibility, cleanText, blocks, _) = item,
+                       visibility != .directPromptBubble,
+                       (!blocks.isEmpty || (cleanText ?? text).contains(where: { !$0.isWhitespace })) {
+                        hasVisibleBodySegment = true
+                    }
+                }
+            }
+        }
+        h.combine(allCompactions)
+        h.combine(hasUnsuppressedSegment)
+        h.combine(hasVisibleBodySegment)
+
+        let hasReplyBody: Bool = {
+            if let rep = turn.terminalReply ?? turn.lastAssistantReply,
+               case let .assistantMessage(_, _, text, _, blocks, _) = rep {
+                return !blocks.isEmpty || text.contains(where: { !$0.isWhitespace })
+            }
+            return false
+        }()
+        let hasTimestampOrReply = (turn.completedAtMs ?? turn.latestActivityMs ?? turn.startedAtMs) != nil
+            || (turn.footerReplyText?.contains(where: { !$0.isWhitespace }) == true)
+            || hasReplyBody
+        h.combine(hasTimestampOrReply)
+        return h.finalize()
+    }
+
+    internal func recomputeLatestCompactionSeq() {
+        var maxSeq: UInt64 = 0
+        for turn in turns.reversed() where !turn.compactions.isEmpty {
+            if let top = turn.compactions.map(\.seq).max(), top > maxSeq {
+                maxSeq = top
+                break
+            }
+        }
+        latestCompactionSeq = maxSeq
+    }
+
+    internal func absorbCompactionSeqs(from changedTurns: [FfiStageTurn], mayHaveShrunk: Bool) {
+        if mayHaveShrunk {
+            recomputeLatestCompactionSeq()
+            return
+        }
+        for turn in changedTurns where !turn.compactions.isEmpty {
+            for c in turn.compactions where c.seq > latestCompactionSeq {
+                latestCompactionSeq = c.seq
+            }
+        }
+    }
+
+    internal func reconcileTurnSlotsFull() {
+        var nextSlots: [OrbitStageTurnSlot] = []
+        nextSlots.reserveCapacity(turns.count)
+        var nextByKey: [String: OrbitStageTurnSlot] = Dictionary(minimumCapacity: turns.count)
+        var anyChromeChanged = (turns.count != turnSlots.count)
+        var totalSegments = 0
+
+        for (idx, turn) in turns.enumerated() {
+            totalSegments += Self.turnTopLevelSegmentCount(turn)
+            let ver = indexMaps.turnVersion(for: turn.key)
+            let chromeSig = Self.computeTurnLayoutChromeSignature(turn)
+            if let existing = turnSlotByKey[turn.key] {
+                if !anyChromeChanged, idx < turnSlots.count, turnSlots[idx] !== existing {
+                    anyChromeChanged = true
+                }
+                if existing.update(turn: turn, turnVersion: ver, layoutChromeSignature: chromeSig) {
+                    anyChromeChanged = true
+                }
+                nextSlots.append(existing)
+                nextByKey[turn.key] = existing
+            } else {
+                anyChromeChanged = true
+                let created = OrbitStageTurnSlot(
+                    turn: turn,
+                    turnVersion: ver,
+                    layoutChromeSignature: chromeSig
+                )
+                nextSlots.append(created)
+                nextByKey[turn.key] = created
+            }
+        }
+
+        let isHeavy = turns.count >= 4 && totalSegments > 16
+        if isHeavy != lastHeavyTranscriptFlag {
+            lastHeavyTranscriptFlag = isHeavy
+            anyChromeChanged = true
+        }
+
+        turnSlotByKey = nextByKey
+        let orderDiffered = turnSlots.count != nextSlots.count
+            || zip(turnSlots, nextSlots).contains(where: { $0 !== $1 })
+        if orderDiffered {
+            turnSlots = nextSlots
+        }
+        if anyChromeChanged || orderDiffered {
+            turnLayoutChromeVersion &+= 1
+        }
+        recomputeLatestCompactionSeq()
+    }
+
+    internal func reconcileTurnSlotsIncrementalTail(
+        replaceFrom: Int,
+        changedTurns: [FfiStageTurn],
+        mutation: OrbitTailSliceMutationResult,
+        previousCount: Int
+    ) {
+        if mutation.keysChanged || turnSlots.count != turns.count {
+            reconcileTurnSlotsFull()
+            return
+        }
+        var anyChromeChanged = false
+        for offset in 0..<changedTurns.count where offset < mutation.itemChanged.count && mutation.itemChanged[offset] {
+            let idx = replaceFrom + offset
+            guard idx >= 0, idx < turns.count, idx < turnSlots.count else {
+                reconcileTurnSlotsFull()
+                return
+            }
+            let turn = turns[idx]
+            let slot = turnSlots[idx]
+            guard slot.key == turn.key else {
+                reconcileTurnSlotsFull()
+                return
+            }
+            let ver = indexMaps.turnVersion(for: turn.key)
+            let chromeSig = Self.computeTurnLayoutChromeSignature(turn)
+            if slot.update(turn: turn, turnVersion: ver, layoutChromeSignature: chromeSig) {
+                anyChromeChanged = true
+            }
+        }
+        if turns.count >= 4 {
+            var totalSegments = 0
+            for slot in turnSlots {
+                totalSegments += Self.turnTopLevelSegmentCount(slot.turnUntracked)
+            }
+            let isHeavy = totalSegments > 16
+            if isHeavy != lastHeavyTranscriptFlag {
+                lastHeavyTranscriptFlag = isHeavy
+                anyChromeChanged = true
+            }
+        }
+        if anyChromeChanged {
+            turnLayoutChromeVersion &+= 1
+        }
+        absorbCompactionSeqs(from: changedTurns, mayHaveShrunk: turns.count < previousCount)
     }
 
     internal func updateStageMetadata(
@@ -354,6 +683,9 @@ public final class OrbitStageStore {
             turns = next.turns
         }
         syncIndexVersions()
+        if turnsChanged || turnSlots.count != turns.count {
+            reconcileTurnSlotsFull()
+        }
 
         let nextHasTurns = !next.turns.isEmpty
         if hasTurns != nextHasTurns { hasTurns = nextHasTurns }
@@ -453,6 +785,7 @@ public final class OrbitStageStore {
         // `FetchTimelineBefore` page or drift fallback) so scroll anchor compensation always runs.
         var detectedPrependCount = 0
         if canIncremental {
+            let previousTurnCount = turns.count
             let mutation = OrbitStageStoreReducer.applyTailSliceInPlace(
                 turns: &turns,
                 replaceFrom: replaceFrom,
@@ -470,6 +803,12 @@ public final class OrbitStageStore {
                     outlineSignature: Self.outlineSignature
                 )
                 syncIndexVersions()
+                reconcileTurnSlotsIncrementalTail(
+                    replaceFrom: replaceFrom,
+                    changedTurns: delta.changedTurns,
+                    mutation: mutation,
+                    previousCount: previousTurnCount
+                )
             }
         } else {
             if existingMeta != nil, !turns.isEmpty {
@@ -500,6 +839,9 @@ public final class OrbitStageStore {
             }
             if existingMeta == nil || turnsChanged {
                 syncIndexVersions()
+            }
+            if turnsChanged || turnSlots.count != turns.count {
+                reconcileTurnSlotsFull()
             }
         }
 

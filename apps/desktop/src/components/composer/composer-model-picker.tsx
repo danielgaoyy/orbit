@@ -66,6 +66,7 @@ import {
   PopoverTrigger,
   SimpleTooltip,
 } from "@/components/ui/overlays";
+import { OPEN_COMPOSER_MODEL_PICKER_EVENT } from "@/lib/slash-dialog-events";
 import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
@@ -192,6 +193,13 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
   const subHoverIntentTimerRef = useRef<number | null>(null);
 
   const [modelPopoverOpen, setModelPopoverOpen] = useState(false);
+
+  useEffect(() => {
+    if (disabled) return;
+    const onOpenPicker = () => setModelPopoverOpen(true);
+    window.addEventListener(OPEN_COMPOSER_MODEL_PICKER_EVENT, onOpenPicker);
+    return () => window.removeEventListener(OPEN_COMPOSER_MODEL_PICKER_EVENT, onOpenPicker);
+  }, [disabled]);
   const [refreshingModels, setRefreshingModels] = useState(false);
   const [hermesFilter, setHermesFilter] = useState("");
   const [acpModelQuery, setAcpModelQuery] = useState("");

@@ -134,6 +134,8 @@ pub struct CreateSessionRequest {
     pub auto_cluster: Option<bool>,
     #[serde(default)]
     pub account_slot_id: Option<String>,
+    #[serde(default)]
+    pub command_invocation: Option<orbit_protocol::SlashCommandInvocation>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -145,6 +147,18 @@ pub struct SendPromptRequest {
     pub display_prompt: Option<String>,
     #[serde(default)]
     pub badges: Vec<PromptBadge>,
+    #[serde(default)]
+    pub command_invocation: Option<orbit_protocol::SlashCommandInvocation>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompactAgentContextRequest {
+    pub host_id: String,
+    pub agent_id: String,
+    #[serde(default)]
+    pub focus: Option<String>,
+    #[serde(default)]
+    pub follow_up_prompt: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -197,6 +211,8 @@ pub struct RewindPreviewView {
     pub checkpoint_kind: orbit_protocol::RewindCheckpointKind,
     pub files: Vec<RewindPreviewFileView>,
     pub external_conflicts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safety_warnings: Option<orbit_protocol::RewindSafetyWarnings>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

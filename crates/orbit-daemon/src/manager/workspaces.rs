@@ -1661,6 +1661,29 @@ impl AgentOrchestrator {
     }
 
     pub async fn compact_agent(&self, agent_id: &str, threshold: Option<u8>) -> anyhow::Result<()> {
+        self.compact_agent_inner(agent_id, threshold, None, None, None)
+            .await
+    }
+
+    pub async fn compact_agent_with_options(
+        self: &Arc<Self>,
+        agent_id: &str,
+        threshold: Option<u8>,
+        focus: Option<String>,
+        follow_up_prompt: Option<String>,
+    ) -> anyhow::Result<()> {
+        self.compact_agent_inner(agent_id, threshold, focus, follow_up_prompt, Some(self))
+            .await
+    }
+
+    async fn compact_agent_inner(
+        &self,
+        agent_id: &str,
+        threshold: Option<u8>,
+        focus: Option<String>,
+        follow_up_prompt: Option<String>,
+        arc_self: Option<&Arc<Self>>,
+    ) -> anyhow::Result<()> {
         let id = agent_id.to_owned();
         let home = self.home_dir.clone();
         let telemetry = self.latest_single_call_prompt_tokens(agent_id).await;
@@ -1696,14 +1719,17 @@ impl AgentOrchestrator {
                     .iter()
                     .any(|(aid, _)| aid == agent_id)
         };
-        let cooldown = self
-            .slots
-            .with_existing_state(agent_id, |st| {
-                st.last_compaction.is_some_and(|(t, seq)| {
-                    seq == last_prompt || t.elapsed() < std::time::Duration::from_secs(300)
+        let cooldown = if threshold.is_some() {
+            self.slots
+                .with_existing_state(agent_id, |st| {
+                    st.last_compaction.is_some_and(|(t, seq)| {
+                        seq == last_prompt || t.elapsed() < std::time::Duration::from_secs(300)
+                    })
                 })
-            })
-            .unwrap_or(false);
+                .unwrap_or(false)
+        } else {
+            false
+        };
         anyhow::ensure!(
             crate::usage::may_compact(
                 &agent.status,
@@ -1720,20 +1746,83 @@ impl AgentOrchestrator {
             .await
             .ok_or_else(|| anyhow::anyhow!("agent is offline"))?;
         let aid = agent_id.to_string();
+        let clean_focus = focus
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let clean_follow_up = follow_up_prompt
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let native = matches!(
             agent.provider,
-            ProviderKind::Codex | ProviderKind::ClaudeCode | ProviderKind::Pi
+            ProviderKind::Codex
+                | ProviderKind::ClaudeCode
+                | ProviderKind::Pi
+                | ProviderKind::Antigravity
         );
         if native {
+            let mut pre_sub = clean_follow_up
+                .as_ref()
+                .zip(arc_self)
+                .map(|_| self.broadcast_tx.subscribe());
+            let compact_cmd = match clean_focus {
+                Some(ref f) => format!("/compact {f}"),
+                None => "/compact".into(),
+            };
             tx.try_send(DriverCommand::SendPrompt {
                 turn_id: Uuid::new_v4().to_string(),
-                prompt: "/compact".into(),
+                prompt: compact_cmd,
                 behavior: ActiveTurnBehavior::Queue,
                 origin: PromptOrigin::Agent,
                 message_ids: Vec::new(),
                 message_id: None,
                 delivery_receipt: None,
             })?;
+            if let (Some(follow_up), Some(orch_arc), Some(mut rx)) =
+                (clean_follow_up.clone(), arc_self.cloned(), pre_sub.take())
+            {
+                let aid_bg = aid.clone();
+                tokio::spawn(async move {
+                    let deadline =
+                        tokio::time::Instant::now() + std::time::Duration::from_secs(180);
+                    let mut saw_busy = false;
+                    loop {
+                        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                        if rem.is_zero() {
+                            return;
+                        }
+                        match tokio::time::timeout(rem, rx.recv()).await {
+                            Ok(Ok(DaemonBroadcast::TimelineLive(ev)))
+                                if ev.agent_id == aid_bg
+                                    && matches!(
+                                        &ev.payload,
+                                        TimelinePayload::Notice { level, .. } if level == "compaction"
+                                    ) =>
+                            {
+                                break;
+                            }
+                            Ok(Ok(DaemonBroadcast::AgentUpdated(ag))) if ag.agent_id == aid_bg => {
+                                if ag.status.is_foreground_busy() {
+                                    saw_busy = true;
+                                } else if saw_busy && matches!(ag.status, AgentStatus::Idle) {
+                                    break;
+                                }
+                            }
+                            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => return,
+                            _ => {}
+                        }
+                    }
+                    let _ = orch_arc
+                        .send_prompt_with_options(
+                            &aid_bg,
+                            follow_up,
+                            None,
+                            Vec::new(),
+                            ActiveTurnBehavior::Queue,
+                            None,
+                        )
+                        .await;
+                });
+            }
         } else {
             self.stop_and_wait_driver(agent_id).await;
             let id = agent_id.to_owned();
@@ -1788,6 +1877,18 @@ impl AgentOrchestrator {
         let _ = self
             .broadcast_tx
             .send(DaemonBroadcast::TimelineLive(ev.into()));
+        if !native && let (Some(follow_up), Some(orch_arc)) = (clean_follow_up, arc_self) {
+            let _ = orch_arc
+                .send_prompt_with_options(
+                    agent_id,
+                    follow_up,
+                    None,
+                    Vec::new(),
+                    ActiveTurnBehavior::Queue,
+                    None,
+                )
+                .await;
+        }
         Ok(())
     }
 

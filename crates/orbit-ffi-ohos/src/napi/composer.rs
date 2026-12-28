@@ -205,6 +205,7 @@ impl OrbitHarmonyCore {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[napi]
     pub fn enqueue_prompt(
         &self,
@@ -214,6 +215,7 @@ impl OrbitHarmonyCore {
         display_prompt: Option<String>,
         badges_json: Option<String>,
         queue_id: Option<String>,
+        command_invocation_json: Option<String>,
     ) -> Result<String> {
         self.facade
             .enqueue_prompt(
@@ -223,6 +225,7 @@ impl OrbitHarmonyCore {
                 display_prompt,
                 badges_json.as_deref(),
                 queue_id,
+                command_invocation_json.as_deref(),
             )
             .map_err(Error::from_reason)
     }

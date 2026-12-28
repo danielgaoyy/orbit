@@ -56,6 +56,7 @@ pub fn default_create_agent_request(
         labels: HashMap::new(),
         mesh_scope: None,
         max_duration_secs: None,
+        command_invocation: None,
     }
 }
 
@@ -229,6 +230,7 @@ pub async fn send_prompt_rpc(client: &HostSessionHandle, agent_id: &str, prompt:
                 caller_host_id: None,
                 caller_title: None,
                 notify_on_finish: None,
+                command_invocation: None,
             })),
             Duration::from_secs(5),
             |w| matches!(w, WireMessage::Ack { request_id } if *request_id == req_id),

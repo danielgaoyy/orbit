@@ -878,6 +878,12 @@ pub struct HostInfo {
     /// Older daemons omit this field (decoding as `false`).
     #[serde(default, skip_serializing_if = "wire_is_false")]
     pub supports_cli_install: bool,
+    /// True when the daemon supports Command Kernel v2 capabilities (`command_invocation` server
+    /// command/skill/review expansion, `CompactAgentContext` focus & follow-up, `@every` sub-minute
+    /// / arbitrary interval heartbeats with jitter, and persisted `orbit.pre_plan_mode` turn-start
+    /// mode switching). Older daemons omit this field (decoding as `false`).
+    #[serde(default, skip_serializing_if = "wire_is_false")]
+    pub supports_command_kernel_v2: bool,
 }
 
 /// Hard UTF-8 byte cap for a single live-synced composer draft (64 KiB) to bound RAM and relay traffic.
@@ -885,6 +891,30 @@ pub const MAX_SYNCED_COMPOSER_DRAFT_BYTES: usize = 65_536;
 
 /// Canonical daemon scope key for unsent new-session composer drafts (text + pre-creation config).
 pub const COMPOSER_DRAFT_NEW_SESSION_SCOPE: &str = "__draft__";
+
+/// Persisted `AgentSummary.labels` key storing JSON-encoded pre-`Plan` [`SessionMode`] so automatic
+/// `/plan` / `/grill-me` mode shifts survive daemon restarts, turn cancellations, and rewinds.
+pub const LABEL_PRE_PLAN_MODE: &str = "orbit.pre_plan_mode";
+
+/// Persisted `AgentSummary.labels` marker (`"1"`) indicating the current `SessionMode::Plan` state
+/// was entered automatically via a turn-scoped `/plan` or `/grill-me` badge (rather than manually
+/// selected in the persistent permission mode picker), so turn cancellation or rewind restores
+/// [`LABEL_PRE_PLAN_MODE`].
+pub const LABEL_PLAN_FROM_SLASH: &str = "orbit.plan_from_slash";
+
+/// Persisted `AgentSummary.labels` key storing JSON-encoded `Vec<ProviderSlashCommand>` broadcast
+/// dynamically by the running provider session (ACP `available_commands_update`, Claude `init.slash_commands`).
+pub const LABEL_PROVIDER_SLASH_COMMANDS: &str = "orbit.provider_slash_commands";
+
+/// Runtime slash command advertised dynamically by an active provider session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ProviderSlashCommand {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argument_hint: Option<String>,
+}
 
 /// Truncate a UTF-8 string cleanly at a valid char boundary so its byte length is `<= max_bytes`.
 pub fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> String {

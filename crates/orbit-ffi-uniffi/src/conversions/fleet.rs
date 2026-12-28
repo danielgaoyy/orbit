@@ -26,7 +26,8 @@ ffi_from_struct!(HostCardView => FfiHostCard {
     direct_endpoints, relay_url, connection_state, last_error, vec available_providers,
     workspace_count, agent_count, pending_approval_count, supports_server_queue, is_local,
     mesh_participate, supports_safe_queue_flush, board_cas_supported,
-    composer_draft_sync_supported, supports_rich_side_sessions, supports_cli_install
+    composer_draft_sync_supported, supports_rich_side_sessions, supports_cli_install,
+    supports_command_kernel_v2
 });
 ffi_from_struct!(LocalBootstrapStatusView => FfiLocalBootstrapStatus {
     stage, error, opted_out

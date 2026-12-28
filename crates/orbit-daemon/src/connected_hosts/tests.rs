@@ -111,6 +111,7 @@ fn extract_response_request_id_recognizes_external_mcp_responses() {
             server_version: Some("1.0.0".into()),
             protocol_version: Some("2025-03-26".into()),
             tools: Vec::new(),
+            prompts: Vec::new(),
             latency_ms: 12,
             error: None,
             probed_at_ms: 1_760_000_000_000,

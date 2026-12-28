@@ -228,6 +228,7 @@ pub fn app_create_agent_req<'a>(
         handle: None,
         auto_cluster: Some(false),
         account_slot_id: None,
+        command_invocation: None,
     }
 }
 

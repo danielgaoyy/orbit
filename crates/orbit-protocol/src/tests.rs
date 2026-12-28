@@ -349,6 +349,7 @@ fn zstd_wire_roundtrip() {
         labels: HashMap::new(),
         mesh_scope: None,
         max_duration_secs: None,
+        command_invocation: None,
     }));
     let raw_json = serde_json::to_vec(&msg).expect("serialize");
     let compressed = msg.encode_zstd(3).expect("compress");
@@ -1004,6 +1005,11 @@ fn rewind_agent_wire_roundtrip() {
             has_external_conflict: false,
         }],
         external_conflicts: vec!["README.md".into()],
+        safety_warnings: Some(Box::new(RewindSafetyWarnings {
+            shared_cwd_peer_handles: vec!["peer-reviewer".into()],
+            shell_command_count: 2,
+            active_child_subagent_count: 1,
+        })),
     };
     let encoded_preview_res = preview_res.encode_zstd(3).expect("encode preview result");
     match WireMessage::decode_zstd(&encoded_preview_res).expect("decode preview result") {
@@ -1014,6 +1020,7 @@ fn rewind_agent_wire_roundtrip() {
             checkpoint_kind,
             files,
             external_conflicts,
+            safety_warnings,
         } => {
             assert_eq!(request_id, req_id);
             assert_eq!(agent_id, "ag_rewind");
@@ -1022,6 +1029,10 @@ fn rewind_agent_wire_roundtrip() {
             assert_eq!(files.len(), 1);
             assert_eq!(files[0].path, "src/main.rs");
             assert_eq!(external_conflicts, vec!["README.md"]);
+            assert_eq!(
+                safety_warnings.as_ref().map(|w| w.shell_command_count),
+                Some(2)
+            );
         }
         other => panic!("unexpected variant: {other:?}"),
     }
@@ -1577,6 +1588,7 @@ fn external_mcp_servers_wire_roundtrip() {
             name: "create_issue".into(),
             description: "Create a GitHub issue".into(),
         }],
+        prompts: Vec::new(),
         latency_ms: 42,
         error: None,
         probed_at_ms: 1_760_000_000_000,
@@ -1784,6 +1796,7 @@ fn usage_insights_and_context_occupancy_wire_roundtrip() {
                         percent: 66.0,
                     },
                 ],
+                top_consumers: Vec::new(),
             },
         },
         WireMessage::GetSessionTelemetry {
@@ -3459,6 +3472,7 @@ fn boxed_wire_variants_preserve_exact_flat_json_wire_format() {
                 labels: HashMap::new(),
                 mesh_scope: None,
                 max_duration_secs: None,
+                command_invocation: None,
             })),
         ),
         (
@@ -3475,6 +3489,7 @@ fn boxed_wire_variants_preserve_exact_flat_json_wire_format() {
                 caller_host_id: None,
                 caller_title: None,
                 notify_on_finish: None,
+                command_invocation: None,
             })),
         ),
         (

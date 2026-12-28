@@ -58,7 +58,7 @@ export class OrbitHarmonyCore {
   loadOlderAgentTimeline(hostId: string, agentId: string, limitEvents: number): boolean;
   sendPrompt(hostId: string, agentId: string, prompt: string): void;
   sendPromptWithMeta(hostId: string, agentId: string, prompt: string, displayPrompt?: string | null, badgesJson?: string | null, messageId?: string | null): Promise<void>;
-  enqueuePrompt(hostId: string, agentId: string, prompt: string, displayPrompt?: string | null, badgesJson?: string | null, queueId?: string | null): string;
+  enqueuePrompt(hostId: string, agentId: string, prompt: string, displayPrompt?: string | null, badgesJson?: string | null, queueId?: string | null, commandInvocationJson?: string | null): string;
   removeQueuedPrompt(hostId: string, agentId: string, queueId: string): Promise<void>;
   flushQueuedPromptNow(hostId: string, agentId: string, queueId: string): Promise<void>;
   reorderQueuedPrompts(hostId: string, agentId: string, queueIdsJson: string): Promise<void>;
@@ -226,6 +226,9 @@ export class OrbitHarmonyCore {
   static openInMemory(): OrbitHarmonyCore;
   subscribe(callback: (err: Error | null, payloadJson: string) => void): void;
   subscribeCoalesced(minIntervalMs: number, callback: (err: Error | null, payloadJson: string) => void): void;
+  querySlashCommandsJson(reqJson: string): string;
+  resolveSlashInputJson(reqJson: string): string;
+  compactAgentContextV2Json(reqJson: string): Promise<void>;
   setAccountDefaultMode(mode: string, updatedAtMs?: number | null): void;
   sendPromptWithBehaviorJson(reqJson: string): Promise<void>;
   getControlOperationStatusJson(hostId: string, opId: string): Promise<string>;

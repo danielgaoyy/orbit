@@ -905,25 +905,14 @@ async function drainPromptQueueIfIdle(hostId: string, detail: HostDetailView): P
   for (const ag of detail.agents) {
     const key = `${hostId}::${ag.agent_id}`;
     const queue = kernel.getState().queuedPrompts[key];
-    if (
-      queue &&
-      queue.length > 0 &&
-      !isAgentForegroundRunning(ag) &&
-      !ag.is_awaiting_permission
-    ) {
-      const [nextItem, ...rest] = queue;
-      setState((s) => ({
-        ...s,
-        queuedPrompts: {
-          ...s.queuedPrompts,
-          [key]: rest,
-        },
-      }));
-      await orbitIpc.sendPrompt(hostId, ag.agent_id, nextItem.wirePrompt, {
-        displayPrompt: nextItem.displayText,
-        badges: nextItem.badges,
-      });
-    }
+    if (!queue?.length || isAgentForegroundRunning(ag) || ag.is_awaiting_permission) continue;
+    const [nextItem, ...rest] = queue;
+    setState((s) => ({ ...s, queuedPrompts: { ...s.queuedPrompts, [key]: rest } }));
+    await orbitIpc.sendPrompt(hostId, ag.agent_id, nextItem.wirePrompt, {
+      displayPrompt: nextItem.displayText,
+      badges: nextItem.badges,
+      commandInvocation: nextItem.commandInvocation ?? null,
+    });
   }
 }
 

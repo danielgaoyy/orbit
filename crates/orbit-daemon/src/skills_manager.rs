@@ -783,19 +783,68 @@ fn build_record_from_content(
 const MAX_COMMAND_NAMESPACE_DEPTH: usize = 6;
 const MAX_DISCOVERED_COMMANDS: usize = 256;
 
-fn command_root_specs(user_home: &Path, cwd: Option<&Path>) -> Vec<DiscoveryRootSpec> {
+fn command_root_specs(
+    orbit_home: &Path,
+    user_home: &Path,
+    cwd: Option<&Path>,
+) -> Vec<DiscoveryRootSpec> {
     let mut specs = Vec::new();
     if let Some(project_root) = cwd {
+        specs.push(DiscoveryRootSpec {
+            source: SkillSource::OrbitProject,
+            boundary: project_root.to_path_buf(),
+            segments: &[".orbit", "commands"],
+        });
         specs.push(DiscoveryRootSpec {
             source: SkillSource::ClaudeProject,
             boundary: project_root.to_path_buf(),
             segments: &[".claude", "commands"],
         });
+        specs.push(DiscoveryRootSpec {
+            source: SkillSource::ClaudeProject,
+            boundary: project_root.to_path_buf(),
+            segments: &[".cursor", "commands"],
+        });
+        specs.push(DiscoveryRootSpec {
+            source: SkillSource::ClaudeProject,
+            boundary: project_root.to_path_buf(),
+            segments: &[".windsurf", "workflows"],
+        });
+        specs.push(DiscoveryRootSpec {
+            source: SkillSource::ClaudeProject,
+            boundary: project_root.to_path_buf(),
+            segments: &[".github", "prompts"],
+        });
+        specs.push(DiscoveryRootSpec {
+            source: SkillSource::ClaudeProject,
+            boundary: project_root.to_path_buf(),
+            segments: &[".opencode", "commands"],
+        });
     }
+    specs.push(DiscoveryRootSpec {
+        source: SkillSource::OrbitUser,
+        boundary: orbit_home.to_path_buf(),
+        segments: &["commands"],
+    });
     specs.push(DiscoveryRootSpec {
         source: SkillSource::ClaudeUser,
         boundary: user_home.to_path_buf(),
         segments: &[".claude", "commands"],
+    });
+    specs.push(DiscoveryRootSpec {
+        source: SkillSource::ClaudeUser,
+        boundary: user_home.to_path_buf(),
+        segments: &[".cursor", "commands"],
+    });
+    specs.push(DiscoveryRootSpec {
+        source: SkillSource::CodexUser,
+        boundary: user_home.to_path_buf(),
+        segments: &[".codex", "prompts"],
+    });
+    specs.push(DiscoveryRootSpec {
+        source: SkillSource::ClaudeUser,
+        boundary: user_home.to_path_buf(),
+        segments: &[".config", "opencode", "commands"],
     });
     specs
 }
@@ -881,7 +930,11 @@ fn collect_claude_commands_recursive(
         let Some(stem) = entry_path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        let Ok(stem_slug) = validate_skill_slug(&stem.to_ascii_lowercase()) else {
+        let normalized_stem = stem
+            .strip_suffix(".prompt")
+            .or_else(|| stem.strip_suffix(".PROMPT"))
+            .unwrap_or(stem);
+        let Ok(stem_slug) = validate_skill_slug(&normalized_stem.to_ascii_lowercase()) else {
             continue;
         };
         let slug = if namespace_parts.is_empty() {
@@ -1050,7 +1103,7 @@ pub fn list_managed_skills(
     // Discover project `.claude/commands/**/*.md` and user `~/.claude/commands/**/*.md` custom slash commands
     let mut seen_command_slugs: HashSet<String> = HashSet::new();
     let mut discovered_commands = 0usize;
-    for spec in command_root_specs(user_home, resolved_cwd.as_deref()) {
+    for spec in command_root_specs(orbit_home, user_home, resolved_cwd.as_deref()) {
         let Ok(canonical_boundary) = crate::platform::canonicalize_clean(&spec.boundary) else {
             continue;
         };
@@ -2791,5 +2844,58 @@ Run static checks first.
             SkillWritePrecondition::from_wire(true, Some("abc123".to_string())),
             SkillWritePrecondition::MustNotExist
         );
+    }
+
+    #[test]
+    fn discovers_multi_ide_command_roots_and_normalizes_github_prompt_md_stems() {
+        let sb = TempSandbox::new("multi-ide-commands");
+        let ws = &sb.workspace;
+        fs::create_dir_all(ws.join(".orbit/commands")).expect("mkdir .orbit/commands");
+        fs::create_dir_all(ws.join(".cursor/commands")).expect("mkdir .cursor/commands");
+        fs::create_dir_all(ws.join(".windsurf/workflows")).expect("mkdir .windsurf/workflows");
+        fs::create_dir_all(ws.join(".github/prompts")).expect("mkdir .github/prompts");
+        fs::create_dir_all(sb.user_home.join(".codex/prompts")).expect("mkdir .codex/prompts");
+
+        fs::write(
+            ws.join(".orbit/commands/ship-check.md"),
+            "---\ndescription: Ship checklist\n---\nVerify $ARGUMENTS",
+        )
+        .expect("write .orbit command");
+        fs::write(
+            ws.join(".cursor/commands/cursor-fix.md"),
+            "Fix cursor issue: !`echo never_run` $1",
+        )
+        .expect("write .cursor command");
+        fs::write(
+            ws.join(".windsurf/workflows/cascade-flow.md"),
+            "Run cascade workflow",
+        )
+        .expect("write .windsurf workflow");
+        fs::write(
+            ws.join(".github/prompts/sec-audit.prompt.md"),
+            "Audit security for $ARGUMENTS",
+        )
+        .expect("write .github prompt.md");
+        fs::write(
+            sb.user_home.join(".codex/prompts/codex-review.md"),
+            "Codex user prompt",
+        )
+        .expect("write .codex prompt");
+
+        let ws_str = ws.to_string_lossy().to_string();
+        let list = list_managed_skills(&sb.orbit_home, &sb.user_home, Some(&ws_str));
+        let cmd_slugs: Vec<&str> = list
+            .iter()
+            .filter(|r| r.is_command)
+            .map(|r| r.slug.as_str())
+            .collect();
+        assert!(cmd_slugs.contains(&"ship-check"));
+        assert!(cmd_slugs.contains(&"cursor-fix"));
+        assert!(cmd_slugs.contains(&"cascade-flow"));
+        assert!(
+            cmd_slugs.contains(&"sec-audit"),
+            ".github/prompts/sec-audit.prompt.md must normalize to `sec-audit`, got {cmd_slugs:?}"
+        );
+        assert!(cmd_slugs.contains(&"codex-review"));
     }
 }

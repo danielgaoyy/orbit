@@ -28,6 +28,26 @@ impl OrbitMobileCore {
         );
     }
 
+    pub fn create_agent_heartbeat_schedule(
+        &self,
+        host_id: String,
+        agent_id: String,
+        name: String,
+        cron_expr: String,
+        prompt: String,
+        max_runs: Option<u32>,
+    ) {
+        self.inner.create_schedule(
+            &host_id,
+            name,
+            cron_expr,
+            None,
+            prompt,
+            ScheduleTarget::ExistingAgent { agent_id },
+            max_runs,
+        );
+    }
+
     pub fn pause_schedule(&self, host_id: String, schedule_id: String) {
         self.inner.pause_schedule(&host_id, &schedule_id);
     }

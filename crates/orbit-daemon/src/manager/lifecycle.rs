@@ -3556,21 +3556,39 @@ impl AgentOrchestrator {
                 .await;
         }
         let aid_get = agent_id.to_string();
-        let updated_opt = self
+        let mut updated_opt = self
             .try_store(move |s| s.get_agent(&aid_get))
             .await
             .ok()
             .flatten();
-        let effective_mode = updated_opt.as_ref().map(|a| &a.mode).unwrap_or(&mode);
+        let effective_mode = updated_opt
+            .as_ref()
+            .map(|a| a.mode.clone())
+            .unwrap_or_else(|| mode.clone());
         if matches!(effective_mode, SessionMode::Plan) {
             if let Some(prev) = prev_mode
                 && !matches!(prev, SessionMode::Plan)
             {
+                let prev_db = prev.clone();
+                let aid_lbl = agent_id.to_string();
+                if let Ok(Some(with_lbl)) = self
+                    .try_store(move |s| s.set_agent_pre_plan_state(&aid_lbl, Some(&prev_db), None))
+                    .await
+                {
+                    updated_opt = Some(with_lbl);
+                }
                 self.slots.with_state_mut(agent_id, |st| {
                     st.pre_plan_mode = Some(prev);
                 });
             }
         } else {
+            let aid_lbl = agent_id.to_string();
+            if let Ok(Some(cleared)) = self
+                .try_store(move |s| s.set_agent_pre_plan_state(&aid_lbl, None, Some(false)))
+                .await
+            {
+                updated_opt = Some(cleared);
+            }
             self.slots.with_existing_state_mut(agent_id, |st| {
                 st.pre_plan_mode = None;
             });
@@ -3585,6 +3603,112 @@ impl AgentOrchestrator {
             Box::pin(self.reconcile_pending_permissions_on_full_access(agent_id)).await;
         }
         Ok(())
+    }
+
+    /// Enter turn-scoped `SessionMode::Plan` triggered by a `/plan` or `/grill-me` badge,
+    /// persisting `orbit.pre_plan_mode` and `orbit.plan_from_slash = "1"` so `ApproveAndBuild`,
+    /// `InterruptTurn`, or `rewind_agent` restores the prior mode across daemon restarts.
+    ///
+    /// Type-erased (`dyn Future + Send`) to break async auto-trait `Send` recursion through
+    /// `send_prompt_with_options_with_human_flag` <-> `set_session_mode`.
+    pub fn enter_slash_plan_mode<'a>(
+        self: &'a Arc<Self>,
+        agent_id: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            let aid = agent_id.to_string();
+            let existing = self.try_store(move |s| s.get_agent(&aid)).await?;
+            let Some(ag) = existing else {
+                return Ok(());
+            };
+            if !matches!(ag.mode, SessionMode::Plan) {
+                self.set_session_mode(agent_id, SessionMode::Plan).await?;
+                let aid_mark = agent_id.to_string();
+                let prev = ag.mode;
+                if let Ok(Some(updated)) = self
+                    .try_store(move |s| {
+                        s.set_agent_pre_plan_state(&aid_mark, Some(&prev), Some(true))
+                    })
+                    .await
+                {
+                    let _ = self
+                        .broadcast_tx
+                        .send(DaemonBroadcast::AgentUpdated(updated));
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Restore `orbit.pre_plan_mode` when a turn-scoped `/plan` (`orbit.plan_from_slash == "1"`)
+    /// turn is cancelled without a pending `PlanApproval` gate.
+    pub fn restore_slash_plan_mode_if_active<'a>(
+        self: &'a Arc<Self>,
+        agent_id: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            let aid = agent_id.to_string();
+            let Ok(Some(ag)) = self.try_store(move |s| s.get_agent(&aid)).await else {
+                return;
+            };
+            if !matches!(ag.mode, SessionMode::Plan)
+                || ag
+                    .labels
+                    .get(orbit_protocol::LABEL_PLAN_FROM_SLASH)
+                    .map(String::as_str)
+                    != Some("1")
+            {
+                return;
+            }
+            let target = self
+                .slots
+                .with_existing_state_mut(agent_id, |st| st.pre_plan_mode.take())
+                .flatten()
+                .or_else(|| {
+                    ag.labels
+                        .get(orbit_protocol::LABEL_PRE_PLAN_MODE)
+                        .and_then(|raw| serde_json::from_str::<SessionMode>(raw).ok())
+                })
+                .filter(|m| !matches!(m, SessionMode::Plan))
+                .unwrap_or(SessionMode::Default);
+            let _ = self.set_session_mode(agent_id, target).await;
+        })
+    }
+
+    /// Activate a `/goal` objective after a queued `/goal` prompt is drained or flushed into an
+    /// active turn (no-op if an active goal already exists on `agent_id`).
+    pub(crate) fn activate_slash_goal_if_needed<'a>(
+        &'a self,
+        agent_id: &'a str,
+        objective: String,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            let Some(goals) = self.goals().await else {
+                return;
+            };
+            let aid = agent_id.to_string();
+            let has_active = self
+                .try_store(move |s| s.get_active_goal_for_agent(&aid))
+                .await
+                .ok()
+                .flatten()
+                .is_some();
+            if !has_active {
+                let _ = goals
+                    .start_goal(crate::goals::StartGoalSpec {
+                        agent_id: agent_id.to_string(),
+                        objective,
+                        criteria: Vec::new(),
+                        verify_command: None,
+                        max_iterations: None,
+                        max_duration_secs: None,
+                        dispatch_initial_prompt: false,
+                        replace_existing: false,
+                        from_human: true,
+                    })
+                    .await;
+            }
+        })
     }
 
     pub(super) async fn model_supports_fast_mode(
@@ -5873,14 +5997,68 @@ impl AgentOrchestrator {
             .await?;
 
         let cwd_path = PathBuf::from(&existing.cwd);
+        let existing_cwd = existing.cwd.clone();
         let aid_cp = agent_id.to_string();
-        let (checkpoint_oid, from_events) = self
-            .try_store(move |s| -> anyhow::Result<_> {
+        let (checkpoint_oid, from_events, shared_cwd_peer_handles, active_child_subagent_count) =
+            self.try_store(move |s| -> anyhow::Result<_> {
                 let cp = s.get_turn_checkpoint(&aid_cp, to_seq)?;
                 let evs = s.fetch_timeline_from(&aid_cp, to_seq).unwrap_or_default();
-                Ok((cp, evs))
+                let cutoff_ms = evs.first().map(|ev| ev.timestamp.timestamp_millis());
+                let all_agents = s.list_agents(None).unwrap_or_default();
+                let mut peers = Vec::new();
+                let mut child_count = 0u32;
+                for ag in all_agents {
+                    if ag.agent_id == aid_cp
+                        || ag.archived_at.is_some()
+                        || matches!(ag.status, AgentStatus::Closed)
+                    {
+                        continue;
+                    }
+                    if ag.parent_agent_id.as_deref() == Some(aid_cp.as_str())
+                        && cutoff_ms.is_some_and(|cut| ag.created_at.timestamp_millis() >= cut)
+                    {
+                        child_count = child_count.saturating_add(1);
+                    }
+                    if !existing_cwd.trim().is_empty()
+                        && ag.cwd == existing_cwd
+                        && ag.parent_agent_id.as_deref() != Some(aid_cp.as_str())
+                    {
+                        let label =
+                            ag.handle
+                                .filter(|h| !h.trim().is_empty())
+                                .unwrap_or_else(|| {
+                                    if ag.title.trim().is_empty() {
+                                        ag.agent_id.clone()
+                                    } else {
+                                        ag.title.clone()
+                                    }
+                                });
+                        peers.push(label);
+                    }
+                }
+                Ok((cp, evs, peers, child_count))
             })
             .await?;
+
+        let shell_command_count: u32 = from_events
+            .iter()
+            .filter(|ev| {
+                matches!(
+                    &ev.payload,
+                    TimelinePayload::ToolCall {
+                        detail: ToolCallDetail::Shell { .. },
+                        ..
+                    }
+                )
+            })
+            .count() as u32;
+
+        let warnings = orbit_protocol::RewindSafetyWarnings {
+            shared_cwd_peer_handles,
+            shell_command_count,
+            active_child_subagent_count,
+        };
+        let safety_warnings = (!warnings.is_empty()).then_some(warnings);
 
         let recorded_edits: Vec<(String, String)> = from_events
             .iter()
@@ -5907,6 +6085,7 @@ impl AgentOrchestrator {
                         checkpoint_kind: orbit_protocol::RewindCheckpointKind::GitTree,
                         files,
                         external_conflicts,
+                        safety_warnings,
                     });
                 }
                 Err(_) if !recorded_edits.is_empty() => {
@@ -5918,6 +6097,7 @@ impl AgentOrchestrator {
                         checkpoint_kind: orbit_protocol::RewindCheckpointKind::RecordedDiffs,
                         files,
                         external_conflicts,
+                        safety_warnings,
                     });
                 }
                 Err(_) => {
@@ -5927,6 +6107,7 @@ impl AgentOrchestrator {
                         checkpoint_kind: orbit_protocol::RewindCheckpointKind::None,
                         files: Vec::new(),
                         external_conflicts: Vec::new(),
+                        safety_warnings,
                     });
                 }
             }
@@ -5941,6 +6122,7 @@ impl AgentOrchestrator {
                 checkpoint_kind: orbit_protocol::RewindCheckpointKind::RecordedDiffs,
                 files,
                 external_conflicts,
+                safety_warnings,
             });
         }
 
@@ -5950,6 +6132,7 @@ impl AgentOrchestrator {
             checkpoint_kind: orbit_protocol::RewindCheckpointKind::None,
             files: Vec::new(),
             external_conflicts: Vec::new(),
+            safety_warnings,
         })
     }
 
@@ -5981,6 +6164,86 @@ impl AgentOrchestrator {
             .await?;
 
         let _ = self.stop_and_wait_driver(agent_id).await;
+
+        // Stop any live child subagents spawned in the rewound sequence range and cancel any
+        // active/paused GoalRunRecord started at or after the rewound turn cutoff so orphaned
+        // children or zombie goals never continue mutating files or nudging the rewound session.
+        let aid_cleanup = agent_id.to_string();
+        let (children_to_stop, goal_id_to_cancel) = self
+            .try_store(move |s| -> anyhow::Result<_> {
+                let evs = s
+                    .fetch_timeline_from(&aid_cleanup, to_before_seq)
+                    .unwrap_or_default();
+                let Some(cutoff_ms) = evs.first().map(|ev| ev.timestamp.timestamp_millis()) else {
+                    return Ok((Vec::new(), None));
+                };
+                let cutoff_u64 = u64::try_from(cutoff_ms.max(0)).unwrap_or(0);
+                let child_ids: Vec<String> = s
+                    .list_agents(None)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|ag| {
+                        ag.parent_agent_id.as_deref() == Some(aid_cleanup.as_str())
+                            && ag.archived_at.is_none()
+                            && !matches!(ag.status, AgentStatus::Closed)
+                            && ag.created_at.timestamp_millis() >= cutoff_ms
+                    })
+                    .map(|ag| ag.agent_id)
+                    .collect();
+                let eligible_goal_id = s
+                    .get_active_goal_for_agent(&aid_cleanup)
+                    .ok()
+                    .flatten()
+                    .and_then(|(active_goal, _)| {
+                        (active_goal.started_at_ms >= cutoff_u64).then_some(active_goal.goal_id)
+                    });
+                Ok((child_ids, eligible_goal_id))
+            })
+            .await?;
+
+        for child_id in children_to_stop {
+            let _ = self.stop_and_wait_driver(&child_id).await;
+            let cid_close = child_id.clone();
+            if let Ok(Some(closed_child)) = self
+                .try_store(move |s| -> anyhow::Result<_> {
+                    let _ = s.update_agent_status(&cid_close, &AgentStatus::Closed);
+                    Ok(s.get_agent(&cid_close)?)
+                })
+                .await
+            {
+                let _ = self
+                    .broadcast_tx
+                    .send(DaemonBroadcast::AgentUpdated(closed_child));
+            }
+        }
+        if let Some(goal_id) = goal_id_to_cancel {
+            if let Some(goals_engine) = self.goals().await {
+                let _ = goals_engine.cancel_goal_for_rewind(&goal_id).await;
+            } else if let Ok(Some(cg)) = self
+                .try_store(
+                    move |s| -> anyhow::Result<Option<orbit_protocol::GoalRunRecord>> {
+                        let Some((mut active_goal, failure_hash)) = s.get_goal_run(&goal_id)?
+                        else {
+                            return Ok(None);
+                        };
+                        if active_goal.status.is_terminal() {
+                            return Ok(None);
+                        }
+                        let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+                        active_goal.status = orbit_protocol::GoalStatus::Canceled;
+                        active_goal.paused_by_user = false;
+                        active_goal.pause_reason = Some("Canceled by session rewind".to_string());
+                        active_goal.finished_at_ms = Some(now_ms);
+                        active_goal.updated_at_ms = now_ms;
+                        s.upsert_goal_run(&active_goal, failure_hash.as_deref())?;
+                        Ok(Some(active_goal))
+                    },
+                )
+                .await
+            {
+                let _ = self.broadcast_tx.send(DaemonBroadcast::GoalRunEvent(cg));
+            }
+        }
 
         let mut restored_files: u32 = 0;
         let mut notice: Option<String> = None;
@@ -6072,12 +6335,51 @@ impl AgentOrchestrator {
         }
 
         let aid_rw = agent_id.to_string();
-        let rewound = self
+        let mut rewound = self
             .try_store(move |s| -> anyhow::Result<_> {
-                s.rewind_agent_timeline(&aid_rw, to_before_seq)?
-                    .ok_or_else(|| anyhow::anyhow!("agent `{aid_rw}` not found"))
+                let mut res = s
+                    .rewind_agent_timeline(&aid_rw, to_before_seq)?
+                    .ok_or_else(|| anyhow::anyhow!("agent `{aid_rw}` not found"))?;
+                if matches!(res.agent.mode, SessionMode::Plan)
+                    && res
+                        .agent
+                        .labels
+                        .get(orbit_protocol::LABEL_PLAN_FROM_SLASH)
+                        .map(String::as_str)
+                        == Some("1")
+                {
+                    let still_has_plan_turn = res.events.iter().any(|ev| {
+                        matches!(
+                            &ev.payload,
+                            TimelinePayload::UserPrompt { badges, .. }
+                                if orbit_protocol::badges_require_plan_mode(badges)
+                        )
+                    });
+                    if !still_has_plan_turn {
+                        let restored_mode = res
+                            .agent
+                            .labels
+                            .get(orbit_protocol::LABEL_PRE_PLAN_MODE)
+                            .and_then(|raw| serde_json::from_str::<SessionMode>(raw).ok())
+                            .filter(|m| !matches!(m, SessionMode::Plan))
+                            .unwrap_or(SessionMode::Default);
+                        let _ = s.update_agent_mode(&aid_rw, &restored_mode);
+                        if let Ok(Some(updated_ag)) =
+                            s.set_agent_pre_plan_state(&aid_rw, None, Some(false))
+                        {
+                            res.agent = updated_ag;
+                        }
+                    }
+                }
+                Ok(res)
             })
             .await?;
+        if !matches!(rewound.agent.mode, SessionMode::Plan) {
+            self.slots.with_existing_state_mut(agent_id, |st| {
+                st.pre_plan_mode = None;
+            });
+        }
+        let _ = &mut rewound;
 
         let outcome = RewindAgentOutcome {
             agent: rewound.agent.clone(),

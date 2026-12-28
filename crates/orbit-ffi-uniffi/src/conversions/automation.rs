@@ -194,6 +194,7 @@ impl From<HostDetailView> for FfiHostDetail {
             ),
             provider_readiness_json: serde_json::to_string(&v.provider_readiness).ok(),
             cli_install_jobs_json: serde_json::to_string(&v.cli_install_jobs).ok(),
+            managed_skills: ffi_vec(v.managed_skills),
         }
     }
 }

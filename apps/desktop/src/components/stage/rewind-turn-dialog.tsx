@@ -1,5 +1,5 @@
 import { Suspense, lazy, memo, useCallback, useEffect, useMemo, useState } from "react";
-import { AlertTriangle, ChevronRight } from "lucide-react";
+import { AlertTriangle, ChevronLeft, ChevronRight } from "lucide-react";
 import { resolveSemanticFileIcon } from "@/lib/semantic-file-icon";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -43,6 +43,9 @@ export const RewindTurnDialog = memo(function RewindTurnDialog({
   target,
   isAgentRunning,
   submitting,
+  canStepPrevTurn = false,
+  canStepNextTurn = false,
+  onStepTurn,
   onOpenChange,
   onConfirm,
 }: {
@@ -51,6 +54,9 @@ export const RewindTurnDialog = memo(function RewindTurnDialog({
   target: RewindRequestTarget | null;
   isAgentRunning: boolean;
   submitting: boolean;
+  canStepPrevTurn?: boolean;
+  canStepNextTurn?: boolean;
+  onStepTurn?: (delta: -1 | 1) => void;
   onOpenChange: (open: boolean) => void;
   onConfirm: (restoreFiles: boolean, restorePaths?: string[] | null) => void;
 }) {
@@ -71,7 +77,8 @@ export const RewindTurnDialog = memo(function RewindTurnDialog({
       return;
     }
     const fallbackPaths = target.editedFiles.map((f) => f.displayPath);
-    setRestoreFiles(fallbackPaths.length > 0);
+    const willFetchPreview = Boolean(hostId && agentId);
+    setRestoreFiles(willFetchPreview ? false : fallbackPaths.length > 0);
     setSelectedPaths(new Set(fallbackPaths));
     setInspectedPath(null);
 
@@ -85,13 +92,20 @@ export const RewindTurnDialog = memo(function RewindTurnDialog({
       .then((res) => {
         if (cancelled) return;
         setPreview(res);
+        const hasSharedPeers = (res.safety_warnings?.shared_cwd_peer_handles?.length ?? 0) > 0;
+        const hasAnyFiles = res.files.length > 0 || fallbackPaths.length > 0;
+        // Default `restoreFiles = false` when Mission Workspace peers share `cwd` so concurrent
+        // peer work is never clobbered unless the human explicitly checks restore!
+        setRestoreFiles(!hasSharedPeers && hasAnyFiles);
         if (res.files.length > 0) {
-          setRestoreFiles(true);
           setSelectedPaths(new Set(res.files.map((f) => f.path)));
         }
       })
       .catch(() => {
         // Older daemon or unsupported checkpoint — keep local editedFiles fallback cleanly
+        if (!cancelled) {
+          setRestoreFiles(fallbackPaths.length > 0);
+        }
       })
       .finally(() => {
         if (!cancelled) setPreviewLoading(false);
@@ -133,6 +147,10 @@ export const RewindTurnDialog = memo(function RewindTurnDialog({
 
   const hasFiles = files.length > 0;
   const externalConflicts = preview?.external_conflicts ?? [];
+  const safetyWarnings = preview?.safety_warnings ?? null;
+  const sharedPeerHandles = safetyWarnings?.shared_cwd_peer_handles ?? [];
+  const shellCommandCount = safetyWarnings?.shell_command_count ?? 0;
+  const activeChildSubagentCount = safetyWarnings?.active_child_subagent_count ?? 0;
   const selectedCount = useMemo(
     () => files.reduce((acc, f) => acc + (selectedPaths.has(f.path) ? 1 : 0), 0),
     [files, selectedPaths],
@@ -175,7 +193,7 @@ export const RewindTurnDialog = memo(function RewindTurnDialog({
   }, [files, hasFiles, onConfirm, restoreFiles, selectedCount, selectedPaths]);
 
   useEffect(() => {
-    if (!target || submitting) return;
+    if (!target || submitting || previewLoading) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (isImeKeyEvent(e)) return;
       if (e.key !== "Enter" || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
@@ -185,7 +203,7 @@ export const RewindTurnDialog = memo(function RewindTurnDialog({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [target, submitting, triggerConfirm]);
+  }, [target, submitting, previewLoading, triggerConfirm]);
 
   const basenameCounts = useMemo(() => {
     const counts = new Map<string, number>();
@@ -204,14 +222,77 @@ export const RewindTurnDialog = memo(function RewindTurnDialog({
         )}
       >
         <DialogHeader className="gap-1.5 pr-6">
-          <DialogTitle className="text-[15px] font-semibold">{t("stage.confirmUndo")}</DialogTitle>
+          <div className="flex items-center justify-between gap-2">
+            <DialogTitle className="text-[15px] font-semibold">{t("stage.confirmUndo")}</DialogTitle>
+            {onStepTurn && (canStepPrevTurn || canStepNextTurn) && (
+              <div className="flex items-center gap-1">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  disabled={submitting || !canStepPrevTurn}
+                  onClick={() => onStepTurn(-1)}
+                  className="h-6 px-2 text-[11px]"
+                >
+                  <ChevronLeft className="mr-0.5 size-3" />
+                  Earlier
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  disabled={submitting || !canStepNextTurn}
+                  onClick={() => onStepTurn(1)}
+                  className="h-6 px-2 text-[11px]"
+                >
+                  Later
+                  <ChevronRight className="ml-0.5 size-3" />
+                </Button>
+              </div>
+            )}
+          </div>
           <DialogDescription className="text-[13px] leading-snug">
             {target && target.affectedTurnsCount > 1
               ? t("stage.undoTurns", { count: target.affectedTurnsCount })
               : t("stage.undoTurn")}
             {hasFiles && <> {t("stage.undoFiles")}</>}
           </DialogDescription>
+          {target?.promptText && (
+            <div className="bg-surface-recessed border-border-subtle text-ink-secondary mt-1 truncate rounded-md border px-2.5 py-1 font-mono text-[11.5px]">
+              “{target.promptText}”
+            </div>
+          )}
         </DialogHeader>
+
+        {sharedPeerHandles.length > 0 && (
+          <div className="border-signal-warning-border bg-signal-warning-bg text-signal-warning flex items-start gap-2 rounded-lg border px-3 py-2 text-[12px] leading-[1.45]">
+            <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+            <span>
+              Active Mission Workspace peer(s) ({sharedPeerHandles.join(", ")}) share this directory.
+              File restoration is unchecked by default to avoid overwriting peer edits.
+            </span>
+          </div>
+        )}
+
+        {shellCommandCount > 0 && (
+          <div className="border-border-subtle bg-surface-recessed text-ink-secondary flex items-start gap-2 rounded-lg border px-3 py-2 text-[12px] leading-[1.45]">
+            <AlertTriangle className="text-signal-warning mt-0.5 size-3.5 shrink-0" />
+            <span>
+              {shellCommandCount} shell command(s) executed in the rewound turn(s); external shell
+              side effects (packages, git pushes, untracked outputs) are not reverted automatically.
+            </span>
+          </div>
+        )}
+
+        {activeChildSubagentCount > 0 && (
+          <div className="border-border-subtle bg-surface-recessed text-ink-secondary flex items-start gap-2 rounded-lg border px-3 py-2 text-[12px] leading-[1.45]">
+            <AlertTriangle className="text-signal-info mt-0.5 size-3.5 shrink-0" />
+            <span>
+              {activeChildSubagentCount} active child subagent(s) spawned in the rewound turn(s)
+              will be stopped.
+            </span>
+          </div>
+        )}
 
         {previewLoading && !hasFiles && (
           <div className="text-ink-tertiary flex items-center gap-2 py-2 text-[12px]">
@@ -377,13 +458,13 @@ export const RewindTurnDialog = memo(function RewindTurnDialog({
           <Button
             type="button"
             size="sm"
-            disabled={submitting}
+            disabled={submitting || previewLoading}
             onClick={triggerConfirm}
             className="gap-1.5"
           >
-            {submitting && <OrbitSpinner size={13} />}
+            {(submitting || previewLoading) && <OrbitSpinner size={13} />}
             <span>{t("common.confirm")}</span>
-            {!submitting && <span className="text-[11px] opacity-75">↵</span>}
+            {!submitting && !previewLoading && <span className="text-[11px] opacity-75">↵</span>}
           </Button>
         </div>
       </DialogContent>

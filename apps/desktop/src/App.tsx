@@ -45,6 +45,10 @@ import {
   useOrbitSelector,
 } from "@/state/orbit-store";
 import { handleIncomingReattachTerminalEvent } from "@/state/slices/terminal-slice";
+import {
+  SLASH_DIALOG_EVENT,
+  type SlashCommandDialogRequest,
+} from "@/lib/slash-dialog-events";
 import { cn, prefersReducedMotion } from "@/lib/utils";
 
 const LazyDetachedTerminalWindow = lazy(() =>
@@ -112,6 +116,11 @@ const LazyMediaPreviewModal = lazy(() =>
     default: m.MediaPreviewModal,
   })),
 );
+const LazySlashCommandDialogs = lazy(() =>
+  import("@/components/modals/slash-command-dialogs").then((m) => ({
+    default: m.SlashCommandDialogs,
+  })),
+);
 
 function PanelChunkFallback() {
   return (
@@ -133,6 +142,16 @@ const LazyGlobalOverlaysHost = memo(function LazyGlobalOverlaysHost() {
   const handoffDialogOpen = useOrbitSelector((s) => s.handoffDialogTarget !== null);
   const onboardingOpen = useOrbitSelector((s) => s.onboardingOpen);
   const mediaPreviewOpen = useOrbitSelector((s) => s.mediaPreviewTarget !== null);
+  const [slashDialogReq, setSlashDialogReq] = useState<SlashCommandDialogRequest | null>(null);
+
+  useEffect(() => {
+    const onOpen = (e: Event) => {
+      const detail = (e as CustomEvent<SlashCommandDialogRequest>).detail;
+      if (detail) setSlashDialogReq(detail);
+    };
+    window.addEventListener(SLASH_DIALOG_EVENT, onOpen);
+    return () => window.removeEventListener(SLASH_DIALOG_EVENT, onOpen);
+  }, []);
 
   return (
     <Suspense fallback={null}>
@@ -145,6 +164,12 @@ const LazyGlobalOverlaysHost = memo(function LazyGlobalOverlaysHost() {
       {handoffDialogOpen && <LazyWorktreeHandoffModal />}
       {onboardingOpen && <LazyOnboardingGuide />}
       {mediaPreviewOpen && <LazyMediaPreviewModal />}
+      {slashDialogReq && (
+        <LazySlashCommandDialogs
+          request={slashDialogReq}
+          onClose={() => setSlashDialogReq(null)}
+        />
+      )}
     </Suspense>
   );
 });

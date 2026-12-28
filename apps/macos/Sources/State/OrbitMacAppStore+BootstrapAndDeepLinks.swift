@@ -47,7 +47,24 @@ extension OrbitMacAppStore {
 
             let slashCommandsTask = Task { @MainActor () -> [FfiSlashCommand] in
                 await OrbitCoreExecutor.shared.run(lane: .utility) {
-                    core.slashCommands(platform: .desktop, query: nil)
+                    let descriptors = core.querySlashCommands(
+                        req: FfiCommandCatalogQuery(platform: .desktop)
+                    )
+                    if descriptors.isEmpty {
+                        return core.slashCommands(platform: .desktop, query: nil)
+                    }
+                    return descriptors.map { d in
+                        FfiSlashCommand(
+                            id: d.id,
+                            command: d.command,
+                            label: d.label,
+                            description: d.description,
+                            shortcutKey: d.shortcutKey,
+                            iconKey: d.iconKey,
+                            keywords: d.keywords + d.aliases,
+                            desktopOnly: false
+                        )
+                    }
                 }
             }
 

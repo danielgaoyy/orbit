@@ -303,16 +303,47 @@ pub(crate) async fn handle_wire_rpc_agents_and_prompts(
 
             let rt = Arc::clone(runtime);
             let subs = Arc::clone(subscribed_agents);
-            let initial_goal_objective = extract_slash_goal_objective(
-                &r.initial_badges,
-                r.initial_display_prompt.as_deref(),
-                &r.initial_prompt,
-            );
             ctx.spawn_wire(async move {
+                let expanded_initial =
+                    match crate::server::command_expansion::expand_wire_command_invocation(
+                        &rt,
+                        &r.cwd,
+                        r.initial_prompt,
+                        r.initial_display_prompt,
+                        r.command_invocation.as_ref(),
+                    )
+                    .await
+                    {
+                        Ok(v) => v,
+                        Err(e) => {
+                            if let Some(ref k) = reserved_key {
+                                let _ = rt.store.delete_pending_receipt("agent_create", k);
+                            }
+                            return rpc_err(request_id, "command_expansion_failed", e);
+                        }
+                    };
+                let initial_prompt = expanded_initial.wire_prompt;
+                let initial_display_prompt = expanded_initial.display_prompt;
+                let initial_goal_objective = extract_slash_goal_objective(
+                    &r.initial_badges,
+                    initial_display_prompt.as_deref(),
+                    &initial_prompt,
+                );
                 // SECURITY: Sanitize server-owned sovereignty & routing labels before evaluating
                 // session tier or `initial_prompt_from_human`.
                 let mut labels = r.labels;
                 sanitize_wire_create_agent_labels(&mut labels, r.parent_agent_id.is_some());
+                let mut requested_mode = r.mode;
+                if orbit_protocol::badges_require_plan_mode(&r.initial_badges)
+                    && !matches!(requested_mode, orbit_protocol::SessionMode::Plan)
+                {
+                    if let Ok(encoded) = serde_json::to_string(&requested_mode) {
+                        labels.insert(orbit_protocol::LABEL_PRE_PLAN_MODE.into(), encoded);
+                    }
+                    labels.insert(orbit_protocol::LABEL_PLAN_FROM_SLASH.into(), "1".into());
+                    labels.insert(crate::manager::LABEL_MODE_EXACT.into(), "1".into());
+                    requested_mode = orbit_protocol::SessionMode::Plan;
+                }
                 let is_automation = r.background
                     || labels
                         .get(orbit_protocol::LABEL_SESSION_TIER)
@@ -362,11 +393,11 @@ pub(crate) async fn handle_wire_rpc_agents_and_prompts(
                             model: r.model,
                             effort: r.effort,
                             fast_mode: r.fast_mode,
-                            mode: r.mode,
+                            mode: requested_mode,
                             profile_mode_resolution:
                                 crate::manager::ProfileModeResolution::FallbackIfDefault,
-                            initial_prompt: r.initial_prompt,
-                            initial_display_prompt: r.initial_display_prompt,
+                            initial_prompt,
+                            initial_display_prompt,
                             initial_badges: r.initial_badges,
                             worktree: r.worktree,
                             workspace_id: r.workspace_id,
@@ -396,6 +427,7 @@ pub(crate) async fn handle_wire_rpc_agents_and_prompts(
                 .await
                 {
                     Ok(agent) => {
+                        subscribe_agent(&subs, &agent.agent_id);
                         if let Some(objective) = initial_goal_objective {
                             let _ = Box::pin(rt.goals.start_goal(StartGoalSpec {
                                 agent_id: agent.agent_id.clone(),
@@ -410,7 +442,6 @@ pub(crate) async fn handle_wire_rpc_agents_and_prompts(
                             }))
                             .await;
                         }
-                        subscribe_agent(&subs, &agent.agent_id);
                         if r.notify_on_finish == Some(true)
                             && let Some(caller_id) = parent_id_for_watch
                             && parent_host_for_watch
@@ -610,23 +641,51 @@ pub(crate) async fn handle_wire_rpc_agents_and_prompts(
                     &r.agent_id,
                 )
                 .await;
+                let aid_lookup = r.agent_id.clone();
+                let target_cwd =
+                    run_blocking_store(&runtime.store, move |s| s.get_agent(&aid_lookup))
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|a| a.cwd)
+                        .unwrap_or_default();
+                let expanded_send =
+                    match crate::server::command_expansion::expand_wire_command_invocation(
+                        runtime,
+                        &target_cwd,
+                        r.prompt,
+                        r.display_prompt,
+                        r.command_invocation.as_ref(),
+                    )
+                    .await
+                    {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return Ok(Some(rpc_err(r.request_id, "command_expansion_failed", e)));
+                        }
+                    };
+                let prompt = expanded_send.wire_prompt;
+                let display_prompt = expanded_send.display_prompt;
                 let slash_goal =
-                    extract_slash_goal_objective(&r.badges, r.display_prompt.as_deref(), &r.prompt);
-                let broadcast_body = r
-                    .prompt
+                    extract_slash_goal_objective(&r.badges, display_prompt.as_deref(), &prompt);
+                let broadcast_body = prompt
                     .trim_start()
                     .strip_prefix("@all ")
-                    .or_else(|| r.prompt.trim_start().strip_prefix("@ALL "))
+                    .or_else(|| prompt.trim_start().strip_prefix("@ALL "))
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(ToOwned::to_owned);
+                let effective_mid = r
+                    .message_id
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| format!("u_{}", Uuid::new_v4().simple()));
                 match Box::pin(orch.send_prompt_with_options(
                     &r.agent_id,
-                    r.prompt,
-                    r.display_prompt,
+                    prompt,
+                    display_prompt,
                     r.badges,
                     r.active_turn_behavior,
-                    r.message_id,
+                    Some(effective_mid.clone()),
                 ))
                 .await
                 {
@@ -637,7 +696,19 @@ pub(crate) async fn handle_wire_rpc_agents_and_prompts(
                             false,
                             true,
                         );
-                        handle_post_prompt_goal(runtime, &r.agent_id, slash_goal).await;
+                        let aid_post = r.agent_id.clone();
+                        let mid_chk = effective_mid;
+                        let diverted_to_queue =
+                            run_blocking_store(&runtime.store, move |s| s.get_agent(&aid_post))
+                                .await
+                                .ok()
+                                .flatten()
+                                .is_some_and(|ag| {
+                                    ag.queued_prompts.iter().any(|q| q.queue_id == mid_chk)
+                                });
+                        if !diverted_to_queue {
+                            handle_post_prompt_goal(runtime, &r.agent_id, slash_goal).await;
+                        }
                         if let Some(body) = broadcast_body {
                             let aid_bc = r.agent_id.clone();
                             let peers =
@@ -691,6 +762,7 @@ pub(crate) async fn handle_wire_rpc_agents_and_prompts(
             display_prompt,
             badges,
             queue_id,
+            command_invocation,
         } => {
             subscribe_agent(subscribed_agents, &agent_id);
             maybe_adopt_session_mesh_scope_for_master_agent_async(
@@ -700,15 +772,60 @@ pub(crate) async fn handle_wire_rpc_agents_and_prompts(
                 &agent_id,
             )
             .await;
+            let aid_lookup = agent_id.clone();
+            let target_cwd = run_blocking_store(&runtime.store, move |s| s.get_agent(&aid_lookup))
+                .await
+                .ok()
+                .flatten()
+                .map(|a| a.cwd)
+                .unwrap_or_default();
+            let expanded_enq =
+                match crate::server::command_expansion::expand_wire_command_invocation(
+                    runtime,
+                    &target_cwd,
+                    prompt,
+                    display_prompt,
+                    command_invocation.as_deref(),
+                )
+                .await
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return Ok(Some(rpc_err(request_id, "command_expansion_failed", e)));
+                    }
+                };
+            let prompt = expanded_enq.wire_prompt;
+            let display_prompt = expanded_enq.display_prompt;
+            let effective_qid = queue_id
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("q_{}", Uuid::new_v4().simple()));
             let slash_goal =
                 extract_slash_goal_objective(&badges, display_prompt.as_deref(), &prompt);
             match orch
-                .enqueue_user_prompt(&agent_id, prompt, display_prompt, badges, queue_id)
+                .enqueue_user_prompt(
+                    &agent_id,
+                    prompt,
+                    display_prompt,
+                    badges,
+                    Some(effective_qid.clone()),
+                )
                 .await
             {
                 Ok(()) => {
                     orch.clear_live_composer_draft_with_options(session_id, &agent_id, false, true);
-                    handle_post_prompt_goal(runtime, &agent_id, slash_goal).await;
+                    let aid_post_q = agent_id.clone();
+                    let qid_chk = effective_qid;
+                    let parked_in_queue =
+                        run_blocking_store(&runtime.store, move |s| s.get_agent(&aid_post_q))
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some_and(|ag| {
+                                ag.queued_prompts.iter().any(|q| q.queue_id == qid_chk)
+                            });
+                    if !parked_in_queue {
+                        handle_post_prompt_goal(runtime, &agent_id, slash_goal).await;
+                    }
                     Some(WireMessage::Ack { request_id })
                 }
                 Err(e) => Some(rpc_err(request_id, "enqueue_prompt_failed", e)),
@@ -762,6 +879,9 @@ pub(crate) async fn handle_wire_rpc_agents_and_prompts(
                 Ok(()) => {
                     if !preserve_queue {
                         runtime.goals.on_agent_interrupted(&agent_id).await;
+                        if !orch.has_pending_human_gates(&agent_id).await {
+                            orch.restore_slash_plan_mode_if_active(&agent_id).await;
+                        }
                     }
                     Some(WireMessage::Ack { request_id })
                 }

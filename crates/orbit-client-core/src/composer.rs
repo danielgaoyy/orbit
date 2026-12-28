@@ -9,9 +9,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::stage::basename_of_path;
 
+pub mod command_kernel;
 mod mentions;
 mod slash_commands;
 
+pub use command_kernel::{
+    CommandCatalogQuery, ResolveSlashInputRequest, ResolvedSlashPlanView, RuntimeMcpPromptInput,
+    RuntimeProviderCommandInput, SlashCommandDescriptorView, query_slash_commands,
+    resolve_slash_input,
+};
 pub use mentions::{
     MentionCandidateView, PathRuleMentionInput, WorkspacePeerMentionInput, rank_mention_candidates,
     rank_mention_candidates_with_peers, rank_mention_candidates_with_peers_and_rules,
@@ -431,8 +437,24 @@ pub(crate) fn compose_prompt_with_diff<'a>(
     req: &ComposePromptRequest,
     fallback_diff: impl Fn(bool) -> Option<&'a str>,
 ) -> ComposedPromptView {
+    compose_prompt_inner(req, fallback_diff, true)
+}
+
+pub(crate) fn compose_prompt_literal_with_diff<'a>(
+    req: &ComposePromptRequest,
+    fallback_diff: impl Fn(bool) -> Option<&'a str>,
+) -> ComposedPromptView {
+    compose_prompt_inner(req, fallback_diff, false)
+}
+
+fn compose_prompt_inner<'a>(
+    req: &ComposePromptRequest,
+    fallback_diff: impl Fn(bool) -> Option<&'a str>,
+    parse_leading_slash: bool,
+) -> ComposedPromptView {
     let raw_trimmed = req.raw_text.trim();
-    if req.explicit_directive.is_none()
+    if parse_leading_slash
+        && req.explicit_directive.is_none()
         && let Some(fork_cmd) = parse_leading_fork_command(raw_trimmed)
     {
         return ComposedPromptView {
@@ -451,7 +473,8 @@ pub(crate) fn compose_prompt_with_diff<'a>(
             is_empty: false,
         };
     }
-    if req.explicit_directive.is_none()
+    if parse_leading_slash
+        && req.explicit_directive.is_none()
         && let Some(action) = parse_fast_mode_slash_command(raw_trimmed)
     {
         return ComposedPromptView {
@@ -470,7 +493,8 @@ pub(crate) fn compose_prompt_with_diff<'a>(
             is_empty: false,
         };
     }
-    if req.explicit_directive.is_none()
+    if parse_leading_slash
+        && req.explicit_directive.is_none()
         && let Some(btw_q) = parse_leading_btw_question(raw_trimmed)
     {
         return ComposedPromptView {
@@ -490,12 +514,17 @@ pub(crate) fn compose_prompt_with_diff<'a>(
         };
     }
 
-    let (parsed_dir, clean_user_text) = if req.explicit_directive.is_some() {
+    let (parsed_dir, clean_user_text) = if !parse_leading_slash || req.explicit_directive.is_some()
+    {
         (None, raw_trimmed.to_string())
     } else {
         parse_leading_slash_directive(raw_trimmed)
     };
-    let effective_directive = req.explicit_directive.or(parsed_dir);
+    let effective_directive = if parse_leading_slash {
+        req.explicit_directive.or(parsed_dir)
+    } else {
+        None
+    };
 
     if effective_directive == Some(SlashDirective::Compact) {
         let badges = vec![PromptBadge {
@@ -504,15 +533,15 @@ pub(crate) fn compose_prompt_with_diff<'a>(
             path: None,
         }];
         let wire_prompt = match req.provider {
-            ProviderKind::ClaudeCode | ProviderKind::Antigravity => {
+            ProviderKind::ClaudeCode
+            | ProviderKind::Antigravity
+            | ProviderKind::Codex
+            | ProviderKind::Pi => {
                 if clean_user_text.is_empty() {
                     "/compact".to_string()
                 } else {
                     format!("/compact {clean_user_text}")
                 }
-            }
-            ProviderKind::Codex | ProviderKind::Pi if clean_user_text.is_empty() => {
-                "/compact".to_string()
             }
             _ => {
                 let instr = build_workflow_instruction(SlashDirective::Compact);

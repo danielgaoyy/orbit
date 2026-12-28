@@ -2,6 +2,187 @@
 
 use super::*;
 
+fn infer_project_cwd_from_managed_skills(
+    skills: &[orbit_protocol::ManagedSkillRecord],
+) -> Option<String> {
+    for sk in skills {
+        let p = sk.path.replace('\\', "/");
+        for marker in [
+            "/.orbit/",
+            "/.claude/",
+            "/.cursor/",
+            "/.windsurf/",
+            "/.github/",
+            "/.opencode/",
+            "/.agents/",
+        ] {
+            if let Some((prefix, _)) = p.split_once(marker)
+                && !prefix.trim().is_empty()
+            {
+                return Some(prefix.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn project_mcp_matches_cwd(source_path: &str, active_cwd: Option<&str>) -> bool {
+    let Some(raw_cwd) = active_cwd
+        .map(str::trim)
+        .filter(|c| !c.is_empty() && *c != "~")
+    else {
+        return false;
+    };
+    let norm_source = source_path.trim().replace('\\', "/");
+    let Some(parent_dir) = std::path::Path::new(&norm_source)
+        .parent()
+        .and_then(|p| p.to_str())
+        .map(|s| s.trim_end_matches('/'))
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let norm_cwd = raw_cwd.replace('\\', "/");
+    let norm_cwd = norm_cwd.trim_end_matches('/');
+    norm_cwd == parent_dir
+        || norm_cwd
+            .strip_prefix(parent_dir)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn collect_cached_mcp_prompts(
+    servers: &[orbit_protocol::ExternalMcpServerRecord],
+    active_cwd: Option<&str>,
+) -> Vec<crate::composer::RuntimeMcpPromptInput> {
+    let mut out = Vec::new();
+    for srv in servers {
+        if !srv.enabled {
+            continue;
+        }
+        if srv.scope == orbit_protocol::McpServerScope::ProjectDotMcp
+            && !project_mcp_matches_cwd(&srv.source_path, active_cwd)
+        {
+            continue;
+        }
+        let Some(ref probe) = srv.last_probe else {
+            continue;
+        };
+        if !probe.ok {
+            continue;
+        }
+        for p in &probe.prompts {
+            let pname = p.name.trim();
+            if pname.is_empty() {
+                continue;
+            }
+            out.push(crate::composer::RuntimeMcpPromptInput {
+                server_name: srv.name.clone(),
+                prompt_name: pname.to_string(),
+                description: p.description.clone(),
+                argument_hint: p.argument_hint.clone(),
+            });
+        }
+    }
+    out
+}
+
+fn collect_cached_provider_commands(
+    h: &HostMemoryState,
+    provider: Option<ProviderKind>,
+    active_agent_id: Option<&str>,
+    acp_agent_id: Option<&str>,
+) -> Vec<crate::composer::RuntimeProviderCommandInput> {
+    let target_agent_id = active_agent_id.map(str::trim).filter(|s| !s.is_empty());
+    let mut target_acp_id = acp_agent_id.map(str::trim).filter(|s| !s.is_empty());
+    if target_acp_id.is_none()
+        && let Some(aid) = target_agent_id
+        && let Some(ag) = h.agents.get(aid)
+    {
+        target_acp_id = ag
+            .acp_agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+    }
+    let inferred_single_acp: Option<&str> = if provider == Some(ProviderKind::Acp)
+        && target_agent_id.is_none()
+        && target_acp_id.is_none()
+    {
+        let mut distinct = HashSet::new();
+        for ag in h.agents.values() {
+            if ag.archived_at.is_none() && ag.provider == ProviderKind::Acp {
+                distinct.insert(ag.acp_agent_id.as_deref().unwrap_or(""));
+            }
+        }
+        if distinct.len() == 1 {
+            distinct.into_iter().next().filter(|s| !s.is_empty())
+        } else {
+            return Vec::new();
+        }
+    } else {
+        None
+    };
+    let effective_acp_id = target_acp_id.or(inferred_single_acp);
+
+    let mut candidates: Vec<&AgentSummary> = h
+        .agents
+        .values()
+        .filter(|ag| {
+            if ag.archived_at.is_some() {
+                return false;
+            }
+            if let Some(target_prov) = provider
+                && ag.provider != target_prov
+            {
+                return false;
+            }
+            if provider == Some(ProviderKind::Acp) {
+                if let Some(expected_acp) = effective_acp_id {
+                    return ag.acp_agent_id.as_deref() == Some(expected_acp);
+                }
+                if let Some(aid) = target_agent_id {
+                    return ag.agent_id == aid;
+                }
+                return false;
+            }
+            true
+        })
+        .collect();
+
+    candidates.sort_by(|a, b| {
+        let a_exact = Some(a.agent_id.as_str()) == target_agent_id;
+        let b_exact = Some(b.agent_id.as_str()) == target_agent_id;
+        b_exact
+            .cmp(&a_exact)
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| a.agent_id.cmp(&b.agent_id))
+    });
+
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for ag in candidates {
+        let Some(raw) = ag.labels.get(orbit_protocol::LABEL_PROVIDER_SLASH_COMMANDS) else {
+            continue;
+        };
+        let Ok(cmds) = serde_json::from_str::<Vec<orbit_protocol::ProviderSlashCommand>>(raw)
+        else {
+            continue;
+        };
+        for cmd in cmds {
+            let clean = cmd.name.trim().trim_start_matches('/').trim();
+            if clean.is_empty() || !seen.insert(clean.to_ascii_lowercase()) {
+                continue;
+            }
+            out.push(crate::composer::RuntimeProviderCommandInput {
+                name: clean.to_string(),
+                description: cmd.description,
+                argument_hint: cmd.argument_hint,
+            });
+        }
+    }
+    out
+}
+
 impl OrbitAppCore {
     pub fn create_session(self: &Arc<Self>, req: crate::contract::CreateSessionRequest) -> String {
         self.create_agent_with_config(CreateAgentRequest {
@@ -22,6 +203,7 @@ impl OrbitAppCore {
             handle: req.handle,
             auto_cluster: req.auto_cluster,
             account_slot_id: req.account_slot_id,
+            command_invocation: req.command_invocation,
         })
     }
 
@@ -92,6 +274,94 @@ impl OrbitAppCore {
             Some(self.git_review(hid, cwd, None).raw_diff)
         });
         crate::composer::compose_prompt_with_diff(req, |_| fallback_diff.as_deref())
+    }
+
+    pub fn query_slash_commands(
+        &self,
+        mut req: crate::composer::CommandCatalogQuery,
+    ) -> Vec<crate::composer::SlashCommandDescriptorView> {
+        if let Some(hid) = req.host_id.as_deref().filter(|id| !id.is_empty())
+            && let Ok(guard) = self.hosts.read()
+            && let Some(h) = guard.get(hid)
+        {
+            req.supports_command_kernel_v2 |= h.supports_command_kernel_v2;
+            if req.managed_skills.is_empty() && !h.managed_skills.is_empty() {
+                req.managed_skills = h.managed_skills.clone();
+            }
+            let effective_cwd = req
+                .cwd
+                .clone()
+                .or_else(|| {
+                    req.agent_id
+                        .as_deref()
+                        .and_then(|aid| h.agents.get(aid))
+                        .map(|ag| ag.cwd.clone())
+                })
+                .or_else(|| infer_project_cwd_from_managed_skills(&req.managed_skills));
+            if req.mcp_prompts.is_empty() && !h.external_mcp_servers.is_empty() {
+                req.mcp_prompts =
+                    collect_cached_mcp_prompts(&h.external_mcp_servers, effective_cwd.as_deref());
+            }
+            if req.provider_commands.is_empty() {
+                req.provider_commands = collect_cached_provider_commands(
+                    h,
+                    req.provider,
+                    req.agent_id.as_deref(),
+                    req.acp_agent_id.as_deref(),
+                );
+            }
+        }
+        crate::composer::query_slash_commands(&req)
+    }
+
+    pub fn resolve_slash_input(
+        &self,
+        mut req: crate::composer::ResolveSlashInputRequest,
+    ) -> crate::composer::ResolvedSlashPlanView {
+        if let Some(hid) = req.host_id.as_deref().filter(|id| !id.is_empty())
+            && let Ok(guard) = self.hosts.read()
+            && let Some(h) = guard.get(hid)
+        {
+            req.supports_command_kernel_v2 |= h.supports_command_kernel_v2;
+            if req.managed_skills.is_empty() && !h.managed_skills.is_empty() {
+                req.managed_skills = h.managed_skills.clone();
+            }
+            let effective_cwd = req
+                .cwd
+                .clone()
+                .or_else(|| {
+                    req.agent_id
+                        .as_deref()
+                        .and_then(|aid| h.agents.get(aid))
+                        .map(|ag| ag.cwd.clone())
+                })
+                .or_else(|| infer_project_cwd_from_managed_skills(&req.managed_skills));
+            if req.mcp_prompts.is_empty() && !h.external_mcp_servers.is_empty() {
+                req.mcp_prompts =
+                    collect_cached_mcp_prompts(&h.external_mcp_servers, effective_cwd.as_deref());
+            }
+            if req.provider_commands.is_empty() {
+                req.provider_commands = collect_cached_provider_commands(
+                    h,
+                    req.provider,
+                    req.agent_id.as_deref(),
+                    req.acp_agent_id.as_deref(),
+                );
+            }
+        }
+        let fallback_diff = std::cell::LazyCell::new(|| {
+            let hid = req.host_id.as_deref().filter(|id| !id.is_empty())?;
+            let cwd = req.cwd.as_deref().filter(|cwd| !cwd.trim().is_empty())?;
+            Some(self.git_review(hid, cwd, None).raw_diff)
+        });
+        crate::composer::command_kernel::resolve_slash_input_with_diff(&req, |_| {
+            fallback_diff.as_deref()
+        })
+    }
+
+    pub fn suggest_workspace_verify_command(&self, host_id: &str, cwd: &str) -> Option<String> {
+        let files = self.workspace_files(host_id, cwd);
+        crate::composer::command_kernel::suggest_verify_command_from_workspace_files(&files)
     }
 
     pub fn rank_mention_candidates(
@@ -334,6 +604,7 @@ impl OrbitAppCore {
             handle: None,
             auto_cluster: None,
             account_slot_id: None,
+            command_invocation: None,
         });
     }
 
@@ -368,6 +639,7 @@ impl OrbitAppCore {
             handle: None,
             auto_cluster: None,
             account_slot_id: None,
+            command_invocation: None,
         })
     }
 
@@ -570,6 +842,7 @@ impl OrbitAppCore {
                 labels: initial_wire_labels,
                 mesh_scope,
                 max_duration_secs: None,
+                command_invocation: req.command_invocation,
             })),
         );
 
@@ -2324,5 +2597,114 @@ mod side_question_coalescer_tests {
             other => panic!("expected coalesced Delta, got {other:?}"),
         }
         assert!(matches!(out[2], SideQuestionStreamEvent::Done { .. }));
+    }
+
+    #[test]
+    fn mcp_prompts_and_acp_provider_commands_respect_workspace_and_harness_scoping() {
+        let srv_global = orbit_protocol::ExternalMcpServerRecord {
+            id: "user:sentry".into(),
+            name: "Sentry".into(),
+            scope: orbit_protocol::McpServerScope::OrbitUser,
+            transport: orbit_protocol::McpTransportKind::Stdio {
+                command: "sentry-mcp".into(),
+                args: Vec::new(),
+            },
+            env_keys: Vec::new(),
+            masked_env: Default::default(),
+            masked_headers: Default::default(),
+            enabled: true,
+            editable: true,
+            source_path: "/home/dev/.orbit/mcp.json".into(),
+            last_probe: Some(orbit_protocol::McpProbeResult {
+                ok: true,
+                server_name: Some("Sentry".into()),
+                server_version: None,
+                protocol_version: None,
+                tools: Vec::new(),
+                prompts: vec![orbit_protocol::McpPromptSummary {
+                    name: "triage".into(),
+                    description: "Triage issue".into(),
+                    argument_hint: None,
+                }],
+                latency_ms: 5,
+                error: None,
+                probed_at_ms: 1,
+            }),
+        };
+        let mut srv_proj_a = srv_global.clone();
+        srv_proj_a.id = "proj:repo-a".into();
+        srv_proj_a.name = "RepoAMcp".into();
+        srv_proj_a.scope = orbit_protocol::McpServerScope::ProjectDotMcp;
+        srv_proj_a.source_path = "/work/repo-a/.mcp.json".into();
+
+        let servers = vec![srv_global, srv_proj_a];
+        let in_a = collect_cached_mcp_prompts(&servers, Some("/work/repo-a/crates/foo"));
+        assert_eq!(in_a.len(), 2);
+        let in_b = collect_cached_mcp_prompts(&servers, Some("/work/repo-b"));
+        assert_eq!(in_b.len(), 1);
+        assert_eq!(in_b[0].server_name, "Sentry");
+
+        let mut host = HostMemoryState::new(SavedHostProfile {
+            host_id: "h1".into(),
+            hostname: "local".into(),
+            custom_name: None,
+            ssh_alias: None,
+            route_mode: HostRouteMode::Auto,
+            remote_daemon_port: 6868,
+            custom_direct_endpoint: None,
+            daemon_pubkey_b64: String::new(),
+            direct_endpoints: Vec::new(),
+            relay_url: None,
+            pairing_secret: String::new(),
+            pairing_secret_updated_at_ms: 0,
+            mesh_participate: true,
+            state: HostConnectionState::OnlineDirect,
+        });
+        let make_acp = |id: &str, acp_id: &str, cmd_name: &str| -> AgentSummary {
+            let mut ag: AgentSummary = serde_json::from_value(serde_json::json!({
+                "agent_id": id,
+                "workspace_id": "ws1",
+                "cwd": "/work/repo-a",
+                "title": id,
+                "provider": "acp",
+                "acp_agent_id": acp_id,
+                "model": null,
+                "mode": "default",
+                "status": { "state": "idle" },
+                "parent_agent_id": null,
+                "latest_seq": 0,
+                "created_at": "2026-12-28T00:00:00Z",
+                "updated_at": "2026-12-28T00:00:00Z"
+            }))
+            .expect("agent summary");
+            ag.labels.insert(
+                orbit_protocol::LABEL_PROVIDER_SLASH_COMMANDS.into(),
+                serde_json::to_string(&vec![orbit_protocol::ProviderSlashCommand {
+                    name: cmd_name.into(),
+                    description: String::new(),
+                    argument_hint: None,
+                }])
+                .expect("provider slash commands json"),
+            );
+            ag
+        };
+        host.agents.insert(
+            "ag_goose".into(),
+            make_acp("ag_goose", "goose", "goose-only"),
+        );
+        host.agents
+            .insert("ag_kiro".into(), make_acp("ag_kiro", "kiro", "kiro-only"));
+
+        let goose_cmds =
+            collect_cached_provider_commands(&host, Some(ProviderKind::Acp), None, Some("goose"));
+        assert_eq!(goose_cmds.len(), 1);
+        assert_eq!(goose_cmds[0].name, "goose-only");
+
+        let unscoped_ambiguous =
+            collect_cached_provider_commands(&host, Some(ProviderKind::Acp), None, None);
+        assert!(
+            unscoped_ambiguous.is_empty(),
+            "distinct ACP harnesses must never cross-pollute when acp_agent_id is omitted"
+        );
     }
 }

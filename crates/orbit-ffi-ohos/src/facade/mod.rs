@@ -88,6 +88,7 @@ macro_rules! ohos_req_blocking_json {
 
 mod automation;
 mod cloud_sync;
+mod command_kernel;
 mod composer;
 mod files_workspace;
 mod fleet;

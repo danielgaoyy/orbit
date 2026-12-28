@@ -472,6 +472,7 @@ pub async fn cmd_run(
                     .mesh_id
                     .and_then(|mid| orbit_protocol::MeshScope::new(mid, Vec::<String>::new())),
                 max_duration_secs: None,
+                command_invocation: None,
             })),
             Duration::from_secs(45),
         )
@@ -563,6 +564,7 @@ pub async fn cmd_send(ctx: &crate::cli::CliCtx, args: SendArgs) -> anyhow::Resul
                 caller_host_id: None,
                 caller_title: None,
                 notify_on_finish,
+                command_invocation: None,
             })),
             Duration::from_secs(35),
         )

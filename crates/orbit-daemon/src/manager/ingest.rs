@@ -435,6 +435,7 @@ impl AgentOrchestrator {
             | DriverEvent::ReattachFrameConflict { .. }
             | DriverEvent::SessionInitialized { .. }
             | DriverEvent::SessionModelsUpdated { .. }
+            | DriverEvent::SessionCommandsUpdated { .. }
             | DriverEvent::SessionTitleUpdated { .. }
             | DriverEvent::ProviderSubagentUpsert(_)
             | DriverEvent::ProviderSubagentTimeline { .. }
@@ -1385,6 +1386,36 @@ impl AgentOrchestrator {
                             let _ = self
                                 .broadcast_tx
                                 .send(DaemonBroadcast::AcpAgentsUpdated(updated_agents));
+                        }
+                    }
+                }
+                self.advance_spill_checkpoint_if_needed(agent_id, spill_checkpoint)
+                    .await?;
+                Ok(None)
+            }
+            DriverEvent::SessionCommandsUpdated { commands } => {
+                if !commands.is_empty() {
+                    let capped: Vec<orbit_protocol::ProviderSlashCommand> =
+                        commands.into_iter().take(64).collect();
+                    if let Ok(encoded) = serde_json::to_string(&capped)
+                        && encoded.len() <= 16 * 1024
+                    {
+                        let aid_cmds = agent_id.to_string();
+                        if let Ok(Some(updated)) = self
+                            .with_store(move |s| {
+                                s.set_agent_system_label(
+                                    &aid_cmds,
+                                    orbit_protocol::LABEL_PROVIDER_SLASH_COMMANDS,
+                                    Some(&encoded),
+                                )
+                                .ok()
+                                .flatten()
+                            })
+                            .await
+                        {
+                            let _ = self
+                                .broadcast_tx
+                                .send(DaemonBroadcast::AgentUpdated(updated));
                         }
                     }
                 }
@@ -3928,6 +3959,41 @@ impl AgentOrchestrator {
                     .broadcast_tx
                     .send(DaemonBroadcast::AgentUpdated(refreshed));
             }
+            if orbit_protocol::badges_require_plan_mode(&next_item.badges)
+                && let Err(e) = mgr.enter_slash_plan_mode(&agent_id).await
+            {
+                drop(switch_guard);
+                tracing::warn!(
+                    agent_id = %agent_id,
+                    queue_id = %next_item.queue_id,
+                    error = %e,
+                    "Failed locking Plan mode before draining queued /plan prompt; re-queuing at front"
+                );
+                let aid_requeue = agent_id.clone();
+                let restore_item = next_item;
+                let restored_opt = {
+                    let queue_lock = mgr.agent_queue_lock(&agent_id).await;
+                    let _queue_guard = queue_lock.lock().await;
+                    mgr.with_store(move |s| {
+                        let _ = s.requeue_agent_prompt_front(&aid_requeue, &restore_item);
+                        s.get_agent(&aid_requeue).ok().flatten()
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                };
+                if let Some(restored_ag) = restored_opt {
+                    let _ = mgr
+                        .broadcast_tx
+                        .send(DaemonBroadcast::AgentUpdated(restored_ag));
+                }
+                return;
+            }
+            let drained_slash_goal = crate::server::session::extract_slash_goal_objective(
+                &next_item.badges,
+                Some(&next_item.display_prompt),
+                &checked_prompt,
+            );
             let dispatch_res = mgr
                 .dispatch_user_prompt_with_handoff(
                     &agent_id,
@@ -3942,6 +4008,11 @@ impl AgentOrchestrator {
                 )
                 .await;
             drop(switch_guard);
+            if dispatch_res.is_ok()
+                && let Some(goal_obj) = drained_slash_goal
+            {
+                mgr.activate_slash_goal_if_needed(&agent_id, goal_obj).await;
+            }
             if let Err(e) = dispatch_res {
                 tracing::warn!(
                     agent_id = %agent_id,

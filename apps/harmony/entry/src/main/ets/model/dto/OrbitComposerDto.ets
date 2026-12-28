@@ -82,6 +82,7 @@ export interface CreateSessionRequestDto {
   handle: string | null;
   auto_cluster: boolean | null;
   account_slot_id?: string | null;
+  command_invocation?: Object | null;
 }
 
 export interface ForkTargetDto {
@@ -127,6 +128,92 @@ export interface SendPromptWithBehaviorRequestDto {
   badges_json?: string | null;
   behavior: 'steer' | 'queue' | 'interrupt';
   message_id?: string | null;
+  command_invocation?: Object | null;
+}
+
+export interface CommandCatalogQueryDto {
+  host_id?: string | null;
+  query?: string;
+  platform?: string;
+  is_draft_session?: boolean;
+  provider?: string | null;
+  model?: string | null;
+  active_mode?: string | null;
+  fast_mode_enabled?: boolean;
+  supports_command_kernel_v2?: boolean;
+  managed_skills?: Object[];
+}
+
+export interface SlashCommandDescriptorDto {
+  id: string;
+  command: string;
+  insert_text: string;
+  label: string;
+  description: string;
+  argument_hint: string | null;
+  category: string;
+  tier: string;
+  source: string;
+  source_badge: string | null;
+  action_kind: string;
+  icon_key: string;
+  shortcut_key: string | null;
+  keywords: string[];
+  aliases: string[];
+  is_active: boolean;
+  available_in_draft: boolean;
+  disabled_reason: string | null;
+  skill_id: string | null;
+}
+
+export interface ResolveSlashInputRequestDto {
+  host_id?: string | null;
+  cwd?: string | null;
+  raw_text: string;
+  contexts?: ComposerContextInputDto[];
+  quotes?: ComposerQuoteInputDto[];
+  pastes?: Object[];
+  platform?: string;
+  is_draft_session?: boolean;
+  is_from_human?: boolean;
+  provider?: string | null;
+  active_mode?: string | null;
+  fast_mode_enabled?: boolean;
+  supports_command_kernel_v2?: boolean;
+  managed_skills?: Object[];
+}
+
+export interface ResolvedSlashPlanDto {
+  kind: string;
+  leading_command?: string | null;
+  subaction?: string | null;
+  wire_prompt: string;
+  display_prompt: string;
+  badges: PromptBadgeDto[];
+  command_invocation?: Object | null;
+  effective_mode_override?: string | null;
+  force_queue_if_busy_non_plan?: boolean;
+  target_mode?: string | null;
+  target_model?: string | null;
+  target_effort?: string | null;
+  fast_mode_enabled?: boolean | null;
+  argument_text: string;
+  focus?: string | null;
+  follow_up_prompt?: string | null;
+  fork_worktree: boolean;
+  fork_branch?: string | null;
+  rewind_steps?: number | null;
+  cron_expr?: string | null;
+  loop_prompt?: string | null;
+  max_runs?: number | null;
+  interval_label?: string | null;
+  duration_secs?: number | null;
+  monitor_note?: string | null;
+  panel?: string | null;
+  terminal_command?: string | null;
+  browser_url?: string | null;
+  diff_staged?: boolean;
+  error_message?: string | null;
 }
 
 export interface UpdateAgentRequestDto {
@@ -415,6 +502,7 @@ export interface QueuedPromptItem {
   quotedSnippets: QuotedDiffSnippet[];
   stagedAttachments: ComposerAttachmentItem[];
   inlineMentions: InlineMentionRegistration[];
+  commandInvocationJson?: string | null;
   createdAtMs: number;
 }
 

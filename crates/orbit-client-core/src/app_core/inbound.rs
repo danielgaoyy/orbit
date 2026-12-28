@@ -214,6 +214,7 @@ impl OrbitAppCore {
                     state.supports_rich_side_sessions = host.supports_rich_side_sessions;
                     state.supports_media_preview = host.supports_media_preview;
                     state.supports_cli_install = host.supports_cli_install;
+                    state.supports_command_kernel_v2 = host.supports_command_kernel_v2;
                     state.os_arch = Some(format!("{} / {}", host.os, host.arch));
                     state.available_providers = host.available_providers;
                     if state.is_local {
@@ -1076,6 +1077,28 @@ impl OrbitAppCore {
                     state.orchestration_skills = skills;
                     notify_host = true;
                 }
+                WireMessage::ExternalMcpServersSnapshot {
+                    request_id,
+                    servers,
+                } => {
+                    state.external_mcp_servers = servers.clone();
+                    state.pending_rpcs.resolve_with(request_id, || servers);
+                }
+                WireMessage::ExternalMcpProbeResponse {
+                    request_id,
+                    server_id,
+                    result,
+                } => {
+                    let probe_res = *result;
+                    if let Some(srv) = state
+                        .external_mcp_servers
+                        .iter_mut()
+                        .find(|s| s.id == server_id)
+                    {
+                        srv.last_probe = Some(probe_res.clone());
+                    }
+                    state.pending_rpcs.resolve_with(request_id, || probe_res);
+                }
                 WireMessage::ManagedSkillsSnapshot { request_id, skills } => {
                     if let Some((req_cwd, tx)) =
                         state.pending_managed_skills_lists.remove(&request_id)
@@ -1187,6 +1210,7 @@ impl OrbitAppCore {
                     checkpoint_kind,
                     files,
                     external_conflicts,
+                    safety_warnings,
                 } => {
                     state.pending_rpcs.resolve_with(request_id, || {
                         let mapped_files: Vec<crate::contract::RewindPreviewFileView> = files
@@ -1216,6 +1240,7 @@ impl OrbitAppCore {
                             checkpoint_kind,
                             files: mapped_files,
                             external_conflicts,
+                            safety_warnings: safety_warnings.map(|b| *b),
                         }
                     });
                 }

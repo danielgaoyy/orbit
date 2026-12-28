@@ -2711,7 +2711,21 @@ impl AgentOrchestrator {
                     let _ = self
                         .broadcast_tx
                         .send(DaemonBroadcast::TimelineLive(resolved_event.into()));
-                    if let Some(updated) = post_updated {
+                    if is_approve_build {
+                        let aid_clr = rec.agent_id.clone();
+                        let cleared = self
+                            .try_store(move |s| {
+                                s.set_agent_pre_plan_state(&aid_clr, None, Some(false))
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                        if let Some(updated) = cleared.or(post_updated) {
+                            let _ = self
+                                .broadcast_tx
+                                .send(DaemonBroadcast::AgentUpdated(updated));
+                        }
+                    } else if let Some(updated) = post_updated {
                         let _ = self
                             .broadcast_tx
                             .send(DaemonBroadcast::AgentUpdated(updated));
@@ -2936,6 +2950,12 @@ impl AgentOrchestrator {
                 self.slots
                     .with_existing_state_mut(agent_id, |st| st.pre_plan_mode.take())
                     .flatten()
+                    .or_else(|| {
+                        agent
+                            .labels
+                            .get(orbit_protocol::LABEL_PRE_PLAN_MODE)
+                            .and_then(|raw| serde_json::from_str::<SessionMode>(raw).ok())
+                    })
                     .filter(|m| !matches!(m, SessionMode::Plan))
             } else {
                 None

@@ -36,6 +36,11 @@ import {
   resolveSupportedEffortForModel,
 } from "@/lib/model-catalog";
 import {
+  dispatchOpenComposerModelPicker,
+  dispatchOpenStageRewindDialog,
+  dispatchSlashCommandDialog,
+} from "@/lib/slash-dialog-events";
+import {
   projectAccountSlotKey,
   resolveEffectiveDraftAccount,
   resolveProjectAccountSlotId,
@@ -53,6 +58,7 @@ import {
   type ProviderKind,
   type ReasoningEffort,
   type SessionMode,
+  type SlashCommandInvocation,
   type SlashDirective,
   type StageTurnView,
   type TimelineItemView,
@@ -2251,9 +2257,14 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
           }
         }
       }
-      const needsWorkingDiff =
+      const supportsCommandKernelV2 = Boolean(
+        getState().hostDetails[submitTarget.hostId]?.host.supports_command_kernel_v2,
+      );
+      const isReviewDraft =
         storedDirective === "review" ||
-        (!storedDirective && /^\/review(?:\s|$)/i.test(rawDraft)) ||
+        (!storedDirective && /^\/review(?:\s|$)/i.test(rawDraft));
+      const needsWorkingDiff =
+        (!supportsCommandKernelV2 && isReviewDraft) ||
         mergedContexts.some((c) => c.kind === "git_diff" && !c.staged);
       const needsStagedDiff = mergedContexts.some((c) => c.kind === "git_diff" && c.staged);
 
@@ -2261,40 +2272,12 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
       let stagedDiffText: string | null = null;
       let customCommandBadge: PromptBadge | null = null;
       let customCommandDisplayText: string | null = null;
+      let resolvedCommandInvocation: SlashCommandInvocation | null = null;
+      let effectiveModeOverride: SessionMode | null = null;
+      let forceQueueIfBusyNonPlan = false;
+      let resolvedLeadingCommand: string | null = null;
       let composed: Awaited<ReturnType<typeof orbitIpc.composePrompt>>;
       try {
-        // Expand `.claude/commands/**/*.md` custom slash command with `$ARGUMENTS` substitution
-        let effectiveRawText = rawDraft;
-        if (!storedDirective && rawDraft.startsWith("/")) {
-          const cmdMatch = /^\/([a-z0-9][a-z0-9_:-]{0,63})(?:\s+([\s\S]*))?$/i.exec(rawDraft);
-          if (cmdMatch) {
-            const cmdSlugLower = cmdMatch[1].toLowerCase();
-            const cmdArgs = (cmdMatch[2] ?? "").trim();
-            const hostSkills = getState().hostDetails[submitTarget.hostId]?.managed_skills ?? [];
-            const matchedCmd = hostSkills.find(
-              (s) => s.is_command && s.enabled && s.slug.toLowerCase() === cmdSlugLower,
-            );
-            if (matchedCmd) {
-              const scopedCwd = cwd && cwd !== "~" ? cwd : null;
-              const cmdContent = await orbitIpc.readManagedSkill(
-                submitTarget.hostId,
-                matchedCmd.id,
-                scopedCwd,
-              );
-              const expanded = expandClaudeCommandArguments(cmdContent.content, cmdArgs);
-              if (expanded) {
-                effectiveRawText = expanded;
-                customCommandBadge = {
-                  kind: "command",
-                  label: `/${matchedCmd.slug}`,
-                  path: null,
-                };
-                customCommandDisplayText = cmdArgs;
-              }
-            }
-          }
-        }
-
         if (needsWorkingDiff) {
           await orbitIpc.fetchGitDiff(submitTarget.hostId, cwd, null, false);
           const gr = await orbitIpc.getGitReview(submitTarget.hostId, cwd, null);
@@ -2307,7 +2290,8 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
         }
 
         const providerForCompose: ProviderKind = submitTarget.providerForCompose;
-
+        const hostDetailNow = getState().hostDetails[submitTarget.hostId];
+        const hostSkills = hostDetailNow?.managed_skills ?? [];
         const nonSkillContexts = mergedContexts.filter((c) => c.kind !== "skill");
 
         const contextInputs: ComposerContextInput[] = [];
@@ -2414,24 +2398,688 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
           }
         }
 
-        composed = await orbitIpc.composePrompt({
-          provider: providerForCompose,
-          raw_text: effectiveRawText,
-          explicit_directive: storedDirective,
-          host_id: submitTarget.hostId,
-          cwd,
-          contexts: contextInputs,
-          quotes: quotes.map((q) => ({
-            path: q.path,
-            line_number: q.lineNumber,
-            code: q.code,
-          })),
-          pastes: pastes.map((p) => ({
-            label: p.label,
-            filename: p.filename ?? null,
-            content: p.content,
-          })),
-        });
+        const mappedQuotes = quotes.map((q) => ({
+          path: q.path,
+          line_number: q.lineNumber,
+          code: q.code,
+        }));
+        const mappedPastes = pastes.map((p) => ({
+          label: p.label,
+          filename: p.filename ?? null,
+          content: p.content,
+        }));
+
+        const trimmedSlashCandidate = rawDraft.trimStart();
+        if (storedDirective !== null || trimmedSlashCandidate.startsWith("/")) {
+          const slashRawText = storedDirective
+            ? `/${storedDirective}${rawDraft.trim() ? ` ${rawDraft}` : ""}`
+            : rawDraft;
+          const plan = await orbitIpc.resolveSlashInput({
+            host_id: submitTarget.hostId,
+            cwd,
+            agent_id: submitTarget.isDraftNewSession ? null : submitTarget.agentId,
+            acp_agent_id:
+              providerForCompose === "acp"
+                ? initialActiveAgent
+                  ? (initialActiveAgent.acp_agent_id ?? null)
+                  : submitTarget.draftAcpAgentId
+                : null,
+            raw_text: slashRawText,
+            contexts: contextInputs,
+            quotes: mappedQuotes,
+            pastes: mappedPastes,
+            platform: "desktop",
+            is_draft_session: submitTarget.isDraftNewSession,
+            is_from_human: true,
+            provider: providerForCompose,
+            active_mode: initialActiveAgent ? initialActiveAgent.mode : submitTarget.draftMode,
+            fast_mode_enabled: Boolean(
+              initialActiveAgent ? initialActiveAgent.fast_mode : submitTarget.draftFastMode,
+            ),
+            supports_command_kernel_v2: supportsCommandKernelV2,
+            managed_skills: hostSkills,
+          });
+
+          const isStillOnSubmitOriginNow = () =>
+            getState().selectedHostId === submitTarget.hostId &&
+            (getState().isDraftNewSession || !getState().selectedAgentId) ===
+              submitTarget.isDraftNewSession &&
+            (submitTarget.isDraftNewSession || getState().selectedAgentId === submitTarget.agentId);
+
+          if (plan.kind === "error") {
+            notifyToast(plan.error_message || translateGlobal("common.actionFailed"));
+            return;
+          }
+
+          if (plan.kind === "open_goal_panel") {
+            const activeGoal = selectActiveGoalForAgent(hostDetailNow, submitTarget.agentId);
+            const sub = plan.subaction ?? "open";
+            if (sub === "stop" || sub === "pause" || sub === "resume") {
+              clearScopeDraft(submitTarget.scopeKey, true);
+              if (!activeGoal) {
+                notifyToast(translateGlobal("composer.toastNoActiveGoal"));
+                return;
+              }
+              const act = sub === "stop" ? "cancel" : sub;
+              void ctx.actions.controlGoalRun(submitTarget.hostId, activeGoal.goal_id, act);
+              return;
+            }
+            if (activeGoal) {
+              clearScopeDraft(submitTarget.scopeKey, true);
+              ctx.actions.openGoalEditDialog(submitTarget.hostId, activeGoal);
+              return;
+            }
+            notifyToast(translateGlobal("composer.toastGoalObjectiveRequired"));
+            ctx.actions.focusComposer();
+            return;
+          }
+
+          if (plan.kind === "set_mode") {
+            clearScopeDraft(submitTarget.scopeKey, true);
+            if (!plan.target_mode) {
+              ctx.actions.openSettings("permissions");
+              return;
+            }
+            const nextMode = plan.target_mode;
+            const toast = translateGlobal("composer.modeSwitchedToast", {
+              mode: modeLabel(nextMode, translateGlobal),
+            });
+            if (submitTarget.isDraftNewSession || !submitTarget.agentId) {
+              ctx.actions.setDraftConfig({ mode: nextMode });
+              notifyToast(toast);
+            } else {
+              await orbitIpc.setSessionMode(submitTarget.hostId, submitTarget.agentId, nextMode);
+              notifyToast(toast);
+            }
+            return;
+          }
+
+          if (plan.kind === "set_model") {
+            const desired = (plan.target_model ?? "").trim();
+            if (!desired) {
+              clearScopeDraft(submitTarget.scopeKey, true);
+              if (isStillOnSubmitOriginNow()) {
+                dispatchOpenComposerModelPicker();
+              } else {
+                ctx.actions.openSettings("agents");
+              }
+              return;
+            }
+            const cat = getCatalogForProvider(
+              hostDetailNow?.provider_catalogs,
+              providerForCompose,
+            );
+            const qLower = desired.toLowerCase();
+            const matched =
+              cat.models.find((m) => m.id.toLowerCase() === qLower) ??
+              cat.models.find((m) => m.label.toLowerCase() === qLower) ??
+              cat.models.find(
+                (m) =>
+                  m.id.toLowerCase().includes(qLower) ||
+                  m.label.toLowerCase().includes(qLower),
+              );
+            const targetModelId = matched?.id ?? desired;
+            if (cat.models.length > 0 && !matched && providerForCompose !== "acp") {
+              notifyToast(
+                translateGlobal("composer.toastModelNotFound", { query: desired }),
+              );
+              return;
+            }
+            clearScopeDraft(submitTarget.scopeKey, true);
+            if (submitTarget.isDraftNewSession || !submitTarget.agentId) {
+              ctx.actions.setDraftConfig({ model: targetModelId });
+            } else {
+              const curEffort = initialActiveAgent?.effort ?? submitTarget.draftEffort;
+              await orbitIpc.setAgentConfig(
+                submitTarget.hostId,
+                submitTarget.agentId,
+                targetModelId,
+                curEffort,
+              );
+            }
+            notifyToast(
+              translateGlobal("composer.toastModelSwitched", {
+                model: matched?.label ?? targetModelId,
+              }),
+            );
+            return;
+          }
+
+          if (plan.kind === "set_effort") {
+            if (!plan.target_effort) {
+              clearScopeDraft(submitTarget.scopeKey, true);
+              if (isStillOnSubmitOriginNow()) {
+                dispatchOpenComposerModelPicker();
+              } else {
+                ctx.actions.openSettings("agents");
+              }
+              return;
+            }
+            clearScopeDraft(submitTarget.scopeKey, true);
+            if (submitTarget.isDraftNewSession || !submitTarget.agentId) {
+              ctx.actions.setDraftConfig({ effort: plan.target_effort });
+            } else {
+              const curModel =
+                initialActiveAgent?.model ??
+                submitTarget.draftModels[providerForCompose] ??
+                null;
+              await orbitIpc.setAgentConfig(
+                submitTarget.hostId,
+                submitTarget.agentId,
+                curModel,
+                plan.target_effort,
+              );
+            }
+            notifyToast(
+              translateGlobal("composer.toastEffortSwitched", { effort: plan.target_effort }),
+            );
+            return;
+          }
+
+          if (plan.kind === "set_fast_mode") {
+            clearScopeDraft(submitTarget.scopeKey, true);
+            const act =
+              plan.fast_mode_enabled === true
+                ? "enable"
+                : plan.fast_mode_enabled === false
+                  ? "disable"
+                  : "toggle";
+            if (isStillOnSubmitOriginNow()) ctx.actions.toggleActiveFastMode(act);
+            return;
+          }
+
+          if (plan.kind === "ask_btw") {
+            clearScopeDraft(submitTarget.scopeKey);
+            const questionText = plan.argument_text.trim();
+            const opened = isStillOnSubmitOriginNow()
+              ? ctx.actions.openSideQuestionTab({
+                  newThread: true,
+                  title: formatSideQuestionTabTitle(questionText),
+                  skipWarm: Boolean(questionText),
+                  source: "user",
+                })
+              : (() => {
+                  const threadKey = createSideQuestionThreadKey();
+                  return {
+                    threadKey,
+                    scopeKey: sideQuestionStateScopeKey(submitTarget.scopeKey, threadKey),
+                  };
+                })();
+            if (questionText) {
+              void ctx.actions.submitSideQuestion(questionText, {
+                hostId: submitTarget.hostId,
+                scopeKey: opened.scopeKey,
+                threadKey: opened.threadKey,
+                isDraftNewSession: submitTarget.isDraftNewSession,
+                agentId: submitTarget.agentId,
+                workspaceCwd: submitTarget.workspaceCwd,
+                draftProvider: submitTarget.draftProvider,
+                draftAcpAgentId: submitTarget.draftAcpAgentId,
+                draftModels: submitTarget.draftModels,
+                forceFreshFork: true,
+              });
+            }
+            return;
+          }
+
+          if (plan.kind === "fork") {
+            if (submitTarget.isDraftNewSession || !submitTarget.agentId) {
+              notifyToast(translateGlobal("composer.toastSessionRequiredFork"));
+              return;
+            }
+            clearScopeDraft(submitTarget.scopeKey, true);
+            void ctx.actions.forkAgent({
+              hostId: submitTarget.hostId,
+              sourceAgentId: submitTarget.agentId,
+              worktree: Boolean(plan.fork_worktree),
+              branch: plan.fork_branch ?? undefined,
+              initialPrompt: plan.follow_up_prompt ?? undefined,
+            });
+            return;
+          }
+
+          if (plan.kind === "rewind") {
+            if (submitTarget.isDraftNewSession || !submitTarget.agentId) {
+              notifyToast(translateGlobal("composer.toastSessionRequiredRewind"));
+              return;
+            }
+            const stageTurns =
+              getState().stages[`${submitTarget.hostId}::${submitTarget.agentId}`]?.turns ?? [];
+            if (stageTurns.length === 0) {
+              notifyToast(translateGlobal("composer.toastRewindNoTurns"));
+              return;
+            }
+            const steps = Math.max(1, Math.min(stageTurns.length, plan.rewind_steps ?? 1));
+            const targetTurn = stageTurns[Math.max(0, stageTurns.length - steps)];
+            if (!targetTurn) {
+              notifyToast(translateGlobal("composer.toastRewindNoTurns"));
+              return;
+            }
+            clearScopeDraft(submitTarget.scopeKey, true);
+            if (isStillOnSubmitOriginNow()) {
+              dispatchOpenStageRewindDialog({
+                hostId: submitTarget.hostId,
+                agentId: submitTarget.agentId,
+                anchorSeq: targetTurn.anchor_seq,
+              });
+            }
+            return;
+          }
+
+          if (plan.kind === "new_session") {
+            clearScopeDraft(submitTarget.scopeKey, true);
+            ctx.actions.startNewThreadDraft();
+            return;
+          }
+
+          if (plan.kind === "copy_last_reply") {
+            if (submitTarget.isDraftNewSession || !submitTarget.agentId) {
+              notifyToast(translateGlobal("composer.toastSessionRequiredCopy"));
+              return;
+            }
+            clearScopeDraft(submitTarget.scopeKey, true);
+            void ctx.actions.openCopyCodeBlocksModal(submitTarget.hostId, submitTarget.agentId);
+            return;
+          }
+
+          if (plan.kind === "loop_action") {
+            if (submitTarget.isDraftNewSession || !submitTarget.agentId) {
+              notifyToast(translateGlobal("composer.toastSessionRequiredLoop"));
+              return;
+            }
+            const sub = plan.subaction ?? "create";
+            const sessionLoops = (hostDetailNow?.schedules ?? []).filter(
+              (sc) =>
+                sc.kind === "heartbeat" &&
+                sc.target.type === "existing_agent" &&
+                sc.target.agent_id === submitTarget.agentId,
+            );
+            clearScopeDraft(submitTarget.scopeKey, true);
+            if (sub === "create" && plan.cron_expr && plan.loop_prompt) {
+              const label = plan.interval_label || plan.cron_expr;
+              await orbitIpc.createSchedule({
+                hostId: submitTarget.hostId,
+                name: `Loop (${label})`,
+                cronExpr: plan.cron_expr,
+                prompt: plan.loop_prompt,
+                target: { type: "existing_agent", agent_id: submitTarget.agentId },
+                maxRuns: plan.max_runs ?? null,
+              });
+              await orbitIpc.refreshHost(submitTarget.hostId).catch(() => {});
+              notifyToast(
+                translateGlobal("composer.toastLoopStarted", { interval: label }),
+              );
+              return;
+            }
+            if (sub === "list") {
+              ctx.actions.openAutomations();
+              return;
+            }
+            if (sessionLoops.length === 0) {
+              notifyToast(translateGlobal("composer.toastLoopNone"));
+              return;
+            }
+            if (sub === "pause") {
+              await Promise.all(
+                sessionLoops.map((sc) =>
+                  orbitIpc.pauseSchedule(submitTarget.hostId, sc.schedule_id),
+                ),
+              );
+              notifyToast(translateGlobal("composer.toastLoopPaused"));
+            } else if (sub === "resume") {
+              await Promise.all(
+                sessionLoops.map((sc) =>
+                  orbitIpc.resumeSchedule(submitTarget.hostId, sc.schedule_id),
+                ),
+              );
+              notifyToast(translateGlobal("composer.toastLoopResumed"));
+            } else if (sub === "stop") {
+              await Promise.all(
+                sessionLoops.map((sc) =>
+                  orbitIpc.deleteSchedule(submitTarget.hostId, sc.schedule_id),
+                ),
+              );
+              notifyToast(translateGlobal("composer.toastLoopStopped"));
+            }
+            await orbitIpc.refreshHost(submitTarget.hostId).catch(() => {});
+            return;
+          }
+
+          if (plan.kind === "monitor_action") {
+            if (submitTarget.isDraftNewSession || !submitTarget.agentId) {
+              notifyToast(translateGlobal("composer.toastSessionRequiredMonitor"));
+              return;
+            }
+            const sub = plan.subaction ?? "create";
+            clearScopeDraft(submitTarget.scopeKey, true);
+            if (sub === "create" && plan.duration_secs && plan.monitor_note) {
+              await orbitIpc.createConditionalTimer({
+                hostId: submitTarget.hostId,
+                agentId: submitTarget.agentId,
+                durationSeconds: plan.duration_secs,
+                prompt: plan.monitor_note,
+                condition: { kind: "never" },
+              });
+              await orbitIpc.refreshHost(submitTarget.hostId).catch(() => {});
+              notifyToast(
+                translateGlobal("composer.toastMonitorStarted", {
+                  duration: plan.interval_label || `${plan.duration_secs}s`,
+                }),
+              );
+              return;
+            }
+            const armed = (hostDetailNow?.conditional_timers ?? []).filter(
+              (tm) => tm.agent_id === submitTarget.agentId && tm.state === "armed",
+            );
+            if (armed.length === 0) {
+              notifyToast(translateGlobal("composer.toastMonitorNone"));
+              return;
+            }
+            await Promise.all(
+              armed.map((tm) => orbitIpc.cancelConditionalTimer(submitTarget.hostId, tm.timer_id)),
+            );
+            await orbitIpc.refreshHost(submitTarget.hostId).catch(() => {});
+            notifyToast(translateGlobal("composer.toastMonitorStopped"));
+            return;
+          }
+
+          if (plan.kind === "open_panel") {
+            const panel = plan.panel ?? "settings";
+            if (panel === "export" && (submitTarget.isDraftNewSession || !submitTarget.agentId)) {
+              notifyToast(translateGlobal("composer.toastSessionRequiredExport"));
+              return;
+            }
+            clearScopeDraft(submitTarget.scopeKey, true);
+            switch (panel) {
+              case "diff":
+                ctx.actions.toggleReviewTab(true);
+                break;
+              case "files":
+                ctx.actions.openFilesExplorerTab({ activate: true });
+                break;
+              case "browser":
+                ctx.actions.openBrowserTab(plan.browser_url || undefined);
+                break;
+              case "terminal":
+                if (plan.terminal_command) {
+                  void ctx.actions.runCommandInTerminal(plan.terminal_command, {
+                    execute: true,
+                    hostId: submitTarget.hostId,
+                    cwd,
+                  });
+                } else {
+                  ctx.actions.toggleTerminalTab();
+                }
+                break;
+              case "export":
+                if (submitTarget.agentId) {
+                  ctx.actions.openExportDialog(submitTarget.hostId, submitTarget.agentId);
+                }
+                break;
+              case "skills":
+                ctx.actions.openSettings("skills");
+                break;
+              case "learn":
+                dispatchSlashCommandDialog({
+                  kind: "learn",
+                  hostId: submitTarget.hostId,
+                  cwd,
+                  initialMarkdown: plan.argument_text.trim(),
+                });
+                break;
+              case "mcp":
+                ctx.actions.openSettings("mcp");
+                break;
+              case "doctor":
+                dispatchSlashCommandDialog({
+                  kind: "doctor",
+                  hostId: submitTarget.hostId,
+                });
+                break;
+              case "schedule":
+                ctx.actions.openAutomations();
+                break;
+              case "arena":
+                dispatchSlashCommandDialog({
+                  kind: "arena",
+                  hostId: submitTarget.hostId,
+                  cwd,
+                  initialPrompt: plan.argument_text.trim(),
+                });
+                break;
+              case "context":
+                if (submitTarget.agentId && !submitTarget.isDraftNewSession) {
+                  dispatchSlashCommandDialog({
+                    kind: "context",
+                    hostId: submitTarget.hostId,
+                    agentId: submitTarget.agentId,
+                  });
+                } else {
+                  ctx.actions.openSettings("usage");
+                }
+                break;
+              default:
+                ctx.actions.openSettings();
+                break;
+            }
+            return;
+          }
+
+          if (plan.kind === "compact") {
+            if (submitTarget.isDraftNewSession || !submitTarget.agentId) {
+              notifyToast(translateGlobal("composer.toastSessionRequiredCompact"));
+              return;
+            }
+            const prevCompactDraft = getState().composerDrafts[submitTarget.scopeKey] ?? "";
+            const prevCompactDirective = getState().slashDirectives[submitTarget.scopeKey] ?? null;
+            clearScopeDraft(submitTarget.scopeKey, true);
+            try {
+              const activeAgent = hostDetailNow?.agents.find(
+                (a) => a.agent_id === submitTarget.agentId,
+              );
+              const supportsServerQueue = Boolean(hostDetailNow?.host.supports_server_queue);
+              const dispatchMode = resolvePromptDispatchMode(
+                activeAgent,
+                supportsServerQueue,
+                isPersonalAgentCard(activeAgent) ? false : steerImmediately,
+              );
+              const compactWire = plan.focus ? `/compact ${plan.focus}` : "/compact";
+              const compactBadge: PromptBadge = { kind: "slash", label: "/compact", path: null };
+              if (dispatchMode === "enqueue_server") {
+                const queueId = `q_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+                await orbitIpc.enqueuePrompt(
+                  submitTarget.hostId,
+                  submitTarget.agentId,
+                  compactWire,
+                  {
+                    displayPrompt: plan.focus ?? "",
+                    badges: [compactBadge],
+                    queueId,
+                  },
+                );
+                if (plan.follow_up_prompt) {
+                  await orbitIpc.enqueuePrompt(
+                    submitTarget.hostId,
+                    submitTarget.agentId,
+                    plan.follow_up_prompt,
+                    {
+                      displayPrompt: plan.follow_up_prompt,
+                      badges: [],
+                      queueId: `q_${Date.now()}_${Math.random().toString(36).slice(2, 8)}_f`,
+                    },
+                  );
+                }
+              } else if (dispatchMode === "enqueue_local") {
+                const nextItems: QueuedPromptItem[] = [
+                  {
+                    id: `q_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                    wirePrompt: compactWire,
+                    displayText: plan.focus ?? "",
+                    badges: [compactBadge],
+                    slashDirective: "compact",
+                    contexts: [],
+                    pastes: [],
+                    quotes: [],
+                  },
+                ];
+                if (plan.follow_up_prompt) {
+                  nextItems.push({
+                    id: `q_${Date.now()}_${Math.random().toString(36).slice(2, 6)}_f`,
+                    wirePrompt: plan.follow_up_prompt,
+                    displayText: plan.follow_up_prompt,
+                    badges: [],
+                    slashDirective: null,
+                    contexts: [],
+                    pastes: [],
+                    quotes: [],
+                  });
+                }
+                setState((s) => ({
+                  ...s,
+                  queuedPrompts: {
+                    ...s.queuedPrompts,
+                    [submitTarget.scopeKey]: [
+                      ...(s.queuedPrompts[submitTarget.scopeKey] ?? []),
+                      ...nextItems,
+                    ],
+                  },
+                }));
+              } else if (supportsCommandKernelV2 || (!plan.focus && !plan.follow_up_prompt)) {
+                await orbitIpc.compactAgentContext(submitTarget.hostId, submitTarget.agentId, {
+                  focus: plan.focus,
+                  followUpPrompt: plan.follow_up_prompt,
+                });
+                notifyToast(translateGlobal("composer.toastCompacting"));
+              } else {
+                await orbitIpc.sendPrompt(
+                  submitTarget.hostId,
+                  submitTarget.agentId,
+                  compactWire,
+                  {
+                    displayPrompt: plan.focus ?? "",
+                    badges: [compactBadge],
+                    ...(dispatchMode === "steer" ? { activeTurnBehavior: "steer" } : {}),
+                  },
+                );
+                if (plan.follow_up_prompt) {
+                  await orbitIpc.enqueuePrompt(
+                    submitTarget.hostId,
+                    submitTarget.agentId,
+                    plan.follow_up_prompt,
+                    { displayPrompt: plan.follow_up_prompt, badges: [] },
+                  );
+                }
+              }
+            } catch (err) {
+              setState((s) => ({
+                ...s,
+                composerDrafts: {
+                  ...s.composerDrafts,
+                  [submitTarget.scopeKey]: mergeRestoredDraftText(
+                    prevCompactDraft,
+                    s.composerDrafts[submitTarget.scopeKey] ?? "",
+                  ),
+                },
+                slashDirectives: {
+                  ...s.slashDirectives,
+                  [submitTarget.scopeKey]:
+                    s.slashDirectives[submitTarget.scopeKey] ?? prevCompactDirective,
+                },
+              }));
+              draftPersistence.flushNow();
+              notifyToast(formatSubmitErrorToast(err));
+            }
+            return;
+          }
+
+          if (plan.kind === "send_prompt") {
+            resolvedCommandInvocation = supportsCommandKernelV2
+              ? (plan.command_invocation ?? null)
+              : null;
+            effectiveModeOverride = plan.effective_mode_override ?? null;
+            forceQueueIfBusyNonPlan = Boolean(plan.force_queue_if_busy_non_plan);
+            resolvedLeadingCommand = plan.leading_command ?? null;
+            // Fallback for older pre-v2 daemons without server-side `SlashCommandInvocation` expansion
+            let wireFromPlan = plan.wire_prompt;
+            if (!supportsCommandKernelV2) {
+              const legacyMatch = /^\/(?:cmd:)?([a-z0-9][a-z0-9_:-]{0,63})(?:\s+([\s\S]*))?$/i.exec(
+                slashRawText.trimStart(),
+              );
+              if (legacyMatch) {
+                const legacySlug = legacyMatch[1].toLowerCase();
+                const legacyArgs = (legacyMatch[2] ?? "").trim();
+                const matchedLegacyCmd = hostSkills.find(
+                  (s) => s.is_command && s.enabled && s.slug.toLowerCase() === legacySlug,
+                );
+                if (matchedLegacyCmd) {
+                  const scopedCwd = cwd && cwd !== "~" ? cwd : null;
+                  const cmdContent = await orbitIpc.readManagedSkill(
+                    submitTarget.hostId,
+                    matchedLegacyCmd.id,
+                    scopedCwd,
+                  );
+                  const expanded = expandClaudeCommandArguments(cmdContent.content, legacyArgs);
+                  if (expanded) {
+                    const ctxIdx = wireFromPlan.indexOf("<ATTACHED_CONTEXT>");
+                    const attachedTail = ctxIdx >= 0 ? wireFromPlan.slice(ctxIdx) : "";
+                    wireFromPlan = attachedTail ? `${expanded}\n\n${attachedTail}` : expanded;
+                    customCommandDisplayText = legacyArgs;
+                  }
+                }
+              }
+            }
+            const inferredDirective: SlashDirective | null =
+              storedDirective ??
+              (plan.leading_command === "/goal"
+                ? "goal"
+                : plan.leading_command === "/plan"
+                  ? "plan"
+                  : plan.leading_command === "/review"
+                    ? "review"
+                    : null);
+            composed = {
+              wire_prompt: wireFromPlan,
+              display_prompt: plan.display_prompt,
+              badges: plan.badges,
+              effective_directive: inferredDirective,
+              is_compact: false,
+              is_btw: false,
+              btw_question: null,
+              is_fork: false,
+              fork_worktree: false,
+              fork_branch: null,
+              fork_prompt: null,
+              fast_mode_action: null,
+              is_empty:
+                !wireFromPlan.trim() &&
+                !plan.display_prompt.trim() &&
+                plan.badges.length === 0 &&
+                !plan.command_invocation,
+            };
+          } else {
+            composed = await orbitIpc.composePrompt({
+              provider: providerForCompose,
+              raw_text: rawDraft,
+              explicit_directive: storedDirective,
+              host_id: submitTarget.hostId,
+              cwd,
+              contexts: contextInputs,
+              quotes: mappedQuotes,
+              pastes: mappedPastes,
+            });
+          }
+        } else {
+          composed = await orbitIpc.composePrompt({
+            provider: providerForCompose,
+            raw_text: rawDraft,
+            explicit_directive: storedDirective,
+            host_id: submitTarget.hostId,
+            cwd,
+            contexts: contextInputs,
+            quotes: mappedQuotes,
+            pastes: mappedPastes,
+          });
+        }
       } catch (err) {
         notifyToast(formatSubmitErrorToast(err));
         return;
@@ -2690,11 +3338,6 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
           }
         }
       }
-      const skillBadges: PromptBadge[] = skillContexts.map((sk) => ({
-        kind: "skill",
-        label: `/${sk.slug}`,
-        path: null,
-      }));
       const badges: PromptBadge[] = [
         ...(customCommandBadge ? [customCommandBadge] : []),
         ...composed.badges.map((b) => {
@@ -2713,11 +3356,50 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
           }
           return b;
         }),
-        ...skillBadges,
       ];
+      const hostSkillsForAttachments =
+        getState().hostDetails[submitTarget.hostId]?.managed_skills ?? [];
+      const attachedServerSkillIds: string[] = [];
+      const unmappedSkillContexts: Array<Extract<ContextMentionItem, { kind: "skill" }>> = [];
+      for (const sk of skillContexts) {
+        const matchedSkill = supportsCommandKernelV2
+          ? hostSkillsForAttachments.find(
+              (s) => s.enabled && !s.is_command && s.slug.toLowerCase() === sk.slug.toLowerCase(),
+            )
+          : undefined;
+        if (matchedSkill) {
+          if (!attachedServerSkillIds.includes(matchedSkill.id)) {
+            attachedServerSkillIds.push(matchedSkill.id);
+          }
+        } else {
+          unmappedSkillContexts.push(sk);
+        }
+      }
+      if (attachedServerSkillIds.length > 0) {
+        const existingSkillIds = resolvedCommandInvocation?.skill_ids ?? [];
+        const mergedSkillIds = Array.from(
+          new Set([...existingSkillIds, ...attachedServerSkillIds]),
+        );
+        resolvedCommandInvocation = resolvedCommandInvocation
+          ? { ...resolvedCommandInvocation, skill_ids: mergedSkillIds }
+          : {
+              command_skill_id: null,
+              command_args: "",
+              skill_ids: mergedSkillIds,
+              review_scope: null,
+            };
+      }
+      const existingBadgeKeys = new Set(badges.map((b) => `${b.kind}:${b.label.toLowerCase()}`));
+      for (const sk of skillContexts) {
+        const keyLower = `skill:/${sk.slug.toLowerCase()}`;
+        if (!existingBadgeKeys.has(keyLower)) {
+          existingBadgeKeys.add(keyLower);
+          badges.push({ kind: "skill", label: `/${sk.slug}`, path: null });
+        }
+      }
       const skillPrefix =
-        skillContexts.length > 0
-          ? skillContexts
+        unmappedSkillContexts.length > 0
+          ? unmappedSkillContexts
               .map((sk) => `Use skill /${sk.slug} (${sk.label}).`)
               .join("\n")
           : "";
@@ -2975,7 +3657,10 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
               model: resolvedModel,
               effort: resolvedEffort,
               fastMode: Boolean(submitTarget.draftFastMode && supportsFast),
-              mode: submitTarget.draftMode,
+              mode:
+                !supportsCommandKernelV2 && effectiveModeOverride
+                  ? effectiveModeOverride
+                  : submitTarget.draftMode,
               initialPrompt: assembledWirePrompt,
               initialDisplayPrompt: cleanUserText,
               initialBadges: badges,
@@ -2983,6 +3668,7 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
               profileId: submitTarget.draftProfileId,
               workspaceId: submitTarget.draftWorkspaceId,
               accountSlotId: resolvedCreateAccountSlot,
+              commandInvocation: supportsCommandKernelV2 ? resolvedCommandInvocation : null,
             });
           } catch (err) {
             if (localPendingRef && ctx.getPendingDraftCreate() === localPendingRef) {
@@ -3038,7 +3724,30 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
         }
 
         const agentId = submitTarget.agentId!;
-        if (isGoalPrompt) {
+        const detail = getState().hostDetails[submitTarget.hostId];
+        const activeAgent = detail?.agents.find((a) => a.agent_id === agentId);
+        const supportsServerQueue = Boolean(detail?.host.supports_server_queue);
+        const isPersonalAgentTarget = isPersonalAgentCard(activeAgent);
+        const shouldForceQueuePlan =
+          forceQueueIfBusyNonPlan && activeAgent?.mode !== "plan";
+        // Personal Agent follow-ups and `/plan` on busy non-Plan sessions always queue
+        // non-destructively so running turns never receive an unlocked `/plan` steer.
+        const dispatchMode = resolvePromptDispatchMode(
+          activeAgent,
+          supportsServerQueue,
+          isPersonalAgentTarget || shouldForceQueuePlan ? false : steerImmediately,
+        );
+
+        // On CommandKernel v2 daemons, `SendPrompt` / `EnqueuePrompt` activate `/goal` at the
+        // exact turn-start boundary (preventing queued `/goal` from hijacking an in-flight turn),
+        // so client-side `startGoalRun` is only needed when replacing an existing goal or talking
+        // to an older pre-v2 daemon.
+        if (
+          isGoalPrompt &&
+          (Boolean(existingGoalForSession) ||
+            !supportsCommandKernelV2 ||
+            resolvedLeadingCommand !== "/goal")
+        ) {
           const started = await ctx.actions.startGoalRun({
             hostId: submitTarget.hostId,
             agentId,
@@ -3052,17 +3761,6 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
             return;
           }
         }
-        const detail = getState().hostDetails[submitTarget.hostId];
-        const activeAgent = detail?.agents.find((a) => a.agent_id === agentId);
-        const supportsServerQueue = Boolean(detail?.host.supports_server_queue);
-        const isPersonalAgentTarget = isPersonalAgentCard(activeAgent);
-        // Personal Agent follow-ups while busy always queue non-destructively so running turns
-        // (especially on Claude Code / Hermes ACP) are never interrupted or misattributed.
-        const dispatchMode = resolvePromptDispatchMode(
-          activeAgent,
-          supportsServerQueue,
-          isPersonalAgentTarget ? false : steerImmediately,
-        );
 
         if (dispatchMode !== "send_idle") {
           if (dispatchMode === "steer") {
@@ -3070,6 +3768,7 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
               displayPrompt: cleanUserText,
               badges,
               activeTurnBehavior: "steer",
+              commandInvocation: resolvedCommandInvocation,
             });
             commitSubmissionSuccess();
           } else if (dispatchMode === "enqueue_server") {
@@ -3086,6 +3785,7 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
                 displayPrompt: cleanUserText,
                 badges,
                 queueId,
+                commandInvocation: supportsCommandKernelV2 ? resolvedCommandInvocation : null,
               });
             } catch (err) {
               localQueuedDraftExtras.delete(queueId);
@@ -3099,6 +3799,7 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
               displayText: cleanUserText,
               badges,
               slashDirective: effectiveDirective,
+              commandInvocation: supportsCommandKernelV2 ? resolvedCommandInvocation : null,
               contexts: stripPendingPreviewUrls(mergedContexts, pendingRevokeUrls),
               pastes,
               quotes,
@@ -3125,6 +3826,7 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
         await orbitIpc.sendPrompt(submitTarget.hostId, agentId, assembledWirePrompt, {
           displayPrompt: cleanUserText,
           badges,
+          commandInvocation: resolvedCommandInvocation,
         });
         commitSubmissionSuccess();
       } catch (err) {
@@ -3294,6 +3996,7 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
         displayPrompt: target.displayText,
         badges: target.badges,
         activeTurnBehavior: awaitingPermission ? "interrupt" : "steer",
+        commandInvocation: target.commandInvocation ?? null,
       });
     },
 

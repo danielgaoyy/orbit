@@ -327,7 +327,9 @@ impl AgentOrchestrator {
         signal_source: &str,
         prompt: String,
     ) -> String {
-        if prompt.trim_start().starts_with("<WORKSPACE_RULES>") {
+        if prompt.trim_start().starts_with("<WORKSPACE_RULES>")
+            || orbit_protocol::is_compaction_command(&prompt, badges)
+        {
             return prompt;
         }
         let aid = agent_id.to_string();
@@ -395,6 +397,9 @@ impl AgentOrchestrator {
         query: &str,
         prompt: String,
     ) -> String {
+        if orbit_protocol::is_compaction_command(&prompt, &[]) {
+            return prompt;
+        }
         if !agent.is_personal_router() {
             return self.with_first_turn_memory(&agent.cwd, query, prompt).await;
         }
@@ -439,6 +444,9 @@ impl AgentOrchestrator {
         query: &str,
         prompt: String,
     ) -> String {
+        if orbit_protocol::is_compaction_command(&prompt, &[]) {
+            return prompt;
+        }
         match self
             .memory
             .build_confirmed_memory_context(
@@ -464,6 +472,9 @@ impl AgentOrchestrator {
         agent_id: &str,
         prompt: String,
     ) -> String {
+        if orbit_protocol::is_compaction_command(&prompt, &[]) {
+            return prompt;
+        }
         let aid = agent_id.to_string();
         let Ok(Some(agent)) = self.try_store(move |s| s.get_agent(&aid)).await else {
             return prompt;

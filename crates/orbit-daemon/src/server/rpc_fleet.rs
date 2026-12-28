@@ -291,7 +291,7 @@ async fn handle_wire_rpc_fleet_inner(
 
     let req = rpc_dispatch_ack!(req;
         UpdateConnectedHost { request_id: r, registration_id, label, enabled } => "update_connected_host_failed" => runtime.connected_hosts.update_registration_scoped(session_scope.map(|s| s.mesh_id.as_str()), &registration_id, label, enabled).await;
-        CompactAgentContext { request_id: r, agent_id } => "compaction" => runtime.orchestrator.compact_agent(&agent_id, None).await;
+        CompactAgentContext { request_id: r, agent_id, focus, follow_up_prompt } => "compaction" => runtime.orchestrator.compact_agent_with_options(&agent_id, None, focus, follow_up_prompt).await;
     );
 
     let req = rpc_dispatch_map!(req;

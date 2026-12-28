@@ -70,6 +70,7 @@ fn uniffi_mobile_core_stage_project_and_lifecycle_roundtrip() {
         handle: None,
         auto_cluster: None,
         account_slot_id: None,
+        command_invocation: None,
     });
     let delta0 = core.agent_stage_delta_request(FfiAgentStageDeltaRequest {
         host_id: "host_1".into(),
@@ -119,6 +120,47 @@ fn uniffi_mobile_core_stage_project_and_lifecycle_roundtrip() {
     let cmds = core.slash_commands(FfiClientPlatform::Ios, None);
     assert!(cmds.iter().any(|c| c.id == "btw"));
     assert!(cmds.iter().any(|c| c.id == "files"));
+
+    let v2_cmds = core.query_slash_commands(FfiCommandCatalogQuery {
+        host_id: Some("host_1".into()),
+        query: String::new(),
+        platform: FfiClientPlatform::Ios,
+        is_draft_session: false,
+        provider: Some(FfiProviderKind::ClaudeCode),
+        model: None,
+        active_mode: None,
+        fast_mode_enabled: false,
+        has_active_goal: false,
+        active_loop_count: 0,
+        supports_command_kernel_v2: true,
+        managed_skills: Vec::new(),
+        mcp_prompts: Vec::new(),
+        provider_commands: Vec::new(),
+    });
+    assert_eq!(
+        v2_cmds.iter().filter(|c| c.tier == "primary").count(),
+        10,
+        "UniFFI query_slash_commands must expose Top-10 primary tier"
+    );
+
+    let v2_plan = core.resolve_slash_input(FfiResolveSlashInputRequest {
+        host_id: Some("host_1".into()),
+        cwd: Some("/Users/jess/Code/orbit".into()),
+        raw_text: "/loop 30s check ci".into(),
+        contexts: Vec::new(),
+        quotes: Vec::new(),
+        pastes: Vec::new(),
+        platform: FfiClientPlatform::Ios,
+        is_draft_session: false,
+        is_from_human: true,
+        provider: Some(FfiProviderKind::ClaudeCode),
+        active_mode: None,
+        fast_mode_enabled: false,
+        supports_command_kernel_v2: true,
+        managed_skills: Vec::new(),
+    });
+    assert_eq!(v2_plan.kind, "loop_action");
+    assert_eq!(v2_plan.cron_expr.as_deref(), Some("@every 30s"));
 
     let blocks = parse_markdown_preview("# Board\n\n- Task **one**".into(), false);
     assert_eq!(blocks.len(), 2);

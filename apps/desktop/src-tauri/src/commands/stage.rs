@@ -10,8 +10,9 @@ use orbit_client_core::app_core::{
 };
 use orbit_client_core::catalog::ResolvedModelSelectionView;
 use orbit_client_core::composer::{
-    ClientPlatform, ComposePromptRequest, ComposedPromptView, MentionCandidateView,
-    SlashCommandView,
+    ClientPlatform, CommandCatalogQuery, ComposePromptRequest, ComposedPromptView,
+    MentionCandidateView, ResolveSlashInputRequest, ResolvedSlashPlanView,
+    SlashCommandDescriptorView, SlashCommandView,
 };
 use orbit_client_core::contract::{
     AgentStagePrependRequest, ConversationSearchHit, ForkAgentRequest, ForkAgentResultView,
@@ -28,7 +29,7 @@ use orbit_protocol::{
     ActiveTurnBehavior, ComposerDraftConfig, ComposerDraftState, ContextOccupancyBreakdown,
     ForkTarget, PlanApprovalAction, PromptBadge, ProviderKind, ProviderModelCatalog,
     ReasoningEffort, ResolvePermissionsBatchResult, SessionMode, SessionTelemetrySnapshot,
-    SideQuestionAttachment, SideQuestionQuote,
+    SideQuestionAttachment, SideQuestionQuote, SlashCommandInvocation,
 };
 use orbit_providers::{SideQuestionSpec, run_side_question};
 use tauri::{State, ipc::Channel};
@@ -73,6 +74,10 @@ core_blocking! {
         => |c| c.resolve_model_selection(&req);
     get_slash_commands(platform: Option<ClientPlatform>, query: Option<String>) -> Vec<SlashCommandView>
         => |c| c.slash_commands(platform.unwrap_or(ClientPlatform::Desktop), query.as_deref());
+    query_slash_commands(req: CommandCatalogQuery) -> Vec<SlashCommandDescriptorView>
+        => |c| c.query_slash_commands(req);
+    resolve_slash_input(req: ResolveSlashInputRequest) -> ResolvedSlashPlanView
+        => |c| c.resolve_slash_input(req);
     compose_prompt(req: ComposePromptRequest) -> ComposedPromptView
         => |c| c.compose_prompt_for_host(&req);
     rank_mention_candidates(req: MentionRankRequest) -> Vec<MentionCandidateView>
@@ -184,7 +189,8 @@ core_passthrough! {
         workspace_id: Option<String>,
         handle: Option<String>,
         auto_cluster: Option<bool>,
-        account_slot_id: Option<String>
+        account_slot_id: Option<String>,
+        command_invocation: Option<SlashCommandInvocation>
     ) -> String => |c| c.create_agent_with_profile(
         CreateAgentRequest {
             host_id: &host_id,
@@ -204,6 +210,7 @@ core_passthrough! {
             handle,
             auto_cluster,
             account_slot_id,
+            command_invocation,
         },
         profile_id,
     );
@@ -213,14 +220,17 @@ core_passthrough! {
         prompt: String,
         display_prompt: Option<String>,
         badges: Option<Vec<PromptBadge>>,
-        active_turn_behavior: Option<ActiveTurnBehavior>
-    ) => |c| c.send_prompt_with_behavior(
+        active_turn_behavior: Option<ActiveTurnBehavior>,
+        command_invocation: Option<SlashCommandInvocation>
+    ) => |c| c.send_prompt_with_behavior_id_and_invocation(
         &host_id,
         &agent_id,
         &prompt,
         display_prompt,
         badges.unwrap_or_default(),
         active_turn_behavior.unwrap_or_default(),
+        None,
+        command_invocation,
     );
     enqueue_prompt(
         host_id: String,
@@ -228,14 +238,16 @@ core_passthrough! {
         prompt: String,
         display_prompt: Option<String>,
         badges: Option<Vec<PromptBadge>>,
-        queue_id: Option<String>
-    ) -> String => |c| c.enqueue_prompt(
+        queue_id: Option<String>,
+        command_invocation: Option<SlashCommandInvocation>
+    ) -> String => |c| c.enqueue_prompt_with_invocation(
         &host_id,
         &agent_id,
         &prompt,
         display_prompt,
         badges.unwrap_or_default(),
         queue_id,
+        command_invocation,
     );
     flush_queued_prompt_now(host_id: String, agent_id: String, queue_id: String)
         => |c| c.flush_queued_prompt_now(&host_id, &agent_id, &queue_id);
@@ -339,6 +351,12 @@ core_async! {
     ) -> ResolvePermissionsBatchResult => |c| c.resolve_permissions_batch_on_host(&host_id, items, decision);
     get_context_occupancy(host_id: String, agent_id: String) -> ContextOccupancyBreakdown
         => |c| c.get_context_occupancy_on_host(&host_id, &agent_id);
+    compact_agent_context(
+        host_id: String,
+        agent_id: String,
+        focus: Option<String>,
+        follow_up_prompt: Option<String>
+    ) -> () => |c| c.compact_agent_context_with_options(&host_id, &agent_id, focus, follow_up_prompt);
     get_session_telemetry(host_id: String, agent_id: String) -> SessionTelemetrySnapshot
         => |c| c.get_session_telemetry_on_host(&host_id, &agent_id);
     warm_side_session(

@@ -290,6 +290,10 @@ extension OrbitIosStore {
 
         let providerSnap = selectedProvider
         let cwdSnap = activeCwd
+        let supportsV2Snap = selectedHostDetail?.host.supportsCommandKernelV2 == true
+        let managedSkillsSnap = selectedHostDetail?.managedSkills ?? []
+        let activeModeSnap = activeAgent?.mode ?? selectedMode
+        let fastModeSnap = activeAgent?.fastMode ?? fastModeEnabled
         let gitStagedSnap = gitStagedMode
         let gitRawDiffSnap = activeScopedGitReview?.rawDiff
         let ffiInputs = Self.buildParityComposerInputs(
@@ -322,8 +326,82 @@ extension OrbitIosStore {
                     && self.stageSelectionGeneration == selectionGeneration
             }
 
-            let composed: FfiComposedPrompt = await self.runOnCoreRpcQueue {
-                core.composePrompt(
+            let resolvedAndComposed: (plan: FfiResolvedSlashPlan?, composed: FfiComposedPrompt) = await self.runOnCoreRpcQueue {
+                let trimmedDraft = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let isSlash = draftDirective != nil || trimmedDraft.hasPrefix("/")
+                if isSlash {
+                    let slashRaw = draftDirective.map {
+                        trimmedDraft.isEmpty ? "/\($0.rawValue)" : "/\($0.rawValue) \(draftText)"
+                    } ?? draftText
+                    let plan = core.resolveSlashInput(
+                        req: FfiResolveSlashInputRequest(
+                            hostId: hid,
+                            cwd: cwdSnap,
+                            rawText: slashRaw,
+                            contexts: ffiInputs.contexts,
+                            quotes: ffiInputs.quotes,
+                            pastes: ffiInputs.pastes,
+                            platform: .ios,
+                            isDraftSession: false,
+                            isFromHuman: true,
+                            provider: providerSnap,
+                            activeMode: activeModeSnap,
+                            fastModeEnabled: fastModeSnap,
+                            supportsCommandKernelV2: supportsV2Snap,
+                            managedSkills: managedSkillsSnap
+                        )
+                    )
+                    if plan.kind == "send_prompt" {
+                        let inferredDir: FfiSlashDirective? = draftDirective?.ffiValue ?? {
+                            switch plan.leadingCommand {
+                            case "/goal": return .goal
+                            case "/plan": return .plan
+                            case "/review": return .review
+                            default: return nil
+                            }
+                        }()
+                        let c = FfiComposedPrompt(
+                            wirePrompt: plan.wirePrompt,
+                            displayPrompt: plan.displayPrompt,
+                            badges: plan.badges,
+                            effectiveDirective: inferredDir,
+                            isCompact: false,
+                            isBtw: false,
+                            btwQuestion: nil,
+                            isFork: false,
+                            forkWorktree: false,
+                            forkBranch: nil,
+                            forkPrompt: nil,
+                            fastModeAction: nil,
+                            isEmpty: plan.wirePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                && plan.displayPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                && plan.badges.isEmpty
+                                && plan.commandInvocation == nil
+                        )
+                        return (plan, c)
+                    }
+                    if plan.kind != "not_slash" {
+                        return (
+                            plan,
+                            FfiComposedPrompt(
+                                wirePrompt: "",
+                                displayPrompt: "",
+                                badges: [],
+                                effectiveDirective: nil,
+                                isCompact: false,
+                                isBtw: false,
+                                btwQuestion: nil,
+                                isFork: false,
+                                forkWorktree: false,
+                                forkBranch: nil,
+                                forkPrompt: nil,
+                                fastModeAction: nil,
+                                isEmpty: true
+                            )
+                        )
+                    }
+                }
+                let fallback = core.composePrompt(
                     req: FfiComposePromptRequest(
                         provider: providerSnap,
                         rawText: draftText,
@@ -335,7 +413,11 @@ extension OrbitIosStore {
                         pastes: ffiInputs.pastes
                     )
                 )
+                return (nil, fallback)
             }
+
+            let resolvedPlan = resolvedAndComposed.plan
+            let composed = resolvedAndComposed.composed
 
             guard self.core === core else { return }
             guard isSameActiveSession() else {
@@ -351,6 +433,18 @@ extension OrbitIosStore {
                 )
                 return
             }
+            if let plan = resolvedPlan, plan.kind != "send_prompt" && plan.kind != "not_slash" {
+                self.dispatchPromptInputs(
+                    hostId: hid,
+                    agentId: aid,
+                    rawInput: draftText,
+                    explicitDirective: draftDirective,
+                    contexts: mergedContexts,
+                    quotes: draftQuotes,
+                    replaceExistingGoal: skipGoalReplaceConfirm
+                )
+                return
+            }
             guard !composed.isEmpty else { return }
 
             if composed.isBtw {
@@ -359,7 +453,7 @@ extension OrbitIosStore {
                 return
             }
 
-            if composed.effectiveDirective == .plan, self.selectedMode != .plan {
+            if !supportsV2Snap, composed.effectiveDirective == .plan, self.selectedMode != .plan {
                 self.applySessionMode(.plan)
             }
 
@@ -392,7 +486,7 @@ extension OrbitIosStore {
                 return
             }
 
-            if composed.effectiveDirective == .goal {
+            if composed.effectiveDirective == .goal && (skipGoalReplaceConfirm || !supportsV2Snap || resolvedPlan?.leadingCommand != "/goal") {
                 let goalObjective = composed.displayPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !goalObjective.isEmpty {
                     let goalReq = StartGoalRunRequest(
@@ -421,14 +515,18 @@ extension OrbitIosStore {
                 }
             }
 
+            let forceQueue = (resolvedPlan?.forceQueueIfBusyNonPlan == true) && activeModeSnap != .plan
+            let effectiveFfiBehavior: FfiActiveTurnBehavior = forceQueue ? .queue : resolvedBehavior.ffiBehavior
+
             let outcome = await self.sendPromptWithBehavior(
                 hostId: hid,
                 agentId: aid,
                 prompt: composed.wirePrompt,
                 displayPrompt: composed.displayPrompt.isEmpty ? nil : composed.displayPrompt,
                 badges: composed.badges,
-                behavior: resolvedBehavior.ffiBehavior,
-                messageId: stableMessageId
+                behavior: effectiveFfiBehavior,
+                messageId: stableMessageId,
+                commandInvocation: supportsV2Snap ? resolvedPlan?.commandInvocation : nil
             )
 
             guard self.core === core else { return }

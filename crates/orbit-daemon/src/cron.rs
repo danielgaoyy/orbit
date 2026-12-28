@@ -107,6 +107,7 @@ fn parse_fixed_offset(s: &str) -> Option<FixedOffset> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CronSchedule {
     pub expr: String,
+    interval_secs: Option<u64>,
     minutes: [bool; 60],
     hours: [bool; 24],
     doms: [bool; 32],   // 1..=31
@@ -116,14 +117,81 @@ pub struct CronSchedule {
     dow_any: bool,
 }
 
-/// Normalize a user-provided cron expression or preset shorthand (e.g. `"5m"`, `"1h"`, `"daily 09:30"`)
-/// into a canonical 5-field cron expression.
+/// Minimum allowed monotonic `@every` interval (30 seconds).
+pub const MIN_EVERY_INTERVAL_SECS: u64 = 30;
+/// Maximum allowed monotonic `@every` interval (7 days = 604,800 seconds).
+pub const MAX_EVERY_INTERVAL_SECS: u64 = 7 * 86_400;
+
+/// Parse a compound or single-unit positive duration such as `"30s"`, `"7m"`, `"1h30m"`, `"2d"`
+/// into total seconds, enforcing `[MIN_EVERY_INTERVAL_SECS, MAX_EVERY_INTERVAL_SECS]`.
+pub fn parse_interval_duration_secs(raw: &str) -> anyhow::Result<u64> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        anyhow::bail!("interval duration cannot be empty");
+    }
+    let mut total_secs: u64 = 0;
+    let mut num_buf = String::new();
+    let mut saw_unit = false;
+    for ch in trimmed.chars() {
+        if ch.is_ascii_whitespace() {
+            continue;
+        }
+        if ch.is_ascii_digit() {
+            num_buf.push(ch);
+            continue;
+        }
+        if num_buf.is_empty() {
+            anyhow::bail!("invalid interval duration `{raw}`");
+        }
+        let value: u64 = num_buf
+            .parse()
+            .map_err(|_| anyhow::anyhow!("invalid interval number in `{raw}`"))?;
+        num_buf.clear();
+        let mult = match ch {
+            's' => 1u64,
+            'm' => 60u64,
+            'h' => 3600u64,
+            'd' => 86_400u64,
+            _ => anyhow::bail!("unsupported duration unit `{ch}` in `{raw}` (use s, m, h, or d)"),
+        };
+        total_secs = total_secs
+            .checked_add(
+                value
+                    .checked_mul(mult)
+                    .ok_or_else(|| anyhow::anyhow!("interval overflow in `{raw}`"))?,
+            )
+            .ok_or_else(|| anyhow::anyhow!("interval overflow in `{raw}`"))?;
+        saw_unit = true;
+    }
+    if !num_buf.is_empty() || !saw_unit {
+        anyhow::bail!("interval duration `{raw}` must specify a unit (e.g. `30s`, `5m`, `2h`)");
+    }
+    if !(MIN_EVERY_INTERVAL_SECS..=MAX_EVERY_INTERVAL_SECS).contains(&total_secs) {
+        anyhow::bail!(
+            "interval duration `{raw}` ({total_secs}s) must be between {MIN_EVERY_INTERVAL_SECS}s and {MAX_EVERY_INTERVAL_SECS}s (7d)"
+        );
+    }
+    Ok(total_secs)
+}
+
+/// Normalize a user-provided cron expression or preset shorthand (e.g. `"5m"`, `"1h"`, `"daily 09:30"`,
+/// `"@every 30s"`, `"45s"`) into a canonical 5-field cron expression or `@every <secs>s` cadence.
 pub fn normalize_cron_expr(raw: &str) -> anyhow::Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         anyhow::bail!("cron expression cannot be empty");
     }
     let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("@every ") {
+        let secs = parse_interval_duration_secs(rest)?;
+        return Ok(format!("@every {secs}s"));
+    }
+    if (lower.ends_with('s') || lower.ends_with('d'))
+        && lower[..lower.len() - 1].chars().all(|c| c.is_ascii_digit())
+    {
+        let secs = parse_interval_duration_secs(&lower)?;
+        return Ok(format!("@every {secs}s"));
+    }
     let compiled = match lower.as_str() {
         "@hourly" | "hourly" => "0 * * * *".to_string(),
         "@daily" | "daily" => "0 9 * * *".to_string(),
@@ -186,10 +254,28 @@ pub fn normalize_cron_expr(raw: &str) -> anyhow::Result<String> {
 
 impl CronSchedule {
     pub fn parse(expr: &str) -> anyhow::Result<Self> {
-        let fields: Vec<&str> = expr.split_whitespace().collect();
+        let trimmed = expr.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("@every ")
+            .or_else(|| trimmed.strip_prefix("@EVERY "))
+        {
+            let secs = parse_interval_duration_secs(rest)?;
+            return Ok(Self {
+                expr: format!("@every {secs}s"),
+                interval_secs: Some(secs),
+                minutes: [false; 60],
+                hours: [false; 24],
+                doms: [false; 32],
+                months: [false; 13],
+                dows: [false; 7],
+                dom_any: true,
+                dow_any: true,
+            });
+        }
+        let fields: Vec<&str> = trimmed.split_whitespace().collect();
         if fields.len() != 5 {
             anyhow::bail!(
-                "cron expression must have 5 fields (minute hour dom month dow), got `{expr}`"
+                "cron expression must have 5 fields (minute hour dom month dow) or `@every <duration>`, got `{expr}`"
             );
         }
         let mut minutes = [false; 60];
@@ -206,6 +292,7 @@ impl CronSchedule {
 
         Ok(Self {
             expr: expr.to_string(),
+            interval_secs: None,
             minutes,
             hours,
             doms,
@@ -214,6 +301,17 @@ impl CronSchedule {
             dom_any: fields[2] == "*",
             dow_any: fields[4] == "*",
         })
+    }
+
+    /// True when this schedule uses a monotonic `@every <secs>s` interval cadence rather than
+    /// wall-clock 5-field POSIX cron fields.
+    pub const fn is_interval(&self) -> bool {
+        self.interval_secs.is_some()
+    }
+
+    /// Underlying monotonic interval in seconds when [`Self::is_interval`] is true.
+    pub const fn interval_secs(&self) -> Option<u64> {
+        self.interval_secs
     }
 
     fn day_matches(&self, dom: usize, dow: usize) -> bool {
@@ -232,6 +330,9 @@ impl CronSchedule {
     }
 
     pub fn matches(&self, dt: DateTime<Utc>) -> bool {
+        if self.interval_secs.is_some() {
+            return true;
+        }
         let min = dt.minute() as usize;
         let hr = dt.hour() as usize;
         let dom = dt.day() as usize;
@@ -244,6 +345,9 @@ impl CronSchedule {
     /// Check whether a UTC instant represents a canonical firing tick of this schedule in `tz`
     /// (whole minute boundary, matching wall-clock fields, and earliest occurrence on DST fall-back).
     pub fn matches_in_timezone(&self, dt: DateTime<Utc>, tz: ScheduleTimezone) -> bool {
+        if self.interval_secs.is_some() {
+            return true;
+        }
         match tz {
             ScheduleTimezone::Local => self.matches_in_tz_impl(dt, &Local),
             ScheduleTimezone::Iana(iana) => self.matches_in_tz_impl(dt, &iana),
@@ -276,6 +380,9 @@ impl CronSchedule {
 
     /// Compute the next UTC timestamp strictly after `after`, evaluating cron fields in UTC.
     pub fn next_after(&self, after: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        if let Some(secs) = self.interval_secs {
+            return Some(after + Duration::seconds(i64::try_from(secs).unwrap_or(i64::MAX / 2)));
+        }
         self.next_after_in_tz_impl(after, &Utc)
     }
 
@@ -291,11 +398,52 @@ impl CronSchedule {
         after: DateTime<Utc>,
         tz: ScheduleTimezone,
     ) -> Option<DateTime<Utc>> {
+        if let Some(secs) = self.interval_secs {
+            return Some(after + Duration::seconds(i64::try_from(secs).unwrap_or(i64::MAX / 2)));
+        }
         match tz {
             ScheduleTimezone::Local => self.next_after_in_tz_impl(after, &Local),
             ScheduleTimezone::Iana(iana) => self.next_after_in_tz_impl(after, &iana),
             ScheduleTimezone::Fixed(offset) => self.next_after_in_tz_impl(after, &offset),
         }
+    }
+
+    /// Compute the next firing instant for monotonic `@every` schedules with `±jitter_pct%`
+    /// pseudo-random spread (using SplitMix64 over `seed` so tests stay deterministic and thundering
+    /// herds across fleet heartbeats are avoided). Wall-clock 5-field cron expressions ignore jitter
+    /// so scheduled daily/hourly times remain exact.
+    pub fn next_after_with_jitter(
+        &self,
+        after: DateTime<Utc>,
+        tz: ScheduleTimezone,
+        jitter_pct: u8,
+        seed: u64,
+    ) -> Option<DateTime<Utc>> {
+        let Some(secs) = self.interval_secs else {
+            return self.next_after_in_timezone(after, tz);
+        };
+        let base_ms = i64::try_from(secs)
+            .unwrap_or(i64::MAX / 2000)
+            .saturating_mul(1000);
+        let pct = i64::from(jitter_pct.min(50));
+        if pct == 0 || base_ms <= 0 {
+            return Some(after + Duration::milliseconds(base_ms));
+        }
+        let max_offset_ms = (base_ms.saturating_mul(pct)) / 100;
+        if max_offset_ms == 0 {
+            return Some(after + Duration::milliseconds(base_ms));
+        }
+        let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let span = u64::try_from(max_offset_ms)
+            .unwrap_or(0)
+            .saturating_mul(2)
+            .saturating_add(1);
+        let sampled = i64::try_from(z % span).unwrap_or(0) - max_offset_ms;
+        let effective_ms = (base_ms + sampled).max(5_000);
+        Some(after + Duration::milliseconds(effective_ms))
     }
 
     /// Compute the next canonical UTC timestamp strictly after `after`, evaluating cron fields
@@ -678,6 +826,36 @@ mod tests {
                 sched
                     .next_after_in_tz(utc(2026, 1, 1, 0, 0, 0), Some(bad))
                     .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn supports_every_interval_and_jitter_bounds() {
+        assert_eq!(normalize_cron_expr("30s").expect("30s"), "@every 30s");
+        assert_eq!(normalize_cron_expr("@every 7m").expect("7m"), "@every 420s");
+        assert_eq!(
+            normalize_cron_expr("@every 1h30m").expect("1h30m"),
+            "@every 5400s"
+        );
+        assert_eq!(normalize_cron_expr("7d").expect("7d"), "@every 604800s");
+        assert!(normalize_cron_expr("29s").is_err(), "below 30s min");
+        assert!(normalize_cron_expr("8d").is_err(), "above 7d max");
+
+        let parsed = CronSchedule::parse("@every 30s").expect("parse 30s");
+        assert!(parsed.is_interval());
+        assert_eq!(parsed.interval_secs(), Some(30));
+        let base = utc(2026, 6, 1, 12, 0, 15);
+        assert_eq!(parsed.next_after(base), Some(utc(2026, 6, 1, 12, 0, 45)));
+
+        for step in 0..32u64 {
+            let jittered = parsed
+                .next_after_with_jitter(base, ScheduleTimezone::Local, 10, step)
+                .expect("jittered");
+            let delta_ms = (jittered - base).num_milliseconds();
+            assert!(
+                (27_000..=33_000).contains(&delta_ms),
+                "expected 30s ±10% (27000..=33000ms), got {delta_ms}ms"
             );
         }
     }

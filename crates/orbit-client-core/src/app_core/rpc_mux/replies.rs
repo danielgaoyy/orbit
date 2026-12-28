@@ -79,8 +79,6 @@ pub(in crate::app_core) fn try_resolve_simple_rpc(
         msg,
         WorktreeHandoffPreviewResult { request_id, preview } => *preview,
         AcpAgentProbeResult { request_id, result } => *result,
-        ExternalMcpServersSnapshot { request_id, servers } => servers,
-        ExternalMcpProbeResponse { request_id, result, .. } => *result,
         McpResourceResponse { request_id, content, .. } => *content,
         ArtifactMcpToolResponse { request_id, outcome, .. } => outcome,
         GitCollabResponse { request_id, payload, .. } => *payload,

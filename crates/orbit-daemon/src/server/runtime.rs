@@ -815,6 +815,7 @@ impl DaemonRuntime {
             supports_exact_create_mode: true,
             supports_media_preview: true,
             supports_cli_install: true,
+            supports_command_kernel_v2: true,
         };
         let live_available_providers = Arc::new(RwLock::new(host_info.available_providers.clone()));
 

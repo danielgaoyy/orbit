@@ -1168,6 +1168,15 @@ impl ClaudeActorState {
                                 })
                                 .await;
                         }
+                        let slash_cmds = parse_claude_init_slash_commands(val);
+                        if !slash_cmds.is_empty() {
+                            let _ = self
+                                .evt_tx
+                                .send(DriverEvent::SessionCommandsUpdated {
+                                    commands: slash_cmds,
+                                })
+                                .await;
+                        }
                     }
                 }
             }
@@ -1764,6 +1773,49 @@ fn truncate_claude(s: &str, max_chars: usize) -> String {
         out.push_str("...");
         out
     }
+}
+
+pub(crate) fn parse_claude_init_slash_commands(
+    val: &Value,
+) -> Vec<orbit_protocol::ProviderSlashCommand> {
+    let Some(arr) = val.get("slash_commands").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for item in arr.iter().take(64) {
+        let (raw_name, desc, hint) = match item {
+            Value::String(s) => (s.as_str(), "", None),
+            Value::Object(map) => {
+                let Some(n) = map.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                let d = map.get("description").and_then(Value::as_str).unwrap_or("");
+                let h = map
+                    .get("argument_hint")
+                    .or_else(|| map.get("argumentHint"))
+                    .and_then(Value::as_str);
+                (n, d, h)
+            }
+            _ => continue,
+        };
+        let clean = raw_name.trim().trim_start_matches('/').trim();
+        if clean.is_empty() || clean.len() > 64 || clean.chars().any(char::is_control) {
+            continue;
+        }
+        if !seen.insert(clean.to_ascii_lowercase()) {
+            continue;
+        }
+        out.push(orbit_protocol::ProviderSlashCommand {
+            name: clean.to_string(),
+            description: truncate_claude(desc.trim(), 240),
+            argument_hint: hint
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| truncate_claude(s, 120)),
+        });
+    }
+    out
 }
 
 #[cfg(test)]

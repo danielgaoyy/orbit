@@ -148,12 +148,19 @@ export interface McpToolSummary {
   description: string;
 }
 
+export interface McpPromptSummary {
+  name: string;
+  description: string;
+  argument_hint?: string | null;
+}
+
 export interface McpProbeResult {
   ok: boolean;
   server_name?: string | null;
   server_version?: string | null;
   protocol_version?: string | null;
   tools: McpToolSummary[];
+  prompts?: McpPromptSummary[];
   latency_ms: number;
   error?: string | null;
   probed_at_ms: number;
@@ -866,6 +873,7 @@ export interface HostCardView {
   composer_draft_sync_supported?: boolean;
   supports_rich_side_sessions?: boolean;
   supports_cli_install?: boolean;
+  supports_command_kernel_v2?: boolean;
   mesh_participate?: boolean;
 }
 
@@ -3396,12 +3404,19 @@ export interface RewindPreviewFileView {
   diff_file?: DiffFileView | null;
 }
 
+export interface RewindSafetyWarnings {
+  shared_cwd_peer_handles?: string[];
+  shell_command_count: number;
+  active_child_subagent_count: number;
+}
+
 export interface RewindPreviewView {
   agent_id: string;
   to_seq: number;
   checkpoint_kind: RewindCheckpointKind;
   files: RewindPreviewFileView[];
   external_conflicts: string[];
+  safety_warnings?: RewindSafetyWarnings | null;
 }
 
 export interface NativeApprovalNotificationRequest {
@@ -3729,6 +3744,145 @@ export interface SlashCommandView {
   skill_id?: string;
 }
 
+export type ReviewDiffScope =
+  | { kind: "smart" }
+  | { kind: "uncommitted" }
+  | { kind: "staged" }
+  | { kind: "base_branch"; base_ref?: string | null }
+  | { kind: "commit"; sha: string };
+
+export interface SlashCommandInvocation {
+  command_skill_id?: string | null;
+  command_args?: string;
+  skill_ids?: string[];
+  review_scope?: ReviewDiffScope | null;
+}
+
+export interface RuntimeMcpPromptInput {
+  server_name: string;
+  prompt_name: string;
+  description?: string;
+  argument_hint?: string | null;
+}
+
+export interface RuntimeProviderCommandInput {
+  name: string;
+  description?: string;
+  argument_hint?: string | null;
+}
+
+export interface CommandCatalogQuery {
+  host_id?: string | null;
+  cwd?: string | null;
+  agent_id?: string | null;
+  acp_agent_id?: string | null;
+  query?: string;
+  platform?: ClientPlatform;
+  is_draft_session?: boolean;
+  provider?: ProviderKind | null;
+  model?: string | null;
+  active_mode?: SessionMode | null;
+  fast_mode_enabled?: boolean;
+  has_active_goal?: boolean;
+  active_loop_count?: number;
+  supports_command_kernel_v2?: boolean;
+  managed_skills?: ManagedSkillRecord[];
+  mcp_prompts?: RuntimeMcpPromptInput[];
+  provider_commands?: RuntimeProviderCommandInput[];
+}
+
+export interface SlashCommandDescriptorView {
+  id: string;
+  command: string;
+  insert_text: string;
+  label: string;
+  description: string;
+  argument_hint?: string | null;
+  category: string;
+  tier: "primary" | "secondary" | string;
+  source: "builtin" | "custom_command" | "skill" | "mcp_prompt" | "provider" | string;
+  source_badge?: string | null;
+  action_kind: string;
+  icon_key: string;
+  shortcut_key?: string | null;
+  keywords: string[];
+  aliases: string[];
+  is_active: boolean;
+  available_in_draft: boolean;
+  disabled_reason?: string | null;
+  skill_id?: string | null;
+}
+
+export interface ResolveSlashInputRequest {
+  host_id?: string | null;
+  cwd?: string | null;
+  agent_id?: string | null;
+  acp_agent_id?: string | null;
+  raw_text: string;
+  contexts?: ComposerContextInput[];
+  quotes?: ComposerQuoteInput[];
+  pastes?: ComposerPasteInput[];
+  platform?: ClientPlatform;
+  is_draft_session?: boolean;
+  is_from_human?: boolean;
+  provider?: ProviderKind | null;
+  active_mode?: SessionMode | null;
+  fast_mode_enabled?: boolean;
+  supports_command_kernel_v2?: boolean;
+  managed_skills?: ManagedSkillRecord[];
+}
+
+export interface ResolvedSlashPlanView {
+  kind:
+    | "not_slash"
+    | "send_prompt"
+    | "open_goal_panel"
+    | "set_mode"
+    | "set_model"
+    | "set_effort"
+    | "set_fast_mode"
+    | "ask_btw"
+    | "compact"
+    | "fork"
+    | "rewind"
+    | "new_session"
+    | "loop_action"
+    | "monitor_action"
+    | "open_panel"
+    | "copy_last_reply"
+    | "error"
+    | string;
+  leading_command?: string | null;
+  subaction?: string | null;
+  wire_prompt: string;
+  display_prompt: string;
+  badges: PromptBadge[];
+  command_invocation?: SlashCommandInvocation | null;
+  effective_mode_override?: SessionMode | null;
+  force_queue_if_busy_non_plan: boolean;
+  target_mode?: SessionMode | null;
+  target_model?: string | null;
+  target_effort?: ReasoningEffort | null;
+  fast_mode_enabled?: boolean | null;
+  argument_text: string;
+  focus?: string | null;
+  follow_up_prompt?: string | null;
+  fork_worktree: boolean;
+  fork_branch?: string | null;
+  rewind_steps?: number | null;
+  cron_expr?: string | null;
+  loop_prompt?: string | null;
+  max_runs?: number | null;
+  interval_label?: string | null;
+  duration_secs?: number | null;
+  monitor_note?: string | null;
+  panel?: string | null;
+  terminal_command?: string | null;
+  browser_url?: string | null;
+  diff_staged: boolean;
+  error_message?: string | null;
+}
+
 export type ComposerContextInput =
   | { kind: "image"; path: string; filename: string }
   | { kind: "pdf"; path: string; filename: string }
@@ -3873,6 +4027,13 @@ export interface ContextSegment {
 
 export type ContextOccupancyLevel = "normal" | "warning" | "critical";
 
+export interface ContextConsumerItem {
+  label: string;
+  category: string;
+  tokens: number;
+  detail?: string | null;
+}
+
 export interface ContextOccupancyBreakdown {
   agent_id: string;
   model: string;
@@ -3881,6 +4042,7 @@ export interface ContextOccupancyBreakdown {
   occupancy_percent: number;
   level?: ContextOccupancyLevel;
   segments: ContextSegment[];
+  top_consumers?: ContextConsumerItem[];
 }
 
 export interface SessionUsage {

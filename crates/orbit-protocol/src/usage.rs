@@ -142,6 +142,16 @@ impl ContextOccupancyLevel {
     }
 }
 
+/// Individual top context-window consumer (file read, tool output, skill, or instruction block).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextConsumerItem {
+    pub label: String,
+    pub category: String,
+    pub tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
 /// Full context-window occupancy snapshot for a specific agent session.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ContextOccupancyBreakdown {
@@ -152,6 +162,8 @@ pub struct ContextOccupancyBreakdown {
     pub occupancy_percent: f64,
     pub level: ContextOccupancyLevel,
     pub segments: Vec<ContextSegment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top_consumers: Vec<ContextConsumerItem>,
 }
 
 impl<'de> Deserialize<'de> for ContextOccupancyBreakdown {
@@ -169,6 +181,8 @@ impl<'de> Deserialize<'de> for ContextOccupancyBreakdown {
             #[serde(default)]
             level: Option<ContextOccupancyLevel>,
             segments: Vec<ContextSegment>,
+            #[serde(default)]
+            top_consumers: Vec<ContextConsumerItem>,
         }
         let raw = RawContextOccupancyBreakdown::deserialize(deserializer)?;
         let level = raw
@@ -182,6 +196,7 @@ impl<'de> Deserialize<'de> for ContextOccupancyBreakdown {
             occupancy_percent: raw.occupancy_percent,
             level,
             segments: raw.segments,
+            top_consumers: raw.top_consumers,
         })
     }
 }

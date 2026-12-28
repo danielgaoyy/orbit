@@ -1,8 +1,9 @@
 use orbit_client_core::catalog::ResolvedModelSelectionView;
 use orbit_client_core::composer::{
-    ClientPlatform, ComposePromptRequest, ComposedPromptView, ComposerContextInput,
-    ComposerPasteInput, ComposerQuoteInput, FastModeSlashAction, MentionCandidateView,
-    SlashCommandView, SlashDirective,
+    ClientPlatform, CommandCatalogQuery, ComposePromptRequest, ComposedPromptView,
+    ComposerContextInput, ComposerPasteInput, ComposerQuoteInput, FastModeSlashAction,
+    MentionCandidateView, ResolveSlashInputRequest, ResolvedSlashPlanView, RuntimeMcpPromptInput,
+    RuntimeProviderCommandInput, SlashCommandDescriptorView, SlashCommandView, SlashDirective,
 };
 use orbit_client_core::contract::{
     AgentStageDeltaRequest, BridgeInfoView, CreateSessionRequest, CreateWorkspaceEntryRequest,
@@ -11,7 +12,9 @@ use orbit_client_core::contract::{
     ReadWorkspaceFileRequest, RenameWorkspaceEntryRequest, RewindAgentRequest, SendPromptRequest,
     SpawnWorkspacePeerRequest, UpdateHostConfigRequest, WriteWorkspaceFileRequest,
 };
-use orbit_protocol::{ForkTarget, PickedElementBox, PrimaryRouterSelection};
+use orbit_protocol::{
+    ForkTarget, PickedElementBox, PrimaryRouterSelection, ReviewDiffScope, SlashCommandInvocation,
+};
 
 use crate::*;
 
@@ -64,13 +67,93 @@ ffi_from_struct!(ResolvedModelSelectionView => FfiResolvedModelSelection {
     provider, catalog, selected_model_id, selected_model_label, opt selected_effort,
     selected_effort_label, vec thinking_options, supports_fast_mode
 });
+impl From<FfiSlashCommandInvocation> for SlashCommandInvocation {
+    fn from(v: FfiSlashCommandInvocation) -> Self {
+        let review_scope = v.review_scope_kind.as_deref().map(|kind| match kind {
+            "uncommitted" => ReviewDiffScope::Uncommitted,
+            "staged" => ReviewDiffScope::Staged,
+            "base_branch" => ReviewDiffScope::BaseBranch {
+                base_ref: v
+                    .review_scope_target
+                    .clone()
+                    .filter(|s| !s.trim().is_empty()),
+            },
+            "commit" => ReviewDiffScope::Commit {
+                sha: v
+                    .review_scope_target
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "HEAD".to_string()),
+            },
+            _ => ReviewDiffScope::Smart,
+        });
+        Self {
+            command_skill_id: v.command_skill_id,
+            command_args: v.command_args,
+            skill_ids: v.skill_ids,
+            review_scope,
+        }
+    }
+}
+
+impl From<SlashCommandInvocation> for FfiSlashCommandInvocation {
+    fn from(v: SlashCommandInvocation) -> Self {
+        let (review_scope_kind, review_scope_target) = match v.review_scope {
+            None => (None, None),
+            Some(ReviewDiffScope::Smart) => (Some("smart".to_string()), None),
+            Some(ReviewDiffScope::Uncommitted) => (Some("uncommitted".to_string()), None),
+            Some(ReviewDiffScope::Staged) => (Some("staged".to_string()), None),
+            Some(ReviewDiffScope::BaseBranch { base_ref }) => {
+                (Some("base_branch".to_string()), base_ref)
+            }
+            Some(ReviewDiffScope::Commit { sha }) => (Some("commit".to_string()), Some(sha)),
+        };
+        Self {
+            command_skill_id: v.command_skill_id,
+            command_args: v.command_args,
+            skill_ids: v.skill_ids,
+            review_scope_kind,
+            review_scope_target,
+        }
+    }
+}
+
+ffi_from_struct!(FfiRuntimeMcpPromptInput => RuntimeMcpPromptInput {
+    server_name, prompt_name, description, argument_hint
+});
+ffi_from_struct!(FfiRuntimeProviderCommandInput => RuntimeProviderCommandInput {
+    name, description, argument_hint
+});
+ffi_from_struct!(FfiCommandCatalogQuery => CommandCatalogQuery {
+    host_id, query, platform, is_draft_session, opt provider, model, opt active_mode,
+    fast_mode_enabled, has_active_goal, active_loop_count, supports_command_kernel_v2,
+    vec managed_skills, vec mcp_prompts, vec provider_commands, ..Default::default()
+});
+ffi_from_struct!(SlashCommandDescriptorView => FfiSlashCommandDescriptor {
+    id, command, insert_text, label, description, argument_hint, category, tier, source,
+    source_badge, action_kind, icon_key, shortcut_key, keywords, aliases, is_active,
+    available_in_draft, disabled_reason, skill_id
+});
+ffi_from_struct!(FfiResolveSlashInputRequest => ResolveSlashInputRequest {
+    host_id, cwd, raw_text, vec contexts, vec quotes, vec pastes, platform, is_draft_session,
+    is_from_human, opt provider, opt active_mode, fast_mode_enabled, supports_command_kernel_v2,
+    vec managed_skills, ..Default::default()
+});
+ffi_from_struct!(ResolvedSlashPlanView => FfiResolvedSlashPlan {
+    kind, leading_command, subaction, wire_prompt, display_prompt, vec badges,
+    opt command_invocation, opt effective_mode_override, force_queue_if_busy_non_plan,
+    opt target_mode, target_model, opt target_effort, fast_mode_enabled, argument_text,
+    focus, follow_up_prompt, fork_worktree, fork_branch, rewind_steps, cron_expr,
+    loop_prompt, max_runs, interval_label, duration_secs, monitor_note, panel,
+    terminal_command, browser_url, diff_staged, error_message
+});
 ffi_from_struct!(FfiCreateSessionRequest => CreateSessionRequest {
     host_id, cwd, extra_dirs, provider, acp_agent_id, model, opt effort, fast_mode, mode,
     initial_prompt, initial_display_prompt, vec initial_badges, worktree_branch,
-    workspace_id, handle, auto_cluster, account_slot_id
+    workspace_id, handle, auto_cluster, account_slot_id, opt command_invocation
 });
 ffi_from_struct!(FfiSendPromptRequest => SendPromptRequest {
-    host_id, agent_id, prompt, display_prompt, vec badges
+    host_id, agent_id, prompt, display_prompt, vec badges, opt command_invocation
 });
 ffi_from_struct!(FfiUpdateHostConfigRequest => UpdateHostConfigRequest {
     host_id, custom_name, opt route_mode, ssh_alias, remote_daemon_port,

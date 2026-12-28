@@ -3,6 +3,7 @@
 
 pub(crate) mod auth;
 pub(crate) mod catalog_cache;
+pub(crate) mod command_expansion;
 pub(crate) mod policy;
 pub(crate) mod relay;
 mod rpc_agents;

@@ -23,7 +23,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use orbit_protocol::{
-    ExternalMcpServerRecord, McpProbeResult, McpResourceContent, McpServerScope,
+    ExternalMcpServerRecord, McpProbeResult, McpPromptSummary, McpResourceContent, McpServerScope,
     McpToolCallOutcome, McpToolSummary, McpTransportKind, McpWriteScope,
 };
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
@@ -1834,6 +1834,7 @@ pub(crate) async fn probe_external_mcp_server_with_homes(
             server_version: None,
             protocol_version: None,
             tools: Vec::new(),
+            prompts: Vec::new(),
             latency_ms: started.elapsed().as_millis() as u64,
             error: Some(format!("MCP server `{server_id}` not found on this host")),
             probed_at_ms: now_unix_ms(),
@@ -1867,6 +1868,7 @@ pub(crate) async fn probe_external_mcp_server_with_homes(
                     server_version: None,
                     protocol_version: None,
                     tools: Vec::new(),
+                    prompts: Vec::new(),
                     latency_ms: started.elapsed().as_millis() as u64,
                     error: Some(format!(
                         "MCP probe timed out after {}s",
@@ -2072,11 +2074,65 @@ async fn read_stdio_jsonrpc_response<R: tokio::io::AsyncBufRead + Unpin>(
     }
 }
 
+fn extract_prompts_from_result(result: &Value) -> Vec<McpPromptSummary> {
+    result
+        .get("prompts")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .take(MAX_MCP_PROBE_TOOLS)
+                .filter_map(|item| {
+                    let name = item
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())?;
+                    let description = item
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map(|d| truncate_chars(d, MAX_TOOL_DESC_CHARS))
+                        .unwrap_or_default();
+                    let argument_hint =
+                        item.get("arguments")
+                            .and_then(Value::as_array)
+                            .and_then(|args| {
+                                let hints: Vec<String> = args
+                                    .iter()
+                                    .filter_map(|a| {
+                                        let aname = a.get("name").and_then(Value::as_str)?.trim();
+                                        if aname.is_empty() {
+                                            return None;
+                                        }
+                                        let req = a
+                                            .get("required")
+                                            .and_then(Value::as_bool)
+                                            .unwrap_or(false);
+                                        Some(if req {
+                                            format!("<{aname}>")
+                                        } else {
+                                            format!("[{aname}]")
+                                        })
+                                    })
+                                    .collect();
+                                (!hints.is_empty()).then(|| hints.join(" "))
+                            });
+                    Some(McpPromptSummary {
+                        name: name.to_string(),
+                        description,
+                        argument_hint,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 struct StdioProbeSuccess {
     server_name: Option<String>,
     server_version: Option<String>,
     protocol_version: Option<String>,
     tools: Vec<McpToolSummary>,
+    prompts: Vec<McpPromptSummary>,
 }
 
 async fn exchange_stdio_mcp(
@@ -2161,12 +2217,38 @@ async fn exchange_stdio_mcp(
         extract_tools_from_result(tools_resp.get("result").unwrap_or(&Value::Null))
     };
 
+    let prompts = if init_result.pointer("/capabilities/prompts").is_some() {
+        let prompts_req = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "prompts/list",
+            "params": {}
+        });
+        let prompts_line = format!("{prompts_req}\n");
+        if stdin.write_all(prompts_line.as_bytes()).await.is_ok() {
+            let _ = stdin.flush().await;
+            if let Ok(prompts_resp) =
+                read_stdio_jsonrpc_response(&mut reader, 3, &mut total_read).await
+                && jsonrpc_error_message(&prompts_resp).is_none()
+            {
+                extract_prompts_from_result(prompts_resp.get("result").unwrap_or(&Value::Null))
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+
     drop(stdin);
     Ok(StdioProbeSuccess {
         server_name,
         server_version,
         protocol_version,
         tools,
+        prompts,
     })
 }
 
@@ -2185,6 +2267,7 @@ async fn probe_stdio_mcp(
         server_version: None,
         protocol_version: None,
         tools: Vec::new(),
+        prompts: Vec::new(),
         latency_ms: started.elapsed().as_millis() as u64,
         error: Some(msg),
         probed_at_ms: now_unix_ms(),
@@ -2283,6 +2366,7 @@ async fn probe_stdio_mcp(
                 server_version: ok.server_version,
                 protocol_version: ok.protocol_version,
                 tools: ok.tools,
+                prompts: ok.prompts,
                 latency_ms: started.elapsed().as_millis() as u64,
                 error: None,
                 probed_at_ms: now_unix_ms(),
@@ -2462,6 +2546,7 @@ async fn probe_http_mcp(
         server_version: None,
         protocol_version: None,
         tools: Vec::new(),
+        prompts: Vec::new(),
         latency_ms: started.elapsed().as_millis() as u64,
         error: Some(msg),
         probed_at_ms: now_unix_ms(),
@@ -2611,8 +2696,8 @@ async fn probe_http_mcp(
 
     // 3. tools/list
     let tools_http = match client
-        .post(parsed_url)
-        .headers(base_headers)
+        .post(parsed_url.clone())
+        .headers(base_headers.clone())
         .json(&json!({
             "jsonrpc": "2.0",
             "id": 2,
@@ -2659,16 +2744,158 @@ async fn probe_http_mcp(
         extract_tools_from_result(tools_json.get("result").unwrap_or(&Value::Null))
     };
 
+    let prompts = if init_result.pointer("/capabilities/prompts").is_some() {
+        match client
+            .post(parsed_url)
+            .headers(base_headers)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "prompts/list",
+                "params": {}
+            }))
+            .send()
+            .await
+        {
+            Ok(p_http) if p_http.status().is_success() => {
+                let p_ct = p_http
+                    .headers()
+                    .get(CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("application/json")
+                    .to_string();
+                match read_http_jsonrpc_response(p_http, &p_ct, 3).await {
+                    Ok(p_json) if jsonrpc_error_message(&p_json).is_none() => {
+                        extract_prompts_from_result(p_json.get("result").unwrap_or(&Value::Null))
+                    }
+                    _ => Vec::new(),
+                }
+            }
+            _ => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+
     McpProbeResult {
         ok: true,
         server_name,
         server_version,
         protocol_version,
         tools,
+        prompts,
         latency_ms: started.elapsed().as_millis() as u64,
         error: None,
         probed_at_ms: now_unix_ms(),
     }
+}
+
+/// Fetch and render an external MCP prompt template via `prompts/get` when explicitly invoked by a human.
+pub async fn get_external_mcp_prompt(
+    orbit_home: &Path,
+    user_home: Option<&Path>,
+    cwd: Option<&Path>,
+    server_name: &str,
+    prompt_name: &str,
+    raw_args: &str,
+) -> Result<String, String> {
+    let clean_prompt = prompt_name.trim();
+    if clean_prompt.is_empty()
+        || clean_prompt.len() > MAX_MCP_TOOL_NAME_LEN
+        || clean_prompt.chars().any(char::is_control)
+    {
+        return Err("Invalid MCP prompt name".to_string());
+    }
+    let server = resolve_enabled_external_server(orbit_home, user_home, server_name, cwd)?;
+    let arguments = parse_mcp_prompt_arguments(raw_args);
+    let result = invoke_external_mcp_method(
+        orbit_home,
+        &server,
+        "prompts/get",
+        json!({
+            "name": clean_prompt,
+            "arguments": arguments,
+        }),
+        cwd,
+        MCP_CALL_TIMEOUT,
+    )
+    .await?;
+
+    let mut rendered_parts = Vec::new();
+    if let Some(desc) = result
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        rendered_parts.push(desc.to_string());
+    }
+    if let Some(messages) = result.get("messages").and_then(Value::as_array) {
+        for msg in messages.iter().take(32) {
+            let role = msg.get("role").and_then(Value::as_str).unwrap_or("user");
+            let content = msg.get("content").unwrap_or(&Value::Null);
+            let text_opt = if let Some(s) = content.as_str() {
+                Some(s.trim().to_string())
+            } else if let Some(t) = content.get("text").and_then(Value::as_str) {
+                Some(t.trim().to_string())
+            } else {
+                content
+                    .pointer("/resource/text")
+                    .and_then(Value::as_str)
+                    .map(|t| t.trim().to_string())
+            };
+            if let Some(t) = text_opt.filter(|s| !s.is_empty()) {
+                if role.eq_ignore_ascii_case("user") {
+                    rendered_parts.push(t);
+                } else {
+                    rendered_parts.push(format!("[{role}]\n{t}"));
+                }
+            }
+        }
+    }
+    let joined = rendered_parts.join("\n\n");
+    if joined.trim().is_empty() {
+        return Err(format!(
+            "MCP prompt `{server_name}:{clean_prompt}` returned empty content"
+        ));
+    }
+    Ok(orbit_protocol::truncate_utf8_bytes(&joined, 64 * 1024))
+}
+
+fn parse_mcp_prompt_arguments(raw_args: &str) -> Map<String, Value> {
+    let trimmed = raw_args.trim();
+    if trimmed.is_empty() {
+        return Map::new();
+    }
+    if trimmed.starts_with('{')
+        && let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed)
+    {
+        return obj;
+    }
+    let tokens = orbit_protocol::split_command_positional_args(trimmed);
+    let mut map = Map::new();
+    let mut positional = Vec::new();
+    for tok in tokens {
+        if let Some((k, v)) = tok.split_once('=') {
+            let key = k.trim();
+            if !key.is_empty()
+                && key
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                map.insert(key.to_string(), Value::String(v.to_string()));
+                continue;
+            }
+        }
+        positional.push(tok);
+    }
+    if map.is_empty() {
+        map.insert("input".to_string(), Value::String(trimmed.to_string()));
+        map.insert("arguments".to_string(), Value::String(trimmed.to_string()));
+    } else if !positional.is_empty() && !map.contains_key("input") {
+        map.insert("input".to_string(), Value::String(positional.join(" ")));
+    }
+    map
 }
 
 /// Strictly validate a SEP-1865 `ui://` resource URI before contacting an external MCP server.
@@ -2716,11 +2943,13 @@ fn resolve_enabled_external_server(
     let mut servers = discover_all_resolved(orbit_home, user_home, cwd);
     servers.sort_by_key(|s| scope_resolution_priority(s.scope));
 
-    // Prefer exact server ID match first, then exact server name match (project overrides user).
+    // Prefer exact server ID match first, then exact server name match, then case-insensitive fallback.
     let matched = servers
         .iter()
         .find(|s| s.id == needle)
         .or_else(|| servers.iter().find(|s| s.name == needle))
+        .or_else(|| servers.iter().find(|s| s.id.eq_ignore_ascii_case(needle)))
+        .or_else(|| servers.iter().find(|s| s.name.eq_ignore_ascii_case(needle)))
         .cloned();
 
     let Some(server) = matched else {
@@ -4068,6 +4297,7 @@ http_headers."X-Api-Key" = "codex_api_key_5566"
                 server_version: None,
                 protocol_version: None,
                 tools: Vec::new(),
+                prompts: Vec::new(),
                 latency_ms: 1,
                 error: Some("MCP server `orbit_user:missing` not found on this host".into()),
                 probed_at_ms: 100,
@@ -4086,6 +4316,7 @@ http_headers."X-Api-Key" = "codex_api_key_5566"
                     server_version: None,
                     protocol_version: None,
                     tools: Vec::new(),
+                    prompts: Vec::new(),
                     latency_ms: 5,
                     error: None,
                     probed_at_ms: 1_000 + i,

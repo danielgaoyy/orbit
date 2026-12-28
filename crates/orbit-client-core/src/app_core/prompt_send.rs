@@ -48,12 +48,15 @@ impl HostMemoryState {
 
 impl OrbitAppCore {
     pub fn send_prompt_request(self: &Arc<Self>, req: crate::contract::SendPromptRequest) {
-        self.send_prompt_with_meta(
+        self.send_prompt_with_behavior_id_and_invocation(
             &req.host_id,
             &req.agent_id,
             &req.prompt,
             req.display_prompt,
             req.badges,
+            ActiveTurnBehavior::Steer,
+            None,
+            req.command_invocation,
         );
     }
 
@@ -141,6 +144,31 @@ impl OrbitAppCore {
         badges: Vec<PromptBadge>,
         active_turn_behavior: ActiveTurnBehavior,
         stable_message_id: Option<String>,
+    ) -> Result<(), String> {
+        self.send_prompt_with_behavior_id_and_invocation_async(
+            host_id,
+            agent_id,
+            prompt,
+            display_prompt,
+            badges,
+            active_turn_behavior,
+            stable_message_id,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_prompt_with_behavior_id_and_invocation_async(
+        self: &Arc<Self>,
+        host_id: &str,
+        agent_id: &str,
+        prompt: &str,
+        display_prompt: Option<String>,
+        badges: Vec<PromptBadge>,
+        active_turn_behavior: ActiveTurnBehavior,
+        stable_message_id: Option<String>,
+        command_invocation: Option<orbit_protocol::SlashCommandInvocation>,
     ) -> Result<(), String> {
         let now = Utc::now();
         let req_id = Uuid::new_v4();
@@ -237,6 +265,7 @@ impl OrbitAppCore {
                         caller_host_id: None,
                         caller_title: None,
                         notify_on_finish: None,
+                        command_invocation,
                     },
                 )))
                 .await
@@ -296,6 +325,30 @@ impl OrbitAppCore {
         active_turn_behavior: ActiveTurnBehavior,
         stable_message_id: Option<String>,
     ) {
+        self.send_prompt_with_behavior_id_and_invocation(
+            host_id,
+            agent_id,
+            prompt,
+            display_prompt,
+            badges,
+            active_turn_behavior,
+            stable_message_id,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_prompt_with_behavior_id_and_invocation(
+        self: &Arc<Self>,
+        host_id: &str,
+        agent_id: &str,
+        prompt: &str,
+        display_prompt: Option<String>,
+        badges: Vec<PromptBadge>,
+        active_turn_behavior: ActiveTurnBehavior,
+        stable_message_id: Option<String>,
+        command_invocation: Option<orbit_protocol::SlashCommandInvocation>,
+    ) {
         let now = Utc::now();
         let req_id = Uuid::new_v4();
         let visible_text = display_prompt.clone().unwrap_or_else(|| prompt.to_string());
@@ -341,6 +394,7 @@ impl OrbitAppCore {
                 caller_host_id: None,
                 caller_title: None,
                 notify_on_finish: None,
+                command_invocation,
             })),
         );
     }

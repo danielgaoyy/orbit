@@ -130,6 +130,50 @@ export function planDraftScopeKey(hostId: string, agentId: string, requestId: st
   return JSON.stringify([hostId, agentId, requestId]);
 }
 
+/**
+ * Deterministically extract actionable acceptance criteria from an approved plan's
+ * Markdown checklist (`- [ ] ...` / `* [x] ...`) or top-level numbered steps (`1. ...`).
+ * Never uses LLM inference so criteria match the exact user-reviewed plan steps.
+ */
+export function extractGoalCriteriaFromPlanMarkdown(
+  markdown: string,
+  maxItems = 12,
+): string[] {
+  const normalized = normalizePlanMarkdown(markdown);
+  const checklist: string[] = [];
+  const numbered: string[] = [];
+  let inFence = false;
+
+  for (const rawLine of normalized.split("\n")) {
+    const trimmed = rawLine.trim();
+    if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence || !trimmed) continue;
+
+    const checkMatch = /^[-*+]\s+\[[ xX]\]\s+(.+)$/.exec(trimmed);
+    if (checkMatch) {
+      const label = checkMatch[1].replace(/\*\*/g, "").trim();
+      if (label.length >= 3 && !checklist.includes(label)) {
+        checklist.push(label);
+      }
+      continue;
+    }
+
+    const numMatch = /^\d+[.)]\s+(.+)$/.exec(rawLine.trimStart());
+    if (numMatch && !rawLine.startsWith("    ") && !rawLine.startsWith("\t")) {
+      const label = numMatch[1].replace(/\*\*/g, "").trim();
+      if (label.length >= 3 && !numbered.includes(label)) {
+        numbered.push(label);
+      }
+    }
+  }
+
+  const chosen = checklist.length > 0 ? checklist : numbered;
+  return chosen.slice(0, Math.max(1, maxItems));
+}
+
 export interface PlanReviewDraftCache {
   get(scopeKey: string): PlanReviewDraft | undefined;
   save(scopeKey: string, draft: PlanReviewDraft): void;

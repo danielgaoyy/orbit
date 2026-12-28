@@ -30,8 +30,14 @@ pub(super) async fn build_pi_prompt_command_async(
     prompt: &str,
     attachments_dir: Option<&Path>,
 ) -> String {
-    if cmd_type == "prompt" && prompt.trim() == "/compact" {
-        return json!({"id":cmd_id,"type":"compact"}).to_string();
+    if cmd_type == "prompt"
+        && let Some(focus) = orbit_protocol::parse_native_compact_command(prompt)
+    {
+        return if focus.is_empty() {
+            json!({"id": cmd_id, "type": "compact"}).to_string()
+        } else {
+            json!({"id": cmd_id, "type": "compact", "customInstructions": focus}).to_string()
+        };
     }
     let (enriched, images) =
         build_pi_prompt_payload_async(prompt.to_string(), attachments_dir.map(Path::to_path_buf))
@@ -459,4 +465,23 @@ pub(super) async fn handle_pi_driver_command(state: &mut PiActorState, cmd: Driv
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_pi_prompt_command_async;
+
+    #[tokio::test]
+    async fn pi_compact_command_passes_optional_custom_instructions() {
+        let bare = build_pi_prompt_command_async("c1", "prompt", "/compact", None).await;
+        let bare_val: serde_json::Value = serde_json::from_str(&bare).expect("valid json");
+        assert_eq!(bare_val["type"], "compact");
+        assert!(bare_val.get("customInstructions").is_none());
+
+        let focused =
+            build_pi_prompt_command_async("c2", "prompt", "/compact keep auth types", None).await;
+        let focused_val: serde_json::Value = serde_json::from_str(&focused).expect("valid json");
+        assert_eq!(focused_val["type"], "compact");
+        assert_eq!(focused_val["customInstructions"], "keep auth types");
+    }
 }

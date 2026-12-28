@@ -17,6 +17,7 @@ import {
   Play,
   RotateCcw,
   ScrollText,
+  Target,
   X,
 } from "lucide-react";
 import { MarkdownBlocksView, MarkdownLinkProvider } from "@/components/markdown-blocks";
@@ -44,6 +45,7 @@ import {
   canSubmitPlanChanges,
   createInitialPlanDraft,
   createPlanReviewDraftCache,
+  extractGoalCriteriaFromPlanMarkdown,
   isPlanDraftModified,
   planDraftScopeKey,
   resetPlanDraftMarkdown,
@@ -177,7 +179,7 @@ function PlanReviewCardInner({
   const canSendChanges = canSubmitPlanChanges(plan.plan_markdown, draft);
 
   const handleSubmit = useCallback(
-    async (action: PlanApprovalAction) => {
+    async (action: PlanApprovalAction, launchGoal = false) => {
       if (submittingRef.current) return;
       if (action === "request_changes" && !canSubmitPlanChanges(plan.plan_markdown, draft)) {
         setDraft((prev) => ({ ...prev, feedbackOpen: true }));
@@ -193,6 +195,23 @@ function PlanReviewCardInner({
           feedback: payload.feedback,
           targetMode: payload.targetMode,
         });
+        if (launchGoal && action === "approve_and_build") {
+          const criteria = extractGoalCriteriaFromPlanMarkdown(draft.markdown);
+          try {
+            await orbitActions.startGoalRun({
+              hostId,
+              agentId,
+              objective: headerTitle,
+              criteria: criteria.length > 0 ? criteria : undefined,
+              dispatchInitialPrompt: false,
+              replaceExisting: true,
+            });
+          } catch (goalErr) {
+            const detail =
+              goalErr instanceof Error ? goalErr.message.trim() : String(goalErr).trim();
+            orbitActions.showToast(detail || t("common.actionFailed"));
+          }
+        }
         setExiting(true);
         // On approve_and_build / request_changes, the user's edits have been sent to the agent.
         // On dismiss, keep the saved draft intact so user edits are never lost.
@@ -209,7 +228,7 @@ function PlanReviewCardInner({
         );
       }
     },
-    [agentId, draft, hostId, plan.plan_markdown, plan.request_id, scopeKey, t],
+    [agentId, draft, headerTitle, hostId, plan.plan_markdown, plan.request_id, scopeKey, t],
   );
 
   const handleCardKeyDown = useCallback(
@@ -538,28 +557,42 @@ function PlanReviewCardInner({
             </Button>
           </div>
 
-          <Button
-            type="button"
-            variant="default"
-            size="sm"
-            disabled={busy}
-            onClick={() => void handleSubmit("approve_and_build")}
-            className="gap-1.5 rounded-lg px-3.5 text-[13px] font-medium"
-          >
-            {submittingAction === "approve_and_build" ? (
-              <OrbitSpinner size={12} className="shrink-0" />
-            ) : (
-              <Play data-icon="inline-start" className="size-3 fill-current" />
-            )}
-            <span>
-              {submittingAction === "approve_and_build"
-                ? t("planReview.approving")
-                : t("planReview.approveAndBuild")}
-            </span>
-            {focusedWithin && submittingAction === null && (
-              <ShortcutKbd keys={formatChordForDisplay("Mod+Enter")} size="xs" variant="inverted" className="ml-0.5" />
-            )}
-          </Button>
+          <div className="flex items-center gap-1.5">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={busy}
+              onClick={() => void handleSubmit("approve_and_build", true)}
+              className="gap-1.5 rounded-lg px-3 text-[13px] font-medium"
+            >
+              <Target data-icon="inline-start" className="size-3.5" />
+              <span>Approve &amp; /goal</span>
+            </Button>
+
+            <Button
+              type="button"
+              variant="default"
+              size="sm"
+              disabled={busy}
+              onClick={() => void handleSubmit("approve_and_build")}
+              className="gap-1.5 rounded-lg px-3.5 text-[13px] font-medium"
+            >
+              {submittingAction === "approve_and_build" ? (
+                <OrbitSpinner size={12} className="shrink-0" />
+              ) : (
+                <Play data-icon="inline-start" className="size-3 fill-current" />
+              )}
+              <span>
+                {submittingAction === "approve_and_build"
+                  ? t("planReview.approving")
+                  : t("planReview.approveAndBuild")}
+              </span>
+              {focusedWithin && submittingAction === null && (
+                <ShortcutKbd keys={formatChordForDisplay("Mod+Enter")} size="xs" variant="inverted" className="ml-0.5" />
+              )}
+            </Button>
+          </div>
         </div>
       </div>
     </div>

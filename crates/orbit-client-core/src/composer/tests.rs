@@ -84,6 +84,48 @@ fn compose_prompt_handles_btw_plan_review_compact_and_inline_badges() {
     assert!(compact_codex.is_compact);
     assert_eq!(compact_codex.wire_prompt, "/compact");
 
+    let compact_codex_focus = compose_prompt(
+        &ComposePromptRequest {
+            provider: ProviderKind::Codex,
+            raw_text: "/compact preserve auth schema".into(),
+            explicit_directive: None,
+            host_id: None,
+            cwd: None,
+            contexts: Vec::new(),
+            quotes: Vec::new(),
+            pastes: Vec::new(),
+        },
+        None,
+        None,
+    );
+    assert!(compact_codex_focus.is_compact);
+    assert_eq!(
+        compact_codex_focus.wire_prompt,
+        "/compact preserve auth schema"
+    );
+    assert!(
+        !compact_codex_focus
+            .wire_prompt
+            .contains("<WORKFLOW_INSTRUCTION")
+    );
+
+    let compact_pi_focus = compose_prompt(
+        &ComposePromptRequest {
+            provider: ProviderKind::Pi,
+            raw_text: "/compact keep test matrix".into(),
+            explicit_directive: None,
+            host_id: None,
+            cwd: None,
+            contexts: Vec::new(),
+            quotes: Vec::new(),
+            pastes: Vec::new(),
+        },
+        None,
+        None,
+    );
+    assert!(compact_pi_focus.is_compact);
+    assert_eq!(compact_pi_focus.wire_prompt, "/compact keep test matrix");
+
     let compact_acp = compose_prompt(
         &ComposePromptRequest {
             provider: ProviderKind::Acp,

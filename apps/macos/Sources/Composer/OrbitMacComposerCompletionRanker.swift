@@ -82,16 +82,15 @@ public enum OrbitComposerCompletionRanker {
 
     public static func isSlashModeActive(commandId: String?, activeMode: FfiSessionMode) -> Bool {
         guard let id = commandId?.lowercased() else { return false }
-        let normalized = OrbitMacComposerLogic.normalizePermissionMode(activeMode)
         switch id {
         case "supervised", "default":
-            return normalized == .default || normalized == .plan
+            return activeMode == .default
         case "auto":
-            return normalized == .auto
+            return activeMode == .auto
         case "edits", "accept-edits", "accept_edits":
-            return normalized == .acceptEdits
+            return activeMode == .acceptEdits
         case "full", "full-access", "full_access":
-            return normalized == .fullAccess
+            return activeMode == .fullAccess
         default:
             return false
         }

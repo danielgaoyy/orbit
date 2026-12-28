@@ -230,6 +230,7 @@ pub struct CreateAgentRequest<'a> {
     pub handle: Option<String>,
     pub auto_cluster: Option<bool>,
     pub account_slot_id: Option<String>,
+    pub command_invocation: Option<orbit_protocol::SlashCommandInvocation>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

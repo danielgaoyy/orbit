@@ -421,8 +421,61 @@ pub(crate) async fn handle_acp_session_update(
                 *config_options = updated;
             }
         }
+        "available_commands_update" => {
+            let commands = parse_acp_available_commands(update);
+            if !commands.is_empty() {
+                let _ = evt_tx
+                    .send(DriverEvent::SessionCommandsUpdated { commands })
+                    .await;
+            }
+        }
         _ => {}
     }
+}
+
+pub(crate) fn parse_acp_available_commands(
+    update: &Value,
+) -> Vec<orbit_protocol::ProviderSlashCommand> {
+    let Some(arr) = update
+        .get("availableCommands")
+        .or_else(|| update.get("available_commands"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for item in arr.iter().take(64) {
+        let Some(raw_name) = item.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let clean = raw_name.trim().trim_start_matches('/').trim();
+        if clean.is_empty() || clean.len() > 64 || clean.chars().any(char::is_control) {
+            continue;
+        }
+        if !seen.insert(clean.to_ascii_lowercase()) {
+            continue;
+        }
+        let description = item
+            .get("description")
+            .and_then(Value::as_str)
+            .map(|d| truncate_preview(d.trim(), 240))
+            .unwrap_or_default();
+        let argument_hint = item
+            .pointer("/input/hint")
+            .or_else(|| item.get("argumentHint"))
+            .or_else(|| item.get("argument_hint"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|h| truncate_preview(h, 120));
+        out.push(orbit_protocol::ProviderSlashCommand {
+            name: clean.to_string(),
+            description,
+            argument_hint,
+        });
+    }
+    out
 }
 
 fn truncate_preview(text: &str, max_chars: usize) -> String {

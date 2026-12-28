@@ -404,9 +404,12 @@ while True:
     let detach_daemon_keep_shim = |o: Arc<AgentOrchestrator>, aid: &str| {
         let aid = aid.to_string();
         async move {
+            let _ = o.bump_generation(&aid).await;
             if let Some(entry) = o.live_agents.write().await.remove(&aid) {
                 entry.ingest_abort.abort();
+                drop(entry);
             }
+            tokio::time::sleep(Duration::from_millis(50)).await;
             drop(o);
         }
     };
@@ -4241,6 +4244,7 @@ async fn fail_closed_guardian_verdict_marks_human_only_and_rejects_router_and_ag
         supports_exact_create_mode: true,
         supports_media_preview: true,
         supports_cli_install: true,
+        supports_command_kernel_v2: true,
     };
     let connected = crate::connected_hosts::ConnectedHostsManager::new(
         host_info.host_id.clone(),

@@ -23,6 +23,7 @@ import {
 import {
   filterSlashCommands,
   isSlashCommandSessionRequired,
+  isSlashPermissionModeSelected,
   normalizeDirectiveLabel,
   resolveSlashCommandGroup,
   resolveSlashDescription,
@@ -145,6 +146,80 @@ describe("composer slash command grouping, ranking, and localization", () => {
     assert.equal(isSlashCommandSessionRequired(SAMPLE_COMMANDS[5]), true);
     assert.equal(isSlashCommandSessionRequired(SAMPLE_COMMANDS[3]), false);
     assert.equal(isSlashCommandSessionRequired(SAMPLE_COMMANDS[1]), false);
+  });
+
+  it("preserves Top-10 primary tier order on empty query and ranks descriptor aliases", () => {
+    const descriptors = [
+      {
+        id: "loop",
+        command: "/loop",
+        insert_text: "/loop ",
+        label: "Loop",
+        description: "Run recurring heartbeat",
+        argument_hint: "<interval> <prompt>",
+        category: "automation",
+        tier: "secondary",
+        source: "builtin",
+        source_badge: null,
+        action_kind: "inline_picker",
+        icon_key: "repeat",
+        shortcut_key: null,
+        keywords: ["heartbeat"],
+        aliases: ["/heartbeat"],
+        is_active: false,
+        available_in_draft: false,
+        disabled_reason: null,
+        skill_id: null,
+      },
+      {
+        id: "plan",
+        command: "/plan",
+        insert_text: "/plan ",
+        label: "Plan",
+        description: "Plan carefully",
+        argument_hint: "<spec>",
+        category: "primary",
+        tier: "primary",
+        source: "builtin",
+        source_badge: null,
+        action_kind: "directive",
+        icon_key: "plan",
+        shortcut_key: null,
+        keywords: ["design"],
+        aliases: [],
+        is_active: true,
+        available_in_draft: true,
+        disabled_reason: null,
+        skill_id: null,
+      },
+      {
+        id: "rewind",
+        command: "/rewind",
+        insert_text: "/rewind ",
+        label: "Rewind",
+        description: "Rewind turns",
+        argument_hint: "[steps]",
+        category: "primary",
+        tier: "primary",
+        source: "builtin",
+        source_badge: null,
+        action_kind: "inline_picker",
+        icon_key: "rotate_ccw",
+        shortcut_key: null,
+        keywords: ["rollback"],
+        aliases: ["/undo"],
+        is_active: false,
+        available_in_draft: false,
+        disabled_reason: null,
+        skill_id: null,
+      },
+    ];
+    const ordered = filterSlashCommands(descriptors, "");
+    assert.deepEqual(ordered.map((c) => c.id), ["plan", "rewind", "loop"]);
+    assert.equal(isSlashPermissionModeSelected("plan", "plan"), true);
+    assert.equal(isSlashPermissionModeSelected("supervised", "plan"), false);
+    const byAlias = filterSlashCommands(descriptors, "undo");
+    assert.equal(byAlias[0]?.id, "rewind");
   });
 });
 
@@ -458,5 +533,13 @@ describe("composer right-bottom action mode", () => {
     };
     assert.equal(resolveComposerActionMode(busyEmpty), "stop");
     assert.equal(resolveComposerActionMode(busyWithDraft), "send");
+  });
+
+  it("never marks /ask (supervised) active when session mode is plan", () => {
+    assert.equal(isSlashPermissionModeSelected("supervised", "default"), true);
+    assert.equal(isSlashPermissionModeSelected("supervised", "plan"), false);
+    assert.equal(isSlashPermissionModeSelected("auto", "auto"), true);
+    assert.equal(isSlashPermissionModeSelected("edits", "accept_edits"), true);
+    assert.equal(isSlashPermissionModeSelected("full", "full_access"), true);
   });
 });

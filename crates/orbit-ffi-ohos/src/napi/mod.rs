@@ -1,3 +1,4 @@
+pub mod command_kernel;
 pub mod composer;
 pub mod core;
 pub mod fleet_stage;

@@ -61,8 +61,9 @@ pub async fn bundle(rt: &Arc<DaemonRuntime>) -> anyhow::Result<Value> {
             let start=file.metadata()?.len().saturating_sub(32768);file.seek(SeekFrom::Start(start))?;file.take(32768).read_to_end(&mut raw)?;
         }
         let lsp=crate::lsp::builtin_lsp_catalog().into_iter().map(|s|json!({"id":s.id,"available":crate::lsp::resolve_binary(&s.command).is_some()})).collect::<Vec<_>>();
+        let provider_readiness = orbit_providers::readiness::probe_local_provider_readiness();
         Ok(json!({"version":env!("CARGO_PKG_VERSION"),"os":info.os,"arch":info.arch,"config":config_summary(&cfg),
-            "providers":info.available_providers,"lsp":lsp,"sandbox":orbit_shim::probe_sandbox_support(),"sqlite_integrity_ok":store.integrity_ok()?,
+            "providers":info.available_providers,"provider_readiness":provider_readiness,"lsp":lsp,"sandbox":orbit_shim::probe_sandbox_support(),"sqlite_integrity_ok":store.integrity_ok()?,
             "audit":store.verify_audit_chain(store.audit_verifying_key().as_ref())?,"logs_newest_first":log_summary(&String::from_utf8_lossy(&raw))}))
     }).await??;
     let mut total = 0;

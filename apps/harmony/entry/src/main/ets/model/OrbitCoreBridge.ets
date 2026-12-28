@@ -641,6 +641,22 @@ export class OrbitCoreBridge
     });
   }
 
+  public querySlashCommandsJson(reqJson: string): string {
+    return this.traceJsonSync('querySlashCommandsJson', (): string => {
+      return this.core.querySlashCommandsJson(reqJson);
+    });
+  }
+
+  public resolveSlashInputJson(reqJson: string): string {
+    return this.traceJsonSync('resolveSlashInputJson', (): string => {
+      return this.core.resolveSlashInputJson(reqJson);
+    });
+  }
+
+  public async compactAgentContextV2Json(reqJson: string): Promise<void> {
+    await this.core.compactAgentContextV2Json(reqJson);
+  }
+
   public rankMentionCandidatesJson(reqJson: string): string {
     return this.traceJsonSync('rankMentionCandidatesJson', (): string => {
       return this.core.rankMentionCandidatesJson(reqJson);
@@ -691,10 +707,19 @@ export class OrbitCoreBridge
     prompt: string,
     displayPrompt?: string | null,
     badgesJson?: string | null,
-    queueId?: string | null
+    queueId?: string | null,
+    commandInvocationJson?: string | null
   ): string {
     return this.traceJsonSync('enqueuePrompt', (): string => {
-      return this.core.enqueuePrompt(hostId, agentId, prompt, displayPrompt, badgesJson, queueId);
+      return this.core.enqueuePrompt(
+        hostId,
+        agentId,
+        prompt,
+        displayPrompt,
+        badgesJson,
+        queueId,
+        commandInvocationJson
+      );
     });
   }
 

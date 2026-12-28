@@ -107,7 +107,7 @@ extension OmniComposerView {
         case .slash:
             if cachedMentionTrigger != nil { cachedMentionTrigger = nil }
             if mentionCache != nil { mentionCache = nil }
-            guard trig.query.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }) else {
+            guard trig.query.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" || $0 == ":") }) else {
                 if cachedSlashTrigger != nil { cachedSlashTrigger = nil }
                 selectedAutocompleteIndex = nil
                 setAutocompleteActive(false)
@@ -388,12 +388,29 @@ extension OmniComposerView {
             return
         case "terminal":
             store.openTerminal()
-        case "new":
+        case "new", "clear":
+            composer.text = ""
+            cursorUtf16Offset = 0
+            composer.slashDirective = nil
             store.startNewSessionDraft()
-        case "settings":
+        case "schedule":
+            store.presentSheetSafely(.automations)
+        case "context":
+            store.presentSheetSafely(.sessionOverview)
+        case "export":
+            if let hid = store.selectedHostId, let aid = store.selectedAgentId, !store.isDraftNewSession {
+                store.presentSheetSafely(.transcriptExport(hostId: hid, agentId: aid))
+            } else {
+                store.showToast(OrbitL10n.tr("Start an active session first to export"), isWarning: true)
+            }
+        case "settings", "skills", "mcp", "doctor", "learn":
             store.presentSheetSafely(.settings)
         default:
-            break
+            let prefix = cmd.command.hasPrefix("/") ? cmd.command : "/\(cmd.command)"
+            let remaining = collapsed.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let nextText = remaining.isEmpty ? "\(prefix) " : "\(prefix) \(remaining)"
+            composer.text = nextText
+            cursorUtf16Offset = nextText.utf16.count
         }
         store.requestComposerFocus()
         store.hapticLight()

@@ -87,9 +87,10 @@ extension OrbitIosStore {
             return
         }
         let draftQuotes = quotedDiffSnippets
+        let draftBaseContexts = attachedContexts
         let mergedContexts = mergedContextsResolvingInlineMentions(
             for: draftText,
-            baseContexts: attachedContexts
+            baseContexts: draftBaseContexts
         )
         guard checkComposerAttachments(mergedContexts) else { return }
         let hasText = !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -129,31 +130,172 @@ extension OrbitIosStore {
         }
         let providerSnap = selectedProvider
         let cwdSnap = activeCwd
+        let supportsV2Snap = selectedHostDetail?.host.supportsCommandKernelV2 == true
+        let managedSkillsSnap = selectedHostDetail?.managedSkills ?? []
+        let activeModeSnap = activeAgent?.mode ?? selectedMode
+        let fastModeSnap = activeAgent?.fastMode ?? fastModeEnabled
         let inputs = buildFfiComposerInputs(
             contexts: mergedContexts,
             quotes: draftQuotes,
             scopedGitRawDiff: activeScopedGitReview?.rawDiff
         )
         let hostEpoch = hostSelectionEpoch
+        let selectionGen = stageSelectionGeneration
         Task { @MainActor [weak self] in
-            let outcome: (preview: FfiComposedPrompt, startedGoal: FfiGoalRunRecord?) = await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
-                let preview = core.composePrompt(
-                    req: FfiComposePromptRequest(
-                        provider: providerSnap,
-                        rawText: draftText,
-                        explicitDirective: draftDirective?.ffiValue,
-                        hostId: hid,
-                        cwd: cwdSnap,
-                        contexts: inputs.contexts,
-                        quotes: inputs.quotes,
-                        pastes: inputs.pastes
+            let outcome: (
+                plan: FfiResolvedSlashPlan?,
+                preview: FfiComposedPrompt?,
+                followUpQueuedItem: QueuedPromptItem?,
+                startedGoal: FfiGoalRunRecord?
+            ) = await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
+                let trimmedDraft = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let isSlash = draftDirective != nil || trimmedDraft.hasPrefix("/")
+                var resolvedPlan: FfiResolvedSlashPlan? = nil
+                var commandInv: FfiSlashCommandInvocation? = nil
+                var leadingCmd: String? = nil
+                let preview: FfiComposedPrompt
+                if isSlash {
+                    let slashRaw = draftDirective.map {
+                        trimmedDraft.isEmpty ? "/\($0.rawValue)" : "/\($0.rawValue) \(draftText)"
+                    } ?? draftText
+                    let plan = core.resolveSlashInput(
+                        req: FfiResolveSlashInputRequest(
+                            hostId: hid,
+                            cwd: cwdSnap,
+                            rawText: slashRaw,
+                            contexts: inputs.contexts,
+                            quotes: inputs.quotes,
+                            pastes: inputs.pastes,
+                            platform: .ios,
+                            isDraftSession: false,
+                            isFromHuman: true,
+                            provider: providerSnap,
+                            activeMode: activeModeSnap,
+                            fastModeEnabled: fastModeSnap,
+                            supportsCommandKernelV2: supportsV2Snap,
+                            managedSkills: managedSkillsSnap
+                        )
                     )
-                )
+                    resolvedPlan = plan
+                    if plan.kind == "compact" {
+                        let compactFocus = (plan.focus ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        let compactPreview = core.composePrompt(
+                            req: FfiComposePromptRequest(
+                                provider: providerSnap,
+                                rawText: compactFocus,
+                                explicitDirective: .compact,
+                                hostId: hid,
+                                cwd: cwdSnap,
+                                contexts: [],
+                                quotes: [],
+                                pastes: []
+                            )
+                        )
+                        let compactWire = compactPreview.wirePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            ? (compactFocus.isEmpty ? "/compact" : "/compact \(compactFocus)")
+                            : compactPreview.wirePrompt
+                        let compactDisplay = compactFocus.isEmpty ? "/compact" : "/compact \(compactFocus)"
+                        if useServerQueue {
+                            _ = core.enqueuePrompt(
+                                hostId: hid,
+                                agentId: aid,
+                                prompt: compactWire,
+                                displayPrompt: compactDisplay,
+                                badges: compactPreview.badges,
+                                queueId: item.id,
+                                commandInvocation: nil
+                            )
+                        }
+                        var followUpItem: QueuedPromptItem? = nil
+                        if let follow = plan.followUpPrompt?.trimmingCharacters(in: .whitespacesAndNewlines),
+                           !follow.isEmpty {
+                            let fItem = QueuedPromptItem(
+                                text: follow,
+                                slashDirective: nil,
+                                attachedContexts: [],
+                                quotedDiffSnippets: []
+                            )
+                            followUpItem = fItem
+                            if useServerQueue {
+                                _ = core.enqueuePrompt(
+                                    hostId: hid,
+                                    agentId: aid,
+                                    prompt: follow,
+                                    displayPrompt: follow,
+                                    badges: [],
+                                    queueId: fItem.id,
+                                    commandInvocation: nil
+                                )
+                            }
+                        }
+                        return (plan, compactPreview, followUpItem, nil)
+                    } else if plan.kind != "send_prompt" && plan.kind != "not_slash" {
+                        return (plan, nil, nil, nil)
+                    } else if plan.kind == "send_prompt" {
+                        commandInv = supportsV2Snap ? plan.commandInvocation : nil
+                        leadingCmd = plan.leadingCommand
+                        let inferredDir: FfiSlashDirective? = draftDirective?.ffiValue ?? {
+                            switch plan.leadingCommand {
+                            case "/goal": return .goal
+                            case "/plan": return .plan
+                            case "/review": return .review
+                            default: return nil
+                            }
+                        }()
+                        preview = FfiComposedPrompt(
+                            wirePrompt: plan.wirePrompt,
+                            displayPrompt: plan.displayPrompt,
+                            badges: plan.badges,
+                            effectiveDirective: inferredDir,
+                            isCompact: false,
+                            isBtw: false,
+                            btwQuestion: nil,
+                            isFork: false,
+                            forkWorktree: false,
+                            forkBranch: nil,
+                            forkPrompt: nil,
+                            fastModeAction: nil,
+                            isEmpty: plan.wirePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                && plan.displayPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                && plan.badges.isEmpty
+                                && plan.commandInvocation == nil
+                        )
+                    } else {
+                        preview = core.composePrompt(
+                            req: FfiComposePromptRequest(
+                                provider: providerSnap,
+                                rawText: draftText,
+                                explicitDirective: draftDirective?.ffiValue,
+                                hostId: hid,
+                                cwd: cwdSnap,
+                                contexts: inputs.contexts,
+                                quotes: inputs.quotes,
+                                pastes: inputs.pastes
+                            )
+                        )
+                    }
+                } else {
+                    preview = core.composePrompt(
+                        req: FfiComposePromptRequest(
+                            provider: providerSnap,
+                            rawText: draftText,
+                            explicitDirective: draftDirective?.ffiValue,
+                            hostId: hid,
+                            cwd: cwdSnap,
+                            contexts: inputs.contexts,
+                            quotes: inputs.quotes,
+                            pastes: inputs.pastes
+                        )
+                    )
+                }
+                if preview.isFork || preview.isCompact || preview.fastModeAction != nil {
+                    return (resolvedPlan, nil, nil, nil)
+                }
                 guard !preview.isEmpty, !preview.isBtw else {
-                    return (preview, nil)
+                    return (resolvedPlan, preview, nil, nil)
                 }
                 var startedGoal: FfiGoalRunRecord? = nil
-                if preview.effectiveDirective == .goal {
+                if preview.effectiveDirective == .goal && (skipGoalReplaceConfirm || !supportsV2Snap || leadingCmd != "/goal") {
                     let obj = preview.displayPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !obj.isEmpty {
                         startedGoal = try? core.startGoal(
@@ -178,15 +320,62 @@ extension OrbitIosStore {
                         prompt: preview.wirePrompt,
                         displayPrompt: preview.displayPrompt,
                         badges: preview.badges,
-                        queueId: item.id
+                        queueId: item.id,
+                        commandInvocation: commandInv
                     )
                 }
-                return (preview, startedGoal)
+                return (resolvedPlan, preview, nil, startedGoal)
             }
             guard let self, self.core === core else { return }
-            guard !outcome.preview.isEmpty, !outcome.preview.isBtw else {
+            guard let preview = outcome.preview else {
                 self.removeQueuedPrompt(item, inKey: key)
-                if outcome.preview.isBtw {
+                self.dispatchPromptInputs(
+                    hostId: hid,
+                    agentId: aid,
+                    rawInput: draftText,
+                    explicitDirective: draftDirective,
+                    contexts: draftBaseContexts,
+                    quotes: draftQuotes,
+                    replaceExistingGoal: skipGoalReplaceConfirm
+                )
+                return
+            }
+            if outcome.plan?.kind == "compact" {
+                let compactFocus = (outcome.plan?.focus ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if var list = self.queuedPromptsByAgent[key],
+                   let idx = list.firstIndex(where: { $0.id == item.id }) {
+                    list[idx].text = compactFocus
+                    list[idx].slashDirective = .compact
+                    list[idx].attachedContexts = []
+                    list[idx].quotedDiffSnippets = []
+                    list[idx].badges = preview.badges
+                    if let followItem = outcome.followUpQueuedItem {
+                        list.insert(followItem, at: idx + 1)
+                    }
+                    self.queuedPromptsByAgent[key] = list
+                } else if let followItem = outcome.followUpQueuedItem {
+                    var list = self.queuedPromptsByAgent[key] ?? []
+                    list.append(followItem)
+                    self.queuedPromptsByAgent[key] = list
+                }
+                let isSameActive = self.hostSelectionEpoch == hostEpoch
+                    && self.selectedHostId == hid
+                    && self.selectedAgentId == aid
+                    && self.stageSelectionGeneration == selectionGen
+                if isSameActive {
+                    if self.attachedContexts.isEmpty && !draftBaseContexts.isEmpty {
+                        self.attachedContexts = draftBaseContexts
+                    }
+                    if self.quotedDiffSnippets.isEmpty && !draftQuotes.isEmpty {
+                        self.quotedDiffSnippets = draftQuotes
+                    }
+                }
+                self.showToast(OrbitL10n.tr("Queued next prompt"))
+                return
+            }
+            guard !preview.isEmpty, !preview.isBtw else {
+                self.removeQueuedPrompt(item, inKey: key)
+                if preview.isBtw {
                     self.showToast(OrbitL10n.tr("Side question (/btw) cannot be queued"))
                 }
                 return

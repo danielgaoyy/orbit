@@ -2129,6 +2129,7 @@ mod tests {
                 supports_exact_create_mode: true,
                 supports_media_preview: true,
                 supports_cli_install: true,
+                supports_command_kernel_v2: true,
             };
             let listen_port = Arc::new(RwLock::new(6868));
             let orch_cfg = Arc::new(RwLock::new(orbit_protocol::OrchestrationConfig::default()));
@@ -2317,6 +2318,7 @@ mod tests {
             supports_exact_create_mode: true,
             supports_media_preview: true,
             supports_cli_install: true,
+            supports_command_kernel_v2: true,
         };
         let listen_port = Arc::new(RwLock::new(6868));
         let orch_cfg = Arc::new(RwLock::new(orbit_protocol::OrchestrationConfig::default()));

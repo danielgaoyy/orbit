@@ -230,6 +230,17 @@ fn ohos_facade_stage_delta_sidebar_prefs_catalog_and_compact_events() {
         .expect("slash");
     assert!(slash_json.contains("/plan"));
 
+    let kernel_cat_json = facade
+        .query_slash_commands_json(r#"{"platform":"harmony","query":""}"#)
+        .expect("query_slash_commands_json");
+    assert!(kernel_cat_json.contains("\"/loop\""));
+    let kernel_plan_json = facade
+        .resolve_slash_input_json(
+            r#"{"platform":"harmony","raw_text":"/goal Ship v0.17","is_draft_session":true}"#,
+        )
+        .expect("resolve_slash_input_json");
+    assert!(kernel_plan_json.contains("\"kind\":\"send_prompt\""));
+
     let sel_json = facade
         .resolve_model_selection_json(r#"{"provider":"claude_code","desired_model":"sonnet"}"#)
         .expect("model sel");
@@ -540,31 +551,25 @@ fn ohos_facade_mark_agent_read_clears_only_target_conversation() {
         None
     };
 
-    let before = facade
-        .fleet_sidebar_json(
-            Some("recent"),
-            Some("all"),
-            None,
-            Some("host_ohos_read"),
-            None,
-            Some("/repo/orbit"),
-        )
-        .expect("sidebar before");
+    let sidebar = || {
+        facade
+            .fleet_sidebar_json(
+                Some("recent"),
+                Some("all"),
+                None,
+                Some("host_ohos_read"),
+                None,
+                Some("/repo/orbit"),
+            )
+            .expect("sidebar")
+    };
+    let before = sidebar();
     assert_eq!(find_unread(&before, "ag_read_target"), Some(true));
     assert_eq!(find_unread(&before, "ag_unread_peer"), Some(true));
 
     facade.mark_agent_read("host_ohos_read", "ag_read_target");
 
-    let after = facade
-        .fleet_sidebar_json(
-            Some("recent"),
-            Some("all"),
-            None,
-            Some("host_ohos_read"),
-            None,
-            Some("/repo/orbit"),
-        )
-        .expect("sidebar after");
+    let after = sidebar();
     assert_eq!(find_unread(&after, "ag_read_target"), Some(false));
     assert_eq!(find_unread(&after, "ag_unread_peer"), Some(true));
 

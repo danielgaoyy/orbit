@@ -124,9 +124,6 @@ pub enum ExternalLinkClassification {
 
 /// Extract a valid RFC 3986 URL scheme (`len >= 2` so Windows drive letters like `C:\` return `None`).
 pub fn extract_valid_scheme(raw_url: &str) -> Option<String> {
-    if raw_url.chars().any(char::is_control) {
-        return None;
-    }
     let trimmed = raw_url.trim();
     let colon_idx = trimmed.find(':')?;
     let scheme = &trimmed[..colon_idx];
@@ -146,9 +143,22 @@ pub fn extract_valid_scheme(raw_url: &str) -> Option<String> {
     Some(scheme.to_ascii_lowercase())
 }
 
-/// True if `raw_url` uses a blocked/dangerous URL scheme (`javascript:`, `data:`, `file:`, `want:`, `ssh:`, etc.).
+/// True if `raw_url` uses a blocked/dangerous URL scheme (`javascript:`, `data:`, `file:`, `want:`, `ssh:`, etc.),
+/// including WHATWG §4.3 ASCII tab/newline obfuscations such as `java\tscript:alert(1)` or multiline `data:`.
 pub fn is_dangerous_scheme(raw_url: &str) -> bool {
-    extract_valid_scheme(raw_url).is_some_and(|scheme| DANGEROUS_SCHEMES.contains(&scheme.as_str()))
+    let normalized: std::borrow::Cow<'_, str> =
+        if raw_url.bytes().any(|b| matches!(b, b'\t' | b'\r' | b'\n')) {
+            std::borrow::Cow::Owned(
+                raw_url
+                    .chars()
+                    .filter(|c| !matches!(c, '\t' | '\r' | '\n'))
+                    .collect(),
+            )
+        } else {
+            std::borrow::Cow::Borrowed(raw_url)
+        };
+    extract_valid_scheme(&normalized)
+        .is_some_and(|scheme| DANGEROUS_SCHEMES.contains(&scheme.as_str()))
 }
 
 /// True strictly for allowlisted safe non-web external schemes (`mailto:`, `tel:`, `slack://`,
@@ -192,7 +202,11 @@ fn parse_whatwg_ipv4_part(part: &str) -> Option<u64> {
         return None;
     }
     if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
-        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        // WHATWG URL §3.5 step 4: bare `"0x"` / `"0X"` parses as numeric 0.
+        if hex.is_empty() {
+            return Some(0);
+        }
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
         return u64::from_str_radix(hex, 16)
@@ -260,7 +274,7 @@ fn looks_like_numeric_label(label: &str) -> bool {
         .strip_prefix("0x")
         .or_else(|| label.strip_prefix("0X"))
     {
-        return !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit());
+        return hex.bytes().all(|b| b.is_ascii_hexdigit());
     }
     label.bytes().all(|b| b.is_ascii_digit())
 }
@@ -377,8 +391,17 @@ fn is_private_or_loopback_ipv4(ip: Ipv4Addr) -> bool {
 }
 
 fn parse_ipv6_ignoring_zone(raw_host: &str) -> Option<Ipv6Addr> {
-    let clean = raw_host.split('%').next().unwrap_or(raw_host);
-    clean.parse::<Ipv6Addr>().ok()
+    if let Some((addr, zone)) = raw_host.split_once('%') {
+        if zone.is_empty()
+            || !zone
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'%'))
+        {
+            return None;
+        }
+        return addr.parse::<Ipv6Addr>().ok();
+    }
+    raw_host.parse::<Ipv6Addr>().ok()
 }
 
 /// True if `normalized_host` refers to loopback, RFC1918 private LAN, CGNAT/Tailscale,
@@ -518,6 +541,9 @@ pub fn is_valid_https_reference_url(raw: &str) -> bool {
     let Some(host) = extract_normalized_host(raw) else {
         return false;
     };
+    if host.contains('%') {
+        return false;
+    }
     // Require a dotted host or bracketed IPv6 (reject single-label hosts like `https://notadomain`).
     host.contains('.') || host.contains(':')
 }
@@ -1201,6 +1227,9 @@ mod tests {
             "http://169.254.43518",
             "http://2130706433",
             "http://0x7f000001",
+            "http://127.0x",
+            "http://10.0x",
+            "http://[fe80::1%25en0]/status",
         ] {
             assert_eq!(
                 classify_external_link(private_url),
@@ -1238,6 +1267,9 @@ mod tests {
             "https://example.com:+443",
             "https://[not.an.ip]junk",
             "https://[2001:db8::1]garbage",
+            "https://[2001:db8::1%not!a@zone]",
+            "https://[2001:db8::1%]",
+            "http://bad.0x",
             "https://bad host.com",
             "https://-bad.com",
             "https://..example.com",
@@ -1256,6 +1288,11 @@ mod tests {
         assert!(is_dangerous_scheme("want://ability"));
         assert!(is_dangerous_scheme("datashare://x"));
         assert!(is_dangerous_scheme("fileability://y"));
+        assert!(is_dangerous_scheme("javascript:\talert(1)"));
+        assert!(is_dangerous_scheme("java\tscript:alert(1)"));
+        assert!(is_dangerous_scheme(
+            "data:text/html,\n<script>alert(1)</script>"
+        ));
     }
 
     #[test]
@@ -1279,6 +1316,8 @@ mod tests {
             "https://bad-.com",
             "https://example.com/<script>\"",
             "https://127.0.0.1\\@evil.com",
+            "https://[::1%evil]",
+            "https://[fe80::1%25en0]",
         ] {
             assert!(
                 !is_valid_https_reference_url(bad),
@@ -1320,6 +1359,7 @@ mod tests {
             "http://localhost:5173/demo",
             "http://localhost\\@evil.com",
             "http://127.1:3000",
+            "http://127.0x:3000",
             "http://[0::1]:3000/app",
         ] {
             assert_eq!(

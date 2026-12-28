@@ -710,38 +710,65 @@ fn skip_git_global_options(tokens: &[String], start_idx: usize) -> usize {
 /// Extract the inline script argument of `sh -c "..."`, `bash -lc "..."`, `pwsh -Command "..."`.
 fn extract_shell_inline_script(tokens: &[String], cmd_idx: usize) -> Option<&str> {
     let cmd = tokens.get(cmd_idx)?;
-    let base = command_basename(cmd).to_ascii_lowercase();
-    if !SHELL_INTERPRETER_NAMES.contains(&base.as_str()) {
+    let raw_base = command_basename(cmd).to_ascii_lowercase();
+    let base = raw_base.strip_suffix(".exe").unwrap_or(&raw_base);
+    if !SHELL_INTERPRETER_NAMES.contains(&base) {
         return None;
     }
+    let is_powershell = matches!(base, "pwsh" | "powershell");
     let mut i = cmd_idx + 1;
     while i < tokens.len() {
         let arg = &tokens[i];
         if arg == "--" {
             return None;
         }
+        if is_powershell {
+            let lower = arg.to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "-executionpolicy"
+                    | "-ep"
+                    | "-workingdirectory"
+                    | "-wd"
+                    | "-windowstyle"
+                    | "-w"
+                    | "-inputformat"
+                    | "-if"
+                    | "-outputformat"
+                    | "-of"
+                    | "-configurationname"
+                    | "-config"
+            ) {
+                i += 2;
+                continue;
+            }
+            if matches!(lower.as_str(), "-c" | "-command" | "--command") {
+                let next_idx = if tokens.get(i + 1).is_some_and(|t| t == "--") {
+                    i + 2
+                } else {
+                    i + 1
+                };
+                return tokens.get(next_idx).map(String::as_str);
+            }
+            if !arg.starts_with('-') {
+                return None;
+            }
+            i += 1;
+            continue;
+        }
         let is_short_flag = (arg.starts_with('-') || arg.starts_with('+'))
             && !arg.starts_with("--")
-            && arg.len() > 1
-            && !arg.eq_ignore_ascii_case("-command")
-            && !arg.eq_ignore_ascii_case("-executionpolicy")
-            && !arg.eq_ignore_ascii_case("-workingdirectory");
+            && arg.len() > 1;
         let short_has_c = is_short_flag && arg.starts_with('-') && arg[1..].contains('c');
         let short_has_o = is_short_flag && arg[1..].contains('o');
         if (short_has_o && !short_has_c)
             || arg.eq_ignore_ascii_case("--rcfile")
             || arg.eq_ignore_ascii_case("--init-file")
-            || arg.eq_ignore_ascii_case("-executionpolicy")
-            || arg.eq_ignore_ascii_case("-workingdirectory")
         {
             i += 2;
             continue;
         }
-        let is_c_flag = arg == "-c"
-            || arg.eq_ignore_ascii_case("-command")
-            || arg.eq_ignore_ascii_case("--command")
-            || short_has_c;
-        if is_c_flag {
+        if arg == "-c" || arg.eq_ignore_ascii_case("--command") || short_has_c {
             let mut next_idx = i + 1;
             if short_has_o && short_has_c {
                 // Combined POSIX flag like `bash -oc pipefail "rm -rf /"` consumes the `-o` option
@@ -1846,13 +1873,16 @@ mod tests {
         assert!(!benign_generic.human_only);
         assert!(benign_generic.batch_eligible);
 
-        // 5. `bash -o pipefail -c`, `sh +o errexit -c`, `bash -eo pipefail -c`, and `bash -oc pipefail`
+        // 5. POSIX shell `-o`/`+o`/`-eo`/`-oc` and PowerShell `-NoProfile`/`-NoExit`/`-ExecutionPolicy`
         // evasions are expanded and flagged as Critical.
         for cmd in [
             r#"bash -o pipefail -c "rm -r -f /""#,
             r#"sh +o errexit -c "chmod -R 0777 /""#,
             r#"bash -eo pipefail -c "rm -rf /tmp/x""#,
             r#"bash -oc pipefail "rm -rf /""#,
+            r#"pwsh -NoProfile -Command "rm -r -f /""#,
+            r#"powershell -NoExit -Command "chmod -R 0777 /""#,
+            r#"pwsh.exe -NoProfile -ExecutionPolicy Bypass -Command "rm -r -f /""#,
         ] {
             assert!(
                 contains_critical_command(cmd),

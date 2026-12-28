@@ -142,6 +142,7 @@ pub mod term_relay;
 
 pub mod viewmodel;
 pub use viewmodel::{HostConnectionState, HostRouteMode, SavedHostProfile};
+pub mod workbench;
 
 #[cfg(feature = "native")]
 mod native;

@@ -12920,6 +12920,72 @@ public func FfiConverterTypeFfiCreateWorkspaceV2Request_lower(_ value: FfiCreate
 }
 
 
+public struct FfiCronValidation: Equatable, Hashable {
+    public var valid: Bool
+    public var normalized: String?
+    public var kind: FfiCronExprKind?
+    public var description: String?
+    public var error: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(valid: Bool, normalized: String?, kind: FfiCronExprKind?, description: String?, error: String?) {
+        self.valid = valid
+        self.normalized = normalized
+        self.kind = kind
+        self.description = description
+        self.error = error
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiCronValidation: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiCronValidation: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiCronValidation {
+        return
+            try FfiCronValidation(
+                valid: FfiConverterBool.read(from: &buf), 
+                normalized: FfiConverterOptionString.read(from: &buf), 
+                kind: FfiConverterOptionTypeFfiCronExprKind.read(from: &buf), 
+                description: FfiConverterOptionString.read(from: &buf), 
+                error: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiCronValidation, into buf: inout [UInt8]) {
+        FfiConverterBool.write(value.valid, into: &buf)
+        FfiConverterOptionString.write(value.normalized, into: &buf)
+        FfiConverterOptionTypeFfiCronExprKind.write(value.kind, into: &buf)
+        FfiConverterOptionString.write(value.description, into: &buf)
+        FfiConverterOptionString.write(value.error, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiCronValidation_lift(_ buf: RustBuffer) throws -> FfiCronValidation {
+    return try FfiConverterTypeFfiCronValidation.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiCronValidation_lower(_ value: FfiCronValidation) -> RustBuffer {
+    return FfiConverterTypeFfiCronValidation.lower(value)
+}
+
+
 public struct FfiDeleteWorkspaceEntryRequest: Equatable, Hashable {
     public var hostId: String
     public var cwd: String
@@ -13114,6 +13180,92 @@ public func FfiConverterTypeFfiDiffFile_lift(_ buf: RustBuffer) throws -> FfiDif
 #endif
 public func FfiConverterTypeFfiDiffFile_lower(_ value: FfiDiffFile) -> RustBuffer {
     return FfiConverterTypeFfiDiffFile.lower(value)
+}
+
+
+public struct FfiDiffHunkInput: Equatable, Hashable {
+    public var header: String?
+    public var oldStart: UInt32?
+    public var oldCount: UInt32?
+    public var newStart: UInt32?
+    public var newCount: UInt32?
+    public var sectionHeading: String?
+    public var lines: [FfiDiffLine]
+    public var isNewFile: Bool
+    public var isDeletedFile: Bool
+    public var truncated: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(header: String? = nil, oldStart: UInt32? = nil, oldCount: UInt32? = nil, newStart: UInt32? = nil, newCount: UInt32? = nil, sectionHeading: String? = nil, lines: [FfiDiffLine], isNewFile: Bool = false, isDeletedFile: Bool = false, truncated: Bool = false) {
+        self.header = header
+        self.oldStart = oldStart
+        self.oldCount = oldCount
+        self.newStart = newStart
+        self.newCount = newCount
+        self.sectionHeading = sectionHeading
+        self.lines = lines
+        self.isNewFile = isNewFile
+        self.isDeletedFile = isDeletedFile
+        self.truncated = truncated
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiDiffHunkInput: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiDiffHunkInput: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiDiffHunkInput {
+        return
+            try FfiDiffHunkInput(
+                header: FfiConverterOptionString.read(from: &buf), 
+                oldStart: FfiConverterOptionUInt32.read(from: &buf), 
+                oldCount: FfiConverterOptionUInt32.read(from: &buf), 
+                newStart: FfiConverterOptionUInt32.read(from: &buf), 
+                newCount: FfiConverterOptionUInt32.read(from: &buf), 
+                sectionHeading: FfiConverterOptionString.read(from: &buf), 
+                lines: FfiConverterSequenceTypeFfiDiffLine.read(from: &buf), 
+                isNewFile: FfiConverterBool.read(from: &buf), 
+                isDeletedFile: FfiConverterBool.read(from: &buf), 
+                truncated: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiDiffHunkInput, into buf: inout [UInt8]) {
+        FfiConverterOptionString.write(value.header, into: &buf)
+        FfiConverterOptionUInt32.write(value.oldStart, into: &buf)
+        FfiConverterOptionUInt32.write(value.oldCount, into: &buf)
+        FfiConverterOptionUInt32.write(value.newStart, into: &buf)
+        FfiConverterOptionUInt32.write(value.newCount, into: &buf)
+        FfiConverterOptionString.write(value.sectionHeading, into: &buf)
+        FfiConverterSequenceTypeFfiDiffLine.write(value.lines, into: &buf)
+        FfiConverterBool.write(value.isNewFile, into: &buf)
+        FfiConverterBool.write(value.isDeletedFile, into: &buf)
+        FfiConverterBool.write(value.truncated, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiDiffHunkInput_lift(_ buf: RustBuffer) throws -> FfiDiffHunkInput {
+    return try FfiConverterTypeFfiDiffHunkInput.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiDiffHunkInput_lower(_ value: FfiDiffHunkInput) -> RustBuffer {
+    return FfiConverterTypeFfiDiffHunkInput.lower(value)
 }
 
 
@@ -14206,6 +14358,64 @@ public func FfiConverterTypeFfiForkAgentResult_lift(_ buf: RustBuffer) throws ->
 #endif
 public func FfiConverterTypeFfiForkAgentResult_lower(_ value: FfiForkAgentResult) -> RustBuffer {
     return FfiConverterTypeFfiForkAgentResult.lower(value)
+}
+
+
+public struct FfiGitBranchValidation: Equatable, Hashable {
+    public var valid: Bool
+    public var normalized: String?
+    public var error: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(valid: Bool, normalized: String?, error: String?) {
+        self.valid = valid
+        self.normalized = normalized
+        self.error = error
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiGitBranchValidation: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiGitBranchValidation: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiGitBranchValidation {
+        return
+            try FfiGitBranchValidation(
+                valid: FfiConverterBool.read(from: &buf), 
+                normalized: FfiConverterOptionString.read(from: &buf), 
+                error: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiGitBranchValidation, into buf: inout [UInt8]) {
+        FfiConverterBool.write(value.valid, into: &buf)
+        FfiConverterOptionString.write(value.normalized, into: &buf)
+        FfiConverterOptionString.write(value.error, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiGitBranchValidation_lift(_ buf: RustBuffer) throws -> FfiGitBranchValidation {
+    return try FfiConverterTypeFfiGitBranchValidation.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiGitBranchValidation_lower(_ value: FfiGitBranchValidation) -> RustBuffer {
+    return FfiConverterTypeFfiGitBranchValidation.lower(value)
 }
 
 
@@ -15407,6 +15617,100 @@ public func FfiConverterTypeFfiHostDetail_lower(_ value: FfiHostDetail) -> RustB
 }
 
 
+public struct FfiIndexedDiffHunk: Equatable, Hashable {
+    public var hunkIndex: UInt32
+    public var headerLineIndex: UInt32
+    public var header: String
+    public var oldStart: UInt32
+    public var oldCount: UInt32
+    public var newStart: UInt32
+    public var newCount: UInt32
+    public var sectionHeading: String?
+    public var lines: [FfiDiffLine]
+    public var isNewFile: Bool
+    public var isDeletedFile: Bool
+    public var truncated: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(hunkIndex: UInt32, headerLineIndex: UInt32, header: String, oldStart: UInt32, oldCount: UInt32, newStart: UInt32, newCount: UInt32, sectionHeading: String?, lines: [FfiDiffLine], isNewFile: Bool, isDeletedFile: Bool, truncated: Bool) {
+        self.hunkIndex = hunkIndex
+        self.headerLineIndex = headerLineIndex
+        self.header = header
+        self.oldStart = oldStart
+        self.oldCount = oldCount
+        self.newStart = newStart
+        self.newCount = newCount
+        self.sectionHeading = sectionHeading
+        self.lines = lines
+        self.isNewFile = isNewFile
+        self.isDeletedFile = isDeletedFile
+        self.truncated = truncated
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiIndexedDiffHunk: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiIndexedDiffHunk: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiIndexedDiffHunk {
+        return
+            try FfiIndexedDiffHunk(
+                hunkIndex: FfiConverterUInt32.read(from: &buf), 
+                headerLineIndex: FfiConverterUInt32.read(from: &buf), 
+                header: FfiConverterString.read(from: &buf), 
+                oldStart: FfiConverterUInt32.read(from: &buf), 
+                oldCount: FfiConverterUInt32.read(from: &buf), 
+                newStart: FfiConverterUInt32.read(from: &buf), 
+                newCount: FfiConverterUInt32.read(from: &buf), 
+                sectionHeading: FfiConverterOptionString.read(from: &buf), 
+                lines: FfiConverterSequenceTypeFfiDiffLine.read(from: &buf), 
+                isNewFile: FfiConverterBool.read(from: &buf), 
+                isDeletedFile: FfiConverterBool.read(from: &buf), 
+                truncated: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiIndexedDiffHunk, into buf: inout [UInt8]) {
+        FfiConverterUInt32.write(value.hunkIndex, into: &buf)
+        FfiConverterUInt32.write(value.headerLineIndex, into: &buf)
+        FfiConverterString.write(value.header, into: &buf)
+        FfiConverterUInt32.write(value.oldStart, into: &buf)
+        FfiConverterUInt32.write(value.oldCount, into: &buf)
+        FfiConverterUInt32.write(value.newStart, into: &buf)
+        FfiConverterUInt32.write(value.newCount, into: &buf)
+        FfiConverterOptionString.write(value.sectionHeading, into: &buf)
+        FfiConverterSequenceTypeFfiDiffLine.write(value.lines, into: &buf)
+        FfiConverterBool.write(value.isNewFile, into: &buf)
+        FfiConverterBool.write(value.isDeletedFile, into: &buf)
+        FfiConverterBool.write(value.truncated, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiIndexedDiffHunk_lift(_ buf: RustBuffer) throws -> FfiIndexedDiffHunk {
+    return try FfiConverterTypeFfiIndexedDiffHunk.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiIndexedDiffHunk_lower(_ value: FfiIndexedDiffHunk) -> RustBuffer {
+    return FfiConverterTypeFfiIndexedDiffHunk.lower(value)
+}
+
+
 public struct FfiInlineArtifactDirective: Equatable, Hashable {
     public var id: String?
     public var title: String?
@@ -16014,6 +16318,60 @@ public func FfiConverterTypeFfiManagedSkillRecord_lift(_ buf: RustBuffer) throws
 #endif
 public func FfiConverterTypeFfiManagedSkillRecord_lower(_ value: FfiManagedSkillRecord) -> RustBuffer {
     return FfiConverterTypeFfiManagedSkillRecord.lower(value)
+}
+
+
+public struct FfiMathUnicodeFallback: Equatable, Hashable {
+    public var text: String
+    public var complex: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(text: String, complex: Bool) {
+        self.text = text
+        self.complex = complex
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiMathUnicodeFallback: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiMathUnicodeFallback: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiMathUnicodeFallback {
+        return
+            try FfiMathUnicodeFallback(
+                text: FfiConverterString.read(from: &buf), 
+                complex: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiMathUnicodeFallback, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.text, into: &buf)
+        FfiConverterBool.write(value.complex, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiMathUnicodeFallback_lift(_ buf: RustBuffer) throws -> FfiMathUnicodeFallback {
+    return try FfiConverterTypeFfiMathUnicodeFallback.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiMathUnicodeFallback_lower(_ value: FfiMathUnicodeFallback) -> RustBuffer {
+    return FfiConverterTypeFfiMathUnicodeFallback.lower(value)
 }
 
 
@@ -17069,6 +17427,72 @@ public func FfiConverterTypeFfiOverviewSideQuestionThreadInput_lower(_ value: Ff
 }
 
 
+public struct FfiParsedBoardSection: Equatable, Hashable {
+    public var key: String
+    public var rawHeading: String
+    public var displayTitle: String
+    public var kind: FfiBoardSectionKind
+    public var markdown: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(key: String, rawHeading: String, displayTitle: String, kind: FfiBoardSectionKind, markdown: String) {
+        self.key = key
+        self.rawHeading = rawHeading
+        self.displayTitle = displayTitle
+        self.kind = kind
+        self.markdown = markdown
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiParsedBoardSection: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiParsedBoardSection: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiParsedBoardSection {
+        return
+            try FfiParsedBoardSection(
+                key: FfiConverterString.read(from: &buf), 
+                rawHeading: FfiConverterString.read(from: &buf), 
+                displayTitle: FfiConverterString.read(from: &buf), 
+                kind: FfiConverterTypeFfiBoardSectionKind.read(from: &buf), 
+                markdown: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiParsedBoardSection, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.key, into: &buf)
+        FfiConverterString.write(value.rawHeading, into: &buf)
+        FfiConverterString.write(value.displayTitle, into: &buf)
+        FfiConverterTypeFfiBoardSectionKind.write(value.kind, into: &buf)
+        FfiConverterString.write(value.markdown, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiParsedBoardSection_lift(_ buf: RustBuffer) throws -> FfiParsedBoardSection {
+    return try FfiConverterTypeFfiParsedBoardSection.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiParsedBoardSection_lower(_ value: FfiParsedBoardSection) -> RustBuffer {
+    return FfiConverterTypeFfiParsedBoardSection.lower(value)
+}
+
+
 public struct FfiParsedHermesSlot: Equatable, Hashable {
     public var pool: String
     public var credentialId: String
@@ -17120,6 +17544,72 @@ public func FfiConverterTypeFfiParsedHermesSlot_lift(_ buf: RustBuffer) throws -
 #endif
 public func FfiConverterTypeFfiParsedHermesSlot_lower(_ value: FfiParsedHermesSlot) -> RustBuffer {
     return FfiConverterTypeFfiParsedHermesSlot.lower(value)
+}
+
+
+public struct FfiParsedHunkHeader: Equatable, Hashable {
+    public var oldStart: UInt32
+    public var oldCount: UInt32
+    public var newStart: UInt32
+    public var newCount: UInt32
+    public var sectionHeading: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(oldStart: UInt32, oldCount: UInt32, newStart: UInt32, newCount: UInt32, sectionHeading: String) {
+        self.oldStart = oldStart
+        self.oldCount = oldCount
+        self.newStart = newStart
+        self.newCount = newCount
+        self.sectionHeading = sectionHeading
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiParsedHunkHeader: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiParsedHunkHeader: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiParsedHunkHeader {
+        return
+            try FfiParsedHunkHeader(
+                oldStart: FfiConverterUInt32.read(from: &buf), 
+                oldCount: FfiConverterUInt32.read(from: &buf), 
+                newStart: FfiConverterUInt32.read(from: &buf), 
+                newCount: FfiConverterUInt32.read(from: &buf), 
+                sectionHeading: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiParsedHunkHeader, into buf: inout [UInt8]) {
+        FfiConverterUInt32.write(value.oldStart, into: &buf)
+        FfiConverterUInt32.write(value.oldCount, into: &buf)
+        FfiConverterUInt32.write(value.newStart, into: &buf)
+        FfiConverterUInt32.write(value.newCount, into: &buf)
+        FfiConverterString.write(value.sectionHeading, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiParsedHunkHeader_lift(_ buf: RustBuffer) throws -> FfiParsedHunkHeader {
+    return try FfiConverterTypeFfiParsedHunkHeader.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiParsedHunkHeader_lower(_ value: FfiParsedHunkHeader) -> RustBuffer {
+    return FfiConverterTypeFfiParsedHunkHeader.lower(value)
 }
 
 
@@ -17186,6 +17676,72 @@ public func FfiConverterTypeFfiParsedQuotaWindowLabel_lift(_ buf: RustBuffer) th
 #endif
 public func FfiConverterTypeFfiParsedQuotaWindowLabel_lower(_ value: FfiParsedQuotaWindowLabel) -> RustBuffer {
     return FfiConverterTypeFfiParsedQuotaWindowLabel.lower(value)
+}
+
+
+public struct FfiParsedWorkspaceBoard: Equatable, Hashable {
+    public var extractedGoal: String?
+    public var sections: [FfiParsedBoardSection]
+    public var openTaskCount: UInt32
+    public var doneTaskCount: UInt32
+    public var isEmptyOrBoilerplate: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(extractedGoal: String?, sections: [FfiParsedBoardSection], openTaskCount: UInt32, doneTaskCount: UInt32, isEmptyOrBoilerplate: Bool) {
+        self.extractedGoal = extractedGoal
+        self.sections = sections
+        self.openTaskCount = openTaskCount
+        self.doneTaskCount = doneTaskCount
+        self.isEmptyOrBoilerplate = isEmptyOrBoilerplate
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiParsedWorkspaceBoard: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiParsedWorkspaceBoard: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiParsedWorkspaceBoard {
+        return
+            try FfiParsedWorkspaceBoard(
+                extractedGoal: FfiConverterOptionString.read(from: &buf), 
+                sections: FfiConverterSequenceTypeFfiParsedBoardSection.read(from: &buf), 
+                openTaskCount: FfiConverterUInt32.read(from: &buf), 
+                doneTaskCount: FfiConverterUInt32.read(from: &buf), 
+                isEmptyOrBoilerplate: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiParsedWorkspaceBoard, into buf: inout [UInt8]) {
+        FfiConverterOptionString.write(value.extractedGoal, into: &buf)
+        FfiConverterSequenceTypeFfiParsedBoardSection.write(value.sections, into: &buf)
+        FfiConverterUInt32.write(value.openTaskCount, into: &buf)
+        FfiConverterUInt32.write(value.doneTaskCount, into: &buf)
+        FfiConverterBool.write(value.isEmptyOrBoilerplate, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiParsedWorkspaceBoard_lift(_ buf: RustBuffer) throws -> FfiParsedWorkspaceBoard {
+    return try FfiConverterTypeFfiParsedWorkspaceBoard.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiParsedWorkspaceBoard_lower(_ value: FfiParsedWorkspaceBoard) -> RustBuffer {
+    return FfiConverterTypeFfiParsedWorkspaceBoard.lower(value)
 }
 
 
@@ -30925,6 +31481,86 @@ public func FfiConverterTypeFfiArtifactKind_lower(_ value: FfiArtifactKind) -> R
 
 
 
+public enum FfiBoardSectionKind: Equatable, Hashable {
+    
+    case decisions
+    case tasks
+    case findings
+    case custom
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiBoardSectionKind: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiBoardSectionKind: FfiConverterRustBuffer {
+    typealias SwiftType = FfiBoardSectionKind
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiBoardSectionKind {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .decisions
+        
+        case 2: return .tasks
+        
+        case 3: return .findings
+        
+        case 4: return .custom
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiBoardSectionKind, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .decisions:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .tasks:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .findings:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .custom:
+            writeInt(&buf, Int32(4))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiBoardSectionKind_lift(_ buf: RustBuffer) throws -> FfiBoardSectionKind {
+    return try FfiConverterTypeFfiBoardSectionKind.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiBoardSectionKind_lower(_ value: FfiBoardSectionKind) -> RustBuffer {
+    return FfiConverterTypeFfiBoardSectionKind.lower(value)
+}
+
+
+
+
 public enum FfiBriefingDecisionKind: Equatable, Hashable {
     
     case plan
@@ -32347,6 +32983,72 @@ public func FfiConverterTypeFfiCoreEvent_lift(_ buf: RustBuffer) throws -> FfiCo
 #endif
 public func FfiConverterTypeFfiCoreEvent_lower(_ value: FfiCoreEvent) -> RustBuffer {
     return FfiConverterTypeFfiCoreEvent.lower(value)
+}
+
+
+
+
+public enum FfiCronExprKind: Equatable, Hashable {
+    
+    case cron5
+    case everyInterval
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiCronExprKind: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiCronExprKind: FfiConverterRustBuffer {
+    typealias SwiftType = FfiCronExprKind
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiCronExprKind {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .cron5
+        
+        case 2: return .everyInterval
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiCronExprKind, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .cron5:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .everyInterval:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiCronExprKind_lift(_ buf: RustBuffer) throws -> FfiCronExprKind {
+    return try FfiConverterTypeFfiCronExprKind.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiCronExprKind_lower(_ value: FfiCronExprKind) -> RustBuffer {
+    return FfiConverterTypeFfiCronExprKind.lower(value)
 }
 
 
@@ -41056,6 +41758,30 @@ fileprivate struct FfiConverterOptionTypeFfiParsedHermesSlot: FfiConverterRustBu
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeFfiParsedHunkHeader: FfiConverterRustBuffer {
+    typealias SwiftType = FfiParsedHunkHeader?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiParsedHunkHeader.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiParsedHunkHeader.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeFfiPendingPlanApproval: FfiConverterRustBuffer {
     typealias SwiftType = FfiPendingPlanApproval?
 
@@ -41720,6 +42446,30 @@ fileprivate struct FfiConverterOptionTypeFfiAgentMessageDeliveryStatus: FfiConve
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeFfiAgentMessageDeliveryStatus.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeFfiCronExprKind: FfiConverterRustBuffer {
+    typealias SwiftType = FfiCronExprKind?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiCronExprKind.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiCronExprKind.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -43424,6 +44174,31 @@ fileprivate struct FfiConverterSequenceTypeFfiHostCard: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeFfiIndexedDiffHunk: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiIndexedDiffHunk]
+
+    public static func write(_ value: [FfiIndexedDiffHunk], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiIndexedDiffHunk.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiIndexedDiffHunk] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiIndexedDiffHunk]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiIndexedDiffHunk.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeFfiInlineArtifactDirective: FfiConverterRustBuffer {
     typealias SwiftType = [FfiInlineArtifactDirective]
 
@@ -43791,6 +44566,31 @@ fileprivate struct FfiConverterSequenceTypeFfiOverviewSideQuestionThreadInput: F
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeFfiOverviewSideQuestionThreadInput.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiParsedBoardSection: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiParsedBoardSection]
+
+    public static func write(_ value: [FfiParsedBoardSection], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiParsedBoardSection.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiParsedBoardSection] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiParsedBoardSection]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiParsedBoardSection.read(from: &buf))
         }
         return seq
     }
@@ -46138,6 +46938,15 @@ public func assessShellCommandRisk(command: String) -> FfiShellRiskLevel  {
     )
 })
 }
+public func buildSingleHunkPatch(filePath: String, hunk: FfiDiffHunkInput)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_func_build_single_hunk_patch(
+        FfiConverterString.lower(filePath),
+        FfiConverterTypeFfiDiffHunkInput_lower(hunk),uniffiCallStatus
+    )
+})
+}
 public func canonicalSideQuestionScopeKey(hostId: String, agentId: String?, cwd: String?, threadKey: String?) -> String  {
     return try!  FfiConverterString.lift(try! rustCall() {
         uniffiCallStatus in
@@ -46173,6 +46982,23 @@ public func defaultEffortDescription(effort: FfiReasoningEffort) -> String  {
     )
 })
 }
+public func deriveDefaultPrTitle(branch: String?, lastCommitSummary: String?) -> String  {
+    return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_func_derive_default_pr_title(
+        FfiConverterOptionString.lower(branch),
+        FfiConverterOptionString.lower(lastCommitSummary),uniffiCallStatus
+    )
+})
+}
+public func describeCronExpr(expr: String) -> String?  {
+    return try!  FfiConverterOptionString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_func_describe_cron_expr(
+        FfiConverterString.lower(expr),uniffiCallStatus
+    )
+})
+}
 public func detectDiagramKind(language: String, source: String) -> FfiDiagramKind?  {
     return try!  FfiConverterOptionTypeFfiDiagramKind.lift(try! rustCall() {
         uniffiCallStatus in
@@ -46196,6 +47022,14 @@ public func estimateContextWindowLabel(provider: FfiProviderKind, modelId: Strin
     uniffi_orbit_ffi_uniffi_fn_func_estimate_context_window_label(
         FfiConverterTypeFfiProviderKind_lower(provider),
         FfiConverterOptionString.lower(modelId),uniffiCallStatus
+    )
+})
+}
+public func extractFileHunks(file: FfiDiffFile) -> [FfiIndexedDiffHunk]  {
+    return try!  FfiConverterSequenceTypeFfiIndexedDiffHunk.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_func_extract_file_hunks(
+        FfiConverterTypeFfiDiffFile_lower(file),uniffiCallStatus
     )
 })
 }
@@ -46276,6 +47110,15 @@ public func isHourInQuietWindow(hour: Int32, startHour: Int32, endHour: Int32) -
     )
 })
 }
+public func isMathCodeFenceLang(language: String, rawCode: String) -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_func_is_math_code_fence_lang(
+        FfiConverterString.lower(language),
+        FfiConverterString.lower(rawCode),uniffiCallStatus
+    )
+})
+}
 public func isPotentiallyDestructiveShellSnippet(command: String) -> Bool  {
     return try!  FfiConverterBool.lift(try! rustCall() {
         uniffiCallStatus in
@@ -46292,6 +47135,22 @@ public func isValidHttpsReferenceUrl(rawUrl: String) -> Bool  {
     )
 })
 }
+public func latexToUnicodeFallback(tex: String) -> FfiMathUnicodeFallback  {
+    return try!  FfiConverterTypeFfiMathUnicodeFallback_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_func_latex_to_unicode_fallback(
+        FfiConverterString.lower(tex),uniffiCallStatus
+    )
+})
+}
+public func normalizeAndValidatePatchPath(filePath: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_func_normalize_and_validate_patch_path(
+        FfiConverterString.lower(filePath),uniffiCallStatus
+    )
+})
+}
 /**
  * Marks the calling persistent `>= 2 MiB`-stack worker thread (e.g. an Apple `OrbitCoreExecutor`
  * lane thread) so `OrbitAppCore::run_mobile_rpc` executes directly in-place with zero per-call
@@ -46303,11 +47162,27 @@ public func orbitMarkCurrentThreadLargeStack()  {try! rustCall() {
     )
 }
 }
+public func parseBoardMarkdown(raw: String) -> FfiParsedWorkspaceBoard  {
+    return try!  FfiConverterTypeFfiParsedWorkspaceBoard_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_func_parse_board_markdown(
+        FfiConverterString.lower(raw),uniffiCallStatus
+    )
+})
+}
 public func parseHermesSlotId(slotId: String) -> FfiParsedHermesSlot?  {
     return try!  FfiConverterOptionTypeFfiParsedHermesSlot.lift(try! rustCall() {
         uniffiCallStatus in
     uniffi_orbit_ffi_uniffi_fn_func_parse_hermes_slot_id(
         FfiConverterString.lower(slotId),uniffiCallStatus
+    )
+})
+}
+public func parseHunkHeader(header: String) -> FfiParsedHunkHeader?  {
+    return try!  FfiConverterOptionTypeFfiParsedHunkHeader.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_func_parse_hunk_header(
+        FfiConverterString.lower(header),uniffiCallStatus
     )
 })
 }
@@ -46342,6 +47217,23 @@ public func parseQuotaWindowLabel(provider: String, rawLabel: String) -> FfiPars
     uniffi_orbit_ffi_uniffi_fn_func_parse_quota_window_label(
         FfiConverterString.lower(provider),
         FfiConverterString.lower(rawLabel),uniffiCallStatus
+    )
+})
+}
+public func preprocessMarkdownMath(markdown: String) -> String  {
+    return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_func_preprocess_markdown_math(
+        FfiConverterString.lower(markdown),uniffiCallStatus
+    )
+})
+}
+public func renderLatexToMathml(latex: String, displayBlock: Bool) -> String  {
+    return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_func_render_latex_to_mathml(
+        FfiConverterString.lower(latex),
+        FfiConverterBool.lower(displayBlock),uniffiCallStatus
     )
 })
 }
@@ -46416,6 +47308,22 @@ public func summarizeStageActivityWave(input: FfiStageActivityWaveInput) -> FfiS
     )
 })
 }
+public func validateCronExpr(expr: String) -> FfiCronValidation  {
+    return try!  FfiConverterTypeFfiCronValidation_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_func_validate_cron_expr(
+        FfiConverterString.lower(expr),uniffiCallStatus
+    )
+})
+}
+public func validateGitBranchName(raw: String) -> FfiGitBranchValidation  {
+    return try!  FfiConverterTypeFfiGitBranchValidation_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_func_validate_git_branch_name(
+        FfiConverterString.lower(raw),uniffiCallStatus
+    )
+})
+}
 
 private enum InitializationResult {
     case ok
@@ -46438,6 +47346,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_orbit_ffi_uniffi_checksum_func_assess_shell_command_risk() != 45432) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_orbit_ffi_uniffi_checksum_func_build_single_hunk_patch() != 750) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_orbit_ffi_uniffi_checksum_func_canonical_side_question_scope_key() != 57090) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -46450,6 +47361,12 @@ private let initializationResult: InitializationResult = {
     if (uniffi_orbit_ffi_uniffi_checksum_func_default_effort_description() != 26237) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_orbit_ffi_uniffi_checksum_func_derive_default_pr_title() != 9191) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_func_describe_cron_expr() != 1721) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_orbit_ffi_uniffi_checksum_func_detect_diagram_kind() != 5809) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -46457,6 +47374,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_func_estimate_context_window_label() != 58140) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_func_extract_file_hunks() != 32350) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_func_extract_goal_criteria_from_plan_markdown() != 9661) {
@@ -46486,16 +47406,31 @@ private let initializationResult: InitializationResult = {
     if (uniffi_orbit_ffi_uniffi_checksum_func_is_hour_in_quiet_window() != 45789) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_orbit_ffi_uniffi_checksum_func_is_math_code_fence_lang() != 17237) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_orbit_ffi_uniffi_checksum_func_is_potentially_destructive_shell_snippet() != 57934) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_func_is_valid_https_reference_url() != 36712) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_orbit_ffi_uniffi_checksum_func_latex_to_unicode_fallback() != 28927) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_func_normalize_and_validate_patch_path() != 46143) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_orbit_ffi_uniffi_checksum_func_orbit_mark_current_thread_large_stack() != 5872) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_orbit_ffi_uniffi_checksum_func_parse_board_markdown() != 344) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_orbit_ffi_uniffi_checksum_func_parse_hermes_slot_id() != 5907) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_func_parse_hunk_header() != 16520) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_func_parse_markdown_preview() != 53723) {
@@ -46508,6 +47443,12 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_func_parse_quota_window_label() != 9009) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_func_preprocess_markdown_math() != 24842) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_func_render_latex_to_mathml() != 47220) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_func_resolve_composer_prompt_dispatch() != 38543) {
@@ -46532,6 +47473,12 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_func_summarize_stage_activity_wave() != 27879) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_func_validate_cron_expr() != 34737) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_func_validate_git_branch_name() != 36982) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_mobilecorelistener_on_core_event() != 51737) {

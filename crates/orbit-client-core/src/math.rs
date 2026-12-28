@@ -14,6 +14,8 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
+use serde::{Deserialize, Serialize};
+
 const MAX_MATH_INPUT_BYTES: usize = 64 * 1024;
 const MAX_UNICODE_FALLBACK_BYTES: usize = 4 * 1024;
 const MAX_UNICODE_FALLBACK_DEPTH: usize = 32;
@@ -21,7 +23,7 @@ const MAX_RECURSION_DEPTH: usize = 64;
 const MAX_TOKENS: usize = 32_768;
 const MAX_TABLE_CELLS: usize = 4_096;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MathUnicodeFallback {
     pub text: String,
     pub complex: bool,

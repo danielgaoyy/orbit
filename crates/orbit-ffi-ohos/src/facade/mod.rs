@@ -103,6 +103,7 @@ mod settings;
 mod settings_ext;
 mod stage;
 mod stage_helpers;
+mod workbench_math;
 
 pub(super) fn to_json<T: serde::Serialize>(v: &T) -> Result<String, String> {
     serde_json::to_string(v).map_err(|e| e.to_string())

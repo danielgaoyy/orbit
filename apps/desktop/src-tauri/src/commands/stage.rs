@@ -27,13 +27,18 @@ use orbit_client_core::export::{
 use orbit_client_core::links::{
     ExternalLinkClassification, InlineArtifactDirectiveView, OrbitLinkTargetView,
 };
-use orbit_client_core::render::parse_markdown_blocks;
+use orbit_client_core::math::{MathDisplay, MathUnicodeFallback};
+use orbit_client_core::render::{DiffFileView, parse_markdown_blocks};
 use orbit_client_core::side_question::{
     OverviewSideQuestionSummaryView, OverviewSideQuestionThreadInput,
 };
 use orbit_client_core::stage::{
     AgentStageDeltaView, AgentStagePrependDeltaView, StageActivityWaveInput, StageActivityWaveView,
     StageTurnView,
+};
+use orbit_client_core::workbench::{
+    CronValidationView, DiffHunkInput, GitBranchValidationView, IndexedDiffHunkView,
+    ParsedHunkHeaderView, ParsedWorkspaceBoardView,
 };
 use orbit_protocol::{
     ActiveTurnBehavior, ComposerDraftConfig, ComposerDraftState, ContextOccupancyBreakdown,
@@ -139,6 +144,38 @@ core_blocking! {
             model_id.as_deref(),
         )
         .map(ToString::to_string);
+    validate_git_branch_name(raw: String) -> GitBranchValidationView
+        => |_c| orbit_client_core::workbench::check_git_branch_name(&raw);
+    parse_hunk_header(header: String) -> Option<ParsedHunkHeaderView>
+        => |_c| orbit_client_core::workbench::parse_hunk_header(&header);
+    extract_file_hunks(file: DiffFileView) -> Vec<IndexedDiffHunkView>
+        => |_c| orbit_client_core::workbench::extract_file_hunks(&file);
+    derive_default_pr_title(branch: Option<String>, last_commit_summary: Option<String>) -> String
+        => |_c| orbit_client_core::workbench::derive_default_pr_title(
+            branch.as_deref(),
+            last_commit_summary.as_deref(),
+        );
+    parse_board_markdown(raw: String) -> ParsedWorkspaceBoardView
+        => |_c| orbit_client_core::workbench::parse_board_markdown(&raw);
+    validate_cron_expr(expr: String) -> CronValidationView
+        => |_c| orbit_client_core::workbench::validate_cron_expr(&expr);
+    describe_cron_expr(expr: String) -> Option<String>
+        => |_c| orbit_client_core::workbench::describe_cron_expr(&expr);
+    is_math_code_fence_lang(language: String, raw_code: String) -> bool
+        => |_c| orbit_client_core::math::is_math_code_fence_lang(&language, &raw_code);
+    preprocess_markdown_math(markdown: String) -> String
+        => |_c| orbit_client_core::math::preprocess_markdown_math(&markdown);
+    render_latex_to_mathml(latex: String, display_block: bool) -> String
+        => |_c| orbit_client_core::math::render_latex_to_mathml(
+            &latex,
+            if display_block {
+                MathDisplay::Block
+            } else {
+                MathDisplay::Inline
+            },
+        );
+    latex_to_unicode_fallback(tex: String) -> MathUnicodeFallback
+        => |_c| orbit_client_core::math::latex_to_unicode_fallback(&tex);
     mark_agent_seen(host_id: String, agent_id: String, seq: u64) -> ()
         => |c| c.mark_agent_seen(&host_id, &agent_id, seq);
     mark_agent_unread(host_id: String, agent_id: String) -> ()
@@ -185,6 +222,10 @@ core_blocking_try! {
         => |c| c.set_composer_draft(&draft_key, &draft_json);
     delete_composer_draft(draft_key: String) -> ()
         => |c| c.delete_composer_draft(&draft_key);
+    normalize_and_validate_patch_path(file_path: String) -> String
+        => |_c| orbit_client_core::workbench::normalize_and_validate_patch_path(&file_path);
+    build_single_hunk_patch(file_path: String, hunk: DiffHunkInput) -> String
+        => |_c| orbit_client_core::workbench::build_single_hunk_patch(&file_path, &hunk);
 }
 
 #[tauri::command]

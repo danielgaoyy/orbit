@@ -241,3 +241,80 @@ fn wave3_ohos_links_dispatch_draft_and_context_window_exports() {
         None
     );
 }
+
+#[test]
+fn wave4_ohos_workbench_and_math_exports() {
+    let facade = OhosCoreFacade::open_in_memory().expect("open facade");
+
+    let branch_ok = facade
+        .validate_git_branch_name_json("feat/wave-4")
+        .expect("branch json");
+    assert!(branch_ok.contains(r#""valid":true"#));
+    let branch_bad = facade
+        .validate_git_branch_name_json("HEAD")
+        .expect("branch json");
+    assert!(branch_bad.contains(r#""valid":false"#));
+
+    let hdr = facade
+        .parse_hunk_header_json("@@ -1,2 +1,3 @@ fn f()")
+        .expect("parse header")
+        .expect("some header");
+    assert!(hdr.contains(r#""new_count":3"#));
+    assert_eq!(
+        facade
+            .normalize_and_validate_patch_path("./a//b c.rs")
+            .expect("path"),
+        "a/b c.rs"
+    );
+    assert!(
+        facade
+            .normalize_and_validate_patch_path(".git/HEAD")
+            .is_err()
+    );
+
+    let diff_json = r#"{"path":"src/x.rs","additions":1,"deletions":0,"lines":[{"kind":"hunk_header","old_line":null,"new_line":null,"content":"@@ -1,1 +1,2 @@"},{"kind":"context","old_line":1,"new_line":1,"content":"a"},{"kind":"added","old_line":null,"new_line":2,"content":"b"}]}"#;
+    let hunks_json = facade
+        .extract_file_hunks_json(diff_json)
+        .expect("extract hunks");
+    let hunks: serde_json::Value = serde_json::from_str(&hunks_json).expect("valid json");
+    assert_eq!(hunks.as_array().map(Vec::len), Some(1));
+    let patch = facade
+        .build_single_hunk_patch("src/x.rs", &hunks[0].to_string())
+        .expect("build patch");
+    assert!(patch.contains("diff --git a/src/x.rs b/src/x.rs\n"));
+    assert_eq!(
+        facade.derive_default_pr_title(Some("fix/foo-bar"), None),
+        "Foo bar"
+    );
+
+    let board_json = facade
+        .parse_board_markdown_json("## Goal\nShip it\n## Tasks\n- [ ] One\n- [x] Two\n")
+        .expect("board");
+    let board: serde_json::Value = serde_json::from_str(&board_json).expect("valid json");
+    assert_eq!(board["extracted_goal"], serde_json::json!("Ship it"));
+    assert_eq!(board["open_task_count"], serde_json::json!(1));
+    assert_eq!(board["done_task_count"], serde_json::json!(1));
+
+    let cron_json = facade.validate_cron_expr_json("0 9 * * 1-5").expect("cron");
+    assert!(cron_json.contains(r#""valid":true"#));
+    assert_eq!(
+        facade.describe_cron_expr("@every 30s").as_deref(),
+        Some("Runs every 30 seconds")
+    );
+    assert!(facade.describe_cron_expr("@every 5s").is_none());
+
+    assert!(facade.is_math_code_fence_lang("math", "a + b"));
+    assert_eq!(
+        facade.preprocess_markdown_math("x = \\[a+b\\]"),
+        "x = $$a+b$$"
+    );
+    assert!(
+        facade
+            .render_latex_to_mathml("\\frac{1}{2}", true)
+            .contains("<mfrac>")
+    );
+    let unicode_json = facade
+        .latex_to_unicode_fallback_json("\\pi")
+        .expect("unicode");
+    assert!(unicode_json.contains('π'));
+}

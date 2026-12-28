@@ -11,6 +11,7 @@ pub mod safety;
 pub mod settings_sync;
 pub mod stage_helpers;
 pub mod state;
+pub mod workbench_math;
 pub mod workspace_auto;
 
 use crate::OhosCoreFacade;

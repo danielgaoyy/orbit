@@ -61,6 +61,7 @@ include!("records/composer_requests.rs");
 include!("records/usage_sync_push.rs");
 include!("records/accounts.rs");
 include!("records/safety_accounts.rs");
+include!("records/workbench_math.rs");
 include!("helpers.rs");
 
 /// Marks the calling persistent `>= 2 MiB`-stack worker thread (e.g. an Apple `OrbitCoreExecutor`

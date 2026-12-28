@@ -349,6 +349,19 @@ export class OrbitHarmonyCore {
   loadOlderAgentTimelineAsync(hostId: string, agentId: string, limitEvents: number): Promise<boolean>;
   openAgentTimelineAsync(hostId: string, agentId: string): Promise<boolean>;
   prewarmAgentTimelineAsync(hostId: string, agentId: string, fetchRemote: boolean, warmStageCache: boolean): Promise<boolean>;
+  validateGitBranchNameJson(raw: string): string;
+  parseHunkHeaderJson(header: string): string | null;
+  normalizeAndValidatePatchPath(filePath: string): string;
+  extractFileHunksJson(fileJson: string): string;
+  buildSingleHunkPatch(filePath: string, hunkJson: string): string;
+  deriveDefaultPrTitle(branch?: string | null, lastCommitSummary?: string | null): string;
+  parseBoardMarkdownJson(raw: string): string;
+  validateCronExprJson(expr: string): string;
+  describeCronExpr(expr: string): string | null;
+  isMathCodeFenceLang(language: string, rawCode: string): boolean;
+  preprocessMarkdownMath(markdown: string): string;
+  renderLatexToMathml(latex: string, displayBlock: boolean): string;
+  latexToUnicodeFallbackJson(tex: string): string;
   resolveWorkspaceConflict(hostId: string, workspaceId: string, filePath?: string | null, resolution?: string | null): void;
   createScheduleConfirmedJson(reqJson: string): Promise<string>;
 }

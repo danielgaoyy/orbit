@@ -83,6 +83,7 @@ jobs:
           node scripts/check-desktop-guards.mjs
           node scripts/check-windows-guards.mjs
           node scripts/check-mobile-guards.mjs
+          node scripts/check-thin-ui-guards.mjs
           bash scripts/check-ohos-dts-sync.sh --print-count
           node scripts/check-harmony-dto-contract.mjs
           node scripts/gen-harmony-strings.mjs --check

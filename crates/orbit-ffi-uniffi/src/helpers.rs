@@ -445,3 +445,168 @@ pub fn estimate_context_window_label(
     orbit_client_core::catalog::estimate_context_window_label(core_provider, model_id.as_deref())
         .map(ToString::to_string)
 }
+
+#[uniffi::export]
+pub fn validate_git_branch_name(raw: String) -> FfiGitBranchValidation {
+    let v = orbit_client_core::workbench::check_git_branch_name(&raw);
+    FfiGitBranchValidation {
+        valid: v.valid,
+        normalized: v.normalized,
+        error: v.error,
+    }
+}
+
+#[uniffi::export]
+pub fn parse_hunk_header(header: String) -> Option<FfiParsedHunkHeader> {
+    orbit_client_core::workbench::parse_hunk_header(&header).map(|h| FfiParsedHunkHeader {
+        old_start: h.old_start,
+        old_count: h.old_count,
+        new_start: h.new_start,
+        new_count: h.new_count,
+        section_heading: h.section_heading,
+    })
+}
+
+#[uniffi::export]
+pub fn normalize_and_validate_patch_path(file_path: String) -> Result<String, FfiOrbitError> {
+    orbit_client_core::workbench::normalize_and_validate_patch_path(&file_path).map_err(ffi_err)
+}
+
+#[uniffi::export]
+pub fn extract_file_hunks(file: FfiDiffFile) -> Vec<FfiIndexedDiffHunk> {
+    let core_file: DiffFileView = file.into();
+    orbit_client_core::workbench::extract_file_hunks(&core_file)
+        .into_iter()
+        .map(|h| FfiIndexedDiffHunk {
+            hunk_index: h.hunk_index,
+            header_line_index: h.header_line_index,
+            header: h.header,
+            old_start: h.old_start,
+            old_count: h.old_count,
+            new_start: h.new_start,
+            new_count: h.new_count,
+            section_heading: h.section_heading,
+            lines: ffi_vec(h.lines),
+            is_new_file: h.is_new_file,
+            is_deleted_file: h.is_deleted_file,
+            truncated: h.truncated,
+        })
+        .collect()
+}
+
+#[uniffi::export]
+pub fn build_single_hunk_patch(
+    file_path: String,
+    hunk: FfiDiffHunkInput,
+) -> Result<String, FfiOrbitError> {
+    let core_hunk = orbit_client_core::workbench::DiffHunkInput {
+        header: hunk.header,
+        old_start: hunk.old_start,
+        old_count: hunk.old_count,
+        new_start: hunk.new_start,
+        new_count: hunk.new_count,
+        section_heading: hunk.section_heading,
+        lines: hunk.lines.into_iter().map(Into::into).collect(),
+        is_new_file: hunk.is_new_file,
+        is_deleted_file: hunk.is_deleted_file,
+        truncated: hunk.truncated,
+    };
+    orbit_client_core::workbench::build_single_hunk_patch(&file_path, &core_hunk).map_err(ffi_err)
+}
+
+#[uniffi::export]
+pub fn derive_default_pr_title(
+    branch: Option<String>,
+    last_commit_summary: Option<String>,
+) -> String {
+    orbit_client_core::workbench::derive_default_pr_title(
+        branch.as_deref(),
+        last_commit_summary.as_deref(),
+    )
+}
+
+#[uniffi::export]
+pub fn parse_board_markdown(raw: String) -> FfiParsedWorkspaceBoard {
+    let b = orbit_client_core::workbench::parse_board_markdown(&raw);
+    FfiParsedWorkspaceBoard {
+        extracted_goal: b.extracted_goal,
+        sections: b
+            .sections
+            .into_iter()
+            .map(|s| FfiParsedBoardSection {
+                key: s.key,
+                raw_heading: s.raw_heading,
+                display_title: s.display_title,
+                kind: match s.kind {
+                    orbit_client_core::workbench::BoardSectionKind::Decisions => {
+                        FfiBoardSectionKind::Decisions
+                    }
+                    orbit_client_core::workbench::BoardSectionKind::Tasks => {
+                        FfiBoardSectionKind::Tasks
+                    }
+                    orbit_client_core::workbench::BoardSectionKind::Findings => {
+                        FfiBoardSectionKind::Findings
+                    }
+                    orbit_client_core::workbench::BoardSectionKind::Custom => {
+                        FfiBoardSectionKind::Custom
+                    }
+                },
+                markdown: s.markdown,
+            })
+            .collect(),
+        open_task_count: b.open_task_count,
+        done_task_count: b.done_task_count,
+        is_empty_or_boilerplate: b.is_empty_or_boilerplate,
+    }
+}
+
+#[uniffi::export]
+pub fn validate_cron_expr(expr: String) -> FfiCronValidation {
+    let v = orbit_client_core::workbench::validate_cron_expr(&expr);
+    FfiCronValidation {
+        valid: v.valid,
+        normalized: v.normalized,
+        kind: v.kind.map(|k| match k {
+            orbit_client_core::workbench::CronExprKind::Cron5 => FfiCronExprKind::Cron5,
+            orbit_client_core::workbench::CronExprKind::EveryInterval => {
+                FfiCronExprKind::EveryInterval
+            }
+        }),
+        description: v.description,
+        error: v.error,
+    }
+}
+
+#[uniffi::export]
+pub fn describe_cron_expr(expr: String) -> Option<String> {
+    orbit_client_core::workbench::describe_cron_expr(&expr)
+}
+
+#[uniffi::export]
+pub fn is_math_code_fence_lang(language: String, raw_code: String) -> bool {
+    orbit_client_core::math::is_math_code_fence_lang(&language, &raw_code)
+}
+
+#[uniffi::export]
+pub fn preprocess_markdown_math(markdown: String) -> String {
+    orbit_client_core::math::preprocess_markdown_math(&markdown)
+}
+
+#[uniffi::export]
+pub fn render_latex_to_mathml(latex: String, display_block: bool) -> String {
+    let mode = if display_block {
+        orbit_client_core::math::MathDisplay::Block
+    } else {
+        orbit_client_core::math::MathDisplay::Inline
+    };
+    orbit_client_core::math::render_latex_to_mathml(&latex, mode)
+}
+
+#[uniffi::export]
+pub fn latex_to_unicode_fallback(tex: String) -> FfiMathUnicodeFallback {
+    let res = orbit_client_core::math::latex_to_unicode_fallback(&tex);
+    FfiMathUnicodeFallback {
+        text: res.text,
+        complex: res.complex,
+    }
+}

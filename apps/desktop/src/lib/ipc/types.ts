@@ -4962,3 +4962,78 @@ export interface VoiceSpeechResult {
   duration_ms: number;
   backend_used: VoiceTtsBackend;
 }
+
+export interface GitBranchValidationView {
+  valid: boolean;
+  normalized: string | null;
+  error: string | null;
+}
+
+export interface ParsedHunkHeaderView {
+  old_start: number;
+  old_count: number;
+  new_start: number;
+  new_count: number;
+  section_heading: string;
+}
+
+export interface DiffHunkInput {
+  header?: string | null;
+  old_start?: number | null;
+  old_count?: number | null;
+  new_start?: number | null;
+  new_count?: number | null;
+  section_heading?: string | null;
+  lines: DiffLineView[];
+  is_new_file?: boolean;
+  is_deleted_file?: boolean;
+  truncated?: boolean;
+}
+
+export interface IndexedDiffHunkView {
+  hunk_index: number;
+  header_line_index: number;
+  header: string;
+  old_start: number;
+  old_count: number;
+  new_start: number;
+  new_count: number;
+  section_heading: string | null;
+  lines: DiffLineView[];
+  is_new_file: boolean;
+  is_deleted_file: boolean;
+  truncated: boolean;
+}
+
+export type BoardSectionKind = "decisions" | "tasks" | "findings" | "custom";
+
+export interface ParsedBoardSectionView {
+  key: string;
+  raw_heading: string;
+  display_title: string;
+  kind: BoardSectionKind;
+  markdown: string;
+}
+
+export interface ParsedWorkspaceBoardView {
+  extracted_goal: string | null;
+  sections: ParsedBoardSectionView[];
+  open_task_count: number;
+  done_task_count: number;
+  is_empty_or_boilerplate: boolean;
+}
+
+export type CronExprKind = "cron5" | "every_interval";
+
+export interface CronValidationView {
+  valid: boolean;
+  normalized: string | null;
+  kind: CronExprKind | null;
+  description: string | null;
+  error: string | null;
+}
+
+export interface MathUnicodeFallbackView {
+  text: string;
+  complex: boolean;
+}

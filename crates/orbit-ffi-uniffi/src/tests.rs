@@ -1354,3 +1354,106 @@ fn wave3_uniffi_links_dispatch_draft_and_context_window_exports() {
         None
     );
 }
+
+#[test]
+fn wave4_uniffi_workbench_and_math_exports() {
+    let valid_branch = validate_git_branch_name("feat/wave-4".into());
+    assert!(valid_branch.valid);
+    assert_eq!(valid_branch.normalized.as_deref(), Some("feat/wave-4"));
+    assert!(!validate_git_branch_name("HEAD".into()).valid);
+    assert!(!validate_git_branch_name("bad..ref".into()).valid);
+
+    let header = parse_hunk_header("@@ -10,2 +10,3 @@ fn demo()".into()).expect("hunk header");
+    assert_eq!(header.old_start, 10);
+    assert_eq!(header.new_count, 3);
+    assert_eq!(
+        normalize_and_validate_patch_path("./src//my file.rs".into()).expect("valid path"),
+        "src/my file.rs"
+    );
+    assert!(normalize_and_validate_patch_path("../secret".into()).is_err());
+
+    let diff_file = FfiDiffFile {
+        path: "src/demo.rs".into(),
+        additions: 1,
+        deletions: 0,
+        lines: vec![
+            FfiDiffLine {
+                kind: FfiDiffLineKind::HunkHeader,
+                old_line: None,
+                new_line: None,
+                content: "@@ -1,1 +1,2 @@".into(),
+                tokens: Vec::new(),
+                inline_changes: Vec::new(),
+            },
+            FfiDiffLine {
+                kind: FfiDiffLineKind::Context,
+                old_line: Some(1),
+                new_line: Some(1),
+                content: "fn a() {}".into(),
+                tokens: Vec::new(),
+                inline_changes: Vec::new(),
+            },
+            FfiDiffLine {
+                kind: FfiDiffLineKind::Added,
+                old_line: None,
+                new_line: Some(2),
+                content: "fn b() {}".into(),
+                tokens: Vec::new(),
+                inline_changes: Vec::new(),
+            },
+        ],
+    };
+    let hunks = extract_file_hunks(diff_file);
+    assert_eq!(hunks.len(), 1);
+    let patch = build_single_hunk_patch(
+        "src/demo.rs".into(),
+        FfiDiffHunkInput {
+            header: Some(hunks[0].header.clone()),
+            old_start: Some(hunks[0].old_start),
+            old_count: Some(hunks[0].old_count),
+            new_start: Some(hunks[0].new_start),
+            new_count: Some(hunks[0].new_count),
+            section_heading: hunks[0].section_heading.clone(),
+            lines: hunks[0].lines.clone(),
+            is_new_file: false,
+            is_deleted_file: false,
+            truncated: false,
+        },
+    )
+    .expect("patch");
+    assert!(patch.contains("+++ b/src/demo.rs\n@@ -1,1 +1,2 @@\n fn a() {}\n+fn b() {}\n"));
+    assert_eq!(
+        derive_default_pr_title(Some("feat/thin-ui".into()), None),
+        "Thin ui"
+    );
+
+    let board =
+        parse_board_markdown("## Goal\n- Ship Wave 4\n## Tasks\n- [x] Done\n- [ ] Todo\n".into());
+    assert_eq!(board.extracted_goal.as_deref(), Some("Ship Wave 4"));
+    assert_eq!(board.done_task_count, 1);
+    assert_eq!(board.open_task_count, 1);
+
+    let cron = validate_cron_expr("weekdays 09:30".into());
+    assert!(cron.valid);
+    assert_eq!(cron.normalized.as_deref(), Some("30 9 * * 1-5"));
+    assert_eq!(cron.kind, Some(FfiCronExprKind::Cron5));
+    assert_eq!(
+        describe_cron_expr("@every 5m".into()).as_deref(),
+        Some("Runs every 5 minutes")
+    );
+    assert!(!validate_cron_expr("0 9 * * MON-FRI".into()).valid);
+
+    assert!(is_math_code_fence_lang("math".into(), "x^2".into()));
+    assert!(!is_math_code_fence_lang(
+        "latex".into(),
+        "\\documentclass{article}".into()
+    ));
+    assert_eq!(
+        preprocess_markdown_math("See \\(x^2\\)".into()),
+        "See $x^2$"
+    );
+    let mathml = render_latex_to_mathml("x^2 + 1".into(), false);
+    assert!(mathml.contains("<math") && mathml.contains("<msup>"));
+    let fallback = latex_to_unicode_fallback("\\alpha + \\beta".into());
+    assert!(fallback.text.contains('α') && fallback.text.contains('β'));
+}

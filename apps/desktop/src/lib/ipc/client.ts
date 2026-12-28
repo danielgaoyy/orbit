@@ -302,6 +302,74 @@ export const orbitIpc = {
       provider,
       modelId: modelId ?? null,
     }),
+  validateGitBranchName: (raw: string): Promise<T.GitBranchValidationView> =>
+    invokeOrFallback(
+      "validate_git_branch_name",
+      () => ({ valid: false, normalized: null, error: "Requires native Orbit runtime" }),
+      { raw },
+    ),
+  parseHunkHeader: (header: string): Promise<T.ParsedHunkHeaderView | null> =>
+    invokeOrFallback("parse_hunk_header", null, { header }),
+  normalizeAndValidatePatchPath: (filePath: string): Promise<string> =>
+    invokeRequired(
+      "normalize_and_validate_patch_path",
+      { filePath },
+      "Patch path validation requires native Orbit runtime",
+    ),
+  extractFileHunks: (file: T.DiffFileView): Promise<T.IndexedDiffHunkView[]> =>
+    invokeOrFallback("extract_file_hunks", [], { file }),
+  buildSingleHunkPatch: (filePath: string, hunk: T.DiffHunkInput): Promise<string> =>
+    invokeRequired(
+      "build_single_hunk_patch",
+      { filePath, hunk },
+      "Patch builder requires native Orbit runtime",
+    ),
+  deriveDefaultPrTitle: (
+    branch?: string | null,
+    lastCommitSummary?: string | null,
+  ): Promise<string> =>
+    invokeOrFallback("derive_default_pr_title", "", {
+      branch: branch ?? null,
+      lastCommitSummary: lastCommitSummary ?? null,
+    }),
+  parseBoardMarkdown: (raw: string): Promise<T.ParsedWorkspaceBoardView> =>
+    invokeOrFallback(
+      "parse_board_markdown",
+      () => ({
+        extracted_goal: null,
+        sections: [],
+        open_task_count: 0,
+        done_task_count: 0,
+        is_empty_or_boilerplate: true,
+      }),
+      { raw },
+    ),
+  validateCronExpr: (expr: string): Promise<T.CronValidationView> =>
+    invokeOrFallback(
+      "validate_cron_expr",
+      () => ({
+        valid: false,
+        normalized: null,
+        kind: null,
+        description: null,
+        error: "Requires native Orbit runtime",
+      }),
+      { expr },
+    ),
+  describeCronExpr: (expr: string): Promise<string | null> =>
+    invokeOrFallback("describe_cron_expr", null, { expr }),
+  isMathCodeFenceLang: (language: string, rawCode: string): Promise<boolean> =>
+    invokeOrFallback("is_math_code_fence_lang", false, { language, rawCode }),
+  preprocessMarkdownMath: (markdown: string): Promise<string> =>
+    invokeOrFallback("preprocess_markdown_math", markdown, { markdown }),
+  renderLatexToMathml: (latex: string, displayBlock: boolean): Promise<string> =>
+    invokeOrFallback("render_latex_to_mathml", "", { latex, displayBlock }),
+  latexToUnicodeFallback: (tex: string): Promise<T.MathUnicodeFallbackView> =>
+    invokeOrFallback(
+      "latex_to_unicode_fallback",
+      () => ({ text: tex, complex: false }),
+      { tex },
+    ),
   resolveSlashInput: (req: T.ResolveSlashInputRequest): Promise<T.ResolvedSlashPlanView> =>
     invokeOrFallback<T.ResolvedSlashPlanView>(
       "resolve_slash_input",

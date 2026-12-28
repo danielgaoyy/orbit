@@ -1,5 +1,6 @@
 import AppKit
 import OrbitAppleDesign
+import OrbitCoreFFI
 import SwiftUI
 
 // MARK: - Sheet 1: Create / Edit Schedule (`OrbitMacScheduleEditorSheet`)
@@ -340,10 +341,14 @@ struct OrbitMacScheduleEditorSheet: View {
             errorMessage = OrbitL10n.tr("Enter a schedule name.")
             return
         }
-        guard cleanCron.split(whereSeparator: { $0.isWhitespace }).count == 5 else {
-            errorMessage = OrbitL10n.tr("Enter a valid 5-field cron expression.")
+        let cronValidation = await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
+            OrbitCoreFFI.validateCronExpr(expr: cleanCron)
+        }
+        guard cronValidation.valid else {
+            errorMessage = cronValidation.error ?? OrbitL10n.tr("Enter a valid 5-field cron expression.")
             return
         }
+        let normalizedCron = cronValidation.normalized ?? cleanCron
         guard !cleanPrompt.isEmpty else {
             errorMessage = OrbitL10n.tr("Enter the prompt to run on each trigger.")
             return
@@ -371,7 +376,7 @@ struct OrbitMacScheduleEditorSheet: View {
                     hostId: hostId,
                     scheduleId: existing.scheduleId,
                     name: cleanName,
-                    cronExpr: cleanCron,
+                    cronExpr: normalizedCron,
                     timezone: cleanTz.isEmpty ? nil : cleanTz,
                     prompt: cleanPrompt,
                     maxRuns: parsedMaxRuns,
@@ -449,7 +454,7 @@ struct OrbitMacScheduleEditorSheet: View {
                 let req = OrbitCreateScheduleJsonRequest(
                     hostId: targetHostId,
                     name: cleanName,
-                    cronExpr: cleanCron,
+                    cronExpr: normalizedCron,
                     timezone: cleanTz.isEmpty ? nil : cleanTz,
                     prompt: cleanPrompt,
                     target: target,
@@ -470,7 +475,7 @@ struct OrbitMacScheduleEditorSheet: View {
                         hostId: targetHostId,
                         existingIds: existingIds,
                         name: cleanName,
-                        cronExpr: cleanCron,
+                        cronExpr: normalizedCron,
                         core: core
                     ) {
                         let createdScheduleId = created.scheduleId

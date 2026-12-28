@@ -2181,4 +2181,56 @@ export class OrbitCoreBridge
   public estimateContextWindowLabel(provider: string, modelId: string | null = null): string | null {
     return this.core.estimateContextWindowLabel(provider, modelId);
   }
+
+  public validateGitBranchNameJson(raw: string): string {
+    return this.core.validateGitBranchNameJson(raw);
+  }
+
+  public parseHunkHeaderJson(header: string): string | null {
+    return this.core.parseHunkHeaderJson(header);
+  }
+
+  public normalizeAndValidatePatchPath(filePath: string): string {
+    return this.core.normalizeAndValidatePatchPath(filePath);
+  }
+
+  public extractFileHunksJson(fileJson: string): string {
+    return this.core.extractFileHunksJson(fileJson);
+  }
+
+  public buildSingleHunkPatch(filePath: string, hunkJson: string): string {
+    return this.core.buildSingleHunkPatch(filePath, hunkJson);
+  }
+
+  public deriveDefaultPrTitle(branch: string | null = null, lastCommitSummary: string | null = null): string {
+    return this.core.deriveDefaultPrTitle(branch, lastCommitSummary);
+  }
+
+  public parseBoardMarkdownJson(raw: string): string {
+    return this.core.parseBoardMarkdownJson(raw);
+  }
+
+  public validateCronExprJson(expr: string): string {
+    return this.core.validateCronExprJson(expr);
+  }
+
+  public describeCronExpr(expr: string): string | null {
+    return this.core.describeCronExpr(expr);
+  }
+
+  public isMathCodeFenceLang(language: string, rawCode: string): boolean {
+    return this.core.isMathCodeFenceLang(language, rawCode);
+  }
+
+  public preprocessMarkdownMath(markdown: string): string {
+    return this.core.preprocessMarkdownMath(markdown);
+  }
+
+  public renderLatexToMathml(latex: string, displayBlock: boolean): string {
+    return this.core.renderLatexToMathml(latex, displayBlock);
+  }
+
+  public latexToUnicodeFallbackJson(tex: string): string {
+    return this.core.latexToUnicodeFallbackJson(tex);
+  }
 }

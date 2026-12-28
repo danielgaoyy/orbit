@@ -73,11 +73,7 @@ pub fn validate_git_branch_name(raw: &str) -> Result<String, String> {
         ));
     }
     for segment in trimmed.split('/') {
-        if segment.is_empty()
-            || segment.starts_with('.')
-            || segment.ends_with('.')
-            || segment.ends_with(".lock")
-        {
+        if segment.is_empty() || segment.starts_with('.') || segment.ends_with(".lock") {
             return Err(format!(
                 "`{trimmed}` contains an invalid path component `{segment}`"
             ));
@@ -180,6 +176,9 @@ pub fn parse_hunk_header(header: &str) -> Option<ParsedHunkHeaderView> {
         (1, rest)
     };
     let section_heading = rest.strip_prefix(" @@")?;
+    if section_heading.contains(['\n', '\r', '\0']) {
+        return None;
+    }
     Some(ParsedHunkHeaderView {
         old_start,
         old_count,
@@ -191,10 +190,7 @@ pub fn parse_hunk_header(header: &str) -> Option<ParsedHunkHeaderView> {
 
 fn has_windows_drive_prefix(path: &str) -> bool {
     let bytes = path.as_bytes();
-    bytes.len() >= 2
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && (bytes.len() == 2 || bytes[2] == b'/')
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
 /// Validates and normalizes a repository-relative file path to match Orbit daemon's
@@ -207,7 +203,7 @@ pub fn normalize_and_validate_patch_path(file_path: &str) -> Result<String, Stri
     if file_path.len() > MAX_PATCH_REL_PATH_BYTES {
         return Err("Invalid patch path: path exceeds maximum length".to_string());
     }
-    if file_path.bytes().any(|b| b <= 0x1f || b == 0x7f) {
+    if file_path.chars().any(|c| c == '\0' || c.is_control()) {
         return Err("Invalid patch path: path contains NUL or control characters".to_string());
     }
     if file_path.contains('\\') {
@@ -255,6 +251,12 @@ pub fn normalize_and_validate_patch_path(file_path: &str) -> Result<String, Stri
     }
     if normalized.starts_with('"') || normalized.ends_with('"') {
         return Err("Invalid patch path: quoted diff paths are not supported".to_string());
+    }
+    if normalized == "~" || normalized.starts_with("~/") || has_windows_drive_prefix(&normalized) {
+        return Err(
+            "Invalid patch path: normalized absolute or home-prefixed paths are not allowed"
+                .to_string(),
+        );
     }
     Ok(normalized)
 }
@@ -470,14 +472,21 @@ pub fn extract_file_hunks(file: &DiffFileView) -> Vec<IndexedDiffHunkView> {
 
     for (idx, line) in file.lines.iter().enumerate() {
         if !seen_first_hunk && line.kind != DiffLineKind::HunkHeader {
+            let clean = line.content.strip_suffix('\r').unwrap_or(&line.content);
             if line.kind == DiffLineKind::Meta {
-                if line.content == "--- /dev/null" || line.content.starts_with("new file mode ") {
+                if clean == "--- /dev/null"
+                    || clean.starts_with("--- /dev/null\t")
+                    || clean.starts_with("new file mode ")
+                {
                     is_new_file = true;
-                } else if line.content.starts_with("deleted file mode ") {
+                } else if clean == "+++ /dev/null"
+                    || clean.starts_with("+++ /dev/null\t")
+                    || clean.starts_with("deleted file mode ")
+                {
                     is_deleted_file = true;
                 }
-            } else if line.kind == DiffLineKind::Added && line.content == "++ /dev/null" {
-                // `parse_unified_diff` classifies `+++ /dev/null` as an added line prior to the first hunk
+            } else if line.kind == DiffLineKind::Added && clean == "++ /dev/null" {
+                // Legacy fallback if a serialized diff classified `+++ /dev/null` as an added line
                 is_deleted_file = true;
             }
             continue;
@@ -673,32 +682,64 @@ fn classify_board_section_heading(heading: &str) -> (BoardSectionKind, String) {
     (BoardSectionKind::Custom, trimmed.to_string())
 }
 
+fn detect_board_opening_fence(line: &str) -> Option<(char, usize)> {
+    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces > 3 {
+        return None;
+    }
+    let rest = &line[leading_spaces..];
+    let fence_ch = if rest.starts_with('`') {
+        '`'
+    } else if rest.starts_with('~') {
+        '~'
+    } else {
+        return None;
+    };
+    let run = rest.bytes().take_while(|&b| b == fence_ch as u8).count();
+    if run < 3 {
+        return None;
+    }
+    let info = &rest[run..];
+    if fence_ch == '`' && info.contains('`') {
+        // CommonMark §4.5: backtick fence info strings cannot contain backticks
+        return None;
+    }
+    Some((fence_ch, run))
+}
+
+fn is_board_closing_fence(line: &str, fence_ch: char, fence_len: usize) -> bool {
+    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces > 3 {
+        return false;
+    }
+    let rest = &line[leading_spaces..];
+    let run = rest.bytes().take_while(|&b| b == fence_ch as u8).count();
+    run >= fence_len && rest[run..].bytes().all(|b| b == b' ' || b == b'\t')
+}
+
 fn count_markdown_checklist_items(markdown: &str) -> (u32, u32) {
     let mut open: u32 = 0;
     let mut done: u32 = 0;
     let mut active_fence: Option<(char, usize)> = None;
 
     for raw_line in markdown.lines() {
-        let trimmed = raw_line.trim_start();
+        let clean_line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if let Some((fence_ch, fence_len)) = active_fence {
-            let run = trimmed.chars().take_while(|&c| c == fence_ch).count();
-            if run >= fence_len && trimmed[run..].trim().is_empty() {
+            if is_board_closing_fence(clean_line, fence_ch, fence_len) {
                 active_fence = None;
             }
             continue;
         }
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            let fence_ch = if trimmed.starts_with('`') { '`' } else { '~' };
-            let run = trimmed.chars().take_while(|&c| c == fence_ch).count();
-            if run >= 3 {
-                active_fence = Some((fence_ch, run));
-                continue;
-            }
+        if let Some(fence) = detect_board_opening_fence(clean_line) {
+            active_fence = Some(fence);
+            continue;
         }
+        let trimmed = clean_line.trim_start();
         let Some(after_bullet) = trimmed
-            .strip_prefix("- ")
-            .or_else(|| trimmed.strip_prefix("* "))
-            .or_else(|| trimmed.strip_prefix("+ "))
+            .strip_prefix('-')
+            .or_else(|| trimmed.strip_prefix('*'))
+            .or_else(|| trimmed.strip_prefix('+'))
+            .and_then(|rest| rest.strip_prefix(' ').or_else(|| rest.strip_prefix('\t')))
         else {
             continue;
         };
@@ -733,37 +774,27 @@ pub fn parse_board_markdown(raw: &str) -> ParsedWorkspaceBoardView {
 
     for line in raw.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)) {
         let trimmed = line.trim();
-        let trimmed_start = line.trim_start();
         if let Some((fence_ch, fence_len)) = active_fence {
             if let Some(sec) = &mut current {
                 sec.lines.push(line);
             }
-            let run = trimmed_start.chars().take_while(|&c| c == fence_ch).count();
-            if run >= fence_len && trimmed_start[run..].trim().is_empty() {
+            if is_board_closing_fence(line, fence_ch, fence_len) {
                 active_fence = None;
             }
             continue;
         }
-        if trimmed_start.starts_with("```") || trimmed_start.starts_with("~~~") {
-            let fence_ch = if trimmed_start.starts_with('`') {
-                '`'
-            } else {
-                '~'
-            };
-            let run = trimmed_start.chars().take_while(|&c| c == fence_ch).count();
-            if run >= 3 {
-                active_fence = Some((fence_ch, run));
-                match &mut current {
-                    None => {
-                        current = Some(RawSection {
-                            heading: "Notes".to_string(),
-                            lines: vec![line],
-                        });
-                    }
-                    Some(sec) => sec.lines.push(line),
+        if let Some(fence) = detect_board_opening_fence(line) {
+            active_fence = Some(fence);
+            match &mut current {
+                None => {
+                    current = Some(RawSection {
+                        heading: "Notes".to_string(),
+                        lines: vec![line],
+                    });
                 }
-                continue;
+                Some(sec) => sec.lines.push(line),
             }
+            continue;
         }
         if trimmed.starts_with("# ") && !trimmed.starts_with("## ") {
             // Skip redundant H1 workspace title (already rendered in header)
@@ -927,7 +958,7 @@ fn parse_interval_duration_secs(raw: &str) -> Result<u64, String> {
     Ok(total_secs)
 }
 
-fn validate_cron_field(field: &str, min: usize, max: usize) -> Result<(), String> {
+fn validate_cron_field(field: &str, min: u64, max: u64) -> Result<(), String> {
     for part in field.split(',') {
         let trimmed = part.trim();
         if trimmed.is_empty() {
@@ -936,8 +967,11 @@ fn validate_cron_field(field: &str, min: usize, max: usize) -> Result<(), String
         let (range_part, _step) = if let Some((lhs, rhs)) = trimmed.split_once('/') {
             let s = parse_ascii_u64(rhs)
                 .map_err(|_| format!("invalid cron step `{rhs}` in `{field}`"))?;
-            if s == 0 {
-                return Err(format!("cron step cannot be 0 in `{field}`"));
+            if s == 0 || s > u32::MAX as u64 {
+                return Err(format!(
+                    "cron step `{rhs}` out of bounds (1..={}) in `{field}`",
+                    u32::MAX
+                ));
             }
             (lhs, s)
         } else {
@@ -948,10 +982,9 @@ fn validate_cron_field(field: &str, min: usize, max: usize) -> Result<(), String
             continue;
         }
         if let Some((a_s, b_s)) = range_part.split_once('-') {
-            let a = parse_ascii_u64(a_s).map_err(|_| format!("invalid cron range start `{a_s}`"))?
-                as usize;
-            let b = parse_ascii_u64(b_s).map_err(|_| format!("invalid cron range end `{b_s}`"))?
-                as usize;
+            let a =
+                parse_ascii_u64(a_s).map_err(|_| format!("invalid cron range start `{a_s}`"))?;
+            let b = parse_ascii_u64(b_s).map_err(|_| format!("invalid cron range end `{b_s}`"))?;
             if a < min || b > max || a > b {
                 return Err(format!(
                     "cron range `{a}-{b}` out of bounds ({min}..={max})"
@@ -959,8 +992,7 @@ fn validate_cron_field(field: &str, min: usize, max: usize) -> Result<(), String
             }
         } else {
             let v = parse_ascii_u64(range_part)
-                .map_err(|_| format!("invalid cron value `{range_part}`"))?
-                as usize;
+                .map_err(|_| format!("invalid cron value `{range_part}`"))?;
             if v < min || v > max {
                 return Err(format!("cron value `{v}` out of bounds ({min}..={max})"));
             }
@@ -1123,32 +1155,35 @@ fn describe_canonical_cron(normalized: &str, kind: CronExprKind) -> String {
     if min == "*" && hour == "*" && dom == "*" && month == "*" && dow == "*" {
         return "Runs every minute".to_string();
     }
-    if let Some(step) = min.strip_prefix("*/")
+    if let Some(step_raw) = min.strip_prefix("*/")
+        && let Ok(step) = parse_ascii_u64(step_raw)
         && hour == "*"
         && dom == "*"
         && month == "*"
         && dow == "*"
     {
-        if step == "1" {
+        if step == 1 {
             return "Runs every minute".to_string();
         }
         return format!("Runs every {step} minutes");
     }
-    if min == "0" && hour == "*" && dom == "*" && month == "*" && dow == "*" {
+    let parsed_min = parse_ascii_u64(min).ok();
+    if parsed_min == Some(0) && hour == "*" && dom == "*" && month == "*" && dow == "*" {
         return "Runs every hour on the hour".to_string();
     }
-    if min == "0"
-        && let Some(step) = hour.strip_prefix("*/")
+    if parsed_min == Some(0)
+        && let Some(step_raw) = hour.strip_prefix("*/")
+        && let Ok(step) = parse_ascii_u64(step_raw)
         && dom == "*"
         && month == "*"
         && dow == "*"
     {
-        if step == "1" {
+        if step == 1 {
             return "Runs every hour on the hour".to_string();
         }
         return format!("Runs every {step} hours");
     }
-    if let Ok(m) = parse_ascii_u64(min)
+    if let Some(m) = parsed_min
         && hour == "*"
         && dom == "*"
         && month == "*"
@@ -1156,7 +1191,7 @@ fn describe_canonical_cron(normalized: &str, kind: CronExprKind) -> String {
     {
         return format!("Runs every hour at :{m:02}");
     }
-    if let (Ok(m), Ok(h)) = (parse_ascii_u64(min), parse_ascii_u64(hour))
+    if let (Some(m), Ok(h)) = (parsed_min, parse_ascii_u64(hour))
         && dom == "*"
         && month == "*"
     {
@@ -1241,6 +1276,10 @@ mod tests {
             validate_git_branch_name("  release/v0.17.1  ").expect("valid trimmed branch"),
             "release/v0.17.1"
         );
+        assert_eq!(
+            validate_git_branch_name("foo./bar").expect("intermediate trailing dot allowed by git"),
+            "foo./bar"
+        );
 
         for invalid in [
             "",
@@ -1310,6 +1349,11 @@ mod tests {
             "~",
             "~/secret",
             "C:/Windows/System32",
+            "C:foo.txt",
+            "./C:/Windows/System32",
+            "./~/secret",
+            "./~",
+            "src/a\u{0085}b.rs",
             "a\\b.rs",
             "../escape.rs",
             "a/../b.rs",
@@ -1343,6 +1387,58 @@ mod tests {
         assert_eq!(omitted.new_count, 1);
 
         assert!(parse_hunk_header("not a hunk").is_none());
+        assert!(parse_hunk_header("@@ -1,1 +1,1 @@ head\ninjected").is_none());
+        assert!(parse_hunk_header("@@ -1,1 +1,1 @@ head\0nul").is_none());
+
+        // Round-trip `parse_unified_diff` -> `extract_file_hunks` -> `build_single_hunk_patch`
+        // for headerless deleted and newly added files (without `deleted/new file mode`).
+        let deleted_diff = "diff --git a/src/old.rs b/src/old.rs\n--- a/src/old.rs\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-bye();\n";
+        let deleted_files = crate::render::parse_unified_diff(deleted_diff);
+        assert_eq!(deleted_files.len(), 1);
+        let deleted_hunks = extract_file_hunks(&deleted_files[0]);
+        assert_eq!(deleted_hunks.len(), 1);
+        assert!(deleted_hunks[0].is_deleted_file);
+        let deleted_patch = build_single_hunk_patch(
+            &deleted_files[0].path,
+            &DiffHunkInput {
+                header: Some(deleted_hunks[0].header.clone()),
+                old_start: Some(deleted_hunks[0].old_start),
+                old_count: Some(deleted_hunks[0].old_count),
+                new_start: Some(deleted_hunks[0].new_start),
+                new_count: Some(deleted_hunks[0].new_count),
+                section_heading: deleted_hunks[0].section_heading.clone(),
+                lines: deleted_hunks[0].lines.clone(),
+                is_new_file: deleted_hunks[0].is_new_file,
+                is_deleted_file: deleted_hunks[0].is_deleted_file,
+                truncated: deleted_hunks[0].truncated,
+            },
+        )
+        .expect("deleted file patch");
+        assert!(deleted_patch.contains("+++ /dev/null\n"));
+
+        let added_diff = "diff --git a/src/new.rs b/src/new.rs\n--- /dev/null\n+++ b/src/new.rs\n@@ -0,0 +1,1 @@\n+hi();\n";
+        let added_files = crate::render::parse_unified_diff(added_diff);
+        assert_eq!(added_files.len(), 1);
+        let added_hunks = extract_file_hunks(&added_files[0]);
+        assert_eq!(added_hunks.len(), 1);
+        assert!(added_hunks[0].is_new_file);
+        let added_patch = build_single_hunk_patch(
+            &added_files[0].path,
+            &DiffHunkInput {
+                header: Some(added_hunks[0].header.clone()),
+                old_start: Some(added_hunks[0].old_start),
+                old_count: Some(added_hunks[0].old_count),
+                new_start: Some(added_hunks[0].new_start),
+                new_count: Some(added_hunks[0].new_count),
+                section_heading: added_hunks[0].section_heading.clone(),
+                lines: added_hunks[0].lines.clone(),
+                is_new_file: added_hunks[0].is_new_file,
+                is_deleted_file: added_hunks[0].is_deleted_file,
+                truncated: added_hunks[0].truncated,
+            },
+        )
+        .expect("added file patch");
+        assert!(added_patch.contains("--- /dev/null\n"));
 
         let file = DiffFileView {
             path: "src/app.rs".to_string(),
@@ -1460,6 +1556,13 @@ mod tests {
                 .contains("## NotASection")
         );
         assert_eq!(fenced_parsed.open_task_count, 0);
+
+        let inline_ticks =
+            "## Notes\n```inline```\n    ```not-a-fence\n## Tasks\n-\t[ ] Tabbed real task\n";
+        let inline_parsed = parse_board_markdown(inline_ticks);
+        assert_eq!(inline_parsed.sections.len(), 2);
+        assert_eq!(inline_parsed.sections[1].kind, BoardSectionKind::Tasks);
+        assert_eq!(inline_parsed.open_task_count, 1);
     }
 
     #[test]
@@ -1499,17 +1602,32 @@ mod tests {
             describe_cron_expr("0 10 * * 0,6").as_deref(),
             Some("Runs weekends at 10:00")
         );
+        assert_eq!(
+            describe_cron_expr("00 * * * *").as_deref(),
+            Some("Runs every hour on the hour")
+        );
+        assert_eq!(
+            describe_cron_expr("*/01 * * * *").as_deref(),
+            Some("Runs every minute")
+        );
+        assert_eq!(
+            describe_cron_expr("00 */04 * * *").as_deref(),
+            Some("Runs every 4 hours")
+        );
 
         for invalid in [
             "",
             "* * *",
             "60 * * * *",
+            "4294967297 * * * *",
             "0 24 * * *",
             "0 9 0 * *",
             "0 9 * 13 *",
             "0 9 * * 8",
             "0 9 * * MON-FRI",
             "*/0 * * * *",
+            "*/4294967296 * * * *",
+            "1-5/18446744073709551615 * * * *",
             "5-2 * * * *",
             "@every 10s",
             "@every 8d",

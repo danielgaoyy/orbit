@@ -38,6 +38,107 @@ function stripBlockComments(src) {
   return src.replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, " "));
 }
 
+/**
+ * Strips Rust line/block comments and blanks string/char literal bodies while preserving
+ * line numbers and braces outside literals, so structural regex & brace scans never suffer
+ * comment false positives or literal-brace desync.
+ */
+function stripRustCommentsAndStrings(src) {
+  let out = "";
+  let i = 0;
+  const n = src.length;
+  while (i < n) {
+    const ch = src[i];
+    const next = i + 1 < n ? src[i + 1] : "";
+    if (ch === "/" && next === "/") {
+      while (i < n && src[i] !== "\n") {
+        out += " ";
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      let depth = 1;
+      out += "  ";
+      i += 2;
+      while (i < n && depth > 0) {
+        if (src[i] === "/" && i + 1 < n && src[i + 1] === "*") {
+          depth += 1;
+          out += "  ";
+          i += 2;
+        } else if (src[i] === "*" && i + 1 < n && src[i + 1] === "/") {
+          depth -= 1;
+          out += "  ";
+          i += 2;
+        } else {
+          out += src[i] === "\n" ? "\n" : " ";
+          i += 1;
+        }
+      }
+      continue;
+    }
+    // Raw string literals r"...", r#"..."#
+    if (ch === "r" && (next === '"' || next === "#")) {
+      let hashes = 0;
+      let j = i + 1;
+      while (j < n && src[j] === "#") {
+        hashes += 1;
+        j += 1;
+      }
+      if (j < n && src[j] === '"') {
+        const closeSeq = '"' + "#".repeat(hashes);
+        const start = i;
+        j += 1;
+        const closeIdx = src.indexOf(closeSeq, j);
+        const end = closeIdx === -1 ? n : closeIdx + closeSeq.length;
+        for (let k = start; k < end; k += 1) {
+          out += src[k] === "\n" ? "\n" : " ";
+        }
+        i = end;
+        continue;
+      }
+    }
+    if (ch === '"') {
+      out += " ";
+      i += 1;
+      while (i < n) {
+        if (src[i] === "\\") {
+          out += i + 1 < n && src[i + 1] === "\n" ? " \n" : "  ";
+          i += 2;
+          continue;
+        }
+        if (src[i] === '"') {
+          out += " ";
+          i += 1;
+          break;
+        }
+        out += src[i] === "\n" ? "\n" : " ";
+        i += 1;
+      }
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+/** Extracts the balanced `{ ... }` block starting at `openBraceIdx`, or null if unbalanced. */
+function extractBalancedBraceBlock(src, openBraceIdx) {
+  if (src[openBraceIdx] !== "{") return null;
+  let depth = 0;
+  for (let i = openBraceIdx; i < src.length; i += 1) {
+    if (src[i] === "{") depth += 1;
+    else if (src[i] === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        return src.slice(openBraceIdx + 1, i);
+      }
+    }
+  }
+  return null;
+}
+
 // 1. Apple OrbitAppleLogic top-level type shadowing guard
 const logicDir = path.join(ROOT, "apps/apple/Packages/OrbitAppleKit/Sources/OrbitAppleLogic");
 const logicFiles = walk(logicDir, (p) => p.endsWith(".swift"));
@@ -45,8 +146,11 @@ if (logicFiles.length === 0) {
   errors.push("Thin-UI guard found 0 .swift files under OrbitAppleLogic");
 }
 const exportedLogicTypes = new Map();
-const publicTypeRe =
-  /^public\s+(?:(?:final|indirect|nonisolated|@MainActor)\s+)*(?:struct|enum|class|actor|protocol)\s+([A-Za-z_][A-Za-z0-9_]*)\b/;
+const swiftAttrs = "(?:@[A-Za-z_][A-Za-z0-9_]*(?:\\([^)]*\\))?\\s+)*";
+const swiftModifiers = "(?:(?:final|indirect|nonisolated)\\s+)*";
+const publicTypeRe = new RegExp(
+  `^${swiftAttrs}public\\s+${swiftAttrs}${swiftModifiers}(?:struct|enum|class|actor|protocol|typealias)\\s+([A-Za-z_][A-Za-z0-9_]*)\\b`,
+);
 
 for (const file of logicFiles) {
   const rel = path.relative(ROOT, file).replace(/\\/g, "/");
@@ -60,8 +164,9 @@ for (const file of logicFiles) {
   }
 }
 
-const topLevelTypeRe =
-  /^(?:(?:public|internal|private|fileprivate|open)\s+)?(?:(?:final|indirect|nonisolated|@MainActor)\s+)*(?:struct|enum|class|actor|protocol)\s+([A-Za-z_][A-Za-z0-9_]*)\b/;
+const topLevelTypeRe = new RegExp(
+  `^${swiftAttrs}(?:(?:public|internal|private|fileprivate|open|package)\\s+)?${swiftAttrs}${swiftModifiers}(?:struct|enum|class|actor|protocol|typealias)\\s+([A-Za-z_][A-Za-z0-9_]*)\\b`,
+);
 
 for (const appRelDir of ["apps/ios/Sources", "apps/macos/Sources"]) {
   const appFiles = walk(path.join(ROOT, appRelDir), (p) => p.endsWith(".swift"));
@@ -88,14 +193,29 @@ const uniffiConvDir = path.join(ROOT, "crates/orbit-ffi-uniffi/src/conversions")
 const uniffiConvFiles = walk(uniffiConvDir, (p) => p.endsWith(".rs"));
 for (const file of uniffiConvFiles) {
   const rel = path.relative(ROOT, file).replace(/\\/g, "/");
-  const content = stripBlockComments(fs.readFileSync(file, "utf8"));
+  const stripped = stripRustCommentsAndStrings(fs.readFileSync(file, "utf8"));
   for (const structName of ["CommandCatalogQuery", "ResolveSlashInputRequest"]) {
-    const re = new RegExp(`\\b${structName}\\s*\\{([\\s\\S]*?)\\}`, "g");
+    const defaultSpreadRe = new RegExp(
+      `\\.\\.\\s*(?:(?:std|core)::default::)?(?:Default|Self|${structName})::default\\s*\\(\\s*\\)`,
+    );
+    const literalRe = new RegExp(`\\b${structName}\\s*\\{`, "g");
     let m;
-    while ((m = re.exec(content)) !== null) {
-      if (m[1].includes("..Default::default()") || m[1].includes("..Default::default")) {
+    while ((m = literalRe.exec(stripped)) !== null) {
+      const braceIdx = m.index + m[0].length - 1;
+      const body = extractBalancedBraceBlock(stripped, braceIdx);
+      if (body && defaultSpreadRe.test(body)) {
         errors.push(
-          `UniFFI command-kernel conversion in ${rel} uses \`..Default::default()\` inside \`${structName}\` (enumerate all fields explicitly)`,
+          `UniFFI command-kernel conversion in ${rel} uses \`..Default::default()\` inside \`${structName}\` literal (enumerate all fields explicitly)`,
+        );
+      }
+    }
+    const implFromRe = new RegExp(`\\bimpl\\b[^{;]*\\bfor\\s+${structName}\\s*\\{`, "g");
+    while ((m = implFromRe.exec(stripped)) !== null) {
+      const braceIdx = m.index + m[0].length - 1;
+      const body = extractBalancedBraceBlock(stripped, braceIdx);
+      if (body && defaultSpreadRe.test(body)) {
+        errors.push(
+          `UniFFI command-kernel \`From\` impl in ${rel} uses \`..Default::default()\` for \`${structName}\` (enumerate all fields explicitly)`,
         );
       }
     }
@@ -164,13 +284,20 @@ for (const modPath of requiredCoreModules) {
   }
 }
 
-const tauriLib = readRel("apps/desktop/src-tauri/src/lib.rs");
-const uniffiHelpers = readRel("crates/orbit-ffi-uniffi/src/helpers.rs");
-const ohosNapiConcat = walk(
+const tauriLibStripped = stripRustCommentsAndStrings(readRel("apps/desktop/src-tauri/src/lib.rs"));
+const tauriHandlerMatch = /tauri::generate_handler!\[([\s\S]*?)\]/.exec(tauriLibStripped);
+const tauriHandlerBody = tauriHandlerMatch ? tauriHandlerMatch[1] : "";
+if (!tauriHandlerMatch) {
+  errors.push("Could not locate `tauri::generate_handler![...]` in apps/desktop/src-tauri/src/lib.rs");
+}
+const uniffiHelpersStripped = stripRustCommentsAndStrings(
+  readRel("crates/orbit-ffi-uniffi/src/helpers.rs"),
+);
+const ohosNapiStripped = walk(
   path.join(ROOT, "crates/orbit-ffi-ohos/src/napi"),
   (p) => p.endsWith(".rs"),
 )
-  .map((p) => fs.readFileSync(p, "utf8"))
+  .map((p) => stripRustCommentsAndStrings(fs.readFileSync(p, "utf8")))
   .join("\n");
 
 const requiredConvergedExports = [
@@ -200,13 +327,13 @@ const requiredConvergedExports = [
 ];
 
 for (const entry of requiredConvergedExports) {
-  if (!new RegExp(`\\bstage::${entry.tauri}\\b`).test(tauriLib)) {
-    errors.push(`Missing Tauri handler registration \`stage::${entry.tauri}\` in apps/desktop/src-tauri/src/lib.rs`);
+  if (!new RegExp(`\\bstage::${entry.tauri}\\b`).test(tauriHandlerBody)) {
+    errors.push(`Missing Tauri handler registration \`stage::${entry.tauri}\` in tauri::generate_handler![]`);
   }
-  if (!new RegExp(`\\bpub fn ${entry.uniffi}\\b`).test(uniffiHelpers)) {
+  if (!new RegExp(`\\bpub fn ${entry.uniffi}\\b`).test(uniffiHelpersStripped)) {
     errors.push(`Missing UniFFI export \`pub fn ${entry.uniffi}\` in crates/orbit-ffi-uniffi/src/helpers.rs`);
   }
-  if (!new RegExp(`\\bpub fn ${entry.ohos}\\b`).test(ohosNapiConcat)) {
+  if (!new RegExp(`\\bpub fn ${entry.ohos}\\b`).test(ohosNapiStripped)) {
     errors.push(`Missing HarmonyOS N-API export \`pub fn ${entry.ohos}\` in crates/orbit-ffi-ohos/src/napi/`);
   }
 }

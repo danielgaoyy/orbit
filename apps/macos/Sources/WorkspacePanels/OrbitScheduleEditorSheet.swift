@@ -32,6 +32,8 @@ struct OrbitMacScheduleEditorSheet: View {
     @State private var enabled: Bool
     @State private var isSaving: Bool = false
     @State private var errorMessage: String? = nil
+    @State private var cronPreviewText: String
+    @State private var cronPreviewIsError: Bool = false
 
     init(
         store: OrbitMacAppStore,
@@ -50,7 +52,9 @@ struct OrbitMacScheduleEditorSheet: View {
 
         _hostId = State(initialValue: defaultHostId)
         _name = State(initialValue: editingSchedule?.name ?? prefillTemplate?.name ?? "")
-        _cronExpr = State(initialValue: editingSchedule?.cronExpr ?? prefillTemplate?.cronExpr ?? "0 9 * * 1-5")
+        let initialCron = editingSchedule?.cronExpr ?? prefillTemplate?.cronExpr ?? "0 9 * * 1-5"
+        _cronExpr = State(initialValue: initialCron)
+        _cronPreviewText = State(initialValue: OrbitAutomationsProviderCatalog.describeCronExpression(initialCron))
         _timezone = State(initialValue: editingSchedule?.timezone ?? TimeZone.current.identifier)
         _prompt = State(initialValue: editingSchedule?.prompt ?? prefillTemplate?.prompt ?? "")
         _targetIsExistingAgent = State(initialValue: (editingSchedule?.targetAgentId?.isEmpty == false))
@@ -159,9 +163,25 @@ struct OrbitMacScheduleEditorSheet: View {
                             }
                             .frame(width: 96)
                         }
-                        Text(OrbitAutomationsProviderCatalog.describeCronExpression(cronExpr))
+                        Text(cronPreviewText)
                             .font(.system(size: 11))
-                            .foregroundStyle(palette.fgMuted)
+                            .foregroundStyle(cronPreviewIsError ? palette.danger : palette.fgMuted)
+                            .task(id: cronExpr) {
+                                let raw = cronExpr.trimmingCharacters(in: .whitespacesAndNewlines)
+                                let validation = await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
+                                    OrbitCoreFFI.validateCronExpr(expr: raw)
+                                }
+                                guard !Task.isCancelled else { return }
+                                if validation.valid {
+                                    cronPreviewIsError = false
+                                    cronPreviewText = validation.description
+                                        ?? OrbitAutomationsProviderCatalog.describeCronExpression(validation.normalized ?? raw)
+                                } else {
+                                    cronPreviewIsError = true
+                                    cronPreviewText = validation.error
+                                        ?? OrbitL10n.tr("Expected 5-field cron (min hour dom month dow)")
+                                }
+                            }
                     }
 
                     TextField(OrbitL10n.tr("Timezone"), text: $timezone)
@@ -328,6 +348,11 @@ struct OrbitMacScheduleEditorSheet: View {
     }
 
     private func submit() async {
+        guard !isSaving else { return }
+        isSaving = true
+        errorMessage = nil
+        defer { isSaving = false }
+
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanCron = cronExpr.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -366,9 +391,6 @@ struct OrbitMacScheduleEditorSheet: View {
         }
 
         guard let core = store.session?.core, let desktop = store.session?.desktop else { return }
-        isSaving = true
-        errorMessage = nil
-        defer { isSaving = false }
 
         do {
             if let existing = editingSchedule {

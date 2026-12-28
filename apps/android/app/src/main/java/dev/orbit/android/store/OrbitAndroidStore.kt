@@ -86,6 +86,7 @@ import uniffi.orbit_ffi_uniffi.FfiConnectionState
 import uniffi.orbit_ffi_uniffi.FfiContextOccupancyBreakdown
 import uniffi.orbit_ffi_uniffi.FfiCoreEvent
 import uniffi.orbit_ffi_uniffi.FfiCreateScheduleRequest
+import uniffi.orbit_ffi_uniffi.FfiScheduleStatus
 import uniffi.orbit_ffi_uniffi.FfiCreateSessionRequest
 import uniffi.orbit_ffi_uniffi.FfiDiagramKind
 import uniffi.orbit_ffi_uniffi.FfiDiagramTheme
@@ -4203,11 +4204,26 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         val detail = cur.hostDetail
         val supportsV2 = detail?.host?.supportsCommandKernelV2 == true
         val managedSkills = detail?.managedSkills.orEmpty()
+        val activeAgentId = cur.selectedAgentId?.takeIf { !isDraft }
+        val hasActiveGoal = activeAgentId != null && detail?.goalRuns.orEmpty().any {
+            it.agentId == activeAgentId &&
+                (it.status == FfiGoalStatus.RUNNING || it.status == FfiGoalStatus.PAUSED || it.status == FfiGoalStatus.VERIFYING)
+        }
+        val activeLoopCount = if (activeAgentId != null) {
+            detail?.schedules.orEmpty().count {
+                it.targetAgentId == activeAgentId && it.status == FfiScheduleStatus.ACTIVE
+            }.toUInt()
+        } else {
+            0u
+        }
         return withContext(Dispatchers.IO) {
             runCatching {
                 core?.querySlashCommands(
                     FfiCommandCatalogQuery(
                         hostId = cur.selectedHostId,
+                        cwd = cur.activeCwd.takeIf { it.isNotBlank() },
+                        agentId = activeAgentId,
+                        acpAgentId = cur.activeAgent?.acpAgentId,
                         query = q,
                         platform = FfiClientPlatform.ANDROID,
                         isDraftSession = isDraft,
@@ -4215,6 +4231,8 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                         model = cur.activeAgent?.model ?: cur.composer.model,
                         activeMode = cur.activeAgent?.mode ?: cur.composer.mode,
                         fastModeEnabled = cur.activeAgent?.fastMode ?: cur.composer.fastMode,
+                        hasActiveGoal = hasActiveGoal,
+                        activeLoopCount = activeLoopCount,
                         supportsCommandKernelV2 = supportsV2,
                         managedSkills = managedSkills,
                     )
@@ -4901,6 +4919,8 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                             FfiResolveSlashInputRequest(
                                 hostId = hostId,
                                 cwd = verified.activeCwd,
+                                agentId = agentId,
+                                acpAgentId = verified.activeAgent?.acpAgentId,
                                 rawText = slashRaw,
                                 contexts = ctxInputs,
                                 quotes = quoteInputs,
@@ -5316,6 +5336,8 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                     FfiResolveSlashInputRequest(
                         hostId = hostId,
                         cwd = targetCwd,
+                        agentId = agentId,
+                        acpAgentId = targetAgent?.acpAgentId,
                         rawText = slashRaw,
                         contexts = ctxInputs,
                         quotes = quoteInputs,
@@ -5459,6 +5481,8 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                             FfiResolveSlashInputRequest(
                                 hostId = hostId,
                                 cwd = cur.activeCwd,
+                                agentId = sourceAgentId,
+                                acpAgentId = cur.activeAgent?.acpAgentId,
                                 rawText = slashRaw,
                                 contexts = ctxInputs,
                                 quotes = quoteInputs,

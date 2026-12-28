@@ -3609,6 +3609,8 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     
     func subscribeThrottled(listener: MobileCoreListener, intervalMs: UInt32) 
     
+    func suggestWorkspaceVerifyCommand(hostId: String, cwd: String)  -> String?
+    
     func summarizeAgent(hostId: String, agentId: String) 
     
     func switchAgentProvider(hostId: String, agentId: String, provider: FfiProviderKind, model: String?, effort: FfiReasoningEffort?, acpAgentId: String?) 
@@ -6051,6 +6053,17 @@ open func subscribeThrottled(listener: MobileCoreListener, intervalMs: UInt32)  
         FfiConverterUInt32.lower(intervalMs),uniffiCallStatus
     )
 }
+}
+    
+open func suggestWorkspaceVerifyCommand(hostId: String, cwd: String) -> String?  {
+    return try!  FfiConverterOptionString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_suggest_workspace_verify_command(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(cwd),uniffiCallStatus
+    )
+})
 }
     
 open func summarizeAgent(hostId: String, agentId: String)  {try! rustCall() {
@@ -11323,6 +11336,9 @@ public func FfiConverterTypeFfiCloudSyncStatus_lower(_ value: FfiCloudSyncStatus
 
 public struct FfiCommandCatalogQuery: Equatable, Hashable {
     public var hostId: String?
+    public var cwd: String?
+    public var agentId: String?
+    public var acpAgentId: String?
     public var query: String
     public var platform: FfiClientPlatform
     public var isDraftSession: Bool
@@ -11339,8 +11355,11 @@ public struct FfiCommandCatalogQuery: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(hostId: String? = nil, query: String = "", platform: FfiClientPlatform, isDraftSession: Bool = false, provider: FfiProviderKind? = nil, model: String? = nil, activeMode: FfiSessionMode? = nil, fastModeEnabled: Bool = false, hasActiveGoal: Bool = false, activeLoopCount: UInt32 = UInt32(0), supportsCommandKernelV2: Bool = false, managedSkills: [FfiManagedSkillRecord] = [], mcpPrompts: [FfiRuntimeMcpPromptInput] = [], providerCommands: [FfiRuntimeProviderCommandInput] = []) {
+    public init(hostId: String? = nil, cwd: String? = nil, agentId: String? = nil, acpAgentId: String? = nil, query: String = "", platform: FfiClientPlatform, isDraftSession: Bool = false, provider: FfiProviderKind? = nil, model: String? = nil, activeMode: FfiSessionMode? = nil, fastModeEnabled: Bool = false, hasActiveGoal: Bool = false, activeLoopCount: UInt32 = UInt32(0), supportsCommandKernelV2: Bool = false, managedSkills: [FfiManagedSkillRecord] = [], mcpPrompts: [FfiRuntimeMcpPromptInput] = [], providerCommands: [FfiRuntimeProviderCommandInput] = []) {
         self.hostId = hostId
+        self.cwd = cwd
+        self.agentId = agentId
+        self.acpAgentId = acpAgentId
         self.query = query
         self.platform = platform
         self.isDraftSession = isDraftSession
@@ -11373,6 +11392,9 @@ public struct FfiConverterTypeFfiCommandCatalogQuery: FfiConverterRustBuffer {
         return
             try FfiCommandCatalogQuery(
                 hostId: FfiConverterOptionString.read(from: &buf), 
+                cwd: FfiConverterOptionString.read(from: &buf), 
+                agentId: FfiConverterOptionString.read(from: &buf), 
+                acpAgentId: FfiConverterOptionString.read(from: &buf), 
                 query: FfiConverterString.read(from: &buf), 
                 platform: FfiConverterTypeFfiClientPlatform.read(from: &buf), 
                 isDraftSession: FfiConverterBool.read(from: &buf), 
@@ -11391,6 +11413,9 @@ public struct FfiConverterTypeFfiCommandCatalogQuery: FfiConverterRustBuffer {
 
     public static func write(_ value: FfiCommandCatalogQuery, into buf: inout [UInt8]) {
         FfiConverterOptionString.write(value.hostId, into: &buf)
+        FfiConverterOptionString.write(value.cwd, into: &buf)
+        FfiConverterOptionString.write(value.agentId, into: &buf)
+        FfiConverterOptionString.write(value.acpAgentId, into: &buf)
         FfiConverterString.write(value.query, into: &buf)
         FfiConverterTypeFfiClientPlatform.write(value.platform, into: &buf)
         FfiConverterBool.write(value.isDraftSession, into: &buf)
@@ -18959,6 +18984,8 @@ public func FfiConverterTypeFfiRenderDiagramView_lower(_ value: FfiRenderDiagram
 public struct FfiResolveSlashInputRequest: Equatable, Hashable {
     public var hostId: String?
     public var cwd: String?
+    public var agentId: String?
+    public var acpAgentId: String?
     public var rawText: String
     public var contexts: [FfiComposerContextInput]
     public var quotes: [FfiComposerQuoteInput]
@@ -18971,12 +18998,16 @@ public struct FfiResolveSlashInputRequest: Equatable, Hashable {
     public var fastModeEnabled: Bool
     public var supportsCommandKernelV2: Bool
     public var managedSkills: [FfiManagedSkillRecord]
+    public var mcpPrompts: [FfiRuntimeMcpPromptInput]
+    public var providerCommands: [FfiRuntimeProviderCommandInput]
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(hostId: String? = nil, cwd: String? = nil, rawText: String, contexts: [FfiComposerContextInput] = [], quotes: [FfiComposerQuoteInput] = [], pastes: [FfiComposerPasteInput] = [], platform: FfiClientPlatform, isDraftSession: Bool = false, isFromHuman: Bool = true, provider: FfiProviderKind? = nil, activeMode: FfiSessionMode? = nil, fastModeEnabled: Bool = false, supportsCommandKernelV2: Bool = false, managedSkills: [FfiManagedSkillRecord] = []) {
+    public init(hostId: String? = nil, cwd: String? = nil, agentId: String? = nil, acpAgentId: String? = nil, rawText: String, contexts: [FfiComposerContextInput] = [], quotes: [FfiComposerQuoteInput] = [], pastes: [FfiComposerPasteInput] = [], platform: FfiClientPlatform, isDraftSession: Bool = false, isFromHuman: Bool = true, provider: FfiProviderKind? = nil, activeMode: FfiSessionMode? = nil, fastModeEnabled: Bool = false, supportsCommandKernelV2: Bool = false, managedSkills: [FfiManagedSkillRecord] = [], mcpPrompts: [FfiRuntimeMcpPromptInput] = [], providerCommands: [FfiRuntimeProviderCommandInput] = []) {
         self.hostId = hostId
         self.cwd = cwd
+        self.agentId = agentId
+        self.acpAgentId = acpAgentId
         self.rawText = rawText
         self.contexts = contexts
         self.quotes = quotes
@@ -18989,6 +19020,8 @@ public struct FfiResolveSlashInputRequest: Equatable, Hashable {
         self.fastModeEnabled = fastModeEnabled
         self.supportsCommandKernelV2 = supportsCommandKernelV2
         self.managedSkills = managedSkills
+        self.mcpPrompts = mcpPrompts
+        self.providerCommands = providerCommands
     }
 
     
@@ -19009,6 +19042,8 @@ public struct FfiConverterTypeFfiResolveSlashInputRequest: FfiConverterRustBuffe
             try FfiResolveSlashInputRequest(
                 hostId: FfiConverterOptionString.read(from: &buf), 
                 cwd: FfiConverterOptionString.read(from: &buf), 
+                agentId: FfiConverterOptionString.read(from: &buf), 
+                acpAgentId: FfiConverterOptionString.read(from: &buf), 
                 rawText: FfiConverterString.read(from: &buf), 
                 contexts: FfiConverterSequenceTypeFfiComposerContextInput.read(from: &buf), 
                 quotes: FfiConverterSequenceTypeFfiComposerQuoteInput.read(from: &buf), 
@@ -19020,13 +19055,17 @@ public struct FfiConverterTypeFfiResolveSlashInputRequest: FfiConverterRustBuffe
                 activeMode: FfiConverterOptionTypeFfiSessionMode.read(from: &buf), 
                 fastModeEnabled: FfiConverterBool.read(from: &buf), 
                 supportsCommandKernelV2: FfiConverterBool.read(from: &buf), 
-                managedSkills: FfiConverterSequenceTypeFfiManagedSkillRecord.read(from: &buf)
+                managedSkills: FfiConverterSequenceTypeFfiManagedSkillRecord.read(from: &buf), 
+                mcpPrompts: FfiConverterSequenceTypeFfiRuntimeMcpPromptInput.read(from: &buf), 
+                providerCommands: FfiConverterSequenceTypeFfiRuntimeProviderCommandInput.read(from: &buf)
         )
     }
 
     public static func write(_ value: FfiResolveSlashInputRequest, into buf: inout [UInt8]) {
         FfiConverterOptionString.write(value.hostId, into: &buf)
         FfiConverterOptionString.write(value.cwd, into: &buf)
+        FfiConverterOptionString.write(value.agentId, into: &buf)
+        FfiConverterOptionString.write(value.acpAgentId, into: &buf)
         FfiConverterString.write(value.rawText, into: &buf)
         FfiConverterSequenceTypeFfiComposerContextInput.write(value.contexts, into: &buf)
         FfiConverterSequenceTypeFfiComposerQuoteInput.write(value.quotes, into: &buf)
@@ -19039,6 +19078,8 @@ public struct FfiConverterTypeFfiResolveSlashInputRequest: FfiConverterRustBuffe
         FfiConverterBool.write(value.fastModeEnabled, into: &buf)
         FfiConverterBool.write(value.supportsCommandKernelV2, into: &buf)
         FfiConverterSequenceTypeFfiManagedSkillRecord.write(value.managedSkills, into: &buf)
+        FfiConverterSequenceTypeFfiRuntimeMcpPromptInput.write(value.mcpPrompts, into: &buf)
+        FfiConverterSequenceTypeFfiRuntimeProviderCommandInput.write(value.providerCommands, into: &buf)
     }
 }
 
@@ -21157,6 +21198,7 @@ public struct FfiSidebarWorkspaceGroup: Equatable, Hashable {
     public var hasConflict: Bool
     public var peerCount: UInt32
     public var runningCount: UInt32
+    public var awaitingCount: UInt32
     public var unreadCount: UInt32
     public var isMultiAgent: Bool
     public var isCurated: Bool
@@ -21166,7 +21208,7 @@ public struct FfiSidebarWorkspaceGroup: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(workspaceId: String, title: String, missionGoal: String?, cwd: String, gitBranch: String?, isWorktree: Bool, boardRevision: UInt64, hasConflict: Bool, peerCount: UInt32, runningCount: UInt32, unreadCount: UInt32, isMultiAgent: Bool, isCurated: Bool, conversations: [FfiSidebarConversation], scopeKey: String = "", isCollapsed: Bool = false) {
+    public init(workspaceId: String, title: String, missionGoal: String?, cwd: String, gitBranch: String?, isWorktree: Bool, boardRevision: UInt64, hasConflict: Bool, peerCount: UInt32, runningCount: UInt32, awaitingCount: UInt32 = UInt32(0), unreadCount: UInt32, isMultiAgent: Bool, isCurated: Bool, conversations: [FfiSidebarConversation], scopeKey: String = "", isCollapsed: Bool = false) {
         self.workspaceId = workspaceId
         self.title = title
         self.missionGoal = missionGoal
@@ -21177,6 +21219,7 @@ public struct FfiSidebarWorkspaceGroup: Equatable, Hashable {
         self.hasConflict = hasConflict
         self.peerCount = peerCount
         self.runningCount = runningCount
+        self.awaitingCount = awaitingCount
         self.unreadCount = unreadCount
         self.isMultiAgent = isMultiAgent
         self.isCurated = isCurated
@@ -21211,6 +21254,7 @@ public struct FfiConverterTypeFfiSidebarWorkspaceGroup: FfiConverterRustBuffer {
                 hasConflict: FfiConverterBool.read(from: &buf), 
                 peerCount: FfiConverterUInt32.read(from: &buf), 
                 runningCount: FfiConverterUInt32.read(from: &buf), 
+                awaitingCount: FfiConverterUInt32.read(from: &buf), 
                 unreadCount: FfiConverterUInt32.read(from: &buf), 
                 isMultiAgent: FfiConverterBool.read(from: &buf), 
                 isCurated: FfiConverterBool.read(from: &buf), 
@@ -21231,6 +21275,7 @@ public struct FfiConverterTypeFfiSidebarWorkspaceGroup: FfiConverterRustBuffer {
         FfiConverterBool.write(value.hasConflict, into: &buf)
         FfiConverterUInt32.write(value.peerCount, into: &buf)
         FfiConverterUInt32.write(value.runningCount, into: &buf)
+        FfiConverterUInt32.write(value.awaitingCount, into: &buf)
         FfiConverterUInt32.write(value.unreadCount, into: &buf)
         FfiConverterBool.write(value.isMultiAgent, into: &buf)
         FfiConverterBool.write(value.isCurated, into: &buf)
@@ -33833,6 +33878,7 @@ public enum FfiSessionBackgroundTaskKind: Equatable, Hashable {
     
     case shell
     case wakeup
+    case timer
     case queued
 
 
@@ -33859,7 +33905,9 @@ public struct FfiConverterTypeFfiSessionBackgroundTaskKind: FfiConverterRustBuff
         
         case 2: return .wakeup
         
-        case 3: return .queued
+        case 3: return .timer
+        
+        case 4: return .queued
         
         default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -33877,8 +33925,12 @@ public struct FfiConverterTypeFfiSessionBackgroundTaskKind: FfiConverterRustBuff
             writeInt(&buf, Int32(2))
         
         
-        case .queued:
+        case .timer:
             writeInt(&buf, Int32(3))
+        
+        
+        case .queued:
+            writeInt(&buf, Int32(4))
         
         }
     }
@@ -43905,6 +43957,14 @@ public func resolveSupportedEffortForModel(spec: FfiProviderModelSpec?, desired:
     )
 })
 }
+public func suggestVerifyCommandFromWorkspaceFiles(files: [String]) -> String?  {
+    return try!  FfiConverterOptionString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_func_suggest_verify_command_from_workspace_files(
+        FfiConverterSequenceString.lower(files),uniffiCallStatus
+    )
+})
+}
 
 private enum InitializationResult {
     case ok
@@ -43946,6 +44006,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_func_resolve_supported_effort_for_model() != 151) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_func_suggest_verify_command_from_workspace_files() != 39227) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_mobilecorelistener_on_core_event() != 51737) {
@@ -44531,6 +44594,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_subscribe_throttled() != 42324) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_suggest_workspace_verify_command() != 47517) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_summarize_agent() != 50285) {

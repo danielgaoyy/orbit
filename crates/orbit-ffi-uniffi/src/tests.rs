@@ -123,6 +123,9 @@ fn uniffi_mobile_core_stage_project_and_lifecycle_roundtrip() {
 
     let v2_cmds = core.query_slash_commands(FfiCommandCatalogQuery {
         host_id: Some("host_1".into()),
+        cwd: Some("/Users/jess/Code/orbit".into()),
+        agent_id: Some("ag_1".into()),
+        acp_agent_id: None,
         query: String::new(),
         platform: FfiClientPlatform::Ios,
         is_draft_session: false,
@@ -146,6 +149,8 @@ fn uniffi_mobile_core_stage_project_and_lifecycle_roundtrip() {
     let v2_plan = core.resolve_slash_input(FfiResolveSlashInputRequest {
         host_id: Some("host_1".into()),
         cwd: Some("/Users/jess/Code/orbit".into()),
+        agent_id: Some("ag_1".into()),
+        acp_agent_id: None,
         raw_text: "/loop 30s check ci".into(),
         contexts: Vec::new(),
         quotes: Vec::new(),
@@ -158,6 +163,8 @@ fn uniffi_mobile_core_stage_project_and_lifecycle_roundtrip() {
         fast_mode_enabled: false,
         supports_command_kernel_v2: true,
         managed_skills: Vec::new(),
+        mcp_prompts: Vec::new(),
+        provider_commands: Vec::new(),
     });
     assert_eq!(v2_plan.kind, "loop_action");
     assert_eq!(v2_plan.cron_expr.as_deref(), Some("@every 30s"));
@@ -935,4 +942,127 @@ fn stage_turn_ffi_compaction_and_on_memory_pressure_contract() {
     // 5. Wave-2: `try_run_mobile_rpc_static` executes without spawning per-call OS threads.
     let static_res = core.inner.try_run_mobile_rpc_static(async { 1234u64 });
     assert_eq!(static_res, Ok(1234));
+}
+
+#[test]
+fn wave0_uniffi_bridge_parity_command_kernel_timer_and_verify_suggestion() {
+    // 1. CommandCatalogQuery & ResolveSlashInputRequest forward all Wave-0 scope & runtime fields.
+    let ffi_query = FfiCommandCatalogQuery {
+        host_id: Some("h1".into()),
+        cwd: Some("/work/repo".into()),
+        agent_id: Some("ag_42".into()),
+        acp_agent_id: Some("acp_1".into()),
+        query: "deploy".into(),
+        platform: FfiClientPlatform::Desktop,
+        is_draft_session: false,
+        provider: Some(FfiProviderKind::Acp),
+        model: Some("model-x".into()),
+        active_mode: Some(FfiSessionMode::Auto),
+        fast_mode_enabled: true,
+        has_active_goal: true,
+        active_loop_count: 2,
+        supports_command_kernel_v2: true,
+        managed_skills: Vec::new(),
+        mcp_prompts: vec![FfiRuntimeMcpPromptInput {
+            server_name: "github".into(),
+            prompt_name: "deploy".into(),
+            description: "Deploy workflow".into(),
+            argument_hint: Some("<env>".into()),
+        }],
+        provider_commands: vec![FfiRuntimeProviderCommandInput {
+            name: "deploy-now".into(),
+            description: "Runtime deploy".into(),
+            argument_hint: None,
+        }],
+    };
+    let core_query: orbit_client_core::composer::CommandCatalogQuery = ffi_query.into();
+    assert_eq!(core_query.cwd.as_deref(), Some("/work/repo"));
+    assert_eq!(core_query.agent_id.as_deref(), Some("ag_42"));
+    assert_eq!(core_query.acp_agent_id.as_deref(), Some("acp_1"));
+    assert_eq!(core_query.mcp_prompts.len(), 1);
+    assert_eq!(core_query.provider_commands.len(), 1);
+
+    let ffi_resolve = FfiResolveSlashInputRequest {
+        host_id: Some("h1".into()),
+        cwd: Some("/work/repo".into()),
+        agent_id: Some("ag_42".into()),
+        acp_agent_id: Some("acp_1".into()),
+        raw_text: "/mcp:github:deploy prod".into(),
+        contexts: Vec::new(),
+        quotes: Vec::new(),
+        pastes: Vec::new(),
+        platform: FfiClientPlatform::Ios,
+        is_draft_session: false,
+        is_from_human: true,
+        provider: Some(FfiProviderKind::Acp),
+        active_mode: None,
+        fast_mode_enabled: false,
+        supports_command_kernel_v2: true,
+        managed_skills: Vec::new(),
+        mcp_prompts: vec![FfiRuntimeMcpPromptInput {
+            server_name: "github".into(),
+            prompt_name: "deploy".into(),
+            description: "Deploy workflow".into(),
+            argument_hint: Some("<env>".into()),
+        }],
+        provider_commands: vec![FfiRuntimeProviderCommandInput {
+            name: "status".into(),
+            description: "Status".into(),
+            argument_hint: None,
+        }],
+    };
+    let core_resolve: orbit_client_core::composer::ResolveSlashInputRequest = ffi_resolve.into();
+    assert_eq!(core_resolve.agent_id.as_deref(), Some("ag_42"));
+    assert_eq!(core_resolve.acp_agent_id.as_deref(), Some("acp_1"));
+    assert_eq!(core_resolve.mcp_prompts.len(), 1);
+    assert_eq!(core_resolve.provider_commands.len(), 1);
+
+    // 2. SessionBackgroundTaskKind::Timer stays distinct from Wakeup across UniFFI.
+    let timer_kind: FfiSessionBackgroundTaskKind =
+        orbit_client_core::stage::SessionBackgroundTaskKind::Timer.into();
+    assert_eq!(timer_kind, FfiSessionBackgroundTaskKind::Timer);
+    let wakeup_kind: FfiSessionBackgroundTaskKind =
+        orbit_client_core::stage::SessionBackgroundTaskKind::Wakeup.into();
+    assert_eq!(wakeup_kind, FfiSessionBackgroundTaskKind::Wakeup);
+
+    // 3. SidebarWorkspaceGroupView::awaiting_count is preserved across UniFFI.
+    let ws_view = orbit_client_core::sidebar::SidebarWorkspaceGroupView {
+        workspace_id: "ws_1".into(),
+        title: "Mission".into(),
+        mission_goal: None,
+        cwd: "/work/repo".into(),
+        git_branch: None,
+        is_worktree: false,
+        board_revision: 1,
+        has_conflict: false,
+        peer_count: 2,
+        running_count: 1,
+        awaiting_count: 3,
+        unread_count: 1,
+        is_multi_agent: true,
+        is_curated: true,
+        conversations: Vec::new(),
+        scope_key: "h1::ws_1".into(),
+        is_collapsed: false,
+    };
+    let ffi_ws: FfiSidebarWorkspaceGroup = ws_view.into();
+    assert_eq!(ffi_ws.awaiting_count, 3);
+
+    // 4. Verify-command suggestion helper matches core rules cleanly.
+    assert_eq!(
+        suggest_verify_command_from_workspace_files(vec!["Cargo.toml".into()]).as_deref(),
+        Some("cargo test")
+    );
+    assert_eq!(
+        suggest_verify_command_from_workspace_files(vec![
+            "package.json".into(),
+            "pnpm-lock.yaml".into()
+        ])
+        .as_deref(),
+        Some("pnpm test")
+    );
+    assert_eq!(
+        suggest_verify_command_from_workspace_files(vec!["README.md".into()]),
+        None
+    );
 }

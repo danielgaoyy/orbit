@@ -211,6 +211,10 @@ impl OrbitMobileCore {
         self.inner.resolve_slash_input(req.into()).into()
     }
 
+    pub fn suggest_workspace_verify_command(&self, host_id: String, cwd: String) -> Option<String> {
+        self.inner.suggest_workspace_verify_command(&host_id, &cwd)
+    }
+
     pub fn compose_prompt(&self, req: FfiComposePromptRequest) -> FfiComposedPrompt {
         let core_req: ComposePromptRequest = req.into();
         self.inner.compose_prompt_for_host(&core_req).into()

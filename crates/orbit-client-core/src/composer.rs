@@ -16,7 +16,7 @@ mod slash_commands;
 pub use command_kernel::{
     CommandCatalogQuery, ResolveSlashInputRequest, ResolvedSlashPlanView, RuntimeMcpPromptInput,
     RuntimeProviderCommandInput, SlashCommandDescriptorView, query_slash_commands,
-    resolve_slash_input,
+    resolve_slash_input, suggest_verify_command_from_workspace_files,
 };
 pub use mentions::{
     MentionCandidateView, PathRuleMentionInput, WorkspacePeerMentionInput, rank_mention_candidates,

@@ -60,3 +60,8 @@ pub fn parse_markdown_preview(markdown: String, streaming: bool) -> Vec<FfiRichB
         .map(Into::into)
         .collect()
 }
+
+#[uniffi::export]
+pub fn suggest_verify_command_from_workspace_files(files: Vec<String>) -> Option<String> {
+    orbit_client_core::composer::suggest_verify_command_from_workspace_files(&files)
+}

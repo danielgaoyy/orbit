@@ -47,26 +47,3 @@ export function dispatchOpenStageRewindDialog(detail: OpenStageRewindDialogDetai
     new CustomEvent<OpenStageRewindDialogDetail>(OPEN_STAGE_REWIND_DIALOG_EVENT, { detail }),
   );
 }
-
-/**
- * Pure zero-I/O helper matching Rust `suggest_verify_command_from_workspace_files`.
- * Returned string is strictly an inert UI suggestion requiring an explicit human click.
- */
-export function suggestVerifyCommandFromWorkspaceFiles(
-  files: readonly string[],
-): string | null {
-  const hasRoot = (target: string): boolean => {
-    const lower = target.toLowerCase();
-    return files.some((raw) => raw.trim().replace(/^\.\//, "").toLowerCase() === lower);
-  };
-  if (hasRoot("Cargo.toml")) return "cargo test";
-  if (hasRoot("package.json")) {
-    if (hasRoot("pnpm-lock.yaml")) return "pnpm test";
-    if (hasRoot("bun.lock") || hasRoot("bun.lockb")) return "bun test";
-    if (hasRoot("yarn.lock")) return "yarn test";
-    return "npm test";
-  }
-  if (hasRoot("pyproject.toml") || hasRoot("pytest.ini")) return "pytest";
-  if (hasRoot("go.mod")) return "go test ./...";
-  return null;
-}

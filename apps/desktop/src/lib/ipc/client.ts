@@ -189,7 +189,14 @@ export const orbitIpc = {
   getFleetSidebar: (req: T.FleetSidebarRequest): Promise<T.FleetSidebarView> =>
     invokeOrFallback("get_fleet_sidebar", () => ({ revision: 0, projects: [], launchpad_projects: [], needs_attention: [], pinned_conversations: [] }), { req }),
   getHostDetail: (hostId: string): Promise<T.HostDetailView | null> => invokeOrFallback("get_host_detail", null, { hostId }),
-  getAgentStageDelta: (hostId: string, agentId: string, sinceRevision: number, sinceAuxRevision?: number | null, tailTurnLimit?: number | null): Promise<T.AgentStageDeltaView> =>
+  getAgentStageDelta: (
+    hostId: string,
+    agentId: string,
+    sinceRevision: number,
+    sinceAuxRevision?: number | null,
+    tailTurnLimit?: number | null,
+    tailHint?: { turnKey: string; liveSegmentCount: number; displaySegmentCount?: number | null } | null,
+  ): Promise<T.AgentStageDeltaView> =>
     invokeOrFallback(
       "get_agent_stage_delta",
       () => ({
@@ -199,7 +206,16 @@ export const orbitIpc = {
         latest_seq: 0, reset: sinceRevision > 0, aux_revision: 0, aux_unchanged: false,
         has_older_turns: false, has_older_history: false, oldest_loaded_seq: 0,
       }),
-      { hostId, agentId, sinceRevision, sinceAuxRevision: sinceAuxRevision ?? null, tailTurnLimit: tailTurnLimit ?? null },
+      {
+        hostId,
+        agentId,
+        sinceRevision,
+        sinceAuxRevision: sinceAuxRevision ?? null,
+        tailTurnLimit: tailTurnLimit ?? null,
+        knownTailTurnKey: tailHint?.turnKey ?? null,
+        knownTailLiveSegmentCount: tailHint?.liveSegmentCount ?? null,
+        knownTailDisplaySegmentCount: tailHint?.displaySegmentCount ?? null,
+      },
     ),
   getAgentStageTurnsSlice: (hostId: string, agentId: string, startTurnIndex: number, count: number): Promise<T.StageTurnView[]> =>
     invokeArray("get_agent_stage_turns_slice", { hostId, agentId, startTurnIndex, count }),
@@ -239,6 +255,8 @@ export const orbitIpc = {
     invokeArray("get_slash_commands", { platform, query: query ?? null }),
   querySlashCommands: (req: T.CommandCatalogQuery): Promise<T.SlashCommandDescriptorView[]> =>
     invokeArray("query_slash_commands", { req: { platform: "desktop", ...req } }),
+  suggestWorkspaceVerifyCommand: (hostId: string, cwd: string): Promise<string | null> =>
+    invokeOrFallback("suggest_workspace_verify_command", null, { hostId, cwd }),
   resolveSlashInput: (req: T.ResolveSlashInputRequest): Promise<T.ResolvedSlashPlanView> =>
     invokeOrFallback<T.ResolvedSlashPlanView>(
       "resolve_slash_input",

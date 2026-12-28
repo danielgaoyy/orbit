@@ -420,6 +420,7 @@ extension OrbitIosStore {
                 switch task.kind {
                 case .shell: return .shell
                 case .queued: return .queued
+                case .timer: return .timer
                 case .wakeup: return OrbitStageActivityWaveLogic.mapFfiWakeupTaskKind(id: task.id)
                 }
             }()

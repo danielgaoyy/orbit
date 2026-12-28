@@ -385,6 +385,7 @@ pub fn run() {
             stage::get_slash_commands,
             stage::query_slash_commands,
             stage::resolve_slash_input,
+            stage::suggest_workspace_verify_command,
             stage::compose_prompt,
             stage::compact_agent_context,
             stage::rank_mention_candidates,

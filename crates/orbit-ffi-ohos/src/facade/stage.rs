@@ -313,7 +313,13 @@ impl OhosCoreFacade {
 
     pub fn rewind_agent_request_json(&self, req_json: String) -> Result<String, String> {
         let r: orbit_client_core::contract::RewindAgentRequest = from_json(&req_json)?;
-        self.rewind_agent_json(&r.host_id, &r.agent_id, r.to_before_seq, r.restore_files)
+        to_json_res(self.inner.run_mobile_rpc(self.inner.rewind_agent_on_host(
+            &r.host_id,
+            &r.agent_id,
+            r.to_before_seq,
+            r.restore_files,
+            r.restore_paths,
+        )))
     }
 
     pub fn update_agent_json(&self, req_json: &str) -> Result<(), String> {

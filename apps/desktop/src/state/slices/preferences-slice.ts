@@ -267,8 +267,22 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
 
     async ensureSlashCommandsLoaded(): Promise<void> {
       if (getState().slashCommands.length > 0) return;
-      const slashCommands = await orbitIpc.getSlashCommands("desktop").catch(() => []);
-      if (slashCommands.length > 0) {
+      const descriptors = await orbitIpc
+        .querySlashCommands({ platform: "desktop" })
+        .catch(() => []);
+      if (descriptors.length > 0) {
+        const slashCommands = descriptors.map((d) => ({
+          id: d.id,
+          command: d.command,
+          label: d.label,
+          description: d.description,
+          shortcut_key: d.shortcut_key ?? null,
+          icon_key: d.icon_key,
+          keywords: [...(d.keywords ?? []), ...(d.aliases ?? [])],
+          desktop_only: false,
+          argument_hint: d.argument_hint ?? null,
+          skill_id: d.skill_id ?? undefined,
+        }));
         setState((s) => (s.slashCommands.length > 0 ? s : { ...s, slashCommands }));
       }
     },

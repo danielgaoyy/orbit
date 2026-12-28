@@ -304,6 +304,12 @@ pub struct FfiRuntimeProviderCommandInput {
 pub struct FfiCommandCatalogQuery {
     #[uniffi(default = None)]
     pub host_id: Option<String>,
+    #[uniffi(default = None)]
+    pub cwd: Option<String>,
+    #[uniffi(default = None)]
+    pub agent_id: Option<String>,
+    #[uniffi(default = None)]
+    pub acp_agent_id: Option<String>,
     #[uniffi(default = "")]
     pub query: String,
     pub platform: FfiClientPlatform,
@@ -360,6 +366,10 @@ pub struct FfiResolveSlashInputRequest {
     pub host_id: Option<String>,
     #[uniffi(default = None)]
     pub cwd: Option<String>,
+    #[uniffi(default = None)]
+    pub agent_id: Option<String>,
+    #[uniffi(default = None)]
+    pub acp_agent_id: Option<String>,
     pub raw_text: String,
     #[uniffi(default = [])]
     pub contexts: Vec<FfiComposerContextInput>,
@@ -382,6 +392,10 @@ pub struct FfiResolveSlashInputRequest {
     pub supports_command_kernel_v2: bool,
     #[uniffi(default = [])]
     pub managed_skills: Vec<crate::harmony_parity::FfiManagedSkillRecord>,
+    #[uniffi(default = [])]
+    pub mcp_prompts: Vec<FfiRuntimeMcpPromptInput>,
+    #[uniffi(default = [])]
+    pub provider_commands: Vec<FfiRuntimeProviderCommandInput>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]

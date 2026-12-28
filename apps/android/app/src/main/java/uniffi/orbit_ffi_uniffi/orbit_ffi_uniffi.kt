@@ -739,6 +739,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_func_resolve_supported_effort_for_model(
     ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_func_suggest_verify_command_from_workspace_files(
+    ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_mobilecorelistener_on_core_event(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_agent_stage(
@@ -1128,6 +1130,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_subscribe(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_subscribe_throttled(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_suggest_workspace_verify_command(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_summarize_agent(
     ): Int
@@ -1803,6 +1807,8 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_subscribe_throttled(`ptr`: Long,`listener`: Long,`intervalMs`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_suggest_workspace_verify_command(`ptr`: Long,`hostId`: RustBuffer.ByValue,`cwd`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_summarize_agent(`ptr`: Long,`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_switch_agent_provider(`ptr`: Long,`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,`provider`: RustBuffer.ByValue,`model`: RustBuffer.ByValue,`effort`: RustBuffer.ByValue,`acpAgentId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -2063,6 +2069,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_func_resolve_supported_effort_for_model(`spec`: RustBuffer.ByValue,`desired`: RustBuffer.ByValue,`catalogDefault`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_func_suggest_verify_command_from_workspace_files(`files`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun ffi_orbit_ffi_uniffi_rustbuffer_alloc(`size`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun ffi_orbit_ffi_uniffi_rustbuffer_from_bytes(`bytes`: ForeignBytes.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -2207,6 +2215,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_resolve_supported_effort_for_model() and 0xFFFF) != 151) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_suggest_verify_command_from_workspace_files() and 0xFFFF) != 39227) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_mobilecorelistener_on_core_event() and 0xFFFF) != 51737) {
@@ -2792,6 +2803,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_subscribe_throttled() and 0xFFFF) != 42324) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_suggest_workspace_verify_command() and 0xFFFF) != 47517) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_summarize_agent() and 0xFFFF) != 50285) {
@@ -4435,6 +4449,8 @@ public interface OrbitMobileCoreInterface {
     fun `subscribe`(`listener`: MobileCoreListener)
     
     fun `subscribeThrottled`(`listener`: MobileCoreListener, `intervalMs`: kotlin.UInt)
+    
+    fun `suggestWorkspaceVerifyCommand`(`hostId`: kotlin.String, `cwd`: kotlin.String): kotlin.String?
     
     fun `summarizeAgent`(`hostId`: kotlin.String, `agentId`: kotlin.String)
     
@@ -7727,6 +7743,21 @@ open class OrbitMobileCore: Disposable, AutoCloseable, OrbitMobileCoreInterface
 }
     }
     
+    
+
+    override fun `suggestWorkspaceVerifyCommand`(`hostId`: kotlin.String, `cwd`: kotlin.String): kotlin.String? {
+            return FfiConverterOptionalString.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_suggest_workspace_verify_command(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterString.lower(`cwd`),_status)
+}
+    }
+    )
+    }
     
 
     override fun `summarizeAgent`(`hostId`: kotlin.String, `agentId`: kotlin.String)
@@ -13385,6 +13416,12 @@ public object FfiConverterTypeFfiCloudSyncStatus: FfiConverterRustBuffer<FfiClou
 data class FfiCommandCatalogQuery (
     val `hostId`: kotlin.String? = null 
     , 
+    val `cwd`: kotlin.String? = null 
+    , 
+    val `agentId`: kotlin.String? = null 
+    , 
+    val `acpAgentId`: kotlin.String? = null 
+    , 
     val `query`: kotlin.String = "" 
     , 
     val `platform`: FfiClientPlatform
@@ -13427,6 +13464,9 @@ public object FfiConverterTypeFfiCommandCatalogQuery: FfiConverterRustBuffer<Ffi
     override fun read(buf: ByteBuffer): FfiCommandCatalogQuery {
         return FfiCommandCatalogQuery(
             FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
             FfiConverterString.read(buf),
             FfiConverterTypeFfiClientPlatform.read(buf),
             FfiConverterBoolean.read(buf),
@@ -13445,6 +13485,9 @@ public object FfiConverterTypeFfiCommandCatalogQuery: FfiConverterRustBuffer<Ffi
 
     override fun allocationSize(value: FfiCommandCatalogQuery) = (
             FfiConverterOptionalString.allocationSize(value.`hostId`) +
+            FfiConverterOptionalString.allocationSize(value.`cwd`) +
+            FfiConverterOptionalString.allocationSize(value.`agentId`) +
+            FfiConverterOptionalString.allocationSize(value.`acpAgentId`) +
             FfiConverterString.allocationSize(value.`query`) +
             FfiConverterTypeFfiClientPlatform.allocationSize(value.`platform`) +
             FfiConverterBoolean.allocationSize(value.`isDraftSession`) +
@@ -13462,6 +13505,9 @@ public object FfiConverterTypeFfiCommandCatalogQuery: FfiConverterRustBuffer<Ffi
 
     override fun write(value: FfiCommandCatalogQuery, buf: ByteBuffer) {
             FfiConverterOptionalString.write(value.`hostId`, buf)
+            FfiConverterOptionalString.write(value.`cwd`, buf)
+            FfiConverterOptionalString.write(value.`agentId`, buf)
+            FfiConverterOptionalString.write(value.`acpAgentId`, buf)
             FfiConverterString.write(value.`query`, buf)
             FfiConverterTypeFfiClientPlatform.write(value.`platform`, buf)
             FfiConverterBoolean.write(value.`isDraftSession`, buf)
@@ -19717,6 +19763,10 @@ data class FfiResolveSlashInputRequest (
     , 
     val `cwd`: kotlin.String? = null 
     , 
+    val `agentId`: kotlin.String? = null 
+    , 
+    val `acpAgentId`: kotlin.String? = null 
+    , 
     val `rawText`: kotlin.String
     , 
     val `contexts`: List<FfiComposerContextInput> = listOf() 
@@ -19740,6 +19790,10 @@ data class FfiResolveSlashInputRequest (
     val `supportsCommandKernelV2`: kotlin.Boolean = false 
     , 
     val `managedSkills`: List<FfiManagedSkillRecord> = listOf() 
+    , 
+    val `mcpPrompts`: List<FfiRuntimeMcpPromptInput> = listOf() 
+    , 
+    val `providerCommands`: List<FfiRuntimeProviderCommandInput> = listOf() 
     
 ){
     
@@ -19758,6 +19812,8 @@ public object FfiConverterTypeFfiResolveSlashInputRequest: FfiConverterRustBuffe
         return FfiResolveSlashInputRequest(
             FfiConverterOptionalString.read(buf),
             FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
             FfiConverterString.read(buf),
             FfiConverterSequenceTypeFfiComposerContextInput.read(buf),
             FfiConverterSequenceTypeFfiComposerQuoteInput.read(buf),
@@ -19770,12 +19826,16 @@ public object FfiConverterTypeFfiResolveSlashInputRequest: FfiConverterRustBuffe
             FfiConverterBoolean.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterSequenceTypeFfiManagedSkillRecord.read(buf),
+            FfiConverterSequenceTypeFfiRuntimeMcpPromptInput.read(buf),
+            FfiConverterSequenceTypeFfiRuntimeProviderCommandInput.read(buf),
         )
     }
 
     override fun allocationSize(value: FfiResolveSlashInputRequest) = (
             FfiConverterOptionalString.allocationSize(value.`hostId`) +
             FfiConverterOptionalString.allocationSize(value.`cwd`) +
+            FfiConverterOptionalString.allocationSize(value.`agentId`) +
+            FfiConverterOptionalString.allocationSize(value.`acpAgentId`) +
             FfiConverterString.allocationSize(value.`rawText`) +
             FfiConverterSequenceTypeFfiComposerContextInput.allocationSize(value.`contexts`) +
             FfiConverterSequenceTypeFfiComposerQuoteInput.allocationSize(value.`quotes`) +
@@ -19787,12 +19847,16 @@ public object FfiConverterTypeFfiResolveSlashInputRequest: FfiConverterRustBuffe
             FfiConverterOptionalTypeFfiSessionMode.allocationSize(value.`activeMode`) +
             FfiConverterBoolean.allocationSize(value.`fastModeEnabled`) +
             FfiConverterBoolean.allocationSize(value.`supportsCommandKernelV2`) +
-            FfiConverterSequenceTypeFfiManagedSkillRecord.allocationSize(value.`managedSkills`)
+            FfiConverterSequenceTypeFfiManagedSkillRecord.allocationSize(value.`managedSkills`) +
+            FfiConverterSequenceTypeFfiRuntimeMcpPromptInput.allocationSize(value.`mcpPrompts`) +
+            FfiConverterSequenceTypeFfiRuntimeProviderCommandInput.allocationSize(value.`providerCommands`)
     )
 
     override fun write(value: FfiResolveSlashInputRequest, buf: ByteBuffer) {
             FfiConverterOptionalString.write(value.`hostId`, buf)
             FfiConverterOptionalString.write(value.`cwd`, buf)
+            FfiConverterOptionalString.write(value.`agentId`, buf)
+            FfiConverterOptionalString.write(value.`acpAgentId`, buf)
             FfiConverterString.write(value.`rawText`, buf)
             FfiConverterSequenceTypeFfiComposerContextInput.write(value.`contexts`, buf)
             FfiConverterSequenceTypeFfiComposerQuoteInput.write(value.`quotes`, buf)
@@ -19805,6 +19869,8 @@ public object FfiConverterTypeFfiResolveSlashInputRequest: FfiConverterRustBuffe
             FfiConverterBoolean.write(value.`fastModeEnabled`, buf)
             FfiConverterBoolean.write(value.`supportsCommandKernelV2`, buf)
             FfiConverterSequenceTypeFfiManagedSkillRecord.write(value.`managedSkills`, buf)
+            FfiConverterSequenceTypeFfiRuntimeMcpPromptInput.write(value.`mcpPrompts`, buf)
+            FfiConverterSequenceTypeFfiRuntimeProviderCommandInput.write(value.`providerCommands`, buf)
     }
 }
 
@@ -21674,6 +21740,8 @@ data class FfiSidebarWorkspaceGroup (
     , 
     val `runningCount`: kotlin.UInt
     , 
+    val `awaitingCount`: kotlin.UInt = 0u 
+    , 
     val `unreadCount`: kotlin.UInt
     , 
     val `isMultiAgent`: kotlin.Boolean
@@ -21712,6 +21780,7 @@ public object FfiConverterTypeFfiSidebarWorkspaceGroup: FfiConverterRustBuffer<F
             FfiConverterUInt.read(buf),
             FfiConverterUInt.read(buf),
             FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterSequenceTypeFfiSidebarConversation.read(buf),
@@ -21731,6 +21800,7 @@ public object FfiConverterTypeFfiSidebarWorkspaceGroup: FfiConverterRustBuffer<F
             FfiConverterBoolean.allocationSize(value.`hasConflict`) +
             FfiConverterUInt.allocationSize(value.`peerCount`) +
             FfiConverterUInt.allocationSize(value.`runningCount`) +
+            FfiConverterUInt.allocationSize(value.`awaitingCount`) +
             FfiConverterUInt.allocationSize(value.`unreadCount`) +
             FfiConverterBoolean.allocationSize(value.`isMultiAgent`) +
             FfiConverterBoolean.allocationSize(value.`isCurated`) +
@@ -21750,6 +21820,7 @@ public object FfiConverterTypeFfiSidebarWorkspaceGroup: FfiConverterRustBuffer<F
             FfiConverterBoolean.write(value.`hasConflict`, buf)
             FfiConverterUInt.write(value.`peerCount`, buf)
             FfiConverterUInt.write(value.`runningCount`, buf)
+            FfiConverterUInt.write(value.`awaitingCount`, buf)
             FfiConverterUInt.write(value.`unreadCount`, buf)
             FfiConverterBoolean.write(value.`isMultiAgent`, buf)
             FfiConverterBoolean.write(value.`isCurated`, buf)
@@ -31180,6 +31251,7 @@ enum class FfiSessionBackgroundTaskKind {
     
     SHELL,
     WAKEUP,
+    TIMER,
     QUEUED;
 
     
@@ -41253,6 +41325,17 @@ public typealias FfiConverterTypeRfc3339Timestamp = FfiConverterString fun `defa
         FfiConverterOptionalTypeFfiProviderModelSpec.lower(`spec`),
         FfiConverterOptionalTypeFfiReasoningEffort.lower(`desired`),
         FfiConverterOptionalTypeFfiReasoningEffort.lower(`catalogDefault`),_status)
+}
+    )
+    }
+    
+ fun `suggestVerifyCommandFromWorkspaceFiles`(`files`: List<kotlin.String>): kotlin.String? {
+            return FfiConverterOptionalString.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_func_suggest_verify_command_from_workspace_files(
+    
+        
+        FfiConverterSequenceString.lower(`files`),_status)
 }
     )
     }

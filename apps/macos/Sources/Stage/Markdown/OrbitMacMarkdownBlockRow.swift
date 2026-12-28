@@ -232,7 +232,7 @@ struct OrbitMacMarkdownBlockRow: View, Equatable {
 
         case let .codeBlock(language, rawCode, lines, diagramKind, contentHash):
             let effectiveLanguage = (diagramKind?.isEmpty == false ? diagramKind : nil) ?? language
-            if OrbitMacDiagramLanguage.detect(language: effectiveLanguage, source: rawCode) != nil {
+            if OrbitMacDiagramLanguage.resolve(rustDiagramKind: diagramKind, language: language, source: rawCode) != nil {
                 OrbitMacDiagramBlockView(
                     optionalStore: router.resolvedStore,
                     language: effectiveLanguage,

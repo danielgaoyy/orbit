@@ -467,6 +467,8 @@ extension OrbitMacAppStore {
                 let resolveReq = FfiResolveSlashInputRequest(
                     hostId: targetHostId,
                     cwd: targetCwd.isEmpty ? nil : targetCwd,
+                    agentId: existingScope?.agentId,
+                    acpAgentId: existingAgentCard?.acpAgentId ?? (targetProvider == .acp ? draftAcpAgentId : nil),
                     rawText: slashRawText,
                     contexts: mapped.contexts,
                     quotes: mapped.quotes,

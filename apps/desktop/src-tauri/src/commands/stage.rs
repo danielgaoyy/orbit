@@ -45,13 +45,19 @@ core_blocking! {
         agent_id: String,
         since_revision: u64,
         since_aux_revision: Option<u64>,
-        tail_turn_limit: Option<usize>
-    ) -> AgentStageDeltaView => |c| c.agent_stage_delta_for_desktop(
+        tail_turn_limit: Option<usize>,
+        known_tail_turn_key: Option<String>,
+        known_tail_live_segment_count: Option<u32>,
+        known_tail_display_segment_count: Option<u32>
+    ) -> AgentStageDeltaView => |c| c.agent_stage_delta_for_desktop_with_tail_hint(
         &host_id,
         &agent_id,
         since_revision,
         since_aux_revision,
         tail_turn_limit,
+        known_tail_turn_key.as_deref(),
+        known_tail_live_segment_count,
+        known_tail_display_segment_count,
     );
     get_agent_stage_turns_slice(
         host_id: String,
@@ -78,6 +84,8 @@ core_blocking! {
         => |c| c.query_slash_commands(req);
     resolve_slash_input(req: ResolveSlashInputRequest) -> ResolvedSlashPlanView
         => |c| c.resolve_slash_input(req);
+    suggest_workspace_verify_command(host_id: String, cwd: String) -> Option<String>
+        => |c| c.suggest_workspace_verify_command(&host_id, &cwd);
     compose_prompt(req: ComposePromptRequest) -> ComposedPromptView
         => |c| c.compose_prompt_for_host(&req);
     rank_mention_candidates(req: MentionRankRequest) -> Vec<MentionCandidateView>
@@ -249,10 +257,6 @@ core_passthrough! {
         queue_id,
         command_invocation,
     );
-    flush_queued_prompt_now(host_id: String, agent_id: String, queue_id: String)
-        => |c| c.flush_queued_prompt_now(&host_id, &agent_id, &queue_id);
-    reorder_queued_prompts(host_id: String, agent_id: String, queue_ids: Vec<String>)
-        => |c| c.reorder_queued_prompts(&host_id, &agent_id, queue_ids);
     interrupt_agent(host_id: String, agent_id: String)
         => |c| c.interrupt_agent(&host_id, &agent_id);
     interrupt_agent_and_continue(host_id: String, agent_id: String)
@@ -316,6 +320,10 @@ core_passthrough! {
 core_async! {
     remove_queued_prompt(host_id: String, agent_id: String, queue_id: String) -> ()
         => |c| c.remove_queued_prompt_async(&host_id, &agent_id, &queue_id);
+    flush_queued_prompt_now(host_id: String, agent_id: String, queue_id: String) -> ()
+        => |c| c.flush_queued_prompt_now_preserving_gates_async(&host_id, &agent_id, &queue_id);
+    reorder_queued_prompts(host_id: String, agent_id: String, queue_ids: Vec<String>) -> ()
+        => |c| c.reorder_queued_prompts_async(&host_id, &agent_id, queue_ids);
     preview_rewind_agent(host_id: String, agent_id: String, to_seq: u64) -> RewindPreviewView
         => |c| c.preview_rewind_agent_on_host(&host_id, &agent_id, to_seq);
     rewind_agent(

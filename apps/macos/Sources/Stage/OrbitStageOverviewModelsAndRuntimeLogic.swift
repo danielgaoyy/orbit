@@ -764,10 +764,9 @@ public enum OrbitMacStageOverviewLogic {
         "\(hostId)::\(parentAgentId)::\(entryId)"
     }
 
-    /// In `orbit_ffi_uniffi`, Rust collapses both `SessionBackgroundTaskKind::Timer` and `::Wakeup`
-    /// into `FfiSessionBackgroundTaskKind.wakeup`.
+    /// True when the background task represents an active timer or scheduled wakeup wait.
     public static func isTimerBackgroundTask(_ task: FfiSessionBackgroundTask) -> Bool {
-        task.kind == .wakeup
+        task.kind == .timer || task.kind == .wakeup
     }
 
     /// True when every currently running background task is a timer/wakeup task.

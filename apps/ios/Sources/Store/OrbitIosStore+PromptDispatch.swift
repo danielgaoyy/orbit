@@ -183,6 +183,8 @@ extension OrbitIosStore {
                     req: FfiResolveSlashInputRequest(
                         hostId: hid,
                         cwd: cwdSnap,
+                        agentId: agentId,
+                        acpAgentId: targetCard?.acpAgentId,
                         rawText: slashRaw,
                         contexts: inputs.contexts,
                         quotes: inputs.quotes,

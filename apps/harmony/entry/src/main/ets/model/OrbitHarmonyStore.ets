@@ -7426,15 +7426,39 @@ export class OrbitHarmonyStore {
         const managedSkills: Object[] = detail !== null && detail.managed_skills !== undefined
           ? (detail.managed_skills as Object[])
           : [];
+        const isDraftSession = this.isNewSessionDraft || this.selectedAgentId.length === 0;
+        const activeAgentId = isDraftSession ? null : this.selectedAgentId;
+        const activeAgent = activeAgentId !== null && detail !== null
+          ? detail.agents.find((ag) => ag.agent_id === activeAgentId) ?? null
+          : null;
+        const activeGoal = activeAgentId !== null
+          ? selectSessionGoalRun(this.goalRuns, activeAgentId)
+          : null;
+        const hasActiveGoal = activeGoal !== null &&
+          (activeGoal.status === 'running' || activeGoal.status === 'paused' || activeGoal.status === 'verifying');
+        let activeLoopCount = 0;
+        if (activeAgentId !== null) {
+          for (let i = 0; i < this.schedules.length; i++) {
+            const sc = this.schedules[i];
+            if (sc.status === 'active' && sc.target.type === 'existing_agent' && sc.target.agent_id === activeAgentId) {
+              activeLoopCount += 1;
+            }
+          }
+        }
         const queryReq: Record<string, Object | null> = {
           'host_id': this.selectedHostId.length > 0 ? this.selectedHostId : null,
+          'cwd': this.activeCwd.length > 0 ? this.activeCwd : null,
+          'agent_id': activeAgentId,
+          'acp_agent_id': activeAgent !== null && activeAgent.acp_agent_id !== undefined ? activeAgent.acp_agent_id : null,
           'query': '',
           'platform': 'harmony',
-          'is_draft_session': this.isNewSessionDraft || this.selectedAgentId.length === 0,
+          'is_draft_session': isDraftSession,
           'provider': this.composerProvider,
           'model': this.composerModel.trim().length > 0 ? this.composerModel.trim() : null,
           'active_mode': normalizeModeSlug(this.composerMode),
           'fast_mode_enabled': this.composerFastMode,
+          'has_active_goal': hasActiveGoal,
+          'active_loop_count': activeLoopCount,
           'supports_command_kernel_v2': supportsV2,
           'managed_skills': managedSkills
         };
@@ -7525,10 +7549,20 @@ export class OrbitHarmonyStore {
         continue;
       }
       const descLower = cmd.description.toLowerCase();
+      const labelLower = cmd.label.toLowerCase();
+      let keywordMatch = false;
+      for (let k = 0; k < cmd.keywords.length; k++) {
+        if (cmd.keywords[k].toLowerCase().indexOf(clean) >= 0) {
+          keywordMatch = true;
+          break;
+        }
+      }
       if (
         cmdLower.indexOf(clean) >= 0 ||
         idLower.indexOf(clean) >= 0 ||
-        descLower.indexOf(clean) >= 0
+        labelLower.indexOf(clean) >= 0 ||
+        descLower.indexOf(clean) >= 0 ||
+        keywordMatch
       ) {
         filtered.push(cmd);
       }
@@ -9812,9 +9846,16 @@ export class OrbitHarmonyStore {
       ? (trimmedForKernel.length > 0 ? `${this.activeSlashDirective.trim()} ${rawInput}` : this.activeSlashDirective.trim())
       : rawInput;
     try {
+      const isDraftSession = this.isNewSessionDraft || this.selectedAgentId.length === 0;
+      const activeAgentId = isDraftSession ? null : this.selectedAgentId;
+      const activeAgent = activeAgentId !== null && detail !== null
+        ? detail.agents.find((ag) => ag.agent_id === activeAgentId) ?? null
+        : null;
       const resolveReq: Record<string, Object | null> = {
         'host_id': this.selectedHostId,
         'cwd': this.activeCwd.length > 0 ? this.activeCwd : null,
+        'agent_id': activeAgentId,
+        'acp_agent_id': activeAgent !== null && activeAgent.acp_agent_id !== undefined ? activeAgent.acp_agent_id : null,
         'raw_text': slashRaw,
         'contexts': kernelContexts as Object,
         'quotes': kernelQuotes as Object,

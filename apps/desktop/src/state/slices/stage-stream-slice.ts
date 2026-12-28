@@ -3973,7 +3973,11 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
       if (detail?.host.supports_server_queue && queueId) {
         localQueuedDraftExtras.delete(queueId);
         setState((s) => ({ ...s, sessionScrollNonce: s.sessionScrollNonce + 1 }));
-        await orbitIpc.flushQueuedPromptNow(hostId, agentId, queueId);
+        try {
+          await orbitIpc.flushQueuedPromptNow(hostId, agentId, queueId);
+        } catch (err) {
+          notifyToast(formatSubmitErrorToast(err));
+        }
         return;
       }
 
@@ -4041,7 +4045,9 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
             stages: nextStages,
           };
         });
-        void orbitIpc.reorderQueuedPrompts(hostId, agentId, nextIds);
+        void orbitIpc.reorderQueuedPrompts(hostId, agentId, nextIds).catch((err) => {
+          notifyToast(formatSubmitErrorToast(err));
+        });
         return;
       }
 

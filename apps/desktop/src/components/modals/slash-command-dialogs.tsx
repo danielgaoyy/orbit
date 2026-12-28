@@ -35,10 +35,7 @@ import type {
   RuleScope,
   RuleTriggerMode,
 } from "@/lib/orbit-ipc";
-import {
-  type SlashCommandDialogRequest,
-  suggestVerifyCommandFromWorkspaceFiles,
-} from "@/lib/slash-dialog-events";
+import type { SlashCommandDialogRequest } from "@/lib/slash-dialog-events";
 import { cn } from "@/lib/utils";
 import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
 
@@ -529,16 +526,23 @@ function ArenaLaunchDialog({
   const [verifyCommand, setVerifyCommand] = useState("");
   const [launching, setLaunching] = useState(false);
 
+  const [suggestedVerify, setSuggestedVerify] = useState<string | null>(null);
   useEffect(() => {
-    if (workspaceFiles.length === 0) {
-      void orbitActions.ensureWorkspaceFiles(hostId, cwd);
-    }
+    let cancelled = false;
+    const loadSuggestion = async () => {
+      if (workspaceFiles.length === 0) {
+        await orbitActions.ensureWorkspaceFiles(hostId, cwd);
+      }
+      const suggested = await orbitIpc.suggestWorkspaceVerifyCommand(hostId, cwd).catch(() => null);
+      if (!cancelled) {
+        setSuggestedVerify(suggested);
+      }
+    };
+    void loadSuggestion();
+    return () => {
+      cancelled = true;
+    };
   }, [cwd, hostId, workspaceFiles.length]);
-
-  const suggestedVerify = useMemo(
-    () => suggestVerifyCommandFromWorkspaceFiles(workspaceFiles),
-    [workspaceFiles],
-  );
 
   const chosenCandidates = useMemo(
     () => candidateOptions.filter((_, idx) => selectedIndices.has(idx)),

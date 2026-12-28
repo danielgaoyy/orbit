@@ -1992,8 +1992,7 @@ enum OrbitStagePaginationPrewarmer {
     ) {
         for block in blocks {
             guard case let .codeBlock(language, rawCode, lines, diagramKind, contentHash) = block else { continue }
-            let effectiveLanguage = (diagramKind?.isEmpty == false ? diagramKind : nil) ?? language
-            if OrbitMacDiagramLanguage.detect(language: effectiveLanguage, source: rawCode) != nil {
+            if OrbitMacDiagramLanguage.resolve(rustDiagramKind: diagramKind, language: language, source: rawCode) != nil {
                 continue
             }
             let totalLines: Int = {

@@ -41,6 +41,8 @@ pub(crate) struct OhosAskSideQuestionPayload {
     pub(crate) force_fresh_fork: bool,
     #[serde(default)]
     pub(crate) entry_id: Option<String>,
+    #[serde(default)]
+    pub(crate) thread_key: Option<String>,
 }
 
 fn default_true_bool() -> bool {
@@ -207,6 +209,8 @@ pub(crate) struct OhosWarmSideSessionPayload {
     pub(crate) effort: Option<String>,
     #[serde(default)]
     pub(crate) fast_mode: Option<bool>,
+    #[serde(default)]
+    pub(crate) thread_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

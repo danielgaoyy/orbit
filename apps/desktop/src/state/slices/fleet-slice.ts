@@ -700,7 +700,23 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
               orbitIpc.getFallbackProviderCatalogs().catch(() => []),
               curSnap.slashCommands.length > 0
                 ? Promise.resolve(curSnap.slashCommands)
-                : orbitIpc.getSlashCommands("desktop").catch(() => []),
+                : orbitIpc
+                    .querySlashCommands({ platform: "desktop" })
+                    .then((list) =>
+                      list.map((d) => ({
+                        id: d.id,
+                        command: d.command,
+                        label: d.label,
+                        description: d.description,
+                        shortcut_key: d.shortcut_key ?? null,
+                        icon_key: d.icon_key,
+                        keywords: [...(d.keywords ?? []), ...(d.aliases ?? [])],
+                        desktop_only: false,
+                        argument_hint: d.argument_hint ?? null,
+                        skill_id: d.skill_id ?? undefined,
+                      })),
+                    )
+                    .catch(() => []),
             ]);
             if (fallbackCatalogs.length > 0) {
               seedFallbackProviderCatalogs(fallbackCatalogs);

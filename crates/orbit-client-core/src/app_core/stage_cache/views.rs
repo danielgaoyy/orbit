@@ -341,6 +341,38 @@ impl OrbitAppCore {
         since_aux_revision: Option<u64>,
         tail_turn_limit: Option<usize>,
     ) -> stage::AgentStageDeltaView {
+        self.agent_stage_delta_for_desktop_with_tail_hint(
+            host_id,
+            agent_id,
+            since_revision,
+            since_aux_revision,
+            tail_turn_limit,
+            None,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn agent_stage_delta_for_desktop_with_tail_hint(
+        &self,
+        host_id: &str,
+        agent_id: &str,
+        since_revision: u64,
+        since_aux_revision: Option<u64>,
+        tail_turn_limit: Option<usize>,
+        known_tail_turn_key: Option<&str>,
+        known_tail_live_segment_count: Option<u32>,
+        known_tail_display_segment_count: Option<u32>,
+    ) -> stage::AgentStageDeltaView {
+        let hint =
+            known_tail_turn_key
+                .zip(known_tail_live_segment_count)
+                .map(|(turn_key, live_count)| TailPatchHint {
+                    turn_key,
+                    live_count,
+                    display_count: known_tail_display_segment_count,
+                });
         self.read_stage_delta(
             host_id,
             agent_id,
@@ -351,7 +383,7 @@ impl OrbitAppCore {
                     tail_limit: tail_turn_limit.filter(|&n| n > 0),
                 },
                 mode: stage::StageTurnCloneMode::DesktopSegmented,
-                tail_hint: None,
+                tail_hint: hint.as_ref(),
             },
         )
     }

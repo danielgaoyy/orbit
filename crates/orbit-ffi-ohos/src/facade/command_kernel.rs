@@ -13,6 +13,10 @@ impl OhosCoreFacade {
         to_json(&self.inner.resolve_slash_input(req))
     }
 
+    pub fn suggest_workspace_verify_command(&self, host_id: &str, cwd: &str) -> Option<String> {
+        self.inner.suggest_workspace_verify_command(host_id, cwd)
+    }
+
     pub fn compact_agent_context_v2_json(&self, req_json: &str) -> Result<(), String> {
         let req: CompactAgentContextRequest =
             from_json_ctx(req_json, "compact_agent_context_v2 payload")?;

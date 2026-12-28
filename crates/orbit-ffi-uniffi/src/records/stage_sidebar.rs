@@ -159,6 +159,7 @@ pub struct FfiSessionTouchedFile {
 pub enum FfiSessionBackgroundTaskKind {
     Shell,
     Wakeup,
+    Timer,
     Queued,
 }
 
@@ -391,6 +392,8 @@ pub struct FfiSidebarWorkspaceGroup {
     pub has_conflict: bool,
     pub peer_count: u32,
     pub running_count: u32,
+    #[uniffi(default = 0)]
+    pub awaiting_count: u32,
     pub unread_count: u32,
     pub is_multi_agent: bool,
     pub is_curated: bool,

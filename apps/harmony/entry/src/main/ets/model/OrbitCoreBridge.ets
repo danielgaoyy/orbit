@@ -653,6 +653,10 @@ export class OrbitCoreBridge
     });
   }
 
+  public suggestWorkspaceVerifyCommand(hostId: string, cwd: string): string | null {
+    return this.core.suggestWorkspaceVerifyCommand(hostId, cwd) ?? null;
+  }
+
   public async compactAgentContextV2Json(reqJson: string): Promise<void> {
     await this.core.compactAgentContextV2Json(reqJson);
   }

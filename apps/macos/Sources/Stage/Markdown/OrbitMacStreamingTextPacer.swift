@@ -419,7 +419,7 @@ struct OrbitMacPacedStreamingBlockRow: View {
             return false
         }
         let effectiveLang = (diagramKind?.isEmpty == false ? diagramKind : nil) ?? language
-        if OrbitMacDiagramLanguage.detect(language: effectiveLang, source: rawCode) != nil {
+        if OrbitMacDiagramLanguage.resolve(rustDiagramKind: diagramKind, language: language, source: rawCode) != nil {
             return false
         }
         let storageKey = OrbitMacStageCodeBlockView.stableExpansionKey(

@@ -294,6 +294,7 @@ extension OrbitIosStore {
         let managedSkillsSnap = selectedHostDetail?.managedSkills ?? []
         let activeModeSnap = activeAgent?.mode ?? selectedMode
         let fastModeSnap = activeAgent?.fastMode ?? fastModeEnabled
+        let acpAgentIdSnap = activeAgent?.acpAgentId
         let gitStagedSnap = gitStagedMode
         let gitRawDiffSnap = activeScopedGitReview?.rawDiff
         let ffiInputs = Self.buildParityComposerInputs(
@@ -337,6 +338,8 @@ extension OrbitIosStore {
                         req: FfiResolveSlashInputRequest(
                             hostId: hid,
                             cwd: cwdSnap,
+                            agentId: aid,
+                            acpAgentId: acpAgentIdSnap,
                             rawText: slashRaw,
                             contexts: ffiInputs.contexts,
                             quotes: ffiInputs.quotes,

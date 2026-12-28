@@ -14,6 +14,26 @@ public enum OrbitMacDiagramLanguage: String, Equatable, Hashable, Sendable {
     case plantuml
     case svg
 
+    /// Prefer Rust's precomputed `FfiRichBlock.codeBlock.diagramKind` (zero FFI calls during
+    /// hot scroll), falling back to macOS-only tags (`d2`, `plantuml`) or Rust `detectDiagramKind`
+    /// for standalone `xml`/`html` SVG blocks when `rustDiagramKind` was not pre-populated.
+    public static func resolve(
+        rustDiagramKind: String?,
+        language: String,
+        source: String
+    ) -> OrbitMacDiagramLanguage? {
+        if let rustKind = rustDiagramKind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !rustKind.isEmpty {
+            switch rustKind {
+            case "mermaid": return .mermaid
+            case "graphviz": return .graphviz
+            case "svg": return .svg
+            default: break
+            }
+        }
+        return detect(language: language, source: source)
+    }
+
     public static func detect(language: String, source: String) -> OrbitMacDiagramLanguage? {
         let lang = language.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         switch lang {
@@ -28,7 +48,7 @@ public enum OrbitMacDiagramLanguage: String, Equatable, Hashable, Sendable {
         case "svg":
             return .svg
         case "xml", "html":
-            return looksLikeStandaloneSVG(source) ? .svg : nil
+            return detectDiagramKind(language: lang, source: source) == .svg ? .svg : nil
         default:
             return nil
         }
@@ -61,30 +81,6 @@ public enum OrbitMacDiagramLanguage: String, Equatable, Hashable, Sendable {
         case .plantuml: return "rectangle.3.group"
         case .svg: return "scribble.variable"
         }
-    }
-
-    private static func looksLikeStandaloneSVG(_ source: String) -> Bool {
-        var rest = source.trimmingCharacters(in: .whitespacesAndNewlines)
-        if rest.hasPrefix("\u{FEFF}") {
-            rest.removeFirst()
-            rest = rest.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        while true {
-            if rest.hasPrefix("<?"), let end = rest.range(of: "?>") {
-                rest = String(rest[end.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            } else if rest.hasPrefix("<!--"), let end = rest.range(of: "-->") {
-                rest = String(rest[end.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            } else if rest.lowercased().hasPrefix("<!doctype"), let end = rest.firstIndex(of: ">") {
-                rest = String(rest[rest.index(after: end)...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            } else {
-                break
-            }
-        }
-        guard rest.lowercased().hasPrefix("<svg") else { return false }
-        let idx = rest.index(rest.startIndex, offsetBy: min(4, rest.count))
-        guard idx < rest.endIndex else { return false }
-        let next = rest[idx]
-        return next == ">" || next.isWhitespace
     }
 }
 

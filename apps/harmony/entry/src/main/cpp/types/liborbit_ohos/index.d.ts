@@ -228,6 +228,7 @@ export class OrbitHarmonyCore {
   subscribeCoalesced(minIntervalMs: number, callback: (err: Error | null, payloadJson: string) => void): void;
   querySlashCommandsJson(reqJson: string): string;
   resolveSlashInputJson(reqJson: string): string;
+  suggestWorkspaceVerifyCommand(hostId: string, cwd: string): string | null;
   compactAgentContextV2Json(reqJson: string): Promise<void>;
   setAccountDefaultMode(mode: string, updatedAtMs?: number | null): void;
   sendPromptWithBehaviorJson(reqJson: string): Promise<void>;

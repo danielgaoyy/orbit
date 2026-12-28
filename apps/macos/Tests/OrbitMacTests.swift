@@ -5674,6 +5674,26 @@ final class OrbitMacTests: XCTestCase {
             logPath: nil
         )
         XCTAssertTrue(OrbitMacStageOverviewLogic.isTimerBackgroundTask(wakeupTask))
+        let timerTask = FfiSessionBackgroundTask(
+            id: "bg-timer-1",
+            kind: .timer,
+            title: "CI watch timer",
+            subtitle: "in 1m",
+            status: .running,
+            startedAtMs: 1_500,
+            command: nil,
+            outputPreview: nil,
+            logPath: nil
+        )
+        XCTAssertTrue(OrbitMacStageOverviewLogic.isTimerBackgroundTask(timerTask))
+        XCTAssertEqual(
+            OrbitMacDiagramLanguage.resolve(rustDiagramKind: "svg", language: "xml", source: ""),
+            .svg
+        )
+        XCTAssertEqual(
+            OrbitMacDiagramLanguage.resolve(rustDiagramKind: "mermaid", language: "text", source: ""),
+            .mermaid
+        )
 
         let approvalSubagent = OrbitOverviewSubagentItem(
             id: "sub-1",

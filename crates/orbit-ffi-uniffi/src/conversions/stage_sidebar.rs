@@ -109,7 +109,8 @@ impl From<SessionBackgroundTaskKind> for FfiSessionBackgroundTaskKind {
     fn from(v: SessionBackgroundTaskKind) -> Self {
         match v {
             SessionBackgroundTaskKind::Shell => Self::Shell,
-            SessionBackgroundTaskKind::Wakeup | SessionBackgroundTaskKind::Timer => Self::Wakeup,
+            SessionBackgroundTaskKind::Wakeup => Self::Wakeup,
+            SessionBackgroundTaskKind::Timer => Self::Timer,
             SessionBackgroundTaskKind::Queued => Self::Queued,
         }
     }
@@ -160,8 +161,8 @@ ffi_from_struct!(SidebarConversationView => FfiSidebarConversation {
 });
 ffi_from_struct!(SidebarWorkspaceGroupView => FfiSidebarWorkspaceGroup {
     workspace_id, title, mission_goal, cwd, git_branch, is_worktree, board_revision,
-    has_conflict, peer_count, running_count, unread_count, is_multi_agent, is_curated,
-    vec conversations, scope_key, is_collapsed
+    has_conflict, peer_count, running_count, awaiting_count, unread_count, is_multi_agent,
+    is_curated, vec conversations, scope_key, is_collapsed
 });
 ffi_from_struct!(SidebarProjectGroupView => FfiSidebarProjectGroup {
     id, host_id, name, primary_cwd, directories, git_branch, is_git_repo, vec nested_git_repos,

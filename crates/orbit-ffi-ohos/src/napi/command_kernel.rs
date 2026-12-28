@@ -20,6 +20,11 @@ impl OrbitHarmonyCore {
     }
 
     #[napi]
+    pub fn suggest_workspace_verify_command(&self, host_id: String, cwd: String) -> Option<String> {
+        self.facade.suggest_workspace_verify_command(&host_id, &cwd)
+    }
+
+    #[napi]
     pub fn compact_agent_context_v2_json(
         &self,
         env: Env,

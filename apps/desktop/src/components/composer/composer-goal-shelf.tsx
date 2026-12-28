@@ -38,7 +38,6 @@ import {
   type SessionMode,
   orbitIpc,
 } from "@/lib/orbit-ipc";
-import { suggestVerifyCommandFromWorkspaceFiles } from "@/lib/slash-dialog-events";
 import { cn } from "@/lib/utils";
 import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
 import { selectDockGoalForAgent } from "@/state/selectors/session-selectors";
@@ -306,18 +305,27 @@ function VisibleStatusShelf({
   const workspaceFiles = useOrbitSelector((s) =>
     agentCwd ? (s.workspaceFilesCache[`${hostId}::${agentCwd}`] ?? EMPTY_WORKSPACE_FILES) : EMPTY_WORKSPACE_FILES,
   );
+  const [suggestedVerifyCmd, setSuggestedVerifyCmd] = useState<string | null>(null);
   useEffect(() => {
-    if (open && goal && !goal.verify_command && isGoalControllable && agentCwd && workspaceFiles.length === 0) {
-      void orbitActions.ensureWorkspaceFiles(hostId, agentCwd);
+    if (!open || !goal || Boolean(goal.verify_command) || !isGoalControllable || !agentCwd) {
+      setSuggestedVerifyCmd(null);
+      return;
     }
+    let cancelled = false;
+    const loadSuggestion = async () => {
+      if (workspaceFiles.length === 0) {
+        await orbitActions.ensureWorkspaceFiles(hostId, agentCwd);
+      }
+      const suggested = await orbitIpc.suggestWorkspaceVerifyCommand(hostId, agentCwd).catch(() => null);
+      if (!cancelled) {
+        setSuggestedVerifyCmd(suggested);
+      }
+    };
+    void loadSuggestion();
+    return () => {
+      cancelled = true;
+    };
   }, [agentCwd, goal, hostId, isGoalControllable, open, workspaceFiles.length]);
-  const suggestedVerifyCmd = useMemo(
-    () =>
-      goal && !goal.verify_command && isGoalControllable
-        ? suggestVerifyCommandFromWorkspaceFiles(workspaceFiles)
-        : null,
-    [goal, isGoalControllable, workspaceFiles],
-  );
   const primaryLoop = loops[0] ?? null;
   const primaryTimer = timers[0] ?? null;
   const showAutoModePill =

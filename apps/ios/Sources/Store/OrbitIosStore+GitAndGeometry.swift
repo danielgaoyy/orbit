@@ -500,11 +500,6 @@ extension OrbitIosStore {
         showToast(OrbitL10n.fmt("Reconnecting to %@…", name))
     }
 
-    public func reconnectActiveHost() {
-        guard let hid = selectedHostId else { return }
-        reconnectHost(hid)
-    }
-
     public func copyAssistantReply(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -699,46 +694,6 @@ extension OrbitIosStore {
                 return sessionDiffs
             }
             return out
-        }
-    }
-
-    public func pullToRefreshGitDiff() async {
-        hapticLight()
-        if let hid = selectedHostId {
-            let hostState = connectionState(forHostId: hid)
-            if OrbitFormatters.shouldConnectHostOnRefresh(hostState) {
-                if let core {
-                    coreWriteQueue.async {
-                        core.connectHost(hostId: hid)
-                    }
-                }
-                try? await Task.sleep(nanoseconds: 250_000_000)
-                if hosts.contains(where: { $0.hostId == hid }) {
-                    reloadHostDetail(hid)
-                }
-                return
-            }
-            if let hostState, !OrbitFormatters.isHostOnline(hostState) {
-                return
-            }
-        }
-        refreshGitReview()
-        try? await Task.sleep(nanoseconds: 250_000_000)
-        if let hid = selectedHostId, let core {
-            let cwd = activeCwd
-            let isStaged = gitStagedMode
-            let hostEpoch = hostSelectionEpoch
-            coreReadQueue.async { [weak self] in
-                let nextReview = core.gitReview(hostId: hid, cwd: cwd, path: nil)
-                Task { @MainActor [weak self] in
-                    guard let self,
-                          self.core === core,
-                          self.hostSelectionEpoch == hostEpoch,
-                          self.selectedHostId == hid,
-                          OrbitPathLogic.areCanonicalPathsEqual(self.activeCwd, cwd) else { return }
-                    self.applyGitReviewSnapshot(nextReview, stagedHint: isStaged)
-                }
-            }
         }
     }
 

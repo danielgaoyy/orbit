@@ -17,7 +17,7 @@ import type {
   ProviderKind,
   RouterHostCapabilities,
 } from "../../lib/orbit-ipc.ts";
-import type { ArchivedThreadEntry, WindowedAgentStageView } from "../../state/store-types.ts";
+import type { ArchivedThreadEntry } from "../../state/store-types.ts";
 
 export const PA_LAST_VISIT_STORAGE_KEY = "orbit.desktop.pa.last_visit_ms.v1";
 
@@ -573,28 +573,6 @@ export function formatBriefingElapsed(tsMs: number, nowMs: number): string {
   const hr = Math.floor(min / 60);
   if (hr < 24) return `${hr}h`;
   return `${Math.floor(hr / 24)}d`;
-}
-
-export function computeMissionDiffTotals(
-  mission: BriefingMission,
-  stages: Readonly<Record<string, WindowedAgentStageView>>,
-): { additions: number; deletions: number } {
-  let additions = 0;
-  let deletions = 0;
-  const seen = new Set<string>();
-  const workers = [mission.root, ...mission.workers];
-  for (const w of workers) {
-    const key = `${w.host_id}::${w.agent_id}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    const diffs = stages[key]?.session_turn_diffs;
-    if (!diffs) continue;
-    for (const d of diffs) {
-      additions += d.additions;
-      deletions += d.deletions;
-    }
-  }
-  return { additions, deletions };
 }
 
 export const ACTIVITY_BACKOFF_SCHEDULE_MS = [5_000, 15_000, 60_000] as const;

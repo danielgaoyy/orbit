@@ -41,10 +41,6 @@ extension OrbitIosStore {
         setStepDisplayMode(mode.ffiValue)
     }
 
-    public func setCoalesceExploration(_ enabled: Bool) {
-        setStepDisplayMode(OrbitStepDisplayMode.fromLegacyCoalesceExploration(enabled).ffiValue)
-    }
-
     public func setDefaultPermissionMode(_ mode: FfiSessionMode) {
         let normalized = OrbitFormatters.normalizePermissionMode(mode)
         guard normalized != .plan else { return }
@@ -86,19 +82,6 @@ extension OrbitIosStore {
     /// Synchronous compatibility wrapper retained for existing view callers until Wave B4/B5 adopts `generateCloudSyncPassphraseAsync()`.
     public func generateCloudSyncPassphrase() -> String {
         core?.cloudSyncGeneratePassphrase() ?? ""
-    }
-
-    public func generateCloudSyncPassphraseAsync() async -> String {
-        guard let core else { return "" }
-        return await OrbitCoreExecutor.shared.run(lane: .localStore) {
-            core.cloudSyncGeneratePassphrase()
-        }
-    }
-
-    public func setCloudServerUrl(_ serverUrl: String?) {
-        let trimmed = serverUrl?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effective = (trimmed?.isEmpty == false) ? trimmed : nil
-        mutateCloudStatus { try $0.cloudSyncSetServerUrl(serverUrl: effective) }
     }
 
     public func startCloudLogin(provider: FfiCloudAuthProvider, serverUrlOverride: String? = nil) {
@@ -643,20 +626,6 @@ extension OrbitIosStore {
     }
     #endif
 
-    public func getPrimaryRouterSelection() -> FfiPrimaryRouterSelection? {
-        syncedPrimaryRouterSelection
-    }
-
-    public func fetchPrimaryRouterSelectionAsync() async -> FfiPrimaryRouterSelection? {
-        guard let core else { return syncedPrimaryRouterSelection }
-        let selection: FfiPrimaryRouterSelection? = await runOnCoreRpcQueue(lane: .localStore) {
-            core.getPrimaryRouterSelection()
-        }
-        guard self.core === core else { return nil }
-        syncedPrimaryRouterSelection = selection
-        return selection
-    }
-
     public func setPrimaryRouterSelection(hostId: String?, agentId: String? = nil) {
         guard let core else { return }
         let selection: FfiPrimaryRouterSelection? = hostId.flatMap { raw in
@@ -710,20 +679,4 @@ extension OrbitIosStore {
         return boxed.value
     }
 
-    public func providerSubagentTurnsAsync(
-        hostId: String,
-        parentAgentId: String,
-        subagentId: String,
-        fallbackPrompt: String? = nil
-    ) async -> [FfiStageTurn] {
-        guard let core else { return [] }
-        return await runOnCoreRpcQueue(lane: .userInitiated) {
-            core.providerSubagentTurns(
-                hostId: hostId,
-                parentAgentId: parentAgentId,
-                subagentId: subagentId,
-                fallbackPrompt: fallbackPrompt
-            )
-        }
-    }
 }

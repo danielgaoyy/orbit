@@ -975,7 +975,6 @@ export function createDefaultInitialState(
     permissionRulesByHost: {},
     eventTriggersByHost: {},
     imChannelsByHost: {},
-    pushByHost: {},
 
     overviewDesktopOpenPref: initialPrefs.overviewDesktopOpenPref ?? true,
     overviewPopoverOpen: false,
@@ -1012,7 +1011,6 @@ export function createDefaultInitialState(
       initialPrefs.sidebarWidth !== 276
         ? clampSidebarPrefWidth(initialPrefs.sidebarWidth)
         : SIDEBAR_DEFAULT_WIDTH_PX,
-    collapsedHostIds: {},
     collapsedProjectIds: initialPrefs.collapsedProjectIds ?? {},
     collapsedWorkspaceIds: initialPrefs.collapsedWorkspaceIds ?? {},
     lastSelectedAgentByWorkspace: initialPrefs.lastSelectedAgentByWorkspace ?? {},
@@ -1039,8 +1037,6 @@ export function createDefaultInitialState(
     settingsSection: "general",
     commandPaletteOpen: false,
     onboardingOpen: false,
-    pairDialogOpen: false,
-    relayDialogOpen: false,
     remoteFolderPickerHostId: null,
     exportDialogTarget: null,
     goalEditDialogTarget: null,

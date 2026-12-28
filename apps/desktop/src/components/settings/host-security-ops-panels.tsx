@@ -262,15 +262,6 @@ export const HostAuditChainSection = memo(function HostAuditChainSection({ hostI
   );
 });
 
-export const HostSandboxAndAuditPanel = memo(function HostSandboxAndAuditPanel({ hostId, isOnline }: { hostId: string; isOnline: boolean }) {
-  return (
-    <div className="flex flex-col gap-6">
-      <HostSandboxSection hostId={hostId} isOnline={isOnline} />
-      <HostAuditChainSection hostId={hostId} isOnline={isOnline} />
-    </div>
-  );
-});
-
 export const HostDiagnosticsSection = memo(function HostDiagnosticsSection({ hostId, isOnline }: { hostId: string; isOnline: boolean }) {
   const { t } = useI18n();
   const [exportingDiag, setExportingDiag] = useState(false);

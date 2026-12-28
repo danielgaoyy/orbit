@@ -80,15 +80,6 @@ impl ActorDeadline {
     pub fn clear(&mut self) {
         self.deadline = None;
     }
-
-    /// Rearms immediately to `now + period` if `still_active`, otherwise clears.
-    pub fn rearm(&mut self, still_active: bool) {
-        self.deadline = if still_active {
-            Some(tokio::time::Instant::now() + self.period)
-        } else {
-            None
-        };
-    }
 }
 
 /// Sleeps until `deadline` when `Some(d)`, or pends forever when `None`.

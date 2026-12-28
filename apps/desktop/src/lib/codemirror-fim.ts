@@ -587,10 +587,6 @@ export class FimPredictionScheduler {
     this.clearTimer = options.clearTimer ?? ((handle) => clearTimeout(handle));
   }
 
-  get currentSeq(): number {
-    return this.seq;
-  }
-
   setMode(mode: FimMode): void {
     this.mode = mode;
     if (mode === "off") {

@@ -222,38 +222,6 @@ impl OrbitStore {
         Self::advance_local_agent_fields_tx(tx, agent_id, fields, &now)
     }
 
-    pub fn update_agent_config(
-        &self,
-        agent_id: &str,
-        model: Option<&str>,
-        effort: Option<ReasoningEffort>,
-        fast_mode: Option<bool>,
-    ) -> Result<(), StoreError> {
-        let mut conn = self.write_conn()?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let effort_json = effort.as_ref().map(serde_json::to_string).transpose()?;
-        let fields: &[&str] = if fast_mode.is_some() {
-            &["model", "effort", "fast_mode"]
-        } else {
-            &["model", "effort"]
-        };
-        let now = Self::next_monotonic_field_timestamp_tx(&tx, agent_id, fields)?;
-        if let Some(fm) = fast_mode {
-            tx.execute(
-                "UPDATE agents SET model = ?1, effort_json = ?2, fast_mode = ?3, updated_at = ?4 WHERE agent_id = ?5",
-                params![model, effort_json, i64::from(fm), now, agent_id],
-            )?;
-        } else {
-            tx.execute(
-                "UPDATE agents SET model = ?1, effort_json = ?2, updated_at = ?3 WHERE agent_id = ?4",
-                params![model, effort_json, now, agent_id],
-            )?;
-        }
-        Self::advance_local_agent_fields_tx(&tx, agent_id, fields, &now)?;
-        tx.commit()?;
-        Ok(())
-    }
-
     pub fn update_agent_model(
         &self,
         agent_id: &str,

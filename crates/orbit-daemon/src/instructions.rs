@@ -174,49 +174,6 @@ pub fn estimate_approx_tokens(text: &str) -> u32 {
     u32::try_from(tokens.max(1)).unwrap_or(u32::MAX)
 }
 
-/// Provide a clean, restrained starter template for newly created instruction files.
-pub fn instruction_template_for_filename(filename: &str) -> &'static str {
-    match filename {
-        "AGENTS.md" => {
-            "# AGENTS.md\n\n\
-             ## Architecture & Conventions\n\
-             - Keep changes focused, minimal, and consistent with existing patterns.\n\
-             - Add or update unit tests for every behavioral change.\n\n\
-             ## Verification\n\
-             - Run the project's lint, typecheck, and test suite before finishing.\n"
-        }
-        "CLAUDE.md" => {
-            "# CLAUDE.md\n\n\
-             ## Project Overview\n\
-             - Describe the core stack, directory layout, and entrypoints.\n\n\
-             ## Commands\n\
-             - Build: `...`\n\
-             - Test: `...`\n\n\
-             ## Working Agreements\n\
-             - Follow existing code style and avoid unrelated edits.\n"
-        }
-        "AGENTS.override.md" | "AGENTS.local.md" | "CLAUDE.local.md" => {
-            "# Local Overrides\n\n\
-             <!-- Personal or machine-specific instructions (highest priority; typically gitignored). -->\n\
-             - Prefer concise diffs and verify changes locally.\n"
-        }
-        "GEMINI.md" => {
-            "# GEMINI.md\n\n\
-             ## Workspace Guidance\n\
-             - Summarize project conventions and preferred verification commands.\n"
-        }
-        ".cursorrules" => {
-            "# Project Rules\n\
-             - Follow repository conventions and keep edits tightly scoped.\n"
-        }
-        ".github/copilot-instructions.md" => {
-            "# Copilot Instructions\n\n\
-             - Follow the repository coding guidelines and test conventions.\n"
-        }
-        _ => "# Instructions\n\n- Add project-specific agent guidance here.\n",
-    }
-}
-
 fn resolve_default_home() -> Option<PathBuf> {
     crate::platform::resolve_user_home_dir()
 }

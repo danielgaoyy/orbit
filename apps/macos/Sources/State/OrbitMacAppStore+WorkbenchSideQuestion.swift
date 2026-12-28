@@ -118,21 +118,6 @@ extension OrbitMacAppStore {
         syncLegacySideQuestionMirrorForActiveScope()
     }
 
-    public func sideQuestionSteps(
-        forEntryId entryId: String,
-        threadStorageKey: String? = nil
-    ) -> [OrbitSideQuestionTraceStep] {
-        if let steps = ui.sideQuestionStepsByEntryId[entryId] {
-            return steps
-        }
-        if let threadStorageKey,
-           let msg = ui.sideQuestionsByThreadKey[threadStorageKey]?.first(where: { $0.id == entryId || $0.entryId == entryId }),
-           !msg.steps.isEmpty {
-            return msg.steps
-        }
-        return []
-    }
-
     private func updateSideQuestionEntrySteps(
         _ steps: [OrbitSideQuestionTraceStep],
         entryId: String,
@@ -830,78 +815,6 @@ extension OrbitMacAppStore {
         }
     }
 
-    public func promoteSideQuestionToMainSession(
-        hostId: String,
-        agentId: String,
-        threadKey: String,
-        text: String
-    ) async {
-        let promoted = await promoteSideQuestionToSession(
-            hostId: hostId,
-            agentId: agentId,
-            threadKey: threadKey,
-            newWorktree: false,
-            initialPrompt: text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : text
-        )
-        if !promoted, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            sendPromptTextToComposer(text, autoSubmit: false)
-        }
-    }
-
-    @discardableResult
-    public func promoteSideQuestionToSession(
-        hostId: String,
-        agentId: String,
-        threadKey: String,
-        newWorktree: Bool,
-        initialPrompt: String? = nil
-    ) async -> Bool {
-        guard let core = session?.core else {
-            showToast(OrbitL10n.tr("Connect a host first"), style: .warning)
-            return false
-        }
-        let wireAgentId = Self.normalizedSideQuestionWireAgentId(agentId)
-        let cleanThread = threadKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cwd = resolvedCwd(hostId: hostId, agentId: wireAgentId ?? "")
-        var payload: [String: Any] = [
-            "host_id": hostId,
-            "cwd": cwd,
-            "target": ["kind": newWorktree ? "new_worktree" : "same_directory"],
-        ]
-        if let wireAgentId { payload["agent_id"] = wireAgentId }
-        if !cleanThread.isEmpty && cleanThread != "default" {
-            payload["thread_key"] = cleanThread
-        }
-        if let prompt = initialPrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !prompt.isEmpty {
-            payload["initial_prompt"] = prompt
-        }
-        do {
-            let data = try JSONSerialization.data(withJSONObject: payload)
-            guard let reqJson = String(data: data, encoding: .utf8) else { return false }
-            let resultJson = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try core.promoteSideQuestionToSessionJson(reqJson: reqJson)
-            }
-            await refreshAndReconcileHostDetail(hostId: hostId, core: core)
-            await fleet.refreshSidebar(core: core)
-            if let resData = resultJson.data(using: .utf8),
-               let parsed = try? JSONDecoder().decode(DecodedPromoteSideQuestionResult.self, from: resData),
-               !parsed.agent.agent_id.isEmpty {
-                selectSession(hostId: hostId, agentId: parsed.agent.agent_id)
-            }
-            showToast(
-                newWorktree
-                    ? OrbitL10n.tr("Promoted /btw thread to new worktree session")
-                    : OrbitL10n.tr("Promoted /btw thread to full session"),
-                style: .success
-            )
-            return true
-        } catch {
-            lastActionError = error.localizedDescription
-            showToast(error.localizedDescription, style: .error)
-            return false
-        }
-    }
-
     public func askSideQuestion(_ question: String) {
         guard let hostId = resolvedWorkbenchHostId() else {
             showToast(OrbitL10n.tr("Connect a host first"), style: .warning)
@@ -916,20 +829,6 @@ extension OrbitMacAppStore {
                 question: question,
                 contextSnippet: nil
             )
-        }
-    }
-
-    public func cancelActiveSideQuestion() {
-        guard let hostId = resolvedWorkbenchHostId() else { return }
-        let agentId = Self.normalizedSideQuestionWireAgentId(activeScope?.agentId) ?? ""
-        cancelSideQuestionScoped(hostId: hostId, agentId: agentId, threadKey: "default")
-    }
-
-    public func resetSideQuestion() {
-        guard let hostId = resolvedWorkbenchHostId() else { return }
-        let agentId = Self.normalizedSideQuestionWireAgentId(activeScope?.agentId) ?? ""
-        Task { @MainActor [weak self] in
-            await self?.resetSideQuestionThread(hostId: hostId, agentId: agentId, threadKey: "default")
         }
     }
 

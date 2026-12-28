@@ -111,16 +111,6 @@ export class OrbitPersonalAgentStore {
     this.visitStorage = storage;
   }
 
-  public getDecisionByKey(key: string): BriefingDecisionDto | null {
-    const found = this.decisionByKey.get(key);
-    return found !== undefined ? found : null;
-  }
-
-  public getRouterHostById(hostId: string): RouterHostCapabilitiesDto | null {
-    const found = this.routerHostById.get(hostId);
-    return found !== undefined ? found : null;
-  }
-
   public setRouterHosts(hosts: RouterHostCapabilitiesDto[]): void {
     if (this.routerHosts === hosts) {
       return;
@@ -200,27 +190,6 @@ export class OrbitPersonalAgentStore {
     }
   }
 
-  public getPersistedVisitMs(hostId: string, agentId: string): number {
-    const cleanHost = hostId.trim();
-    const cleanAgent = agentId.trim();
-    if (cleanHost.length === 0 || cleanAgent.length === 0) {
-      return 0;
-    }
-    const key = paVisitCompositeKey(cleanHost, cleanAgent);
-    const cached = this.lastVisitByPaKey.get(key) ?? 0;
-    if (cached > 0) {
-      return cached;
-    }
-    if (this.visitStorage !== null) {
-      const persisted = this.visitStorage.getLastVisitMs(cleanHost, cleanAgent);
-      if (persisted > 0) {
-        this.lastVisitByPaKey.set(key, persisted);
-      }
-      return persisted;
-    }
-    return 0;
-  }
-
   public activeVisitKeyMatches(hostId: string, agentId: string): boolean {
     const cleanHost = hostId.trim();
     const cleanAgent = agentId.trim();
@@ -235,15 +204,6 @@ export class OrbitPersonalAgentStore {
     this.loadedVisitToken = -1;
     this.briefingFetchedWhileIdle = false;
     this.briefingInvalidated = true;
-  }
-
-  public markVisitedNow(): void {
-    const pa = this.briefing?.personal_agent ?? null;
-    if (pa !== null && pa.host_id.length > 0 && pa.agent_id.length > 0) {
-      this.recordPersonalAgentVisitNow(pa.host_id, pa.agent_id, Date.now());
-      return;
-    }
-    this.sinceLastVisitMs = Date.now();
   }
 
   /**
@@ -384,13 +344,6 @@ export class OrbitPersonalAgentStore {
       orbitLogWarn('OrbitPersonalAgentStore', 'personalAgentBriefingJson failed', err as Object);
       return this.briefing;
     }
-  }
-
-  public applyBriefing(next: PersonalAgentBriefingDto): void {
-    this.lastBriefingRawJson = null;
-    this.lastBriefingHostArg = null;
-    this.clearScopedBriefingCache();
-    this.applyBriefingInternal(next);
   }
 
   private applyBriefingInternal(next: PersonalAgentBriefingDto): void {

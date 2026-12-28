@@ -1113,22 +1113,6 @@ pub fn assign_child_to_kill_on_close_job(child: &tokio::process::Child) -> Optio
     }
 }
 
-/// `std::process::Child` variant of [`assign_child_to_kill_on_close_job`].
-pub fn assign_std_child_to_kill_on_close_job(
-    child: &std::process::Child,
-) -> Option<ProcessJobGuard> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::io::AsRawHandle;
-        assign_raw_handle_to_kill_on_close_job(child.as_raw_handle() as isize)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = child;
-        None
-    }
-}
-
 #[cfg(windows)]
 fn assign_raw_handle_to_kill_on_close_job(handle: isize) -> Option<ProcessJobGuard> {
     let mut info = win32job::ExtendedLimitInfo::new();

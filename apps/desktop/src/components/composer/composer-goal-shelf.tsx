@@ -150,8 +150,6 @@ export const ComposerGoalShelf = memo(function ComposerGoalShelf({
   );
 });
 
-export const ComposerStatusShelf = ComposerGoalShelf;
-
 function SessionStatusShelf({
   scope,
   hostId,

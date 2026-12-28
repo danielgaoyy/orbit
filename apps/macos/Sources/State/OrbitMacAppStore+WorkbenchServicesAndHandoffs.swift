@@ -9,16 +9,6 @@ private struct DecodedRemotePreviewTunnelView: Decodable {
 // MARK: - Scoped Workspace Board CAS, Scripts, Artifacts, Preview Tunnels, Plugins & Handoffs (`P2-INSP-01`)
 
 extension OrbitMacAppStore {
-    public func refreshWorkspaceBoard(
-        hostId: String? = nil,
-        workspaceId: String? = nil
-    ) async {
-        guard let targetHostId = resolvedWorkbenchHostId(hostId),
-              let targetWsId = Self.nonEmptyTrimmed(workspaceId) ?? activeWorkspaceId,
-              !targetWsId.isEmpty else { return }
-        await refreshWorkspaceBoardScoped(hostId: targetHostId, workspaceId: targetWsId)
-    }
-
     func refreshWorkspaceBoardScoped(hostId: String, workspaceId: String) async {
         guard let core = session?.core,
               !hostId.isEmpty,
@@ -48,53 +38,6 @@ extension OrbitMacAppStore {
            activeWorkspaceId == workspaceId,
            activeWorkspaceBoard != snapshot {
             activeWorkspaceBoard = snapshot
-        }
-    }
-
-    @discardableResult
-    public func saveWorkspaceBoardCas(
-        content: String,
-        hostId: String? = nil,
-        workspaceId: String? = nil
-    ) async -> Bool {
-        guard let core = session?.core,
-              let targetHostId = resolvedWorkbenchHostId(hostId),
-              let targetWsId = Self.nonEmptyTrimmed(workspaceId) ?? activeWorkspaceId,
-              !targetWsId.isEmpty else { return false }
-        let boardKey = OrbitMacWorkbenchDomainStore.boardCacheKey(hostId: targetHostId, workspaceId: targetWsId)
-        let expectedRev = (workbench.workspaceBoardByKey[boardKey]
-            ?? fleet.hostDetailsById[targetHostId]?.workspaceBoards[targetWsId])?.revision
-        do {
-            let outcome = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try core.updateWorkspaceBoardCas(
-                    req: FfiUpdateWorkspaceBoardCasRequest(
-                        hostId: targetHostId,
-                        workspaceId: targetWsId,
-                        content: content,
-                        section: nil,
-                        expectedRevision: expectedRev,
-                        updatedBy: "macos-user"
-                    )
-                )
-            }
-            workbench.setWorkspaceBoard(outcome.board, forKey: boardKey)
-            workbench.workspaceBoardPhaseByKey[boardKey] = .loaded
-            if resolvedWorkbenchHostId() == targetHostId,
-               activeWorkspaceId == targetWsId,
-               activeWorkspaceBoard != outcome.board {
-                activeWorkspaceBoard = outcome.board
-            }
-            if outcome.conflict {
-                showToast(OrbitL10n.tr("BOARD.md conflict — review changes before retrying"), style: .warning)
-                return false
-            } else {
-                showToast(OrbitL10n.tr("Updated BOARD.md"), style: .success)
-                return true
-            }
-        } catch {
-            lastActionError = error.localizedDescription
-            showToast(error.localizedDescription, style: .error)
-            return false
         }
     }
 
@@ -225,17 +168,6 @@ extension OrbitMacAppStore {
         }
     }
 
-    public func refreshArtifacts(
-        hostId: String? = nil,
-        workspaceId: String? = nil
-    ) async {
-        guard let targetHostId = resolvedWorkbenchHostId(hostId) else { return }
-        await refreshArtifactsScoped(
-            hostId: targetHostId,
-            workspaceId: Self.nonEmptyTrimmed(workspaceId) ?? activeWorkspaceId
-        )
-    }
-
     func refreshArtifactsScoped(hostId: String, workspaceId: String?) async {
         guard let core = session?.core, !hostId.isEmpty else { return }
         let startGen = sessionGeneration
@@ -290,33 +222,6 @@ extension OrbitMacAppStore {
             lastActionError = error.localizedDescription
             showToast(error.localizedDescription, style: .error)
             return nil
-        }
-    }
-
-    public func sendImmediateMainPrompt(_ rawPrompt: String) async {
-        let trimmed = rawPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let core = session?.core, let scope = activeScope else {
-            sendPromptTextToComposer(rawPrompt, autoSubmit: false)
-            return
-        }
-        do {
-            let mode = try await dispatchPromptRespectingActiveTurnBehavior(
-                to: scope,
-                prompt: trimmed,
-                displayPrompt: trimmed,
-                badges: [],
-                steerOverride: nil,
-                core: core
-            )
-            showToast(
-                mode == .enqueueServer
-                    ? OrbitL10n.tr("Queued follow-up for main conversation")
-                    : OrbitL10n.tr("Sent to main conversation"),
-                style: .success
-            )
-        } catch {
-            sendPromptTextToComposer(rawPrompt, autoSubmit: false)
-            showToast(error.localizedDescription, style: .error)
         }
     }
 
@@ -377,68 +282,6 @@ extension OrbitMacAppStore {
             }
         } catch {
             lastActionError = error.localizedDescription
-        }
-    }
-
-    public func renderWorkspacePluginUiJson(
-        pluginId: String,
-        slot: FfiOrbitPluginUiSlot,
-        actionId: String? = nil,
-        payloadJson: String? = nil,
-        hostId: String? = nil,
-        cwd: String? = nil
-    ) async -> String? {
-        guard let desktop = session?.desktop,
-              let targetHostId = resolvedWorkbenchHostId(hostId) else { return nil }
-        let slotJson: String
-        switch slot {
-        case .sidePanelTab: slotJson = "\"side_panel_tab\""
-        case .stageCard: slotJson = "\"stage_card\""
-        case .settingsPanel: slotJson = "\"settings_panel\""
-        }
-        let targetCwd = Self.nonEmptyPath(cwd) ?? activeCwd
-        do {
-            return try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try desktop.renderPluginUiJson(
-                    hostId: targetHostId,
-                    pluginId: pluginId,
-                    slotJson: slotJson,
-                    cwd: targetCwd,
-                    actionId: actionId,
-                    payloadJson: payloadJson
-                )
-            }
-        } catch {
-            lastActionError = error.localizedDescription
-            showToast(error.localizedDescription, style: .error)
-            return nil
-        }
-    }
-
-    public func invokeWorkspacePluginOpJson(
-        pluginId: String,
-        op: String,
-        argsJson: String = "{}",
-        hostId: String? = nil,
-        cwd: String? = nil
-    ) async -> String? {
-        guard let desktop = session?.desktop,
-              let targetHostId = resolvedWorkbenchHostId(hostId) else { return nil }
-        let targetCwd = Self.nonEmptyPath(cwd) ?? activeCwd
-        do {
-            return try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try desktop.invokePluginOpJson(
-                    hostId: targetHostId,
-                    pluginId: pluginId,
-                    op: op,
-                    argsJson: argsJson,
-                    cwd: targetCwd
-                )
-            }
-        } catch {
-            lastActionError = error.localizedDescription
-            showToast(error.localizedDescription, style: .error)
-            return nil
         }
     }
 

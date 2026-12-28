@@ -729,11 +729,6 @@ data class OrbitUiState(
     val isActiveAgentRunning: Boolean
         get() = !isNewSessionMode && (activeAgent?.isForegroundRunning() == true)
 
-    val otherHostsPendingApprovals: UInt
-        get() = hosts
-            .filter { it.hostId != selectedHostId }
-            .sumOf { it.pendingApprovalCount }
-
     val activeGitBranch: String?
         get() {
             gitReview?.branch?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
@@ -755,30 +750,10 @@ data class OrbitUiState(
             return sidebarView?.launchpadProjects.orEmpty().filter { it.hostId == hid }
         }
 
-    fun threadKey(hostId: String, agentId: String): String = "$hostId::$agentId"
-
     fun isThreadPinned(hostId: String, agentId: String): Boolean =
         sidebarView?.pinnedConversations.orEmpty().any {
             it.hostId == hostId && it.agent.agentId == agentId
         }
-
-    fun isThreadUnread(hostId: String, agent: FfiAgentCard): Boolean {
-        if (selectedHostId == hostId && !isNewSessionMode && selectedAgentId == agent.agentId) {
-            return false
-        }
-        if (agent.isForegroundRunning() || agent.isAwaitingPermission) {
-            return false
-        }
-        sidebarView?.pinnedConversations.orEmpty()
-            .firstOrNull { it.hostId == hostId && it.agent.agentId == agent.agentId }
-            ?.let { return it.isUnread }
-        sidebarView?.projects.orEmpty()
-            .filter { it.hostId == hostId }
-            .forEach { grp ->
-                grp.conversations.firstOrNull { it.agent.agentId == agent.agentId }?.let { return it.isUnread }
-            }
-        return false
-    }
 }
 
 object OrbitFormatters {
@@ -816,15 +791,6 @@ object OrbitFormatters {
         FfiProviderKind.AUGMENT -> "Augment"
         FfiProviderKind.DSH -> "DSH"
         FfiProviderKind.ACP -> "ACP"
-    }
-
-    fun sessionModeLabel(mode: FfiSessionMode): String = when (mode) {
-        FfiSessionMode.Default -> "Always Ask"
-        FfiSessionMode.Auto -> "Auto (Guardian)"
-        FfiSessionMode.Plan -> "Always Ask"
-        FfiSessionMode.AcceptEdits -> "Accept Edits"
-        FfiSessionMode.FullAccess -> "Full Access"
-        is FfiSessionMode.Custom -> mode.name
     }
 
     fun normalizeSessionMode(mode: FfiSessionMode): FfiSessionMode = when (mode) {
@@ -1741,11 +1707,6 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         updateUiPreferencesPatch(FfiClientUiPreferencesPatch(stepDisplayMode = mode))
     }
 
-    fun setCoalesceExploration(enabled: Boolean) {
-        val next = resolveCoalesceExplorationToggle(_state.value.stepDisplayMode, enabled)
-        setStepDisplayMode(next)
-    }
-
     fun dismissGoalInShelf(goalId: String) {
         val clean = goalId.trim()
         if (clean.isEmpty()) return
@@ -1793,23 +1754,6 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         }
         updateUiPreferencesPatch(
             FfiClientUiPreferencesPatch(collapsedProjectIds = mapOf(projectId to nextCollapsed)),
-        )
-    }
-
-    fun toggleWorkspaceCollapsed(workspaceId: String) {
-        var nextCollapsed = true
-        _state.update { prev ->
-            val next = if (prev.collapsedWorkspaceIds.contains(workspaceId)) {
-                nextCollapsed = false
-                prev.collapsedWorkspaceIds - workspaceId
-            } else {
-                nextCollapsed = true
-                prev.collapsedWorkspaceIds + workspaceId
-            }
-            prev.copy(collapsedWorkspaceIds = next)
-        }
-        updateUiPreferencesPatch(
-            FfiClientUiPreferencesPatch(collapsedWorkspaceIds = mapOf(workspaceId to nextCollapsed)),
         )
     }
 
@@ -3150,11 +3094,6 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun reconnectSelectedHost() {
-        val hostId = _state.value.selectedHostId ?: return
-        reconnectHost(hostId)
-    }
-
     fun refreshStageAndHost() {
         val cur = _state.value
         val hostId = cur.selectedHostId ?: run {
@@ -4433,15 +4372,6 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
             } catch (t: Throwable) {
                 _state.update { it.copy(lastError = extractErrorMessage(t, "Failed to compact context")) }
             }
-        }
-    }
-
-    fun applyQuickWorkflow(slash: String) {
-        when (slash.trim().lowercase()) {
-            "/compact" -> submitSlashCompact("")
-            "/plan" -> setSlashCommand("/plan")
-            "/review" -> setSlashCommand("/review")
-            else -> setSlashCommand(slash)
         }
     }
 
@@ -6372,22 +6302,6 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun setUsageInsightsDays(days: UInt) {
-        val normalized = if (days <= 7u) 7u else 30u
-        _state.update { it.copy(usageInsightsDays = normalized) }
-        refreshUsageInsights(normalized)
-    }
-
-    fun refreshUsageInsights(daysOverride: UInt? = null) {
-        val cur = _state.value
-        val hostId = cur.selectedHostId ?: return
-        val days = daysOverride ?: cur.usageInsightsDays
-        val gen = usageInsightsGeneration.incrementAndGet()
-        viewModelScope.launch(Dispatchers.IO) {
-            refreshUsageInsightsInternal(hostId, days, gen)
-        }
-    }
-
     private fun refreshUsageInsightsInternal(
         hostId: String,
         days: UInt,
@@ -7423,10 +7337,6 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun exportActiveTranscriptMarkdown() {
-        exportActiveTranscript(FfiExportFormat.MARKDOWN)
-    }
-
     fun exportActiveTranscript(format: FfiExportFormat) {
         val cur = _state.value
         val hostId = cur.selectedHostId ?: return
@@ -7776,54 +7686,6 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
             val activeCore = core ?: return@launch
             runCatching { activeCore.listPushDevices(targetHost) }
                 .onSuccess { snap -> _state.update { if (it.selectedHostId == targetHost) it.copy(pushDevicesSnapshot = snap) else it } }
-        }
-    }
-
-    fun updateHostPushPreferences(prefsUpdate: PushPreferences) {
-        val hostId = _state.value.selectedHostId ?: return
-        viewModelScope.launch(Dispatchers.IO) {
-            val activeCore = core ?: return@launch
-            runCatching {
-                activeCore.updatePushPreferences(
-                    hostId = hostId,
-                    req = UpdatePushPreferencesRequest(
-                        preferences = prefsUpdate,
-                        gatewayAuthToken = null,
-                        keepExistingGatewayToken = true,
-                    ),
-                )
-            }.onSuccess { snap ->
-                _state.update { it.copy(pushDevicesSnapshot = snap) }
-                postToast("Push preferences saved")
-            }.onFailure { t ->
-                postToast(extractErrorMessage(t, "Failed to save push preferences"))
-            }
-        }
-    }
-
-    fun sendTestPushNotification() {
-        val hostId = _state.value.selectedHostId ?: return
-        viewModelScope.launch(Dispatchers.IO) {
-            val activeCore = core ?: return@launch
-            val deviceId = OrbitRepository.getOrCreateDeviceId(getApplication())
-            runCatching { activeCore.testPushNotification(hostId, deviceId) }
-                .onSuccess { res -> postToast(res.detail.ifBlank { "Test push sent (${res.delivered}/${res.attempted})" }) }
-                .onFailure { t -> postToast(extractErrorMessage(t, "Test push failed")) }
-        }
-    }
-
-    fun unregisterPushToken() {
-        viewModelScope.launch(Dispatchers.IO) {
-            val activeCore = core
-            val deviceId = OrbitRepository.getOrCreateDeviceId(getApplication())
-            _state.value.hosts.forEach { host ->
-                runCatching { activeCore?.unregisterPushDevice(host.hostId, deviceId) }
-            }
-            registrationMutex.withLock { registeredHostTokens.clear() }
-            runCatching { activeCore?.unregisterPushToken(OrbitFirebaseMessagingBridge.PLATFORM_ANDROID_FCM) }
-            OrbitFirebaseMessagingBridge.clearToken(getApplication())
-            val st = runCatching { activeCore?.pushRegistrationStatus() }.getOrNull()
-            _state.update { it.copy(pushRegistrationStatus = st, pushDevicesSnapshot = null) }
         }
     }
 
@@ -8222,30 +8084,6 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                     postToast(extractErrorMessage(t, "Failed to interrupt & deliver"))
                 }
         }
-    }
-
-    // --- File Explorer & Syntax-Highlighted Code Viewer ---
-
-    suspend fun readFile(host: String, cwd: String, path: String): FfiWorkspaceFile = withContext(Dispatchers.IO) {
-        checkNotNull(core ?: coreReady.await()).readWorkspaceFile(host, cwd, path)
-    }
-
-    suspend fun createProjectHooks(host: String, cwd: String) = withContext(Dispatchers.IO) {
-        checkNotNull(core).createWorkspaceEntry(uniffi.orbit_ffi_uniffi.FfiCreateWorkspaceEntryRequest(
-            host, cwd, ".orbit/hooks.json", false, """{"version":1,"hooks":[]}"""))
-    }
-
-    suspend fun providerTimeline(host: String, parent: String, id: String, open: Boolean) = withContext(Dispatchers.IO) {
-        val activeCore = checkNotNull(core)
-        if (open) activeCore.openProviderSubagentTimeline(host, parent, id)
-        activeCore.providerSubagentTimeline(host, parent, id)
-    }
-
-    suspend fun saveFile(file: FfiWorkspaceFile, text: String): Boolean = withContext(Dispatchers.IO) {
-        require(file.writable && !file.truncated && !file.etag.isNullOrEmpty())
-        val result = checkNotNull(core).writeWorkspaceFile(uniffi.orbit_ffi_uniffi.FfiWriteWorkspaceFileRequest(
-            file.hostId, file.cwd, file.path, text, file.etag, false))
-        result.conflict == null
     }
 
     // --- Git Write Operations (Stage, Unstage, Commit, Generate Message, PR, Conflicts, Stash) ---
@@ -8650,25 +8488,6 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun updatePersonalRouterConfig(
-        hostId: String,
-        config: PersonalRouterConfig,
-        activate: Boolean,
-    ) {
-        _state.update { it.copy(isLoadingRouterMesh = true) }
-        viewModelScope.launch(Dispatchers.IO) {
-            try {
-                val snap = core?.updateRouterConfig(hostId, config, null, activate)
-                _state.update { it.copy(routerStatus = snap ?: it.routerStatus, isLoadingRouterMesh = false) }
-                refreshRouterAndMesh()
-                postToast(if (config.enabled) "Personal Router updated" else "Personal Router paused")
-            } catch (t: Throwable) {
-                _state.update { it.copy(isLoadingRouterMesh = false) }
-                postToast(extractErrorMessage(t, "Failed to update Personal Router"))
-            }
-        }
-    }
-
     fun toggleMeshPeer(hostId: String, registrationId: String, label: String?, enabled: Boolean) {
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { core?.updateMeshPeer(hostId, registrationId, label, enabled) }
@@ -8777,7 +8596,6 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         private const val KEY_DRAFT_USE_WORKTREE = "draft_use_worktree"
         private const val GUARDIAN_AUDIT_CACHE_TTL_MS = 15_000L
         private const val GUARDIAN_CONFIG_RPC_TIMEOUT_MS = 2_500L
-        private val SAFE_DEEP_LINK_ID_REGEX = Regex("^[A-Za-z0-9_.:-]{1,128}$")
 
         const val EXTRA_PAIR_URI = "orbit_pair_uri"
         const val EXTRA_SELECT_LATEST = "orbit_select_latest"

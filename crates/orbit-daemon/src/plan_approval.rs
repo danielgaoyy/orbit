@@ -24,19 +24,9 @@ pub struct PlanFollowupPrompt {
     pub behavior: ActiveTurnBehavior,
 }
 
-/// Enrich a [`PlanApprovalPayload`] whose `plan_markdown` is empty by checking workspace
-/// plan files and recent SQLite timeline events (`FileEdit` plan path or `AssistantMessage`).
-pub fn enrich_plan_approval_from_store(
-    store: &OrbitStore,
-    agent_id: &str,
-    workspace_cwd: &Path,
-    payload: &mut PlanApprovalPayload,
-) {
-    enrich_plan_approval_from_store_with_extra_roots(store, agent_id, workspace_cwd, &[], payload);
-}
-
-/// Variant of [`enrich_plan_approval_from_store`] authorizing additional verified provider
-/// account-slot plan directories (`W-P2-22`).
+/// Enrich a [`PlanApprovalPayload`] whose `plan_markdown` is empty by checking workspace plan
+/// files, additional verified provider account-slot plan directories (`W-P2-22`), and recent
+/// SQLite timeline events (`FileEdit` plan path or `AssistantMessage`).
 pub fn enrich_plan_approval_from_store_with_extra_roots(
     store: &OrbitStore,
     agent_id: &str,

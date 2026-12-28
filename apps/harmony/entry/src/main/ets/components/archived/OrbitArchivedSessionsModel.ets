@@ -97,35 +97,6 @@ export function resolveArchivedBucketTitle(bucket: OrbitArchivedTimeBucket): Res
   return $r('app.string.archived_bucket_earlier');
 }
 
-export function resolveArchivedCardRadius(
-  isFirstInGroup: boolean,
-  isLastInGroup: boolean
-): BorderRadiuses {
-  const topR = isFirstInGroup ? OrbitTokens.RADIUS_LG : 0;
-  const botR = isLastInGroup ? OrbitTokens.RADIUS_LG : 0;
-  return {
-    topLeft: topR,
-    topRight: topR,
-    bottomLeft: botR,
-    bottomRight: botR
-  };
-}
-
-export function resolveArchivedCardBorder(
-  isFirstInGroup: boolean,
-  isLastInGroup: boolean
-): BorderOptions {
-  return {
-    width: {
-      top: isFirstInGroup ? OrbitTokens.HAIRLINE : 0,
-      bottom: isLastInGroup ? OrbitTokens.HAIRLINE : 0,
-      left: OrbitTokens.HAIRLINE,
-      right: OrbitTokens.HAIRLINE
-    },
-    color: ORBIT_COLOR.hairline
-  };
-}
-
 /**
  * Pure projection pipeline for the full-screen Archived Sessions page:
  * 1. Filters by optional host scope (`''` = all hosts), optional project folder (`''` = all projects),

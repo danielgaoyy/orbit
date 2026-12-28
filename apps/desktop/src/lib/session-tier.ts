@@ -43,13 +43,6 @@ export function isSubagentCard(
   return resolveAgentSessionTier(agent) === "subagent";
 }
 
-export function isAutomationCard(
-  agent: Pick<AgentCardView, "background" | "parent_agent_id" | "labels"> &
-    Partial<Pick<AgentCardView, "session_tier">>,
-): boolean {
-  return resolveAgentSessionTier(agent) === "automation";
-}
-
 export function isHiddenFromSidebarCard(
   agent: Pick<AgentCardView, "background" | "parent_agent_id" | "labels"> &
     Partial<Pick<AgentCardView, "session_tier">>,

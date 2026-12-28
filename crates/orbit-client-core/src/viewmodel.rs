@@ -3488,15 +3488,6 @@ pub fn project_timeline_items(
     )
 }
 
-pub fn project_timeline_items_for_agent(
-    events: &[TimelineEvent],
-    agent: Option<&AgentCardView>,
-    host_agents: &[AgentCardView],
-) -> Vec<TimelineItemView> {
-    let ctx = crate::stage::AgentMessageRenderContext::from_agent_card(agent, host_agents);
-    project_timeline_items_with_context(events, agent.map(|a| a.cwd.as_str()), &ctx)
-}
-
 pub fn project_timeline_items_with_context(
     events: &[TimelineEvent],
     cwd: Option<&str>,
@@ -3800,19 +3791,6 @@ pub struct GitReviewView {
     pub diff_files: Vec<DiffFileView>,
 }
 
-pub fn project_git_review(
-    rev: u64,
-    host_id: &str,
-    cwd: &str,
-    path: Option<&str>,
-    raw_diff: &str,
-    status: Option<GitStatusSnapshot>,
-) -> GitReviewView {
-    project_git_review_for_mode_with_meta(
-        rev, host_id, cwd, path, raw_diff, status, false, 0, false, 0, 0, false, 0, 0, 0,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn project_git_review_for_mode(
     rev: u64,
@@ -3834,37 +3812,6 @@ pub fn project_git_review_for_mode(
         staged,
         diff_revision,
         false,
-        0,
-        0,
-        false,
-        0,
-        0,
-        0,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn project_git_review_for_mode_with_in_flight(
-    rev: u64,
-    host_id: &str,
-    cwd: &str,
-    path: Option<&str>,
-    raw_diff: &str,
-    status: Option<GitStatusSnapshot>,
-    staged: bool,
-    diff_revision: u64,
-    diff_in_flight: bool,
-) -> GitReviewView {
-    project_git_review_for_mode_with_meta(
-        rev,
-        host_id,
-        cwd,
-        path,
-        raw_diff,
-        status,
-        staged,
-        diff_revision,
-        diff_in_flight,
         0,
         0,
         false,

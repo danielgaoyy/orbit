@@ -1478,12 +1478,6 @@ impl OrbitStore {
         Ok(())
     }
 
-    pub fn delete_client_kv(&self, key: &str) -> Result<(), StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        conn.execute("DELETE FROM client_kv WHERE key = ?1", params![key])?;
-        Ok(())
-    }
-
     pub fn get_composer_draft(&self, draft_key: &str) -> Result<Option<String>, StoreError> {
         let conn = self.read_conn()?;
         let raw: Option<String> = conn

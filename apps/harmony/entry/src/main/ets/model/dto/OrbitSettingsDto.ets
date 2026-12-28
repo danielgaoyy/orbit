@@ -430,60 +430,6 @@ export interface SandboxPolicyDto {
   denied_domains: string[];
 }
 
-export interface GuardianPolicyConfigDto {
-  enabled: boolean;
-  auto_approve_max_risk: string; // 'low' | 'medium' | 'high' | 'critical'
-  use_ai_classifier_for_medium: boolean;
-  classifier_timeout_ms: number;
-  allow_read_only_tools: boolean;
-  allow_workspace_tests: boolean;
-  blocked_command_patterns: string[];
-  trusted_command_prefixes: string[];
-  llm_tier2_enabled: boolean;
-  llm_provider?: string | null;
-  llm_model?: string | null;
-  llm_timeout_ms: number;
-}
-
-export interface PermissionRuleRecordDto {
-  id: string;
-  scope_kind: string; // 'host' | 'project'
-  project_cwd?: string | null;
-  provider?: string | null;
-  tool_kind: string; // 'any' | 'shell_command' | 'file_write' | 'mcp_tool' | 'network' | 'subagent'
-  pattern_kind: string; // 'prefix' | 'exact' | 'glob' | 'regex'
-  pattern: string;
-  decision: string; // 'allow' | 'deny' | 'ask'
-  source: string;
-  note?: string | null;
-  created_at: string;
-  last_matched_at?: string | null;
-  match_count: number;
-}
-
-export interface UpsertPermissionRuleInputDto {
-  id?: string | null;
-  scope_kind: string;
-  project_cwd?: string | null;
-  provider?: string | null;
-  tool_kind: string;
-  pattern_kind: string;
-  pattern: string;
-  decision: string;
-  source: string;
-  note?: string | null;
-}
-
-export interface AcpAgentTestResultDto {
-  agent_id: string;
-  ok: boolean;
-  latency_ms?: number | null;
-  protocol_version?: string | null;
-  server_name?: string | null;
-  server_version?: string | null;
-  error?: string | null;
-}
-
 export interface TaskRoleRuleDto {
   role: string;
   enabled: boolean;
@@ -533,23 +479,6 @@ export interface EffectiveTaskRouteDto {
   prefer_distinct_family: boolean;
   reason: string;
   reason_detail: string;
-}
-
-export interface RecommendedRoutingSourceInfoDto {
-  source: string;
-  revision: string;
-  manifest_updated_at?: string | null;
-  fetched_at?: string | null;
-  source_url?: string | null;
-  notes?: string | null;
-}
-
-export interface TaskRoutingPolicySnapshotDto {
-  policy: TaskRoutingPolicyDto;
-  effective_routes: EffectiveTaskRouteDto[];
-  ready_provider_count: number;
-  distinct_family_count: number;
-  recommended_source?: RecommendedRoutingSourceInfoDto | null;
 }
 
 export interface CliHarnessStatusDto {

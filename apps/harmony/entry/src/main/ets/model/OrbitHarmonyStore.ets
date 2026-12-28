@@ -14,26 +14,14 @@ import {
 } from '../components/stage/OrbitPromptImageCache';
 import { isDirectImagePreviewPath } from '../components/stage/StageLinkLogic';
 import {
-  AcpAgentAvailabilityDto,
-  AcpAgentSpecDto,
-  AcpAgentTestResultDto,
   AgentCardDto,
   AgentStageDeltaDto,
-  AskSideQuestionRequestDto,
   BriefingDecisionDto,
-  PromoteSideQuestionRequestDto,
-  SideQuestionEntryDto,
-  SideQuestionStepDto,
-  SideQuestionThreadDto,
-  SideQuestionWriteBlockDto,
-  WarmSideSessionRequestDto,
-  CancelWorkflowRunRequestDto,
   ClientProjectDto,
   ClientUiPreferencesDto,
   CliHarnessStatusDto,
   CliHarnessUpdateReportDto,
   CloudAuthFlowStartDto,
-  CloudSyncResultDto,
   CloudSyncStatusDto,
   ComposePromptRequestDto,
   ComposedPromptDto,
@@ -45,14 +33,9 @@ import {
   ConnectedHostSummaryDto,
   ContextOccupancyBreakdownDto,
   ControlGoalRunRequestDto,
-  ControlOperationStatusDto,
   ConversationSearchHitDto,
-  CreateSchedulePayloadDto,
   CreateSessionRequestDto,
-  CreateWorkspaceEntryRequestDto,
   CreateWorkspaceV2RequestDto,
-  DagStepSpecDto,
-  DeleteWorkspaceEntryRequestDto,
   DiffFileDto,
   DiffLineDto,
   ExecuteWorktreeHandoffRequestDto,
@@ -63,21 +46,15 @@ import {
   FleetSidebarDto,
   ForkAgentRequestDto,
   ForkAgentResultDto,
-  GitCommitResultDto,
   GitConflictEntryDto,
   GitCreatePrResultDto,
-  GitDiscardFilesRequestDto,
-  GitGeneratedCommitMessageDto,
   GitPrStatusDto,
-  GitPushRequestDto,
   GitPushResultDto,
   GitRebaseStatusDto,
   GitReviewDto,
   GitStashEntryDto,
   GitStatusSnapshotDto,
   GoalRunRecordDto,
-  GuardianPolicyConfigDto,
-  HighlightWorkspaceCodeRequestDto,
   HighlightedCodeDto,
   HostCardDto,
   HostDetailDto,
@@ -91,12 +68,10 @@ import {
   ModelSelectionRequestDto,
   MonitorWatchRecordDto,
   OrbitMeshPeerRow,
-  OrbitProjectDirectoryGroupInput,
   OrbitScopedActionOutcome,
   OrbitWorkspaceBoardDraft,
   PendingPlanApprovalDto,
   PendingPermissionSummaryDto,
-  PermissionRuleRecordDto,
   PersistedContextItemDto,
   PersistedDiffQuoteDto,
   PersistedInlineMentionDto,
@@ -108,7 +83,6 @@ import {
   PromptBadgeDto,
   ProviderModelCatalogDto,
   ProviderModelSpecDto,
-  ProviderSubagentDescriptorDto,
   PushPreferencesDto,
   PushPreferenceField,
   QueuedPromptDto,
@@ -117,8 +91,6 @@ import {
   MediaUrlDto,
   PrimaryRouterSelectionDto,
   ReadWorkspaceFileRequestDto,
-  RegisterPushDeviceRequestDto,
-  RenameWorkspaceEntryRequestDto,
   RenderDiagramRequestDto,
   RenderDiagramViewDto,
   ResolvedModelSelectionDto,
@@ -140,68 +112,43 @@ import {
   SessionUsageDto,
   SidebarProjectGroupDto,
   SlashCommandDto,
-  SpawnWorkspacePeerRequestDto,
   StagedAttachmentDto,
-  StartDagWorkflowRequestDto,
-  StartGoalRunRequestDto,
-  StartMonitorWatchRequestDto,
-  StopMonitorWatchRequestDto,
   StageTurnDto,
   SyncComposerDraftRequestDto,
   SyncedComposerDraftDto,
-  TaskRoutingPolicySnapshotDto,
   TerminalRowDto,
   TerminalScreenDeltaDto,
   TerminalScreenDto,
   ThreadPrefSeedDto,
   TimelineItemDto,
   TimerConditionDto,
-  ToolStepDescriptorDto,
   UpdateAgentRequestDto,
   UpdateGoalRunRequestDto,
-  UpdateWorkspaceBoardCasRequestDto,
-  UpsertPermissionRuleInputDto,
   UsageInsightsSnapshotDto,
   WorkflowRunRecordDto,
-  WorkspaceBoardCasResultDto,
   WorkspaceBoardSnapshotDto,
   WorkspaceDto,
   WorkspaceEventRecordDto,
   WorkspaceFileViewDto,
   inferMediaModalityFromPath,
-  WorkspaceFileWriteResultDto,
   WorkspaceScriptInfoDto,
   WorktreeHandoffOutcomeDto,
   WorktreeHandoffPreviewDto,
-  WriteWorkspaceFileRequestDto,
   basenameOfPath,
-  clipCodeForSyncHighlightPreview,
   cwdPathsEquivalent,
-  formatEffortLabel,
-  formatModeLabel,
-  gitStatusMayHaveDiffForSlot,
-  hasBoardCasConflict,
   isHostConnectionOnline,
-  isSubagentSettledStatus,
-  isWorkspaceFileEditable,
   modelSupportsFastMode,
   nonBlankPath,
   resolveScopedCwd,
-  normalizeAbsoluteCwd,
   normalizeModeSlug,
   normalizeStepDisplayMode,
-  normalizeWorkspaceRelPath,
-  parseProviderSubagentTimelineJson,
   parseRfc3339Ms,
-  resolveAuthoritativeProjectWorkspaces,
   resolveSubagentActualHostId,
   resolveSubagentDirectParentAgentId,
   resolveSubagentDirectParentHostId,
   shouldConnectHostOnRefresh,
   OrbitCrossHostFileTarget,
-  OrbitHostRootEntry,
   StepDisplayMode,
-  resolveUniqueCrossHostFileTarget,
   stepDisplayModeCoalesces
 } from './OrbitTypes';
 import {
@@ -248,7 +195,6 @@ import {
   OrbitSideQuestionStore
 } from './stores/OrbitSideQuestionStore';
 import {
-  LocalModelTriggerSelection,
   resolveActiveModelSpec,
   resolveLocalModelTriggerSelection,
   resolveLocalSupportedEffort,
@@ -299,7 +245,6 @@ import {
   ServerQueueItemSyncState,
   buildCrossDeviceUniqueQueueId,
   generateRandomHexNonce,
-  isAgentBackgroundWaiting,
   isAgentForegroundRunning,
   reconcileServerQueueMirrorItem,
   resolvePromptDispatchMode,
@@ -392,7 +337,6 @@ import {
 import { buildDecisionFocusTarget } from './OrbitDecisionFocusModel';
 import {
   gitTargetPathsEqual,
-  isGitCollabResponseCurrent,
   shouldApplyGitDiffForTarget
 } from './OrbitDiffInspectorModel';
 import {
@@ -401,8 +345,7 @@ import {
   NotificationVisibilityContext,
   OrbitLocalNotificationPayload,
   OrbitNotificationEngine,
-  clonePushPreferences,
-  defaultPushPreferences
+  clonePushPreferences
 } from './OrbitNotificationEngine';
 import {
   BatchApprovalHostOutcome,
@@ -420,14 +363,11 @@ import {
 import {
   OrbitHapticPreset,
   applyNativeAppLanguage,
-  checkHarmonyNotificationEnabled,
   normalizeOrbitAppLanguage,
   publishOrbitDeepLinkNotification,
   readAuthorizedClipboardImagePngAsync,
   readAuthorizedClipboardText,
   readUriBytesAsync,
-  registerHarmonyPushToken,
-  requestHarmonyNotificationPermission,
   scanPairingQrCode,
   setHarmonyAppBadgeNumber,
   triggerNativeHaptic,
@@ -1566,20 +1506,6 @@ export class OrbitHarmonyStore {
     this.sidePanelFileEditorDirty = false;
     this.sidePanelGitCommitDirty = false;
     this.sidePanelBoardDirty = false;
-  }
-
-  public getFileEditDraft(scopeFileKey: string): string | null {
-    const val = this.fileEditDrafts.get(scopeFileKey);
-    return val !== undefined ? val : null;
-  }
-
-  public setFileEditDraft(scopeFileKey: string, content: string | null): void {
-    if (content === null) {
-      this.fileEditDrafts.delete(scopeFileKey);
-    } else {
-      this.fileEditDrafts.set(scopeFileKey, content);
-    }
-    this.sidePanelFileEditorDirty = this.fileEditDrafts.size > 0;
   }
 
   public getGitCommitDraft(scopeKey: string): string {
@@ -3755,11 +3681,6 @@ export class OrbitHarmonyStore {
     this.shellStore.updateTitleButtonAvoidWidth(rightAvoidVp, decorHidden);
   }
 
-  public effectiveSidebarWidth(): number {
-    const layout = this.shellStore.resolveLayout(this.sidePanelStore.isOpen);
-    return layout.sidebarVisible ? layout.sidebarWidthVp : 0;
-  }
-
   public canShowInlineDiffInspector(): boolean {
     return this.shellStore.breakpoint !== 'sm';
   }
@@ -3773,10 +3694,6 @@ export class OrbitHarmonyStore {
 
   public threadKey(hostId: string, agentId: string): string {
     return `${hostId}::${agentId}`;
-  }
-
-  public otherHostsPendingApprovals(): number {
-    return this.fleetStore.otherHostsPendingApprovals();
   }
 
   public refreshSidebar(): void {
@@ -3961,43 +3878,9 @@ export class OrbitHarmonyStore {
     this.triggerHapticPreset('selection');
   }
 
-  public isWorkspaceCollapsed(workspaceId: string): boolean {
-    return this.fleetStore.isWorkspaceCollapsed(workspaceId);
-  }
-
-  public toggleWorkspaceCollapsed(workspaceId: string): void {
-    const nextCollapsed = this.fleetStore.toggleWorkspaceCollapsed(workspaceId);
-    if (nextCollapsed) {
-      if (this.collapsedWorkspaceIds.indexOf(workspaceId) < 0) {
-        this.collapsedWorkspaceIds = this.collapsedWorkspaceIds.concat([workspaceId]);
-      }
-    } else {
-      this.collapsedWorkspaceIds = this.collapsedWorkspaceIds.filter((id: string) => id !== workspaceId);
-    }
-    const collapseMap: Record<string, boolean> = {};
-    collapseMap[workspaceId] = nextCollapsed;
-    const patch: Record<string, Object> = {};
-    patch['collapsed_workspace_ids'] = collapseMap;
-    this.pushUiPreferencesPatch(patch);
-    this.triggerHapticPreset('selection');
-  }
-
   public toggleProjectMoreExpanded(projectId: string): void {
     this.fleetStore.toggleProjectMoreExpanded(projectId);
     this.triggerHapticPreset('selection');
-  }
-
-  public isThreadPinned(hostId: string, agentId: string): boolean {
-    if (this.sidebarView === null || hostId.length === 0 || agentId.length === 0) {
-      return false;
-    }
-    const pinned = this.sidebarView.pinned_conversations;
-    for (let i = 0; i < pinned.length; i++) {
-      if (pinned[i].host_id === hostId && pinned[i].agent.agent_id === agentId) {
-        return true;
-      }
-    }
-    return false;
   }
 
   public togglePinThread(hostId: string, agentId: string): void {
@@ -4030,40 +3913,6 @@ export class OrbitHarmonyStore {
     this.triggerHapticPreset('selection');
   }
 
-  public isThreadUnread(hostId: string, agent: AgentCardDto): boolean {
-    if (
-      this.selectedHostId === hostId &&
-      !this.isNewSessionDraft &&
-      this.selectedAgentId === agent.agent_id
-    ) {
-      return false;
-    }
-    if (agent.is_running || agent.is_awaiting_permission) {
-      return false;
-    }
-    if (this.sidebarView === null) {
-      return false;
-    }
-    for (let i = 0; i < this.sidebarView.pinned_conversations.length; i++) {
-      const conv = this.sidebarView.pinned_conversations[i];
-      if (conv.host_id === hostId && conv.agent.agent_id === agent.agent_id) {
-        return conv.is_unread;
-      }
-    }
-    for (let i = 0; i < this.sidebarView.projects.length; i++) {
-      const grp = this.sidebarView.projects[i];
-      if (grp.host_id !== hostId) {
-        continue;
-      }
-      for (let j = 0; j < grp.conversations.length; j++) {
-        if (grp.conversations[j].agent.agent_id === agent.agent_id) {
-          return grp.conversations[j].is_unread;
-        }
-      }
-    }
-    return false;
-  }
-
   public updateWindowSize(widthVp: number, heightVp: number): void {
     const prevWidthVp = this.windowWidthVp;
     this.shellStore.updateWindowSize(widthVp, heightVp, this.sidePanelStore.isOpen);
@@ -4090,10 +3939,6 @@ export class OrbitHarmonyStore {
     } else if (this.shellStore.modalRoute?.kind === 'pa_briefing') {
       this.shellStore.closeModal();
     }
-  }
-
-  public updateWindowWidth(widthVp: number): void {
-    this.updateWindowSize(widthVp, this.shellStore.windowHeightVp);
   }
 
   public updateSafeArea(
@@ -4212,17 +4057,6 @@ export class OrbitHarmonyStore {
     this.prefsStore.flushNow();
   }
 
-  public onAppBackground(): void {
-    this.flushArkTsBackgroundState();
-    if (this.bridge !== null) {
-      try {
-        this.bridge.onAppBackground();
-      } catch (err) {
-        orbitLogWarn('OrbitStore', 'onAppBackground failed', err as Object);
-      }
-    }
-  }
-
   public async onAppBackgroundAsync(): Promise<void> {
     this.flushArkTsBackgroundState();
     if (this.bridge !== null) {
@@ -4236,16 +4070,6 @@ export class OrbitHarmonyStore {
 
   public setNetworkOffline(offline: boolean): void {
     this.isNetworkOffline = offline;
-  }
-
-  public onNetworkChanged(): void {
-    if (this.bridge !== null) {
-      try {
-        this.bridge.onNetworkChanged();
-      } catch (err) {
-        orbitLogWarn('OrbitStore', 'onNetworkChanged failed', err as Object);
-      }
-    }
   }
 
   public onNetworkStateChanged(isOnline: boolean, isCellular: boolean): void {
@@ -6755,10 +6579,6 @@ export class OrbitHarmonyStore {
     }
   }
 
-  public describeToolStepFallback(item: TimelineItemDto): ToolStepDescriptorDto | null {
-    return item.step_descriptor ?? null;
-  }
-
   // Pairing, Host Configuration & Projects
 
   public pairHost(uri: string): boolean {
@@ -6794,22 +6614,6 @@ export class OrbitHarmonyStore {
       );
       this.triggerHapticPreset('warning');
       return false;
-    }
-  }
-
-  public discoverAndPairLocalDaemon(): void {
-    if (this.bridge === null) {
-      return;
-    }
-    try {
-      const uri = this.bridge.discoverLocalDaemonUri();
-      if (uri !== null && uri.length > 0) {
-        this.pairHost(uri);
-      } else {
-        this.showToast('No local daemon found on loopback', false);
-      }
-    } catch (e) {
-      this.showToast((e as Error).message, true);
     }
   }
 
@@ -6910,14 +6714,6 @@ export class OrbitHarmonyStore {
     } catch (_e) {
       // Best-effort silent refresh for settings scope.
     }
-  }
-
-  public refreshActiveQuotas(): void {
-    if (this.bridge === null || this.selectedHostId.length === 0) {
-      return;
-    }
-    this.bridge.refreshQuotas(this.selectedHostId);
-    this.reloadHost(this.selectedHostId);
   }
 
   public refreshModelsAndQuotas(forceModels: boolean = true): void {
@@ -7370,15 +7166,6 @@ export class OrbitHarmonyStore {
     }
   }
 
-  public openContextPicker(): void {
-    if (this.bridge !== null && this.selectedHostId.length > 0) {
-      this.bridge.fetchWorkspaceFiles(this.selectedHostId, this.activeCwd);
-      this.reloadWorkspaceFiles();
-    }
-    this.showContextPickerSheet = true;
-    this.triggerHapticPreset('selection');
-  }
-
   private addUniqueComposerBadge(kind: string, label: string): void {
     for (let i = 0; i < this.composerBadges.length; i++) {
       if (this.composerBadges[i].label === label) {
@@ -7595,19 +7382,6 @@ export class OrbitHarmonyStore {
     }
   }
 
-  public attachInlineMention(candidate: MentionCandidateDto, strippedText: string): void {
-    this.composerText = strippedText;
-    if (candidate.kind === 'git_diff' || candidate.kind === 'diff') {
-      this.attachWorkingTreeDiffBadge();
-    } else if (candidate.kind === 'staged') {
-      this.attachStagedDiffBadge();
-    } else if (candidate.kind === 'terminal') {
-      this.attachTerminalOutputBadge();
-    } else if (candidate.kind === 'file' && candidate.file_path.length > 0) {
-      this.attachFileBadge(candidate.file_path);
-    }
-  }
-
   public registerInlineMention(
     token: string,
     kind: string,
@@ -7649,15 +7423,6 @@ export class OrbitHarmonyStore {
       this.activeSlashDirective = '';
       this.triggerHapticPreset('selection');
     }
-  }
-
-  public applyQuickWorkflow(slash: string): void {
-    const clean = slash.trim().toLowerCase();
-    if (clean === '/compact') {
-      this.submitSlashCompact('');
-      return;
-    }
-    this.setSlashDirective(clean);
   }
 
   private getLastAssistantReplyText(): string {
@@ -7991,10 +7756,6 @@ export class OrbitHarmonyStore {
 
   public activeComposerDraftScopeKey(): string {
     return `${this.selectedHostId}::${this.isNewSessionDraft ? '__draft__' : this.selectedAgentId}`;
-  }
-
-  public currentComposerAttachmentGeneration(): number {
-    return this.composerAttachmentGeneration;
   }
 
   public getComposerAttachmentGeneration(): number {
@@ -8563,14 +8324,6 @@ export class OrbitHarmonyStore {
     this.triggerHapticPreset('selection');
   }
 
-  public cycleSessionMode(): void {
-    const order: string[] = ['default', 'auto', 'accept_edits', 'full_access'];
-    const normalized = normalizeModeSlug(this.composerMode);
-    const curIdx = order.indexOf(normalized);
-    const nextMode = curIdx >= 0 ? order[(curIdx + 1) % order.length] : 'accept_edits';
-    this.setSessionMode(nextMode);
-  }
-
   private resolveCatalogFromHostDetail(
     detail: HostDetailDto | null,
     provider: string,
@@ -8771,29 +8524,6 @@ export class OrbitHarmonyStore {
       orbitLogWarn('OrbitStore', 'resolveModelSelectionJson failed', err as Object);
       return null;
     }
-  }
-
-  public effortDescriptionText(effort: string): string {
-    const clean = effort.trim();
-    if (clean.length === 0) {
-      return '';
-    }
-    const cached = this.effortDescriptionCache.get(clean);
-    if (cached !== undefined) {
-      return cached;
-    }
-    if (this.bridge !== null) {
-      try {
-        const desc = this.bridge.defaultEffortDescription(clean);
-        if (this.effortDescriptionCache.size < 32) {
-          this.effortDescriptionCache.set(clean, desc);
-        }
-        return desc;
-      } catch (err) {
-        orbitLogWarn('OrbitStore', 'defaultEffortDescription failed', err as Object);
-      }
-    }
-    return formatEffortLabel(clean);
   }
 
   public resolveDefaultModelAndEffort(
@@ -9030,10 +8760,6 @@ export class OrbitHarmonyStore {
     this.triggerHapticPreset('selection');
   }
 
-  public setComposerProvider(provider: string): void {
-    this.switchDraftProvider(provider);
-  }
-
   public setComposerModel(modelId: string, hostId?: string): void {
     if (hostId !== undefined && hostId.trim().length > 0 && hostId.trim() !== this.selectedHostId.trim()) {
       this.setHostDefaultModel(hostId, modelId);
@@ -9120,10 +8846,6 @@ export class OrbitHarmonyStore {
     }
   }
 
-  public refreshActiveModels(forceRefresh: boolean = true): void {
-    this.refreshModelsAndQuotas(forceRefresh);
-  }
-
   public hostDetailFor(hostId: string): HostDetailDto | null {
     const clean = hostId.trim();
     if (clean.length === 0) {
@@ -9137,10 +8859,6 @@ export class OrbitHarmonyStore {
 
   public selectEffort(effort: string): void {
     this.applyProviderModelEffort(this.composerProvider, this.composerModel, effort);
-  }
-
-  public applyModelSelection(modelId: string, effort: string): void {
-    this.applyProviderModelEffort(this.composerProvider, modelId, effort);
   }
 
   public applyProviderModelEffort(
@@ -9213,33 +8931,6 @@ export class OrbitHarmonyStore {
       }
     }
     this.triggerHapticPreset('action');
-  }
-
-  private currentModelTriggerSelection(): LocalModelTriggerSelection {
-    return resolveLocalModelTriggerSelection(
-      this.composerProvider,
-      this.modelsForProvider(this.composerProvider, true),
-      this.catalogForProvider(this.composerProvider, true),
-      this.composerModel,
-      this.composerEffort,
-      'Default'
-    );
-  }
-
-  public currentModelDisplayLabel(): string {
-    return this.currentModelTriggerSelection().modelLabel;
-  }
-
-  public currentEffortDisplayLabel(): string {
-    return this.currentModelTriggerSelection().effortLabel;
-  }
-
-  public currentModelPillLabel(): string {
-    return this.currentModelTriggerSelection().pillLabel;
-  }
-
-  public currentModePillLabel(): string {
-    return formatModeLabel(this.composerMode);
   }
 
   public modelsForProvider(
@@ -10560,11 +10251,6 @@ export class OrbitHarmonyStore {
     this.triggerHapticPreset('success');
   }
 
-  public submitComposerPrompt(overridePrompt?: string, isVoice: boolean = false): void {
-    const effectiveVoice = isVoice || (overridePrompt === undefined && this.composerHasVoiceOrigin);
-    this.submitComposerWithBehavior(this.activeTurnSendBehavior, overridePrompt, effectiveVoice);
-  }
-
   private dispatchIdlePrompt(overridePrompt?: string): void {
     const rawInput = (overridePrompt !== undefined ? overridePrompt : this.composerText).trim();
     if (overridePrompt === undefined && !this.hasComposerDraftContent()) {
@@ -11187,23 +10873,6 @@ export class OrbitHarmonyStore {
     }
   }
 
-  public pullRefreshStage(): void {
-    this.triggerHaptic('selection');
-    if (this.bridge === null) {
-      return;
-    }
-    this.reloadFleet();
-    if (this.selectedHostId.length > 0) {
-      const hostState = this.resolveHostConnectionState(this.selectedHostId);
-      this.dispatchStagePullRefresh(this.selectedHostId, this.selectedAgentId, hostState);
-      this.reloadHost(this.selectedHostId);
-      if (this.selectedAgentId.length > 0 && !this.isNewSessionDraft) {
-        this.reloadStage();
-      }
-      this.reloadWorkspaceFiles();
-    }
-  }
-
   public pullRefreshGitReview(): void {
     this.triggerHapticPreset('action');
     const targetHost = this.resolvedDiffHostId();
@@ -11279,24 +10948,6 @@ export class OrbitHarmonyStore {
       orbitLogWarn('OrbitStore', 'archiveSession failed', err as Object);
       this.showToast('Failed to archive session', true);
       return false;
-    }
-  }
-
-  public detachSession(agentId: string, hostIdOverride?: string): void {
-    const targetHost = (hostIdOverride !== undefined && hostIdOverride.trim().length > 0)
-      ? hostIdOverride.trim()
-      : this.selectedHostId;
-    if (this.bridge === null || targetHost.length === 0 || agentId.length === 0) {
-      return;
-    }
-    try {
-      this.bridge.detachAgent(targetHost, agentId);
-      this.reloadHost(targetHost);
-      this.showToastResource($r('app.string.header_subagent_detached'), false);
-      this.triggerHapticPreset('selection');
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'detachSession failed', err as Object);
-      this.showToast((err as Error).message || 'Failed to detach subagent', true);
     }
   }
 
@@ -11704,12 +11355,6 @@ export class OrbitHarmonyStore {
     this.triggerHapticPreset('selection');
   }
 
-  public setGitStagedMode(staged: boolean): void {
-    this.gitStagedMode = staged;
-    this.refreshGitReview(staged, this.gitSelectedPath.length > 0 ? this.gitSelectedPath : null);
-    this.triggerHapticPreset('selection');
-  }
-
   public selectGitFileFilter(path: string): void {
     this.gitSelectedPath = path;
     this.refreshGitReview(this.gitStagedMode, path.length > 0 ? path : null);
@@ -11884,14 +11529,6 @@ export class OrbitHarmonyStore {
     }
   }
 
-  public activeTerminalCount(): number {
-    return this.currentHostDetail !== null ? this.currentHostDetail.terminals.length : 0;
-  }
-
-  public openFullGitDiffSheet(): void {
-    this.openGitInspector();
-  }
-
   // Detached PTY Multi-Terminal Operations
 
   public inspectGitDiffForCwd(cwd: string, hostIdOverride?: string): void {
@@ -11956,84 +11593,6 @@ export class OrbitHarmonyStore {
     this.triggerHapticPreset('action');
   }
 
-  public openPtyTerminal(): void {
-    this.openSidePanelToolTab('terminal', null, 'user');
-    if (this.bridge !== null && this.selectedHostId.length > 0) {
-      const detail = this.currentHostDetail;
-      if (detail === null || detail.terminals.length === 0) {
-        this.startNewTerminal();
-      } else if (detail.active_terminal_id === null && detail.terminals.length > 0) {
-        this.attachTerminal(detail.terminals[0].terminal_id, 1);
-      } else {
-        this.reloadTerminal();
-      }
-    }
-    this.triggerHapticPreset('action');
-  }
-
-  public startNewTerminal(): void {
-    if (this.bridge === null || this.selectedHostId.length === 0) {
-      return;
-    }
-    try {
-      this.bridge.startTerminal(
-        this.selectedHostId,
-        this.activeCwd,
-        this.terminalCols,
-        this.terminalGridRows
-      );
-      this.triggerHapticPreset('action');
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'startNewTerminal failed', err as Object);
-      this.showToast('Failed to start terminal', true);
-    }
-  }
-
-  public attachTerminal(terminalId: string, slot: number = 1): void {
-    if (this.bridge === null || this.selectedHostId.length === 0 || terminalId.length === 0) {
-      return;
-    }
-    try {
-      this.bridge.attachTerminal(this.selectedHostId, terminalId, Math.max(1, slot));
-      this.reloadHost(this.selectedHostId);
-      this.reloadTerminal();
-      this.triggerHapticPreset('selection');
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'attachTerminal failed', err as Object);
-    }
-  }
-
-  public killTerminal(terminalId: string): void {
-    if (this.bridge === null || this.selectedHostId.length === 0 || terminalId.length === 0) {
-      return;
-    }
-    try {
-      this.bridge.killTerminal(this.selectedHostId, terminalId);
-      this.reloadHost(this.selectedHostId);
-      this.triggerHapticPreset('action');
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'killTerminal failed', err as Object);
-    }
-  }
-
-  public resizeTerminalIfChanged(cols: number, rows: number): void {
-    const clampedCols = Math.max(32, Math.min(240, cols));
-    const clampedRows = Math.max(8, Math.min(100, rows));
-    if (clampedCols === this.terminalCols && clampedRows === this.terminalGridRows) {
-      return;
-    }
-    this.terminalCols = clampedCols;
-    this.terminalGridRows = clampedRows;
-    if (this.bridge !== null && this.selectedHostId.length > 0) {
-      try {
-        this.bridge.resizeTerminal(this.selectedHostId, clampedCols, clampedRows);
-        this.reloadTerminal();
-      } catch (err) {
-        orbitLogWarn('OrbitStore', 'resizeTerminal failed', err as Object);
-      }
-    }
-  }
-
   public reloadTerminal(): void {
     if (this.bridge === null || this.selectedHostId.length === 0) {
       return;
@@ -12048,112 +11607,6 @@ export class OrbitHarmonyStore {
       }
     } catch (err) {
       orbitLogWarn('OrbitStore', 'reloadTerminal failed', err as Object);
-    }
-  }
-
-  public extractVisibleTerminalSnapshot(): string {
-    if (this.terminalRows.length === 0) {
-      this.reloadTerminal();
-    }
-    if (this.terminalRows.length === 0) {
-      return '';
-    }
-    const lines: string[] = [];
-    for (let i = 0; i < this.terminalRows.length; i++) {
-      const row = this.terminalRows[i];
-      let text = '';
-      for (let j = 0; j < row.spans.length; j++) {
-        text += row.spans[j].text;
-      }
-      lines.push(text.replace(/\s+$/, ''));
-    }
-    while (lines.length > 0 && lines[lines.length - 1].length === 0) {
-      lines.pop();
-    }
-    return lines.join('\n').trim();
-  }
-
-  public copyTerminalSnapshot(): void {
-    const snapshot = this.extractVisibleTerminalSnapshot();
-    if (snapshot.length === 0) {
-      this.showToast('Terminal output is empty', false);
-      this.triggerHapticPreset('selection');
-      return;
-    }
-    this.copyToClipboard(snapshot, 'Copied terminal output');
-  }
-
-  public quoteTerminalIntoComposer(): void {
-    this.attachTerminalOutputBadge();
-    this.showPtySheet = false;
-    this.showToast('Attached @terminal to composer', false);
-  }
-
-  private encodeCtrlByte(ch: string): string | null {
-    if (ch.length !== 1) {
-      return null;
-    }
-    const upper = ch.toUpperCase().charCodeAt(0);
-    if (upper >= 64 && upper <= 95) {
-      return String.fromCharCode(upper - 64);
-    }
-    if (ch === ' ') {
-      return '\x00';
-    }
-    if (ch === '/') {
-      return '\x1f';
-    }
-    if (ch === '?') {
-      return '\x7f';
-    }
-    return null;
-  }
-
-  public sendTerminalKeys(rawKeys: string): void {
-    this.sendTerminalRawUtf8(rawKeys);
-  }
-
-  public sendTerminalRawUtf8(rawKeys: string): void {
-    if (this.bridge === null || this.selectedHostId.length === 0 || rawKeys.length === 0) {
-      return;
-    }
-    let out = rawKeys;
-    const ctrlArmed = this.ctrlSticky;
-    const altArmed = this.altSticky;
-    if (ctrlArmed) {
-      const ctrlSeq = this.encodeCtrlByte(rawKeys);
-      if (ctrlSeq !== null) {
-        out = ctrlSeq;
-      }
-      this.ctrlSticky = false;
-    }
-    if (altArmed) {
-      out = `\x1b${out}`;
-      this.altSticky = false;
-    }
-    try {
-      const slot = this.currentHostDetail !== null && this.currentHostDetail.active_terminal_slot > 0
-        ? this.currentHostDetail.active_terminal_slot
-        : 1;
-      const encoder = new util.TextEncoder();
-      const bytes = encoder.encodeInto(out);
-      this.bridge.sendTerminalBytes(this.selectedHostId, slot, bytes);
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'sendTerminalRawUtf8 failed', err as Object);
-    }
-  }
-
-  public sendTerminalRawBytes(bytes: Uint8Array): void {
-    if (this.bridge === null || this.selectedHostId.length === 0 || bytes.length === 0) {
-      return;
-    }
-    try {
-      const slot = this.currentHostDetail !== null && this.currentHostDetail.active_terminal_slot > 0
-        ? this.currentHostDetail.active_terminal_slot
-        : 1;
-      this.bridge.sendTerminalBytes(this.selectedHostId, slot, bytes);
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'sendTerminalRawBytes failed', err as Object);
     }
   }
 
@@ -12221,32 +11674,8 @@ export class OrbitHarmonyStore {
     }
   }
 
-  public buildSideQuestionContext(maxChars: number = 4000): string {
-    if (this.bridge === null || this.selectedHostId.length === 0 || this.selectedAgentId.length === 0) {
-      return '';
-    }
-    try {
-      return this.bridge.buildSideQuestionContext(this.selectedHostId, this.selectedAgentId, maxChars);
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'buildSideQuestionContext failed', err as Object);
-      return '';
-    }
-  }
-
   public askSideQuestion(question: string, _contextSummary?: string): string {
     return this.submitBtwFromComposer(question);
-  }
-
-  public detectDiagramKind(language: string, source: string): string | null {
-    if (this.bridge === null) {
-      return null;
-    }
-    try {
-      return this.bridge.detectDiagramKind(language, source);
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'detectDiagramKind failed', err as Object);
-      return null;
-    }
   }
 
   public async renderDiagram(
@@ -12313,10 +11742,6 @@ export class OrbitHarmonyStore {
     this.triggerHapticPreset('selection');
   }
 
-  public async forkCurrentSession(useWorktree: boolean): Promise<void> {
-    await this.forkCurrentSessionAtSeq(null, useWorktree);
-  }
-
   public async forkCurrentSessionAtSeq(
     upToSeq: number | null,
     useWorktree: boolean,
@@ -12375,43 +11800,6 @@ export class OrbitHarmonyStore {
     }
   }
 
-  public exportCurrentSessionMarkdown(): void {
-    if (
-      this.bridge === null ||
-      this.selectedHostId.length === 0 ||
-      this.selectedAgentId.length === 0 ||
-      this.isNewSessionDraft
-    ) {
-      this.showToast('Open a conversation to export', true);
-      return;
-    }
-    const opts: ExportOptionsDto = {
-      format: 'markdown',
-      include_thinking: false,
-      include_tool_calls: true,
-      include_timestamps: true
-    };
-    try {
-      const json = this.bridge.exportAgentTranscriptJson(
-        this.selectedHostId,
-        this.selectedAgentId,
-        JSON.stringify(opts)
-      );
-      const exported = JSON.parse(json) as ExportedTranscriptDto;
-      if (exported.content.length === 0) {
-        this.showToast('Nothing to export yet', false);
-        return;
-      }
-      this.copyToClipboard(
-        exported.content,
-        $r('app.string.header_copied_transcript')
-      );
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'exportAgentTranscriptJson failed', err as Object);
-      this.showToast((err as Error).message || 'Export failed', true);
-    }
-  }
-
   // 2. Side Question (`/btw`) Sheet
 
   public openSideQuestionSheet(): void {
@@ -12420,15 +11808,6 @@ export class OrbitHarmonyStore {
     }
     this.openSidePanelToolTab('side_question', null, 'user');
     this.triggerHapticPreset('selection');
-  }
-
-  public clearSideQuestion(): void {
-    this.sideQuestionGen += 1;
-    this.sideQuestionActive = false;
-    this.sideQuestionStreaming = false;
-    this.sideQuestionPrompt = '';
-    this.sideQuestionAnswer = '';
-    this.sideQuestionError = '';
   }
 
   // 3. Archived Sessions
@@ -12552,24 +11931,6 @@ export class OrbitHarmonyStore {
     return count;
   }
 
-  public archivedAgents(): AgentCardDto[] {
-    const detail = this.currentHostDetail;
-    if (detail === null) {
-      return [];
-    }
-    const result: AgentCardDto[] = [];
-    for (let i = 0; i < detail.agents.length; i++) {
-      const ag = detail.agents[i];
-      const hasArchivedTs = ag.archived_at_rfc3339 !== undefined &&
-        ag.archived_at_rfc3339 !== null &&
-        ag.archived_at_rfc3339.length > 0;
-      if (hasArchivedTs || ag.status.state === 'closed') {
-        result.push(ag);
-      }
-    }
-    return result;
-  }
-
   public async refreshAllHostsForArchivedAsync(): Promise<void> {
     if (this.bridge === null) {
       return;
@@ -12621,27 +11982,6 @@ export class OrbitHarmonyStore {
       this.showToastResource($r('app.string.archived_toast_restore_failed'), true);
       return false;
     }
-  }
-
-  public restoreAndOpenArchivedSession(agentId: string, hostIdOverride?: string): boolean {
-    const targetHost = (hostIdOverride !== undefined && hostIdOverride.trim().length > 0)
-      ? hostIdOverride.trim()
-      : this.selectedHostId;
-    const ok = this.unarchiveSession(agentId, targetHost, false);
-    if (!ok) {
-      return false;
-    }
-    if (
-      this.shellStore.isModalKindOpen('archived') ||
-      this.shellStore.isModalKindOpen('host_settings')
-    ) {
-      this.shellStore.closeModal();
-    }
-    if (this.shellStore.breakpoint === 'sm') {
-      this.sidebarOpen = false;
-    }
-    this.selectAgentOnHost(targetHost, agentId, true);
-    return true;
   }
 
   public deleteSessionPermanently(
@@ -12747,39 +12087,6 @@ export class OrbitHarmonyStore {
     return '';
   }
 
-  public activeWorkspaceInfo(): WorkspaceDto | null {
-    const wsId = this.activeWorkspaceId();
-    const detail = this.currentHostDetail;
-    if (detail === null || wsId.length === 0) {
-      return null;
-    }
-    for (let i = 0; i < detail.workspaces.length; i++) {
-      if (detail.workspaces[i].workspace_id === wsId) {
-        return detail.workspaces[i];
-      }
-    }
-    return null;
-  }
-
-  public activeWorkspacePeers(): AgentCardDto[] {
-    const wsId = this.activeWorkspaceId();
-    const detail = this.currentHostDetail;
-    if (detail === null || wsId.length === 0) {
-      return [];
-    }
-    const peers: AgentCardDto[] = [];
-    for (let i = 0; i < detail.agents.length; i++) {
-      const ag = detail.agents[i];
-      const archived = ag.archived_at_rfc3339 !== undefined &&
-        ag.archived_at_rfc3339 !== null &&
-        ag.archived_at_rfc3339.length > 0;
-      if (ag.workspace_id === wsId && !archived && ag.status.state !== 'closed') {
-        peers.push(ag);
-      }
-    }
-    return peers;
-  }
-
   private resetWorkspaceBoardState(): void {
     this.workspaceBoardContent = '';
     this.workspaceBoardRevision = 0;
@@ -12813,14 +12120,6 @@ export class OrbitHarmonyStore {
     }
   }
 
-  public openWorkspaceBoard(): void {
-    if (this.shellStore.breakpoint === 'sm') {
-      this.sidebarOpen = false;
-    }
-    this.openSidePanelToolTab('board', null, 'user');
-    this.triggerHapticPreset('selection');
-  }
-
   public refreshWorkspaceBoard(): void {
     const wsId = this.activeWorkspaceId();
     if (this.bridge === null || this.selectedHostId.length === 0 || wsId.length === 0) {
@@ -12847,30 +12146,6 @@ export class OrbitHarmonyStore {
       this.workspaceEvents = JSON.parse(eventsJson) as WorkspaceEventRecordDto[];
     } catch (err) {
       orbitLogWarn('OrbitStore', 'refreshWorkspaceBoard failed', err as Object);
-    }
-  }
-
-  public saveWorkspaceBoard(content: string): void {
-    const wsId = this.activeWorkspaceId();
-    if (this.bridge === null || this.selectedHostId.length === 0 || wsId.length === 0) {
-      this.showToast('No active workspace selected', true);
-      return;
-    }
-    try {
-      this.bridge.updateWorkspaceBoard(
-        this.selectedHostId,
-        wsId,
-        content,
-        null,
-        'harmony-user'
-      );
-      this.workspaceBoardContent = content;
-      this.workspaceBoardRevision += 1;
-      this.showToast('Saved BOARD.md', false);
-      this.triggerHapticPreset('success');
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'saveWorkspaceBoard failed', err as Object);
-      this.showToast('Failed to save BOARD.md', true);
     }
   }
 
@@ -12904,48 +12179,6 @@ export class OrbitHarmonyStore {
       this.panelDataRevision += 1;
     } catch (err) {
       orbitLogWarn('OrbitStore', 'resolveWorkspaceConflict failed', err as Object);
-    }
-  }
-
-  public spawnWorkspacePeer(handle: string, prompt: string, provider: string): boolean {
-    const wsId = this.activeWorkspaceId();
-    const cleanPrompt = prompt.trim();
-    if (
-      this.bridge === null ||
-      this.selectedHostId.length === 0 ||
-      wsId.length === 0 ||
-      cleanPrompt.length === 0
-    ) {
-      this.showToast(wsId.length === 0 ? 'No active workspace selected' : 'Enter a prompt to spawn a peer', true);
-      return false;
-    }
-    const cleanHandle = handle.trim();
-    const req: SpawnWorkspacePeerRequestDto = {
-      host_id: this.selectedHostId,
-      workspace_id: wsId,
-      cwd: this.activeCwd,
-      provider: provider.length > 0 ? provider : this.composerProvider,
-      model: null,
-      effort: null,
-      mode: this.resolveInheritedNonPlanMode(),
-      initial_prompt: cleanPrompt,
-      handle: cleanHandle.length > 0 ? cleanHandle : null
-    };
-    try {
-      const optId = this.bridge.spawnWorkspacePeerJson(JSON.stringify(req));
-      this.reloadHost(this.selectedHostId);
-      if (optId.length > 0) {
-        this.showToast(
-          cleanHandle.length > 0 ? `Spawned @${cleanHandle}` : 'Spawned workspace peer',
-          false
-        );
-      }
-      this.triggerHapticPreset('success');
-      return true;
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'spawnWorkspacePeer failed', err as Object);
-      this.showToast((err as Error).message || 'Failed to spawn peer', true);
-      return false;
     }
   }
 
@@ -13062,51 +12295,6 @@ export class OrbitHarmonyStore {
     this.automationsLoading = false;
   }
 
-  public createSchedule(
-    name: string,
-    cronExpr: string,
-    prompt: string,
-    provider: string,
-    useWorktree: boolean
-  ): boolean {
-    if (this.bridge === null || this.selectedHostId.length === 0) {
-      this.showToast('Select a host first', true);
-      return false;
-    }
-    const cleanName = name.trim();
-    const cleanCron = cronExpr.trim();
-    const cleanPrompt = prompt.trim();
-    if (cleanName.length === 0 || cleanCron.length === 0 || cleanPrompt.length === 0) {
-      this.showToast('Name, cron expression, and prompt are required', true);
-      return false;
-    }
-    const payload: CreateSchedulePayloadDto = {
-      host_id: this.selectedHostId,
-      name: cleanName,
-      cron_expr: cleanCron,
-      prompt: cleanPrompt,
-      cwd: this.activeCwd,
-      provider: provider.length > 0 ? provider : this.composerProvider,
-      model: this.composerModel.trim().length > 0 ? this.composerModel.trim() : null,
-      effort: this.composerEffort.trim().length > 0 ? this.composerEffort.trim() : null,
-      mode: this.resolveInheritedNonPlanMode(),
-      worktree: useWorktree,
-      archive_on_finish: true,
-      max_runs: null
-    };
-    try {
-      this.bridge.createScheduleJson(JSON.stringify(payload));
-      this.showToast(`Created schedule "${cleanName}"`, false);
-      this.bridge.refreshHost(this.selectedHostId);
-      this.triggerHapticPreset('success');
-      return true;
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'createScheduleJson failed', err as Object);
-      this.showToast((err as Error).message || 'Failed to create schedule', true);
-      return false;
-    }
-  }
-
   public pauseSchedule(scheduleId: string): void {
     if (this.bridge === null || this.selectedHostId.length === 0 || scheduleId.length === 0) {
       return;
@@ -13132,20 +12320,6 @@ export class OrbitHarmonyStore {
     } catch (err) {
       orbitLogWarn('OrbitStore', 'resumeSchedule failed', err as Object);
       this.showToast((err as Error).message || 'Failed to resume schedule', true);
-    }
-  }
-
-  public runScheduleOnce(scheduleId: string): void {
-    if (this.bridge === null || this.selectedHostId.length === 0 || scheduleId.length === 0) {
-      return;
-    }
-    try {
-      this.bridge.runScheduleOnce(this.selectedHostId, scheduleId);
-      this.showToast('Triggered schedule run', false);
-      this.triggerHapticPreset('action');
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'runScheduleOnce failed', err as Object);
-      this.showToast((err as Error).message || 'Failed to trigger schedule', true);
     }
   }
 
@@ -13190,27 +12364,6 @@ export class OrbitHarmonyStore {
       orbitLogWarn('OrbitStore', 'cancelConditionalTimer failed', err as Object);
       if (this.selectedHostId === hostId) {
         this.showToast((err as Error).message || 'Failed to cancel timer', true);
-      }
-    }
-  }
-
-  public async fireConditionalTimerNow(timerId: string): Promise<void> {
-    if (this.bridge === null || this.selectedHostId.length === 0 || timerId.length === 0) {
-      return;
-    }
-    const hostId = this.selectedHostId;
-    try {
-      await this.bridge.fireConditionalTimerNowJson(hostId, timerId);
-      if (this.selectedHostId !== hostId) {
-        return;
-      }
-      this.showToast('Timer fired', false);
-      this.triggerHapticPreset('action');
-      await this.refreshAutomations();
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'fireConditionalTimerNow failed', err as Object);
-      if (this.selectedHostId === hostId) {
-        this.showToast((err as Error).message || 'Failed to fire timer', true);
       }
     }
   }
@@ -13293,74 +12446,6 @@ export class OrbitHarmonyStore {
     }
   }
 
-  public async stopMonitorWatch(monitorId: string): Promise<void> {
-    if (this.bridge === null || this.selectedHostId.length === 0 || monitorId.length === 0) {
-      return;
-    }
-    const hostId = this.selectedHostId;
-    const req: StopMonitorWatchRequestDto = {
-      host_id: hostId,
-      monitor_id: monitorId
-    };
-    try {
-      const json = await this.bridge.stopMonitorWatchJson(JSON.stringify(req));
-      if (this.selectedHostId !== hostId) {
-        return;
-      }
-      const updated = JSON.parse(json) as MonitorWatchRecordDto;
-      const next: MonitorWatchRecordDto[] = [];
-      for (let i = 0; i < this.monitorWatches.length; i++) {
-        if (this.monitorWatches[i].monitor_id === updated.monitor_id) {
-          next.push(updated);
-        } else {
-          next.push(this.monitorWatches[i]);
-        }
-      }
-      this.monitorWatches = next;
-      this.showToast('Monitor stopped', false);
-      this.triggerHapticPreset('warning');
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'stopMonitorWatch failed', err as Object);
-      if (this.selectedHostId === hostId) {
-        this.showToast((err as Error).message || 'Failed to stop monitor', true);
-      }
-    }
-  }
-
-  public async cancelWorkflowRun(runId: string): Promise<void> {
-    if (this.bridge === null || this.selectedHostId.length === 0 || runId.length === 0) {
-      return;
-    }
-    const hostId = this.selectedHostId;
-    const req: CancelWorkflowRunRequestDto = {
-      host_id: hostId,
-      run_id: runId
-    };
-    try {
-      const json = await this.bridge.cancelWorkflowRunJson(JSON.stringify(req));
-      if (this.selectedHostId !== hostId) {
-        return;
-      }
-      const updated = JSON.parse(json) as WorkflowRunRecordDto;
-      const next: WorkflowRunRecordDto[] = [];
-      for (let i = 0; i < this.workflowRuns.length; i++) {
-        if (this.workflowRuns[i].run_id === updated.run_id) {
-          next.push(updated);
-        } else {
-          next.push(this.workflowRuns[i]);
-        }
-      }
-      this.workflowRuns = next;
-      this.showToast('Workflow canceled', false);
-      this.triggerHapticPreset('warning');
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'cancelWorkflowRun failed', err as Object);
-      if (this.selectedHostId === hostId) {
-        this.showToast((err as Error).message || 'Failed to cancel workflow', true);
-      }
-    }
-  }
-
   // 6. Cloud Sync (Orbit Cloud Sync E2EE) & 7. Push Kit (delegated to OrbitCloudSyncAndPushStore)
 
   public refreshCloudSyncStatus(): void {
@@ -13417,26 +12502,6 @@ export class OrbitHarmonyStore {
     return await this.cloudSyncStore.sendTestPushNotificationScoped(hostId);
   }
 
-  public async sendTestPushNotification(): Promise<void> {
-    const targetHost = this.selectedHostId.trim();
-    const originEpoch = this.hostSelectionEpoch;
-    if (this.bridge === null || targetHost.length === 0) {
-      this.showToastResource($r('app.string.toast_connect_host_first'), true);
-      return;
-    }
-    const res = await this.cloudSyncStore.sendTestPushNotificationScoped(targetHost);
-    if (this.selectedHostId.trim() !== targetHost || this.hostSelectionEpoch !== originEpoch) {
-      return;
-    }
-    if (res.ok) {
-      this.showToastResource($r('app.string.toast_test_push_sent'), false);
-      this.triggerHapticPreset('action');
-    } else {
-      this.showToastResource($r('app.string.toast_test_push_failed'), true, res.errorDetail);
-      this.triggerHapticPreset('warning');
-    }
-  }
-
   public async probeNotificationPermission(): Promise<void> {
     await this.cloudSyncStore.probeNotificationPermission();
   }
@@ -13445,24 +12510,7 @@ export class OrbitHarmonyStore {
     await this.cloudSyncStore.requestNotificationPermission(context);
   }
 
-  public async configurePushAndNotifications(context: common.Context | undefined): Promise<void> {
-    await this.cloudSyncStore.configurePushAndNotifications(context);
-  }
-
-  public async notifyDeepLinkForActiveSession(
-    context: common.Context | undefined,
-    title: string,
-    body: string
-  ): Promise<void> {
-    await this.cloudSyncStore.notifyDeepLinkForActiveSession(context, title, body, this.selectedAgentId);
-  }
-
   // 8. Global Personal Agent Briefing & Safe Batch Approval
-
-  public openGlobalOverview(): void {
-    this.navigationSeq += 1;
-    this.openPersonalAgentHome();
-  }
 
   public isCurrentSessionPersonalAgent(): boolean {
     if (this.isNewSessionDraft || this.showPersonalAgentSetup) {
@@ -13783,31 +12831,6 @@ export class OrbitHarmonyStore {
     }
   }
 
-  public submitPersonalAgentPrompt(promptText: string): void {
-    const clean = promptText.trim();
-    if (clean.length === 0) {
-      return;
-    }
-    // Route to configured Primary Personal Router when available
-    if (this.primaryRouterHostId.length > 0) {
-      const targetRouter = this.routerHosts.find(
-        (h: RouterHostCapabilitiesDto): boolean => h.host_id === this.primaryRouterHostId
-      );
-      if (targetRouter !== undefined && targetRouter.active_router_agent_id !== undefined &&
-        targetRouter.active_router_agent_id !== null && targetRouter.active_router_agent_id.length > 0) {
-        this.selectHostInternal(targetRouter.host_id, true, false);
-        this.selectAgent(targetRouter.active_router_agent_id);
-        this.composerText = clean;
-        this.submitComposerPrompt(clean);
-        return;
-      }
-    }
-    // Otherwise start a fresh conversation on the active host
-    this.startNewSessionDraft();
-    this.composerText = clean;
-    this.submitComposerPrompt(clean);
-  }
-
   // 9. Codex-Style Voice Dictation in Composer
 
   public startVoiceDictation(context: common.Context | undefined): void {
@@ -13908,28 +12931,6 @@ export class OrbitHarmonyStore {
       orbitLogWarn('OrbitStore', 'resolvePlanApprovalJson failed', err as Object);
       this.showToast((err as Error).message || 'Plan resolution failed', true);
       return false;
-    }
-  }
-
-  public interruptAndContinueCurrentAgent(hostIdOverride?: string, agentIdOverride?: string): void {
-    const targetHostId =
-      hostIdOverride !== undefined && hostIdOverride.trim().length > 0
-        ? hostIdOverride.trim()
-        : this.selectedHostId;
-    const targetAgentId =
-      agentIdOverride !== undefined && agentIdOverride.trim().length > 0
-        ? agentIdOverride.trim()
-        : this.selectedAgentId;
-    if (this.bridge === null || targetHostId.length === 0 || targetAgentId.length === 0) {
-      return;
-    }
-    try {
-      this.bridge.interruptAgentAndContinue(targetHostId, targetAgentId);
-      this.showToast('Interrupted & continuing turn', false);
-      this.triggerHapticPreset('success');
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'interruptAgentAndContinue failed', err as Object);
-      this.showToast((err as Error).message || 'Interrupt failed', true);
     }
   }
 
@@ -14100,10 +13101,6 @@ export class OrbitHarmonyStore {
 
   // 11. File Explorer & Code Viewer (Read / Edit / Create / Rename / Delete)
 
-  public getCachedWorkspaceFilesForActiveCwd(): string[] {
-    return this.getCachedWorkspaceFilesForScope(this.selectedHostId, this.activeCwd);
-  }
-
   public getCachedWorkspaceFilesForScope(hostId: string, cwd: string): string[] {
     const cleanHost = hostId.trim().length > 0 ? hostId.trim() : this.selectedHostId.trim();
     const cleanCwd = nonBlankPath(cwd).length > 0 ? nonBlankPath(cwd) : nonBlankPath(this.activeCwd);
@@ -14215,126 +13212,6 @@ export class OrbitHarmonyStore {
     }
   }
 
-  public async saveWorkspaceFile(path: string, content: string): Promise<boolean> {
-    if (this.bridge === null || this.selectedHostId.length === 0) {
-      return false;
-    }
-    if (this.inspectedFileView !== null && !isWorkspaceFileEditable(this.inspectedFileView)) {
-      this.showToast('This file is read-only, binary, or truncated', true);
-      return false;
-    }
-    this.fileExplorerBusy = true;
-    try {
-      const expectedEtag = this.inspectedFileView?.etag ?? null;
-      const outcome = await this.saveScopedWorkspaceFile(
-        this.selectedHostId,
-        this.activeCwd,
-        path,
-        content,
-        expectedEtag,
-        false
-      );
-      if (outcome.ok) {
-        await this.openWorkspaceFileInViewer(path);
-        return true;
-      }
-      return false;
-    } finally {
-      this.fileExplorerBusy = false;
-    }
-  }
-
-  public async createWorkspaceEntry(
-    path: string,
-    isDir: boolean,
-    initialContent: string | null
-  ): Promise<boolean> {
-    const clean = path.trim();
-    if (this.bridge === null || this.selectedHostId.length === 0 || clean.length === 0) {
-      return false;
-    }
-    this.fileExplorerBusy = true;
-    try {
-      const req: CreateWorkspaceEntryRequestDto = {
-        host_id: this.selectedHostId,
-        cwd: this.activeCwd,
-        path: clean,
-        is_dir: isDir,
-        initial_content: initialContent
-      };
-      await this.bridge.createWorkspaceEntryJson(JSON.stringify(req));
-      this.bridge?.fetchWorkspaceFiles(this.selectedHostId, this.activeCwd);
-      this.reloadWorkspaceFiles();
-      this.showToast(`Created ${basenameOfPath(clean)}`, false);
-      this.triggerHapticPreset('selection');
-      return true;
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'createWorkspaceEntryJson failed', err as Object);
-      this.showToast((err as Error).message || 'Create failed', true);
-      return false;
-    } finally {
-      this.fileExplorerBusy = false;
-    }
-  }
-
-  public async renameWorkspaceEntry(oldPath: string, newPath: string): Promise<boolean> {
-    const cleanNew = newPath.trim();
-    if (this.bridge === null || this.selectedHostId.length === 0 || cleanNew.length === 0) {
-      return false;
-    }
-    this.fileExplorerBusy = true;
-    try {
-      const req: RenameWorkspaceEntryRequestDto = {
-        host_id: this.selectedHostId,
-        cwd: this.activeCwd,
-        old_path: oldPath,
-        new_path: cleanNew
-      };
-      await this.bridge.renameWorkspaceEntryJson(JSON.stringify(req));
-      this.bridge?.fetchWorkspaceFiles(this.selectedHostId, this.activeCwd);
-      this.reloadWorkspaceFiles();
-      this.inspectedFilePath = cleanNew;
-      await this.openWorkspaceFileInViewer(cleanNew);
-      this.showToast(`Renamed to ${basenameOfPath(cleanNew)}`, false);
-      return true;
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'renameWorkspaceEntryJson failed', err as Object);
-      this.showToast((err as Error).message || 'Rename failed', true);
-      return false;
-    } finally {
-      this.fileExplorerBusy = false;
-    }
-  }
-
-  public async deleteWorkspaceEntry(path: string): Promise<boolean> {
-    if (this.bridge === null || this.selectedHostId.length === 0) {
-      return false;
-    }
-    this.fileExplorerBusy = true;
-    try {
-      const req: DeleteWorkspaceEntryRequestDto = {
-        host_id: this.selectedHostId,
-        cwd: this.activeCwd,
-        path: path
-      };
-      await this.bridge.deleteWorkspaceEntryJson(JSON.stringify(req));
-      if (this.inspectedFilePath === path) {
-        this.inspectedFilePath = '';
-        this.inspectedFileView = null;
-      }
-      this.bridge?.fetchWorkspaceFiles(this.selectedHostId, this.activeCwd);
-      this.reloadWorkspaceFiles();
-      this.showToast(`Deleted ${basenameOfPath(path)}`, false);
-      return true;
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'deleteWorkspaceEntryJson failed', err as Object);
-      this.showToast((err as Error).message || 'Delete failed', true);
-      return false;
-    } finally {
-      this.fileExplorerBusy = false;
-    }
-  }
-
   // 12. Git Write / Commit / PR / Stash / Conflicts / Rebase
 
   public async gitStagePaths(paths: string[], all: boolean): Promise<boolean> {
@@ -14355,280 +13232,6 @@ export class OrbitHarmonyStore {
     } catch (err) {
       orbitLogWarn('OrbitStore', 'gitStagePathsJson failed', err as Object);
       this.showToast((err as Error).message || 'Stage failed', true);
-      return false;
-    } finally {
-      this.gitWriteBusy = false;
-    }
-  }
-
-  public async gitUnstagePaths(paths: string[], all: boolean): Promise<boolean> {
-    const targetHost = this.resolvedDiffHostId();
-    const targetCwd = this.resolvedDiffCwd();
-    if (this.bridge === null || targetHost.length === 0) {
-      return false;
-    }
-    this.gitWriteBusy = true;
-    try {
-      await this.bridge.gitUnstagePathsJson(targetHost, targetCwd, paths, all);
-      if (this.isDiffTargetPinned || (this.selectedHostId === targetHost && cwdPathsEquivalent(this.activeCwd, targetCwd))) {
-        this.pullRefreshGitReview();
-      }
-      this.showToast(all ? 'Unstaged all changes' : 'Unstaged file', false);
-      this.triggerHapticPreset('selection');
-      return true;
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'gitUnstagePathsJson failed', err as Object);
-      this.showToast((err as Error).message || 'Unstage failed', true);
-      return false;
-    } finally {
-      this.gitWriteBusy = false;
-    }
-  }
-
-  public async gitGenerateCommitMessage(): Promise<string> {
-    const targetHost = this.resolvedDiffHostId();
-    const targetCwd = this.resolvedDiffCwd();
-    if (this.bridge === null || targetHost.length === 0) {
-      return '';
-    }
-    this.gitWriteBusy = true;
-    try {
-      const json = await this.bridge.gitGenerateCommitMessageJson(targetHost, targetCwd);
-      const parsed = JSON.parse(json) as GitGeneratedCommitMessageDto;
-      if (parsed.message !== undefined && parsed.message.trim().length > 0) {
-        return parsed.message.trim();
-      }
-      if (parsed.subject !== undefined && parsed.subject.trim().length > 0) {
-        const body = (parsed.body ?? '').trim();
-        return body.length > 0 ? `${parsed.subject.trim()}\n\n${body}` : parsed.subject.trim();
-      }
-      return '';
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'gitGenerateCommitMessageJson failed', err as Object);
-      this.showToast((err as Error).message || 'Unable to generate commit message', true);
-      return '';
-    } finally {
-      this.gitWriteBusy = false;
-    }
-  }
-
-  public async gitCommit(message: string, amend: boolean): Promise<boolean> {
-    const clean = message.trim();
-    const targetHost = this.resolvedDiffHostId();
-    const targetCwd = this.resolvedDiffCwd();
-    if (this.bridge === null || targetHost.length === 0 || clean.length === 0) {
-      return false;
-    }
-    this.gitWriteBusy = true;
-    try {
-      const json = await this.bridge.gitCommitJson(targetHost, targetCwd, clean, amend);
-      const res = JSON.parse(json) as GitCommitResultDto;
-      if (this.selectedHostId === targetHost && cwdPathsEquivalent(this.activeCwd, targetCwd)) {
-        this.pullRefreshGitReview();
-        this.refreshGitCollabStatus();
-      }
-      this.showToast(`Committed ${res.short_sha}`, false);
-      this.triggerHapticPreset('success');
-      return true;
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'gitCommitJson failed', err as Object);
-      this.showToast((err as Error).message || 'Commit failed', true);
-      return false;
-    } finally {
-      this.gitWriteBusy = false;
-    }
-  }
-
-  public async refreshGitCollabStatus(): Promise<void> {
-    const hid = this.resolvedDiffHostId();
-    if (this.bridge === null || hid.length === 0) {
-      return;
-    }
-    const cwd = this.resolvedDiffCwd();
-    this.gitCollabRequestSeq += 1;
-    const reqSeq = this.gitCollabRequestSeq;
-    const stillCurrent = (): boolean => isGitCollabResponseCurrent(
-      reqSeq,
-      this.gitCollabRequestSeq,
-      hid,
-      this.resolvedDiffHostId(),
-      cwd,
-      this.resolvedDiffCwd(),
-      this.resolveHostHomeDir(hid)
-    );
-    try {
-      const prJson = await this.bridge.gitPrStatusJson(hid, cwd);
-      if (!stillCurrent()) {
-        return;
-      }
-      this.gitPrStatus = JSON.parse(prJson) as GitPrStatusDto;
-    } catch (_e) {
-      if (!stillCurrent()) {
-        return;
-      }
-      this.gitPrStatus = null;
-    }
-    try {
-      const stashJson = await this.bridge.gitStashListJson(hid, cwd);
-      if (!stillCurrent()) {
-        return;
-      }
-      this.gitStashes = JSON.parse(stashJson) as GitStashEntryDto[];
-    } catch (_e) {
-      if (!stillCurrent()) {
-        return;
-      }
-      this.gitStashes = [];
-    }
-    try {
-      const confJson = await this.bridge.gitConflictsJson(hid, cwd);
-      if (!stillCurrent()) {
-        return;
-      }
-      this.gitConflicts = JSON.parse(confJson) as GitConflictEntryDto[];
-    } catch (_e) {
-      if (!stillCurrent()) {
-        return;
-      }
-      this.gitConflicts = [];
-    }
-    try {
-      const rebJson = await this.bridge.gitRebaseStatusJson(hid, cwd);
-      if (!stillCurrent()) {
-        return;
-      }
-      this.gitRebaseStatus = JSON.parse(rebJson) as GitRebaseStatusDto;
-    } catch (_e) {
-      if (!stillCurrent()) {
-        return;
-      }
-      this.gitRebaseStatus = null;
-    }
-  }
-
-  public async gitCreatePr(
-    title: string,
-    body: string,
-    base: string | null,
-    draft: boolean
-  ): Promise<GitCreatePrResultDto | null> {
-    const targetHost = this.resolvedDiffHostId();
-    const targetCwd = this.resolvedDiffCwd();
-    if (this.bridge === null || targetHost.length === 0 || title.trim().length === 0) {
-      return null;
-    }
-    this.gitWriteBusy = true;
-    try {
-      const json = await this.bridge.gitCreatePrJson(
-        targetHost,
-        targetCwd,
-        title.trim(),
-        body.trim(),
-        base !== null && base.trim().length > 0 ? base.trim() : null,
-        draft
-      );
-      const res = JSON.parse(json) as GitCreatePrResultDto;
-      if (this.selectedHostId === targetHost && cwdPathsEquivalent(this.activeCwd, targetCwd)) {
-        this.refreshGitCollabStatus();
-      }
-      this.showToast(`Created PR: ${res.title}`, false);
-      this.triggerHapticPreset('success');
-      return res;
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'gitCreatePrJson failed', err as Object);
-      this.showToast((err as Error).message || 'Create PR failed', true);
-      return null;
-    } finally {
-      this.gitWriteBusy = false;
-    }
-  }
-
-  public async gitSaveStash(message: string | null, includeUntracked: boolean): Promise<boolean> {
-    const targetHost = this.resolvedDiffHostId();
-    const targetCwd = this.resolvedDiffCwd();
-    if (this.bridge === null || targetHost.length === 0) {
-      return false;
-    }
-    this.gitWriteBusy = true;
-    try {
-      await this.bridge.gitStashSaveJson(targetHost, targetCwd, message, includeUntracked);
-      if (this.isDiffTargetPinned || (this.selectedHostId === targetHost && cwdPathsEquivalent(this.activeCwd, targetCwd))) {
-        this.pullRefreshGitReview();
-        this.refreshGitCollabStatus();
-      }
-      this.showToast('Saved working tree stash', false);
-      return true;
-    } catch (err) {
-      this.showToast((err as Error).message || 'Stash failed', true);
-      return false;
-    } finally {
-      this.gitWriteBusy = false;
-    }
-  }
-
-  public async gitPopStash(stashRef: string, expectedOid: string | null): Promise<boolean> {
-    const targetHost = this.resolvedDiffHostId();
-    const targetCwd = this.resolvedDiffCwd();
-    if (this.bridge === null || targetHost.length === 0) {
-      return false;
-    }
-    this.gitWriteBusy = true;
-    try {
-      await this.bridge.gitStashPopJson(targetHost, targetCwd, stashRef, expectedOid);
-      if (this.isDiffTargetPinned || (this.selectedHostId === targetHost && cwdPathsEquivalent(this.activeCwd, targetCwd))) {
-        this.pullRefreshGitReview();
-        this.refreshGitCollabStatus();
-      }
-      this.showToast(`Popped ${stashRef}`, false);
-      return true;
-    } catch (err) {
-      this.showToast((err as Error).message || 'Pop stash failed', true);
-      return false;
-    } finally {
-      this.gitWriteBusy = false;
-    }
-  }
-
-  public async gitRebaseContinue(): Promise<boolean> {
-    const targetHost = this.resolvedDiffHostId();
-    const targetCwd = this.resolvedDiffCwd();
-    if (this.bridge === null || targetHost.length === 0) {
-      return false;
-    }
-    this.gitWriteBusy = true;
-    try {
-      await this.bridge.gitRebaseContinueJson(targetHost, targetCwd);
-      if (this.isDiffTargetPinned || (this.selectedHostId === targetHost && cwdPathsEquivalent(this.activeCwd, targetCwd))) {
-        this.pullRefreshGitReview();
-        this.refreshGitCollabStatus();
-      }
-      this.showToast('Continued rebase', false);
-      return true;
-    } catch (err) {
-      this.showToast((err as Error).message || 'Rebase continue failed', true);
-      return false;
-    } finally {
-      this.gitWriteBusy = false;
-    }
-  }
-
-  public async gitRebaseAbort(): Promise<boolean> {
-    const targetHost = this.resolvedDiffHostId();
-    const targetCwd = this.resolvedDiffCwd();
-    if (this.bridge === null || targetHost.length === 0) {
-      return false;
-    }
-    this.gitWriteBusy = true;
-    try {
-      await this.bridge.gitRebaseAbortJson(targetHost, targetCwd);
-      if (this.isDiffTargetPinned || (this.selectedHostId === targetHost && cwdPathsEquivalent(this.activeCwd, targetCwd))) {
-        this.pullRefreshGitReview();
-        this.refreshGitCollabStatus();
-      }
-      this.showToast('Aborted rebase', false);
-      return true;
-    } catch (err) {
-      this.showToast((err as Error).message || 'Rebase abort failed', true);
       return false;
     } finally {
       this.gitWriteBusy = false;
@@ -14941,26 +13544,6 @@ export class OrbitHarmonyStore {
     }
   }
 
-  public async toggleMeshPeerEnabled(
-    ownerHostId: string,
-    registrationId: string,
-    label: string,
-    enabled: boolean
-  ): Promise<void> {
-    if (this.bridge === null) {
-      return;
-    }
-    try {
-      await this.bridge.updateMeshPeerJson(ownerHostId, registrationId, label, enabled);
-      await this.refreshRouterAndMesh();
-      this.showToast(enabled ? `Enabled ${label}` : `Paused ${label}`, false);
-      this.triggerHapticPreset('selection');
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'updateMeshPeerJson failed', err as Object);
-      this.showToast((err as Error).message || 'Failed to update mesh peer', true);
-    }
-  }
-
   // 15. Zero-Passphrase Cloud Sync + Device Link QR + GitHub Device Flow + Daemon Upgrade
 
   public exportCloudSyncDeviceLinkUri(): string {
@@ -14999,26 +13582,6 @@ export class OrbitHarmonyStore {
   }
 
   // 16. Automations Creation & Schedule Run History
-
-  public loadScheduleRuns(scheduleId: string): void {
-    if (this.bridge === null || this.selectedHostId.length === 0) {
-      return;
-    }
-    try {
-      this.bridge.fetchScheduleRuns(this.selectedHostId, scheduleId, 10);
-      const raw = this.bridge.scheduleRunsJson(this.selectedHostId, scheduleId);
-      const parsed = JSON.parse(raw) as ScheduleRunRecordDto[];
-      const next: Record<string, ScheduleRunRecordDto[]> = {};
-      const keys = Object.keys(this.scheduleRunsById);
-      for (let i = 0; i < keys.length; i++) {
-        next[keys[i]] = this.scheduleRunsById[keys[i]];
-      }
-      next[scheduleId] = parsed;
-      this.scheduleRunsById = next;
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'scheduleRunsJson failed', err as Object);
-    }
-  }
 
   public async createConditionalTimer(
     durationSeconds: number,
@@ -15059,156 +13622,6 @@ export class OrbitHarmonyStore {
     } catch (err) {
       orbitLogWarn('OrbitStore', 'createTimerJson failed', err as Object);
       this.showToast((err as Error).message || 'Failed to arm timer', true);
-      return false;
-    } finally {
-      this.automationsStore.inFlightAutomationOps.delete(opKey);
-    }
-  }
-
-  public async startGoalRun(
-    objective: string,
-    criteriaLines: string[],
-    verifyCmd: string | null,
-    maxIterations: number
-  ): Promise<boolean> {
-    const cleanObj = objective.trim();
-    if (
-      this.bridge === null ||
-      this.selectedHostId.length === 0 ||
-      this.selectedAgentId.length === 0 ||
-      cleanObj.length === 0
-    ) {
-      this.showToast('Select an active session to start a goal', true);
-      return false;
-    }
-    const targetHost = this.selectedHostId;
-    const targetAgent = this.selectedAgentId;
-    const opKey = `${targetHost}::goal_start::${targetAgent}`;
-    if (this.automationsStore.inFlightAutomationOps.has(opKey)) {
-      return false;
-    }
-    this.automationsStore.inFlightAutomationOps.add(opKey);
-    try {
-      const req: StartGoalRunRequestDto = {
-        host_id: targetHost,
-        agent_id: targetAgent,
-        objective: cleanObj,
-        criteria: criteriaLines,
-        verify_command: verifyCmd !== null && verifyCmd.trim().length > 0 ? verifyCmd.trim() : null,
-        max_iterations: Math.max(1, maxIterations),
-        max_duration_secs: 7200
-      };
-      await this.bridge.startGoalJson(JSON.stringify(req));
-      await this.refreshAutomations();
-      this.showToast('Goal loop started', false);
-      this.triggerHapticPreset('action');
-      return true;
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'startGoalJson failed', err as Object);
-      this.showToast((err as Error).message || 'Failed to start goal', true);
-      return false;
-    } finally {
-      this.automationsStore.inFlightAutomationOps.delete(opKey);
-    }
-  }
-
-  public async createMonitorWatch(
-    name: string,
-    kind: string,
-    target: string,
-    pattern: string | null
-  ): Promise<boolean> {
-    const cleanName = name.trim();
-    const cleanTarget = kind === 'log_file_tail' ? nonBlankPath(target) : target.trim();
-    if (kind === 'log_file_tail' && (pattern === null || pattern.trim().length === 0)) {
-      this.showToastResource($r('app.string.automations_ph_log_regex'), true);
-      return false;
-    }
-    if (
-      this.bridge === null ||
-      this.selectedHostId.length === 0 ||
-      this.selectedAgentId.length === 0 ||
-      cleanName.length === 0 ||
-      cleanTarget.length === 0
-    ) {
-      this.showToast('Select an active session and provide a target', true);
-      return false;
-    }
-    const targetHost = this.selectedHostId;
-    const targetAgent = this.selectedAgentId;
-    const opKey = `${targetHost}::monitor_create::${targetAgent}::${cleanName}`;
-    if (this.automationsStore.inFlightAutomationOps.has(opKey)) {
-      return false;
-    }
-    this.automationsStore.inFlightAutomationOps.add(opKey);
-    try {
-      const req: StartMonitorWatchRequestDto = {
-        host_id: targetHost,
-        agent_id: targetAgent,
-        name: cleanName,
-        kind: kind === 'http_health'
-          ? { kind: 'http_health', url: cleanTarget }
-          : (kind === 'log_file_tail'
-            ? { kind: 'log_file_tail', path: cleanTarget, pattern: pattern }
-            : { kind: 'command_stream', command: cleanTarget, pattern: pattern }),
-        parse_command_line: kind === 'command_stream',
-        expires_in_secs: 3600
-      };
-      await this.bridge.createMonitorJson(JSON.stringify(req));
-      await this.refreshAutomations();
-      this.showToast('Monitor watch started', false);
-      this.triggerHapticPreset('action');
-      return true;
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'createMonitorJson failed', err as Object);
-      this.showToast((err as Error).message || 'Failed to start monitor', true);
-      return false;
-    } finally {
-      this.automationsStore.inFlightAutomationOps.delete(opKey);
-    }
-  }
-
-  public async startDagWorkflow(name: string, stepPrompt: string): Promise<boolean> {
-    const cleanName = name.trim();
-    const cleanPrompt = stepPrompt.trim();
-    if (
-      this.bridge === null ||
-      this.selectedHostId.length === 0 ||
-      cleanName.length === 0 ||
-      cleanPrompt.length === 0
-    ) {
-      return false;
-    }
-    const targetHost = this.selectedHostId;
-    const opKey = `${targetHost}::workflow_start::${cleanName}`;
-    if (this.automationsStore.inFlightAutomationOps.has(opKey)) {
-      return false;
-    }
-    this.automationsStore.inFlightAutomationOps.add(opKey);
-    try {
-      const step: DagStepSpecDto = {
-        step_id: 'step_1',
-        name: cleanName,
-        prompt_template: cleanPrompt,
-        depends_on: []
-      };
-      const req: StartDagWorkflowRequestDto = {
-        host_id: targetHost,
-        name: cleanName,
-        cwd: this.activeCwd,
-        steps: [step],
-        default_provider: this.composerProvider,
-        default_mode: this.resolveInheritedNonPlanMode(),
-        max_concurrency: 2
-      };
-      await this.bridge.startWorkflowJson(JSON.stringify(req));
-      await this.refreshAutomations();
-      this.showToast('Workflow started', false);
-      this.triggerHapticPreset('action');
-      return true;
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'startWorkflowJson failed', err as Object);
-      this.showToast((err as Error).message || 'Failed to start workflow', true);
       return false;
     } finally {
       this.automationsStore.inFlightAutomationOps.delete(opKey);
@@ -15622,11 +14035,6 @@ export class OrbitHarmonyStore {
     this.triggerHapticPreset('selection');
   }
 
-  public openBriefingPanelTab(): void {
-    this.openSidePanelToolTab('briefing', null, 'user');
-    this.triggerHapticPreset('selection');
-  }
-
   public getScopedBriefing(hostId: string, agentId: string | null = null): PersonalAgentBriefingDto | null {
     return this.personalAgentStore.fetchScopedBriefing(hostId, agentId);
   }
@@ -15873,38 +14281,6 @@ export class OrbitHarmonyStore {
     );
   }
 
-  public async createScopedWorkspaceEntry(
-    hostId: string,
-    cwd: string,
-    path: string,
-    isDir: boolean,
-    initialContent: string | null
-  ): Promise<boolean> {
-    return await this.workspaceToolsStore.createScopedWorkspaceEntry(hostId, cwd, path, isDir, initialContent);
-  }
-
-  public async renameScopedWorkspaceEntry(
-    hostId: string,
-    cwd: string,
-    oldPath: string,
-    newPath: string
-  ): Promise<boolean> {
-    return await this.workspaceToolsStore.renameScopedWorkspaceEntry(hostId, cwd, oldPath, newPath);
-  }
-
-  public async deleteScopedWorkspaceEntry(hostId: string, cwd: string, path: string): Promise<boolean> {
-    return await this.workspaceToolsStore.deleteScopedWorkspaceEntry(hostId, cwd, path);
-  }
-
-  public quoteScopedFileIntoComposer(
-    hostId: string,
-    cwd: string,
-    filePath: string,
-    loadedContent: string
-  ): void {
-    this.workspaceToolsStore.quoteScopedFileIntoComposer(hostId, cwd, filePath, loadedContent);
-  }
-
   public loadScopedTerminalScreen(hostId: string, slot: number): TerminalScreenDto | null {
     return this.workspaceToolsStore.loadScopedTerminalScreen(hostId, slot);
   }
@@ -16011,22 +14387,6 @@ export class OrbitHarmonyStore {
       content,
       expectedRevision,
       force,
-      expectedCwd,
-      expectedAgentId
-    );
-  }
-
-  public async saveScopedWorkspaceBoard(
-    hostId: string,
-    workspaceId: string,
-    content: string,
-    expectedCwd: string = '',
-    expectedAgentId: string | null = null
-  ): Promise<boolean> {
-    return await this.workspaceToolsStore.saveScopedWorkspaceBoard(
-      hostId,
-      workspaceId,
-      content,
       expectedCwd,
       expectedAgentId
     );
@@ -16331,10 +14691,6 @@ export class OrbitHarmonyStore {
     this.sideQuestionStore.clear(scopeKey);
   }
 
-  public revokeScopedSideQuestion(scopeKey: string): void {
-    this.sideQuestionStore.revoke(scopeKey);
-  }
-
   public dropScopeAndRevokeSideQuestion(scopeKey: string): void {
     this.sideQuestionStore.revoke(scopeKey);
     this.sidePanelStore.dropScope(scopeKey);
@@ -16375,14 +14731,6 @@ export class OrbitHarmonyStore {
     this.subagentCrewStore.clearArchivedSubagentLocalMark(hostId, agentId);
   }
 
-  public isSubagentArchivedLocally(
-    rootHostId: string,
-    rootAgentId: string,
-    sub: SessionSubagentEntryDto
-  ): boolean {
-    return this.subagentCrewStore.isSubagentArchivedLocally(rootHostId, rootAgentId, sub);
-  }
-
   public isSessionFocusedOnMainStage(hostId: string, agentId: string): boolean {
     return this.subagentCrewStore.isSessionFocusedOnMainStage(hostId, agentId);
   }
@@ -16409,10 +14757,6 @@ export class OrbitHarmonyStore {
       directParentAgent,
       providerSubId
     );
-  }
-
-  private cancelDeferredSidebarRefresh(): void {
-    this.subagentCrewStore.cancelDeferredSidebarRefresh();
   }
 
   private scheduleDeferredSidebarRefresh(): void {
@@ -16489,32 +14833,10 @@ export class OrbitHarmonyStore {
     );
   }
 
-  public loadScopedProviderSubagentTimeline(
-    directParentHostId: string,
-    directParentAgentId: string,
-    providerSubagentId: string,
-    subscribe: boolean = false
-  ): TimelineItemDto[] {
-    return this.subagentCrewStore.loadScopedProviderSubagentTimeline(
-      directParentHostId,
-      directParentAgentId,
-      providerSubagentId,
-      subscribe
-    );
-  }
-
   public async steerScopedAgent(
     hostId: string, agentId: string, prompt: string
   ): Promise<OrbitScopedActionOutcome<boolean>> {
     return await this.subagentCrewStore.steerScopedAgent(hostId, agentId, prompt);
-  }
-
-  public archiveScopedSubagent(
-    rootHostId: string,
-    rootAgentId: string,
-    sub: SessionSubagentEntryDto
-  ): boolean {
-    return this.subagentCrewStore.archiveScopedSubagent(rootHostId, rootAgentId, sub);
   }
 
   public archiveSettledSubagentsForSession(
@@ -17169,24 +15491,6 @@ export class OrbitHarmonyStore {
     void this.reorderQueuedPrompts(ids);
   }
 
-  public moveQueuedPrompt(itemId: string, delta: number): void {
-    if (this.isActiveQueueItemBusy(itemId)) {
-      return;
-    }
-    const items = this.activeQueuedPrompts;
-    let idx = -1;
-    for (let i = 0; i < items.length; i++) {
-      if (items[i].id === itemId) {
-        idx = i;
-        break;
-      }
-    }
-    if (idx < 0) {
-      return;
-    }
-    this.reorderQueuedPromptByIndex(idx, idx + delta);
-  }
-
   public async steerQueuedPromptNow(itemId: string): Promise<void> {
     if (this.bridge === null || this.selectedHostId.length === 0 || this.selectedAgentId.length === 0) {
       return;
@@ -17416,91 +15720,6 @@ export class OrbitHarmonyStore {
     }
   }
 
-  public async stageClipboardImageForScope(
-    targetHostId: string,
-    targetDraftScopeKey: string,
-    targetGeneration: number,
-    bytes: Uint8Array,
-    filename: string,
-    mimeType: string,
-    localUri: string
-  ): Promise<boolean> {
-    if (bytes.length === 0) {
-      unlinkTempClipboardPreview(localUri, this.appCacheDir);
-      return false;
-    }
-    if (
-      this.bridge === null ||
-      targetHostId.length === 0 ||
-      targetGeneration !== this.composerAttachmentGeneration ||
-      targetDraftScopeKey !== this.activeComposerDraftScopeKey() ||
-      targetHostId !== this.selectedHostId
-    ) {
-      unlinkTempClipboardPreview(localUri, this.appCacheDir);
-      return false;
-    }
-    this.activeStagingCount += 1;
-    this.isStagingAttachment = true;
-    try {
-      const rawJson = await this.bridge.stageAttachmentJson(
-        targetHostId,
-        filename,
-        mimeType,
-        bytes
-      );
-      if (
-        targetGeneration !== this.composerAttachmentGeneration ||
-        targetDraftScopeKey !== this.activeComposerDraftScopeKey() ||
-        targetHostId !== this.selectedHostId
-      ) {
-        unlinkTempClipboardPreview(localUri, this.appCacheDir);
-        return false;
-      }
-      const staged = JSON.parse(rawJson) as StagedAttachmentDto;
-      const item: ComposerAttachmentItem = {
-        id: `att_clip_${Date.now()}_${this.stagedAttachments.length}`,
-        path: staged.path,
-        filename: staged.filename.length > 0 ? staged.filename : filename,
-        sizeBytes: staged.size_bytes,
-        isImage: true,
-        localUri: localUri
-      };
-      this.stagedAttachments = this.stagedAttachments.concat([item]);
-      this.showToast('Pasted image from clipboard', false);
-      this.triggerHapticPreset('action');
-      return true;
-    } catch (e) {
-      unlinkTempClipboardPreview(localUri, this.appCacheDir);
-      orbitLogWarn('OrbitStore', 'stageClipboardImageForScope failed', e as Object);
-      if (targetGeneration === this.composerAttachmentGeneration && targetHostId === this.selectedHostId) {
-        this.showToast((e as Error).message || 'Failed to paste image', true);
-      }
-      return false;
-    } finally {
-      if (targetGeneration === this.composerAttachmentGeneration) {
-        this.activeStagingCount = Math.max(0, this.activeStagingCount - 1);
-        this.isStagingAttachment = this.activeStagingCount > 0;
-      }
-    }
-  }
-
-  public async stageClipboardImage(
-    bytes: Uint8Array,
-    filename: string,
-    mimeType: string,
-    localUri: string
-  ): Promise<void> {
-    await this.stageClipboardImageForScope(
-      this.selectedHostId,
-      this.activeComposerDraftScopeKey(),
-      this.composerAttachmentGeneration,
-      bytes,
-      filename,
-      mimeType,
-      localUri
-    );
-  }
-
   public clearContextOccupancy(): void {
     this.contextOccupancySeq += 1;
     this.contextOccupancy = null;
@@ -17560,22 +15779,6 @@ export class OrbitHarmonyStore {
       if (curSeq === this.contextOccupancySeq) {
         this.contextOccupancyBusy = false;
       }
-    }
-  }
-
-  public async getControlOperationStatus(
-    hostId: string,
-    opId: string
-  ): Promise<ControlOperationStatusDto | null> {
-    const trimmedOpId = opId.trim();
-    if (this.bridge === null || hostId.trim().length === 0 || trimmedOpId.length === 0) {
-      return null;
-    }
-    try {
-      const raw = await this.bridge.getControlOperationStatusJson(hostId, trimmedOpId);
-      return JSON.parse(raw) as ControlOperationStatusDto;
-    } catch (_err) {
-      return null;
     }
   }
 
@@ -17647,20 +15850,6 @@ export class OrbitHarmonyStore {
     } catch (err) {
       orbitLogWarn('OrbitStore', 'previewRewindAgentJson failed', err as Object);
       return null;
-    }
-  }
-
-  public updateAgentConfig(req: UpdateAgentRequestDto): void {
-    if (this.bridge === null) {
-      return;
-    }
-    try {
-      this.bridge.updateAgentJson(JSON.stringify(req));
-      this.reloadHostAsync(req.host_id);
-      this.triggerHapticPreset('selection');
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'updateAgentJson failed', err as Object);
-      this.showToast((err as Error).message || 'Failed to update agent', true);
     }
   }
 

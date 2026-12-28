@@ -210,10 +210,6 @@ extension OrbitIosStore {
         }
     }
 
-    public func deleteProject(_ projectId: String, hostId: String? = nil) {
-        removeProject(projectId, hostId: hostId, message: OrbitL10n.tr("Removed project"))
-    }
-
     func mutateProject(
         successMessage: String?, operation: @escaping @Sendable (OrbitMobileCore) throws -> Void
     ) {
@@ -306,14 +302,6 @@ extension OrbitIosStore {
         hosts.reduce(0) { $0 + (detail(forHostId: $1.hostId)?.archivedAgents.count ?? 0) }
     }
 
-    public func emptyArchive(hostId: String? = nil) {
-        let targets: [(hostId: String, agentId: String)] = allArchivedAgentsAcrossHosts.compactMap { item in
-            if let hostId, item.host.hostId != hostId { return nil }
-            return (item.host.hostId, item.agent.agentId)
-        }
-        deleteArchivedAgentsBatch(targets)
-    }
-
     public func deleteArchivedAgentsBatch(_ targets: [(hostId: String, agentId: String)]) {
         guard let core, !targets.isEmpty else { return }
         var seen: Set<String> = []
@@ -396,17 +384,6 @@ extension OrbitIosStore {
         }
         reloadHostDetail(hid)
         presentSheetSafely(.directoryBrowser)
-    }
-
-    public func listRemoteDirectory(_ path: String?, hostId: String? = nil) {
-        let explicit = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedHost = (explicit?.isEmpty == false) ? explicit : (directoryBrowserHostId ?? selectedHostId)
-        guard let hid = resolvedHost, let core else { return }
-        Task {
-            await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
-                core.listDirectory(hostId: hid, path: path)
-            }
-        }
     }
 
     public func listRemoteDirectoryConfirmed(

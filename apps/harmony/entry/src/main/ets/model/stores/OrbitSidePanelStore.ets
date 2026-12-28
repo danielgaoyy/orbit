@@ -1232,27 +1232,6 @@ export class OrbitSidePanelStore {
     return reopened;
   }
 
-  public openPanel(): void {
-    const snap = this.activeSnapshot;
-    const nextActiveTabId = (snap.activeTabId.length === 0 && snap.tabs.length > 0)
-      ? snap.tabs[snap.tabs.length - 1].tabId
-      : snap.activeTabId;
-    const needsClearUnseen = nextActiveTabId.length > 0 && snap.hasUnseen(nextActiveTabId);
-    if (snap.open && !snap.userDismissed && snap.activeTabId === nextActiveTabId && !needsClearUnseen) {
-      return;
-    }
-    const prevOpen = snap.open;
-    snap.open = true;
-    snap.userDismissed = false;
-    snap.activeTabId = nextActiveTabId;
-    if (needsClearUnseen) {
-      snap.clearUnseen(nextActiveTabId);
-    }
-    this.touchAndPersist(this.activeScopeKey, snap);
-    this.stateRevision += 1;
-    this.notifyVisibilityChangeIfNeeded(prevOpen, snap.open);
-  }
-
   public openLaunchpad(): void {
     const snap = this.activeSnapshot;
     if (snap.open && !snap.userDismissed && snap.activeTabId.length === 0) {
@@ -1278,14 +1257,6 @@ export class OrbitSidePanelStore {
     this.touchAndPersist(this.activeScopeKey, snap);
     this.stateRevision += 1;
     this.notifyVisibilityChangeIfNeeded(prevOpen, snap.open);
-  }
-
-  public togglePanel(): void {
-    if (this.activeSnapshot.open) {
-      this.dismissPanel();
-    } else {
-      this.openPanel();
-    }
   }
 
   public setWidthVp(widthVp: number, persist: boolean = true): void {

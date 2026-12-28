@@ -89,11 +89,6 @@ export class OrbitTheme {
     curve: resolveHarmonySpringCurve(0.30, 0.90, true)
   };
 
-  public static readonly MOTION_PANEL: OrbitMotionConfig = {
-    duration: OrbitTokens.DUR_PANEL,
-    curve: resolveHarmonySpringCurve(0.36, 0.90, false)
-  };
-
   public static readonly MOTION_ZERO: OrbitMotionConfig = {
     duration: 0,
     curve: Curve.Linear
@@ -150,7 +145,6 @@ export class OrbitTheme {
   private static cachedDockedCardLight: OrbitSurfaceModifier | null = null;
   private static cachedDockedCardDark: OrbitSurfaceModifier | null = null;
   private static cachedRecessedWell: OrbitSurfaceModifier | null = null;
-  private static cachedOverlayPopover: OrbitSurfaceModifier | null = null;
 
   private static syncShadowCacheDensity(): number {
     const density = orbitResolveThemeDisplayDensity();
@@ -159,7 +153,6 @@ export class OrbitTheme {
       OrbitTheme.cachedRaisedCard = null;
       OrbitTheme.cachedDockedCardLight = null;
       OrbitTheme.cachedDockedCardDark = null;
-      OrbitTheme.cachedOverlayPopover = null;
     }
     return density;
   }
@@ -239,24 +232,6 @@ export class OrbitTheme {
     );
   }
 
-  private static buildOverlayPopover(
-    palette: OrbitThemePalette,
-    density: number
-  ): OrbitSurfaceModifier {
-    const popoverShadow: ShadowOptions = {
-      radius: OrbitTheme.shadowPx(OrbitTokens.SHADOW_POPOVER_RADIUS_VP, density),
-      color: palette.shadowPopover,
-      offsetX: 0,
-      offsetY: OrbitTheme.shadowPx(OrbitTokens.SHADOW_POPOVER_OFFSET_Y_VP, density)
-    };
-    return orbitSurface(
-      palette.overlay,
-      palette.borderDefault,
-      OrbitTokens.HAIRLINE,
-      popoverShadow
-    );
-  }
-
   public static raisedCard(palette: OrbitThemePalette): OrbitSurfaceModifier {
     const density = OrbitTheme.syncShadowCacheDensity();
     if (palette === LIGHT_PALETTE || palette === DARK_PALETTE) {
@@ -301,16 +276,5 @@ export class OrbitTheme {
       palette.hairline,
       OrbitTokens.HAIRLINE
     );
-  }
-
-  public static overlayPopover(palette: OrbitThemePalette): OrbitSurfaceModifier {
-    const density = OrbitTheme.syncShadowCacheDensity();
-    if (palette === LIGHT_PALETTE || palette === DARK_PALETTE) {
-      if (OrbitTheme.cachedOverlayPopover === null) {
-        OrbitTheme.cachedOverlayPopover = OrbitTheme.buildOverlayPopover(LIGHT_PALETTE, density);
-      }
-      return OrbitTheme.cachedOverlayPopover;
-    }
-    return OrbitTheme.buildOverlayPopover(palette, density);
   }
 }

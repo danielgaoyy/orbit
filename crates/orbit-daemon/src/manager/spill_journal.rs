@@ -1809,10 +1809,6 @@ pub(super) struct GapRebuildTurnState {
 #[derive(Debug, Clone)]
 pub(super) struct ConflictTurnFence {
     pub(super) shim_generation_id: String,
-    #[allow(dead_code)]
-    pub(super) shim_instance_id: String,
-    #[allow(dead_code)]
-    pub(super) first_unresolved_conflict_seq: u64,
     pub(super) block_from_shim_seq: u64,
 }
 

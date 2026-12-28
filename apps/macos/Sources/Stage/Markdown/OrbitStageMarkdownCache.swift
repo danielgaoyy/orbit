@@ -343,19 +343,6 @@ enum OrbitStageMarkdownCache {
         }
     }
 
-    private final class WrappedCodeCacheEntry: NSObject {
-        let fingerprint: Fingerprint128?
-        let rawCodeLength: Int
-        let lineCount: Int
-        let rows: [AttributedString]
-        init(fingerprint: Fingerprint128?, rawCodeLength: Int, lineCount: Int, rows: [AttributedString]) {
-            self.fingerprint = fingerprint
-            self.rawCodeLength = rawCodeLength
-            self.lineCount = lineCount
-            self.rows = rows
-        }
-    }
-
     private final class InteractiveSpansCacheEntry: NSObject {
         let fingerprint: Fingerprint128
         let attributed: NSAttributedString
@@ -466,12 +453,6 @@ enum OrbitStageMarkdownCache {
         return c
     }()
 
-    private static let wrappedCodeCache: NSCache<NSString, WrappedCodeCacheEntry> = {
-        let c = NSCache<NSString, WrappedCodeCacheEntry>()
-        c.countLimit = 64
-        c.totalCostLimit = 2 * 1024 * 1024
-        return c
-    }()
 
     private static let gutterCache: NSCache<NSNumber, NSString> = {
         let c = NSCache<NSNumber, NSString>()
@@ -487,7 +468,6 @@ enum OrbitStageMarkdownCache {
     private static var tailCodeNSAttributedSlot: (key: String, entry: CodeNSAttributedCacheEntry)?
     private static var tailPlainSlot: (key: String, entry: PlainCacheEntry)?
     private static var tailCodeSlot: (key: String, entry: CodeCacheEntry)?
-    private static var tailWrappedCodeSlot: (key: String, entry: WrappedCodeCacheEntry)?
 
     // 4-slot LRU rings keyed by `(firstLineHash, fontSizeTenths, isDark)` for incremental settled-prefix
     // accumulation so concurrent streaming code blocks across Main Stage + Subagent/Peer panes never thrash!
@@ -523,37 +503,7 @@ enum OrbitStageMarkdownCache {
         }
     }
 
-    private struct StreamingWrappedCodePrefixSlot {
-        var firstLineHash: Int = 0
-        var fontSizeTenths: Int = 0
-        var isDark: Bool = false
-        var lastAccessTick: UInt64 = 0
-        var settledLines: [FfiHighlightedLine] = []
-        var settledRows: [AttributedString] = []
-
-        func matchesPrefix(
-            of lines: [FfiHighlightedLine],
-            settledCount: Int,
-            firstLineHash: Int,
-            fontSizeTenths: Int,
-            isDark: Bool
-        ) -> Bool {
-            guard self.firstLineHash == firstLineHash,
-                  self.fontSizeTenths == fontSizeTenths,
-                  self.isDark == isDark else {
-                return false
-            }
-            let cachedCount = settledLines.count
-            guard cachedCount <= settledCount else { return false }
-            guard cachedCount > 0 else { return true }
-            return settledLines[cachedCount - 1] == lines[cachedCount - 1]
-                && settledLines[0] == lines[0]
-                && lines.prefix(cachedCount).elementsEqual(settledLines)
-        }
-    }
-
     private static var streamingCodePrefixRing: [StreamingCodePrefixSlot] = []
-    private static var streamingWrappedCodePrefixRing: [StreamingWrappedCodePrefixSlot] = []
 
     private struct StreamingNSCodePrefixSlot {
         var firstLineHash: Int = 0
@@ -602,7 +552,6 @@ enum OrbitStageMarkdownCache {
         plainNSAttributedCache.removeAllObjects()
         codeCache.removeAllObjects()
         codeNSAttributedCache.removeAllObjects()
-        wrappedCodeCache.removeAllObjects()
         gutterCache.removeAllObjects()
         tailSpansSlot = nil
         tailInteractiveSpansSlot = nil
@@ -611,9 +560,7 @@ enum OrbitStageMarkdownCache {
         tailPlainSlot = nil
         tailCodeSlot = nil
         tailCodeNSAttributedSlot = nil
-        tailWrappedCodeSlot = nil
         streamingCodePrefixRing.removeAll()
-        streamingWrappedCodePrefixRing.removeAll()
         subagentMatchersByKey.removeAll()
         subagentMatcherOrder.removeAll()
     }
@@ -1358,54 +1305,6 @@ enum OrbitStageMarkdownCache {
         return built
     }
 
-    static func cachedWrappedCode(
-        contentHash: String,
-        rawCode: String,
-        lines: [FfiHighlightedLine] = [],
-        limit: Int,
-        codeFontSize: CGFloat,
-        isDark: Bool,
-        highlightQuery: String,
-        skipCacheWrite: Bool = false,
-        build: () -> [AttributedString]
-    ) -> [AttributedString] {
-        ensurePurgeHookRegistered()
-        let hasHash = !contentHash.isEmpty
-        let rawLen = rawCode.utf8.count
-        let fp: Fingerprint128? = hasHash ? nil : Fingerprint128.ofCode(rawCode: rawCode, lines: lines)
-        let unhashedTag = fp.map { ":\($0.h1):\($0.h2)" } ?? ""
-        let keyStr = "w:\(contentHash)\(unhashedTag):\(rawLen):\(limit):\(Int((codeFontSize * 2).rounded())):\(isDark ? 1 : 0):\(highlightQuery)"
-        if skipCacheWrite,
-           let slot = tailWrappedCodeSlot,
-           slot.key == keyStr,
-           slot.entry.rawCodeLength == rawLen,
-           slot.entry.lineCount == limit,
-           (hasHash || slot.entry.fingerprint == fp) {
-            return slot.entry.rows
-        }
-        let key = keyStr as NSString
-        if let hit = wrappedCodeCache.object(forKey: key),
-           hit.rawCodeLength == rawLen,
-           hit.lineCount == limit,
-           (hasHash || hit.fingerprint == fp) {
-            return hit.rows
-        }
-        let built = build()
-        let entry = WrappedCodeCacheEntry(
-            fingerprint: fp,
-            rawCodeLength: rawLen,
-            lineCount: limit,
-            rows: built
-        )
-        if skipCacheWrite {
-            tailWrappedCodeSlot = (keyStr, entry)
-        } else {
-            let cost = max(256, rawLen * 8)
-            wrappedCodeCache.setObject(entry, forKey: key, cost: cost)
-        }
-        return built
-    }
-
     private static func appendTokens(
         of line: FfiHighlightedLine,
         baseFont: NSFont,
@@ -1529,86 +1428,6 @@ enum OrbitStageMarkdownCache {
         var out = AttributedString(mutable)
         OrbitMacStageMarkdownView.applySearchHighlight(query: highlightQuery, to: &out)
         return out
-    }
-
-    static func buildHighlightedLineRows(
-        lines: [FfiHighlightedLine],
-        codeFontSize: CGFloat,
-        isDark: Bool,
-        highlightQuery: String,
-        useStreamingPrefixCache: Bool
-    ) -> [AttributedString] {
-        guard !lines.isEmpty else { return [] }
-        let baseFont = monospacedFont(size: codeFontSize, bold: false, italic: false)
-
-        func buildSingleRow(_ line: FfiHighlightedLine) -> AttributedString {
-            let mutable = NSMutableAttributedString()
-            mutable.beginEditing()
-            appendTokens(of: line, baseFont: baseFont, codeFontSize: codeFontSize, isDark: isDark, into: mutable)
-            if mutable.length == 0 {
-                mutable.append(NSAttributedString(string: " ", attributes: [.font: baseFont]))
-            }
-            mutable.endEditing()
-            var out = AttributedString(mutable)
-            OrbitMacStageMarkdownView.applySearchHighlight(query: highlightQuery, to: &out)
-            return out
-        }
-
-        if useStreamingPrefixCache && highlightQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && lines.count > 1 {
-            let fontTenths = Int((codeFontSize * 10).rounded())
-            let settledCount = lines.count - 1
-            let firstHash = lines[0].hashValue
-            streamingPrefixAccessClock &+= 1
-            let tick = streamingPrefixAccessClock
-
-            let slotIdx: Int
-            if let hitIdx = streamingWrappedCodePrefixRing.firstIndex(where: {
-                $0.matchesPrefix(
-                    of: lines,
-                    settledCount: settledCount,
-                    firstLineHash: firstHash,
-                    fontSizeTenths: fontTenths,
-                    isDark: isDark
-                )
-            }) {
-                slotIdx = hitIdx
-            } else if streamingWrappedCodePrefixRing.count < maxStreamingCodePrefixSlots {
-                streamingWrappedCodePrefixRing.append(
-                    StreamingWrappedCodePrefixSlot(
-                        firstLineHash: firstHash,
-                        fontSizeTenths: fontTenths,
-                        isDark: isDark,
-                        lastAccessTick: tick
-                    )
-                )
-                slotIdx = streamingWrappedCodePrefixRing.count - 1
-            } else {
-                let lruIdx = streamingWrappedCodePrefixRing.enumerated()
-                    .min(by: { $0.element.lastAccessTick < $1.element.lastAccessTick })?
-                    .offset ?? 0
-                streamingWrappedCodePrefixRing[lruIdx] = StreamingWrappedCodePrefixSlot(
-                    firstLineHash: firstHash,
-                    fontSizeTenths: fontTenths,
-                    isDark: isDark,
-                    lastAccessTick: tick
-                )
-                slotIdx = lruIdx
-            }
-
-            streamingWrappedCodePrefixRing[slotIdx].lastAccessTick = tick
-            let startIdx = streamingWrappedCodePrefixRing[slotIdx].settledLines.count
-            if startIdx < settledCount {
-                for idx in startIdx..<settledCount {
-                    streamingWrappedCodePrefixRing[slotIdx].settledLines.append(lines[idx])
-                    streamingWrappedCodePrefixRing[slotIdx].settledRows.append(buildSingleRow(lines[idx]))
-                }
-            }
-            var rows = streamingWrappedCodePrefixRing[slotIdx].settledRows
-            rows.append(buildSingleRow(lines[settledCount]))
-            return rows
-        }
-
-        return lines.map(buildSingleRow)
     }
 }
 

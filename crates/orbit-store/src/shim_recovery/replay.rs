@@ -4,7 +4,6 @@ use rusqlite::{OptionalExtension, params};
 
 use crate::{OrbitStore, StoreError};
 
-pub const REPLAY_CHECKPOINT_STATE_REPLAYING: &str = "replaying";
 pub const REPLAY_CHECKPOINT_STATE_COMPLETED_PENDING_CLEANUP: &str = "completed_pending_cleanup";
 
 /// Durable per-`(agent_id, message_id)` spill-replay checkpoint persisted atomically inside the

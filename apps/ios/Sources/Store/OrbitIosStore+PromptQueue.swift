@@ -532,13 +532,6 @@ extension OrbitIosStore {
         applyQueuedPromptReorder(current: current, currentIds: currentIds, reorderedIds: reorderedIds, playHaptic: playHaptic)
     }
 
-    public func reorderQueuedPrompts(fromIndex: Int, toOffset: Int) {
-        let current = activeQueuedPrompts
-        let currentIds = current.map(\.id)
-        let reorderedIds = OrbitComposerLogic.reorderQueueIds(currentIds, fromIndex: fromIndex, toOffset: toOffset)
-        applyQueuedPromptReorder(current: current, currentIds: currentIds, reorderedIds: reorderedIds, playHaptic: true)
-    }
-
     func applyQueuedPromptReorder(
         current: [QueuedPromptItem],
         currentIds: [String],
@@ -639,63 +632,6 @@ extension OrbitIosStore {
             contexts: item.attachedContexts,
             quotes: item.quotedDiffSnippets
         )
-    }
-
-    public func flushAllQueuedPrompts() {
-        let host = selectedHostDetail?.host ?? activeHost
-        guard composerState.canSafelyFlushActiveQueuedPrompts(
-            isAwaitingDecision: isActiveAgentAwaitingDecision,
-            supportsServerQueue: host?.supportsServerQueue == true,
-            supportsSafeQueueFlush: host?.supportsSafeQueueFlush ?? false
-        ) else {
-            hapticWarning()
-            return
-        }
-        guard let hid = selectedHostId, let aid = selectedAgentId else { return }
-        let items = activeQueuedPrompts
-        guard !items.isEmpty, checkComposerAttachments(items.flatMap(\.attachedContexts)) else { return }
-        let key = "\(hid)::\(aid)"
-        let useServerQueue = host?.supportsServerQueue == true
-        queuedPromptsByAgent.removeValue(forKey: key)
-        if useServerQueue {
-            let flushedIds = Set(items.map(\.id))
-            mutateOptimisticServerQueue(hostId: hid, agentId: aid) { list in
-                list.removeAll { flushedIds.contains($0.queueId) }
-            }
-            if let core = core {
-                coreWriteQueue.async {
-                    for item in items {
-                        core.flushQueuedPromptNow(hostId: hid, agentId: aid, queueId: item.id)
-                    }
-                }
-            }
-        } else {
-            let combinedText = items.map(\.text).filter { !$0.isEmpty }.joined(separator: "\n\n")
-            let firstDir = items.compactMap(\.slashDirective).first
-            var allContexts: [ComposerContextItem] = []
-            for item in items {
-                for ctx in item.attachedContexts where !allContexts.contains(where: { $0.id == ctx.id }) {
-                    allContexts.append(ctx)
-                }
-            }
-            var allQuotes: [QuotedDiffSnippet] = []
-            for item in items {
-                for q in item.quotedDiffSnippets where !allQuotes.contains(where: { $0.id == q.id }) {
-                    allQuotes.append(q)
-                }
-            }
-            lastKnownRunningByAgentKey[key] = true
-            dispatchPromptInputs(
-                hostId: hid,
-                agentId: aid,
-                rawInput: combinedText,
-                explicitDirective: firstDir,
-                contexts: allContexts,
-                quotes: allQuotes
-            )
-        }
-        hapticMedium()
-        showToast(OrbitL10n.tr("Flushed all queued prompts"))
     }
 
     func removeQueuedPrompt(_ item: QueuedPromptItem, inKey key: String) {

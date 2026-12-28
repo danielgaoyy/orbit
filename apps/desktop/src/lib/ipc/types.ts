@@ -1,9 +1,5 @@
 import type { InvokeArgs, InvokeOptions } from "@tauri-apps/api/core";
 
-export type { ParsedVoiceRpcError } from "../voice-audio-pcm.ts";
-export type { SessionTier } from "../session-tier.ts";
-export type { PromptDispatchMode } from "../agent-status.ts";
-
 export type ForegroundTurnPhase = "thinking" | "working" | "responding" | "compacting";
 
 export type AgentActivityState =
@@ -103,23 +99,6 @@ export interface AcpAgentAvailability {
   installed: boolean;
   resolved_path?: string | null;
   available_models?: ProviderModelSpec[];
-}
-
-export interface AcpRegistryRefreshView {
-  agents: AcpAgentAvailability[];
-  warning?: string | null;
-}
-
-export interface AcpProbeResult {
-  agent_id: string;
-  ok: boolean;
-  protocol_version?: string | null;
-  server_name?: string | null;
-  server_version?: string | null;
-  capabilities_summary: string[];
-  auth_methods: string[];
-  latency_ms: number;
-  error?: string | null;
 }
 
 export type McpTransportKind =
@@ -614,53 +593,6 @@ export interface ImChannelsSnapshotView {
 export interface ImChannelTestResultView {
   ok: boolean;
   detail: string;
-}
-
-export type PushPlatform = "apns" | "fcm" | "harmony_push_kit";
-
-export interface PushPreferences {
-  enabled: boolean;
-  notify_permission_required: boolean;
-  notify_turn_completed: boolean;
-  notify_agent_error: boolean;
-  notify_goal_finished: boolean;
-  notify_timer_fired: boolean;
-  include_message_preview: boolean;
-  quiet_hours_enabled: boolean;
-  quiet_start_hour: number;
-  quiet_end_hour: number;
-  push_gateway_url?: string | null;
-  has_gateway_auth_token: boolean;
-}
-
-export interface PushDeviceRecord {
-  device_id: string;
-  platform: PushPlatform;
-  device_name: string;
-  masked_token: string;
-  sandbox: boolean;
-  enabled: boolean;
-  last_delivered_at_ms?: number | null;
-  last_error?: string | null;
-  registered_at_ms: number;
-  updated_at_ms: number;
-}
-
-export interface PushDevicesSnapshotView {
-  devices: PushDeviceRecord[];
-  preferences: PushPreferences;
-}
-
-export interface PushTestResultView {
-  attempted: number;
-  delivered: number;
-  detail: string;
-}
-
-export interface UpdatePushPreferencesRequest {
-  preferences: PushPreferences;
-  gateway_auth_token?: string | null;
-  keep_existing_gateway_token: boolean;
 }
 
 export interface UpsertImChannelRequest {
@@ -2959,14 +2891,6 @@ export interface PathScopedRule {
   etag: string;
 }
 
-export interface MatchedRuleSummary {
-  id: string;
-  name: string;
-  trigger_mode: RuleTriggerMode;
-  matched_globs: string[];
-  approx_tokens: number;
-}
-
 export interface PathRulesSnapshotView {
   host_id: string;
   cwd: string;
@@ -2986,14 +2910,6 @@ export interface UpsertPathRuleParams {
   enabled: boolean;
   body: string;
   expectedEtag?: string | null;
-}
-
-export interface MatchedPathRulesView {
-  host_id: string;
-  cwd: string;
-  matched: MatchedRuleSummary[];
-  injected_markdown: string;
-  total_tokens: number;
 }
 
 export type DiagramKind = "mermaid" | "svg" | "graphviz";

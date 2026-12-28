@@ -1927,16 +1927,6 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
     },
 
 
-    async refreshPrimaryRouterSelection(): Promise<string | null> {
-      const sel = await orbitIpc.getPrimaryRouterSelection().catch(() => null);
-      const nextHostId = sel?.host_id ?? null;
-      setState((s) =>
-        s.primaryRouterHostId === nextHostId ? s : { ...s, primaryRouterHostId: nextHostId },
-      );
-      return nextHostId;
-    },
-
-
     openGlobalOverview(): void {
       const snap = getState();
       const personalAgent = selectPersonalAgentRef(snap);
@@ -3311,17 +3301,6 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
     },
 
 
-    toggleHostCollapsed(hostId: string): void {
-      setState((s) => ({
-        ...s,
-        collapsedHostIds: {
-          ...s.collapsedHostIds,
-          [hostId]: !s.collapsedHostIds[hostId],
-        },
-      }));
-    },
-
-
     toggleProjectCollapsed(projectId: string): void {
       const nextCollapsed = !getState().collapsedProjectIds[projectId];
       setState(
@@ -3466,16 +3445,6 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
 
     closeRemoteFolderPicker(): void {
       setState((s) => ({ ...s, remoteFolderPickerHostId: null }));
-    },
-
-
-    async removePinnedProject(projectId: string): Promise<void> {
-      try {
-        await orbitIpc.removeProject(projectId);
-        await ctx.actions.reloadFleetOnly();
-      } catch (err) {
-        notifyToast(t("store.failedRemoveProject", { detail: String(err) }));
-      }
     },
 
 

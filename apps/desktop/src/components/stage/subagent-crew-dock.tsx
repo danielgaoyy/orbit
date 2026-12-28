@@ -1,8 +1,6 @@
 import { memo } from "react";
 import { AgentListItem } from "@/components/ui/agent-list-item";
 import { Button } from "@/components/ui/button";
-import { SimpleTooltip } from "@/components/ui/overlays";
-import { SubagentAvatar } from "@/components/ui/subagent-avatar";
 import {
   buildAgentListItemTooltip,
   formatAgentListItemStatusLabel,
@@ -64,25 +62,6 @@ export function SubagentPanelAction({
       {label}
     </Button>
   );
-}
-
-type TranslateFn = ReturnType<typeof useI18n>["t"];
-
-function miniDockSubtitle(sa: SessionSubagentWithAvatar, t: TranslateFn): string {
-  const effortText = sa.childEffort ? formatEffortLabel(sa.childEffort, t) : null;
-  const modelWithEffort = sa.modelLabel
-    ? effortText
-      ? `${sa.modelLabel} ${effortText}`
-      : sa.modelLabel
-    : null;
-  return [
-    sa.agentLabel,
-    modelWithEffort,
-    formatAgentListItemStatusLabel(sa.status, t),
-    sa.remoteHostName,
-  ]
-    .filter(Boolean)
-    .join(" · ");
 }
 
 export function archiveSettledSubagentsList(
@@ -170,72 +149,6 @@ export const SubagentCrewList = memo(function SubagentCrewList({
           />
         );
       })}
-    </div>
-  );
-});
-
-/**
- * Form 1B — TopBar Mini-Dock relay shown ONLY when Overview is collapsed or narrow,
- * guaranteeing zero visual duplication across TopBar and Overview at any viewport width.
- */
-export const SubagentCrewMiniDock = memo(function SubagentCrewMiniDock({
-  agentId,
-  subagents,
-}: {
-  agentId: string;
-  subagents: readonly SessionSubagentWithAvatar[];
-}) {
-  const { t } = useI18n();
-  if (subagents.length === 0) return null;
-
-  const shown = subagents.slice(0, 3);
-  const overflow = Math.max(0, subagents.length - shown.length);
-
-  return (
-    <div
-      data-slot="subagent-crew-mini-dock"
-      className="flex shrink-0 items-center"
-    >
-      <div className="flex items-center -space-x-1.5">
-        {shown.map((sa) => {
-          const subtitle = miniDockSubtitle(sa, t);
-          return (
-            <SimpleTooltip
-              key={sa.key}
-              label={`${sa.title} · ${subtitle}`}
-              side="bottom"
-            >
-              <button
-                type="button"
-                aria-label={`${sa.title} (${subtitle})`}
-                onClick={() => openSubagent(agentId, sa)}
-                className="ring-surface-base relative inline-flex cursor-pointer rounded-full ring-2 transition-transform duration-150 hover:z-10 hover:scale-110 focus-visible:z-10 focus-visible:outline-none"
-              >
-                <SubagentAvatar
-                  character={sa.character}
-                  status={sa.status}
-                  size="sm"
-                />
-              </button>
-            </SimpleTooltip>
-          );
-        })}
-      </div>
-
-      {overflow > 0 && (
-        <SimpleTooltip
-          label={t("overview.moreSubagents", { count: overflow })}
-          side="bottom"
-        >
-          <button
-            type="button"
-            onClick={() => orbitActions.toggleOverviewPanel()}
-            className="bg-surface-recessed text-ink-secondary hover:bg-accent hover:text-ink-primary border-border-subtle ml-1 inline-flex h-[20px] min-w-[22px] cursor-pointer items-center justify-center rounded-full border px-1.5 font-mono text-[11px] font-medium tabular-nums transition-colors"
-          >
-            +{overflow}
-          </button>
-        </SimpleTooltip>
-      )}
     </div>
   );
 });

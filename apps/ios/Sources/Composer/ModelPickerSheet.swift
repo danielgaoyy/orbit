@@ -379,25 +379,6 @@ private struct ModelPickerSnapshot: Equatable {
     }
 }
 
-private struct ModelPickerRowButtonStyle: ButtonStyle {
-    let isActive: Bool
-    let activeFill: Color
-    let pressedFill: Color
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(
-                        configuration.isPressed
-                            ? pressedFill
-                            : (isActive ? activeFill : Color.clear)
-                    )
-            )
-            .contentShape(Rectangle())
-    }
-}
-
 /// Compact native iOS 26 Liquid Glass Popover for selecting Agent Engine, Model, and Thinking Effort.
 struct ModelPickerPopoverView: View {
     @ObservedObject var store: OrbitIosStore

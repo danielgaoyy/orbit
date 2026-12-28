@@ -835,19 +835,3 @@ private fun CompactCtaContent(
         overflow = TextOverflow.Ellipsis,
     )
 }
-
-@Deprecated(
-    message = "Moved to OrbitContextOccupancyMenuRow and ContextOccupancyDetailSheet (Parity-6).",
-)
-@Suppress("UNUSED_PARAMETER")
-@Composable
-fun ContextOccupancyPill(
-    store: OrbitAndroidStore?,
-    hostId: String?,
-    agentId: String?,
-    model: String?,
-    isBusy: Boolean,
-    isNewSession: Boolean,
-    isPersonalAgent: Boolean = false,
-    modifier: Modifier = Modifier,
-) = Unit

@@ -36,46 +36,6 @@ export const DragShield = memo(function DragShield({
 });
 
 /**
- * Unified 0-rerender GPU-translated floating drag preview capsule (`drag-lifted-surface`).
- * Positioned via direct `el.style.transform = translate3d(...)` from the drag controller.
- * Portaled into `document.body` so `fixed` coordinates stay viewport-accurate inside transformed panels.
- */
-export const DragGhost = memo(
-  forwardRef<
-    HTMLDivElement,
-    {
-      label: string;
-      icon?: ReactNode;
-      subtitle?: string;
-      className?: string;
-    }
-  >(function DragGhost({ label, icon, subtitle, className }, ref) {
-    const ghost = (
-      <div
-        ref={ref}
-        aria-hidden="true"
-        className={cn(
-          "drag-lifted-surface text-ink-primary pointer-events-none fixed top-0 left-0 z-50 flex max-w-[224px] items-center gap-1.5 rounded-[8px] px-2.5 py-1 text-[12.5px] font-medium opacity-0 transition-opacity duration-[110ms] ease-[var(--ease-out-quart)] will-change-transform motion-reduce:transition-none",
-          className,
-        )}
-      >
-        {icon && <span className="inline-flex size-3.5 shrink-0 items-center justify-center">{icon}</span>}
-        <span className="min-w-0 truncate">{label}</span>
-        {subtitle && (
-          <span className="text-ink-muted max-w-[96px] shrink-0 truncate text-[11px] font-normal">
-            {subtitle}
-          </span>
-        )}
-      </div>
-    );
-    if (typeof document !== "undefined" && document.body) {
-      return createPortal(ghost, document.body);
-    }
-    return ghost;
-  }),
-);
-
-/**
  * Full-width lifted row clone portaled into `document.body` for tactile "drag-along" reordering
  * inside collapsible/overflow-hidden tree containers (e.g. Sidebar Conversations crossing Curated Groups).
  * Positioned at the exact source row geometry via direct DOM `translate3d` (0 React re-renders per frame)

@@ -1815,5 +1815,3 @@ export const DecisionDock = memo(
       );
     }),
 );
-
-export const StickyApprovalDock = DecisionDock;

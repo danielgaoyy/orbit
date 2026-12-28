@@ -31,10 +31,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::acp_registry::{list_acp_agents, resolve_acp_binary_archive};
-use crate::{
-    find_executable, find_executable_in_dirs, find_provider_executable,
-    invalidate_windows_fresh_path_cache,
-};
+use crate::{find_executable, find_executable_in_dirs, invalidate_windows_fresh_path_cache};
 
 const MANIFEST_FILENAME: &str = "manifest.json";
 const MAX_METADATA_BYTES: usize = 4 * 1024 * 1024;
@@ -2699,21 +2696,6 @@ pub async fn update_orbit_managed_harness(
     )
     .await?;
     Ok(job.installed_version)
-}
-
-/// Quick helper to verify whether a native provider binary is installed anywhere (including Orbit
-/// managed tools).
-pub fn is_harness_installed(orbit_home: &Path, harness_id: &str) -> bool {
-    let norm = crate::harness_update::normalize_harness_id(harness_id);
-    if let Some(kind) = ProviderKind::from_slug(&norm).filter(|k| *k != ProviderKind::Acp) {
-        return find_provider_executable(kind).is_some();
-    }
-    if let Some(agent_id) = norm.strip_prefix("acp:") {
-        return list_acp_agents(orbit_home)
-            .into_iter()
-            .any(|a| a.spec.id == agent_id && a.installed);
-    }
-    false
 }
 
 #[cfg(test)]

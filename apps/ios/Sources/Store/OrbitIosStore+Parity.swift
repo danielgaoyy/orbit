@@ -109,15 +109,6 @@ extension OrbitIosStore {
         hapticLight()
     }
 
-    public func openGlobalOverview() {
-        isShowingPersonalAgentSetup = false
-        isShowingGlobalOverview = true
-        isDrawerOpen = false
-        closeInlineInspector()
-        refreshRouterAndMesh()
-        hapticLight()
-    }
-
     public func refreshPersonalAgentBriefingState(openIfDiscovered: Bool = false) {
         guard let coreRef = core else { return }
         let capturedEpoch = hostSelectionEpoch
@@ -636,55 +627,6 @@ extension OrbitIosStore {
             self.routerStatusByHost = fetched.2
             self.syncedPrimaryRouterSelection = fetched.3
             self.routerBusy = false
-        }
-    }
-
-    public func updatePersonalRouterConfig(
-        hostId: String,
-        config: PersonalRouterConfig,
-        webhookSecret: String? = nil,
-        activate: Bool = true
-    ) {
-        guard let core else { return }
-        routerBusy = true
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            do {
-                let updated: RouterStatusSnapshot = try await self.runOnCoreRpcQueue(lane: .userInitiated) {
-                    try core.updateRouterConfig(
-                        hostId: hostId,
-                        config: config,
-                        externalWebhookSecret: webhookSecret,
-                        activate: activate
-                    )
-                }
-                guard self.core === core else { return }
-                self.routerStatusByHost[hostId] = updated
-                if activate || config.enabled {
-                    self.setPrimaryRouterSelection(
-                        hostId: hostId,
-                        agentId: updated.config.routerAgentId ?? updated.routerAgent?.agentId
-                    )
-                }
-                self.routerBusy = false
-                self.hapticSuccess()
-                self.showToast("Updated Personal Agent")
-                self.refreshRouterAndMesh()
-            } catch {
-                guard self.core === core else { return }
-                self.routerBusy = false
-                self.lastError = OrbitErrorFormatter.humanize(error)
-            }
-        }
-    }
-
-    public func updateFleetMeshPeer(
-        hostId: String, registrationId: String, label: String? = nil, enabled: Bool? = nil
-    ) {
-        Task { [weak self] in
-            _ = await self?.updateFleetMeshPeerWithOutcome(
-                hostId: hostId, registrationId: registrationId, label: label, enabled: enabled
-            )
         }
     }
 

@@ -524,29 +524,6 @@ impl OrbitStore {
         }
         Ok(out)
     }
-    /// Returns `true` iff `(agent_id, turn_id)` currently has at least one persisted unrecovered
-    /// frame gap (R28-02).
-    pub fn has_unrecovered_turn_frame_gap(
-        &self,
-        agent_id: &str,
-        turn_id: &str,
-    ) -> Result<bool, StoreError> {
-        if turn_id.trim().is_empty() {
-            return Ok(false);
-        }
-        let conn = self.read_conn()?;
-        let found: bool = conn
-            .query_row(
-                "SELECT 1 FROM unrecovered_turn_frame_gaps
-                 WHERE agent_id = ?1 AND turn_id = ?2
-                 LIMIT 1",
-                params![agent_id, turn_id],
-                |_| Ok(true),
-            )
-            .optional()?
-            .unwrap_or(false);
-        Ok(found)
-    }
     /// Returns `true` iff `agent_id` still has at least one unrecovered frame gap belonging to
     /// `shim_generation_id` (or legacy empty generation).
     pub fn has_unrecovered_turn_frame_gap_for_generation(

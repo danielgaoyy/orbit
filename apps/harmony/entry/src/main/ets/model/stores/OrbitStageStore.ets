@@ -1554,10 +1554,6 @@ export class OrbitStageStore {
     }
   }
 
-  public getTailLimit(): number {
-    return this.currentTailLimit;
-  }
-
   public getOrCreateSession(hostId: string, agentId: string): OrbitStageSession {
     const key = stageSessionKey(hostId, agentId);
     const existing = this.sessionByKey.get(key);

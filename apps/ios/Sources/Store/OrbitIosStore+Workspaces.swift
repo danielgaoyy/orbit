@@ -214,49 +214,11 @@ extension OrbitIosStore {
         return workspaceBoardsCache[key]
     }
 
-    public func scheduleWorkspaceBoardRefresh(for workspaceId: String, hostId: String, force: Bool = false) {
-        guard let core, !hostId.isEmpty, !workspaceId.isEmpty else { return }
-        let key = WorkspaceEventsKey(hostId: hostId, workspaceId: workspaceId)
-        if !force {
-            if detail(forHostId: hostId)?.workspaceBoards[workspaceId] != nil
-                || workspaceBoardsCache[key] != nil
-                || absentWorkspaceBoardKeys.contains(key) {
-                return
-            }
-        }
-        guard !inflightWorkspaceBoardKeys.contains(key) else { return }
-        inflightWorkspaceBoardKeys.insert(key)
-        Task { @MainActor [weak self] in
-            let snap: FfiWorkspaceBoardSnapshot? = await self?.runOnCoreRpcQueue {
-                core.workspaceBoard(hostId: hostId, workspaceId: workspaceId)
-            } ?? nil
-            guard let self else { return }
-            self.inflightWorkspaceBoardKeys.remove(key)
-            guard self.core === core, self.hosts.contains(where: { $0.hostId == hostId }) else { return }
-            if let snap {
-                self.absentWorkspaceBoardKeys.remove(key)
-                if self.workspaceBoardsCache[key] != snap {
-                    self.workspaceBoardsCache[key] = snap
-                }
-            } else {
-                // Negative-cache tombstone so workspaces without `BOARD.md` never re-query in loops.
-                self.absentWorkspaceBoardKeys.insert(key)
-            }
-        }
-    }
-
     /// Pure in-memory workspace events lookup (never spawns FFI tasks or mutates recency during SwiftUI `body`).
     public func workspaceEvents(for workspaceId: String, hostId: String? = nil) -> [FfiWorkspaceEvent] {
         guard let hid = hostId ?? selectedHostId, !hid.isEmpty else { return [] }
         let key = WorkspaceEventsKey(hostId: hid, workspaceId: workspaceId)
         return detail(forHostId: hid)?.workspaceEvents[workspaceId] ?? workspaceEventsCache[key] ?? []
-    }
-
-    /// Pure in-memory conflict count lookup (never spawns FFI tasks during SwiftUI `body`).
-    public func cachedWorkspaceConflictCount(for workspaceId: String, hostId: String? = nil) -> Int {
-        guard let hid = hostId ?? selectedHostId, !hid.isEmpty else { return 0 }
-        let key = WorkspaceEventsKey(hostId: hid, workspaceId: workspaceId)
-        return workspaceConflictCounts[key] ?? 0
     }
 
     func touchWorkspaceEvents(_ key: WorkspaceEventsKey) {
@@ -361,11 +323,6 @@ extension OrbitIosStore {
         )
     }
 
-    public var activeWorkspaceConflictEvents: [FfiWorkspaceEvent] {
-        guard let ws = activeWorkspace else { return [] }
-        return activeWorkspaceConflicts(for: ws.workspaceId, hostId: selectedHostId)
-    }
-
     public func resolveWorkspaceConflict(
         workspaceId: String,
         filePath: String? = nil,
@@ -388,14 +345,6 @@ extension OrbitIosStore {
         }
         hapticLight()
         showToast(OrbitL10n.tr("Conflict alert cleared"))
-    }
-
-    public func organizeStatus(forProjectRoot root: String, hostId: String? = nil) -> FfiWorkspaceOrganizeStatus? {
-        let resolvedHost = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let hid = (resolvedHost?.isEmpty == false) ? resolvedHost : selectedHostId
-        guard let hid, let map = detail(forHostId: hid)?.workspaceOrganizeStatus else { return nil }
-        if let direct = map[root] { return direct }
-        return map.first(where: { OrbitPathLogic.areCanonicalPathsEqual($0.key, root) })?.value
     }
 
     public func toggleWorkspaceCollapsed(_ workspaceId: String) {
@@ -424,23 +373,6 @@ extension OrbitIosStore {
             collapsedInboxProjectIds.insert(projectId)
         }
         hapticLight()
-    }
-
-    public func isInboxCollapsed(for project: FfiSidebarProjectGroup) -> Bool {
-        if collapsedInboxProjectIds.contains("expanded::\(project.id)") {
-            return false
-        }
-        if collapsedInboxProjectIds.contains(project.id) {
-            return true
-        }
-        // Auto-expand if there are no curated workspaces or active agent is inside inbox
-        let hasActiveInInbox = project.unclassifiedConversations.contains {
-            !isDraftNewSession && $0.hostId == selectedHostId && $0.agent.agentId == selectedAgentId
-        }
-        if hasActiveInInbox || project.workspaces.isEmpty {
-            return false
-        }
-        return true
     }
 
     public func fetchWorkspaceBoardAndEvents(_ workspaceId: String, hostId: String? = nil) {
@@ -588,26 +520,6 @@ extension OrbitIosStore {
                 activeCwd = fallback
             }
         }
-    }
-
-    public func archiveWorkspace(_ workspaceId: String, keepAgentsUnclassified: Bool) {
-        guard let core, let hid = selectedHostId else { return }
-        coreWriteQueue.async { [weak self] in
-            core.archiveWorkspace(
-                hostId: hid,
-                workspaceId: workspaceId,
-                keepAgentsUnclassified: keepAgentsUnclassified
-            )
-            Task { @MainActor [weak self] in
-                self?.reloadHostDetail(hid)
-                self?.refreshSidebar()
-            }
-        }
-        if !keepAgentsUnclassified {
-            clearStageIfActiveWorkspaceArchived(hostId: hid, workspaceId: workspaceId)
-        }
-        hapticMedium()
-        showToast(keepAgentsUnclassified ? OrbitL10n.tr("Dissolved workspace") : OrbitL10n.tr("Archived workspace"))
     }
 
     public func mergeWorkspaces(

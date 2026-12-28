@@ -488,15 +488,6 @@ impl AgentSummary {
             .filter(|s| !s.is_empty())
     }
 
-    /// Stamp Personal Router provenance on a user-visible `Conversation` without turning it into a hidden `Subagent`.
-    pub fn set_routed_by(&mut self, router_agent_id: String, router_host_id: Option<String>) {
-        self.labels
-            .insert(LABEL_ROUTED_BY_AGENT.to_string(), router_agent_id);
-        if let Some(hid) = router_host_id.filter(|h| !h.trim().is_empty()) {
-            self.labels.insert(LABEL_ROUTED_BY_HOST.to_string(), hid);
-        }
-    }
-
     /// Set the logical orchestration role in `self.labels`.
     pub fn set_role(&mut self, role: AgentRole) {
         match role {

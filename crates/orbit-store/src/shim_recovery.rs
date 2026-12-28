@@ -20,8 +20,8 @@ pub use frame_gaps::{
     StoredTurnFrameGap, VerifiedGapDigest,
 };
 pub use replay::{
-    REPLAY_CHECKPOINT_STATE_COMPLETED_PENDING_CLEANUP, REPLAY_CHECKPOINT_STATE_REPLAYING,
-    StoredTurnReplayCheckpoint, StoredTurnReplayTailRecord,
+    REPLAY_CHECKPOINT_STATE_COMPLETED_PENDING_CLEANUP, StoredTurnReplayCheckpoint,
+    StoredTurnReplayTailRecord,
 };
 
 /// Open (`streaming == true`) assistant message segment recovered from main `timeline_events`
@@ -165,46 +165,11 @@ impl OrbitStore {
         }
         None
     }
-    /// Returns `true` if `timeline_events` already holds a finalized (`streaming == false`)
-    /// `AssistantMessage` row for `(agent_id, turn_id)` (R16-01).
-    pub fn has_finalized_assistant_message_for_turn(&self, agent_id: &str, turn_id: &str) -> bool {
-        if turn_id.trim().is_empty() {
-            return false;
-        }
-        let Ok(conn) = self.read_conn() else {
-            return false;
-        };
-        let Ok(mut stmt) = conn.prepare(
-            "SELECT payload_json
-             FROM timeline_events
-             WHERE agent_id = ?1 AND turn_id = ?2 AND event_type = 'assistant_message'",
-        ) else {
-            return false;
-        };
-        if let Ok(rows) = stmt.query_map(params![agent_id, turn_id], |r| r.get::<_, String>(0)) {
-            for payload_json in rows.flatten() {
-                if let Ok(TimelinePayload::AssistantMessage {
-                    streaming: false, ..
-                }) = serde_json::from_str::<TimelinePayload>(&payload_json)
-                {
-                    return true;
-                }
-            }
-        }
-        false
-    }
     /// Lists every `turn_id` for `agent_id` that is provably finalized in SQLite (excluding the
     /// currently live/busy turn in `agents.status_json`, any unfinalized `pending_prompt_dispatches`
-    /// turn, and any turn with an open streaming segment or open running tool call), so cold
-    /// reattach never re-activates or overwrites already-settled historical turns when replaying a
-    /// lagged shim cursor or ring gap — while preserving multi-segment tool-call turns that are
-    /// still in flight (R17-01).
-    pub fn list_settled_turn_ids(&self, agent_id: &str) -> std::collections::HashSet<String> {
-        self.try_list_settled_turn_ids(agent_id).unwrap_or_default()
-    }
-    /// Fallible version of [`Self::list_settled_turn_ids`] so cold-reattach callers fail closed
-    /// on SQLite lock/query errors instead of treating an empty set as "every historical turn is
-    /// unsettled".
+    /// turn, and any turn with an open streaming segment or open running tool call), failing closed
+    /// on SQLite lock/query errors so cold-reattach never treats an empty set as "every historical
+    /// turn is unsettled".
     ///
     /// Tracks tool calls globally by `call_id` (so background tools such as `Run schedule` that
     /// open in `turn_A` and complete later in `bgwait_*` or `turn_B` cleanly clear `turn_A`),

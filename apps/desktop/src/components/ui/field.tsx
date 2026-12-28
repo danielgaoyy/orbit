@@ -1,47 +1,12 @@
 import * as React from "react";
 import { cva, type VariantProps } from "class-variance-authority";
 import { Label } from "@/components/ui/label";
-import { Separator } from "@/components/ui/separator";
 import { cn } from "@/lib/utils";
 
 /**
  * Official shadcn/ui `<Field>` primitive suite (`new-york` / Base UI),
  * calibrated to Orbit Desktop's compact typography and spacing tokens.
  */
-
-function FieldSet({ className, ...props }: React.ComponentProps<"fieldset">) {
-  return (
-    <fieldset
-      data-slot="field-set"
-      className={cn(
-        "flex flex-col gap-3.5",
-        "has-[>[data-slot=checkbox-group]]:gap-2.5 has-[>[data-slot=radio-group]]:gap-2.5",
-        className,
-      )}
-      {...props}
-    />
-  );
-}
-
-function FieldLegend({
-  className,
-  variant = "legend",
-  ...props
-}: React.ComponentProps<"legend"> & { variant?: "legend" | "label" }) {
-  return (
-    <legend
-      data-slot="field-legend"
-      data-variant={variant}
-      className={cn(
-        "text-ink-primary mb-1.5 font-medium",
-        "data-[variant=legend]:text-[13px]",
-        "data-[variant=label]:text-[12px]",
-        className,
-      )}
-      {...props}
-    />
-  );
-}
 
 function FieldGroup({ className, ...props }: React.ComponentProps<"div">) {
   return (
@@ -153,36 +118,6 @@ function FieldDescription({ className, ...props }: React.ComponentProps<"p">) {
   );
 }
 
-function FieldSeparator({
-  children,
-  className,
-  ...props
-}: React.ComponentProps<"div"> & {
-  children?: React.ReactNode;
-}) {
-  return (
-    <div
-      data-slot="field-separator"
-      data-content={Boolean(children)}
-      className={cn(
-        "relative -my-1 h-4 text-[11.5px] group-data-[variant=outline]/field-group:-mb-1",
-        className,
-      )}
-      {...props}
-    >
-      <Separator className="absolute inset-0 top-1/2" />
-      {children && (
-        <span
-          className="bg-surface-base text-ink-muted relative mx-auto block w-fit px-2"
-          data-slot="field-separator-content"
-        >
-          {children}
-        </span>
-      )}
-    </div>
-  );
-}
-
 function FieldError({
   className,
   children,
@@ -240,9 +175,6 @@ export {
   FieldDescription,
   FieldError,
   FieldGroup,
-  FieldLegend,
-  FieldSeparator,
-  FieldSet,
   FieldContent,
   FieldTitle,
 };

@@ -27,12 +27,6 @@ public struct OrbitSideQuestionMessage: Identifiable, Equatable, Sendable {
     }
 }
 
-public enum OrbitFileSaveOutcome: Equatable, Sendable {
-    case saved(etag: String)
-    case conflict(message: String)
-    case failed(message: String)
-}
-
 /// Canonical aliases matching `OrbitCoreFFI` PR status and 3-way conflict records.
 public typealias FfiPrStatusView = GitPrStatus
 public typealias FfiGitConflictContent = GitConflictFile
@@ -297,14 +291,6 @@ struct DecodedSideQuestionThreadView: Decodable {
     let entries: [DecodedSideQuestionEntry]?
 }
 
-struct DecodedPromoteAgentStub: Decodable {
-    let agent_id: String
-}
-
-struct DecodedPromoteSideQuestionResult: Decodable {
-    let agent: DecodedPromoteAgentStub
-}
-
 // MARK: - Scoped FIM Inline Autocomplete (`FIM-01`, `FIM-02`) & Orbit PR Patrol (`PATROL-01`)
 
 extension OrbitMacAppStore {
@@ -350,28 +336,6 @@ extension OrbitMacAppStore {
             lastActionError = error.localizedDescription
             return nil
         }
-    }
-
-    public func requestFimPrediction(
-        path: String,
-        content: String,
-        line: Int,
-        column: Int,
-        hostId: String? = nil,
-        cwd: String? = nil
-    ) async -> String? {
-        guard let raw = await requestFimCompletion(
-            path: path,
-            language: OrbitFimProtocol.inferLanguage(forPath: path),
-            content: content,
-            cursorLine: line,
-            cursorCol: column,
-            hostId: hostId,
-            cwd: cwd
-        ) else {
-            return nil
-        }
-        return OrbitFimResponseParser.extractCompletionText(fromJson: raw) ?? raw
     }
 
     public func fetchFimSettings(hostId: String? = nil, cwd _: String? = nil) async -> String? {
@@ -474,7 +438,4 @@ extension OrbitMacAppStore {
         }
     }
 
-    public func runPrPatrolOnActiveRepo() async {
-        _ = await runPrPatrolAndStoreReport()
-    }
 }

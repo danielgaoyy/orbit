@@ -60,9 +60,6 @@ object OrbitMotion {
     private val PanelSpecCached: TweenSpec<Any> = tween(durationMillis = DUR_PANEL, easing = EasePanel)
     private val ExitSpecCached: TweenSpec<Any> = tween(durationMillis = DUR_EXIT, easing = EaseOutQuart)
 
-    fun resolveDurationMs(durationMs: Int, reducedMotion: Boolean): Int =
-        if (reducedMotion) 0 else durationMs.coerceAtLeast(0)
-
     @Suppress("UNCHECKED_CAST")
     fun <T> fastSpec(reducedMotion: Boolean = false): TweenSpec<T> =
         (if (reducedMotion) ZeroSpecExpo else FastSpecCached) as TweenSpec<T>
@@ -93,14 +90,6 @@ object OrbitMotion {
 
     @Composable
     @ReadOnlyComposable
-    fun <T> overlaySpecCurrent(): TweenSpec<T> = overlaySpec(LocalOrbitReducedMotion.current)
-
-    @Composable
-    @ReadOnlyComposable
-    fun <T> panelSpecCurrent(): TweenSpec<T> = panelSpec(LocalOrbitReducedMotion.current)
-
-    @Composable
-    @ReadOnlyComposable
     fun <T> exitSpecCurrent(): TweenSpec<T> = exitSpec(LocalOrbitReducedMotion.current)
 }
 
@@ -126,9 +115,6 @@ private val DefaultOrbitMotionEnvironment = OrbitMotionEnvironment(
     reducedMotion = false,
     appInForeground = true,
 )
-
-fun resolveDurationMs(durationMs: Int, reducedMotion: Boolean): Int =
-    OrbitMotion.resolveDurationMs(durationMs, reducedMotion)
 
 private fun readSystemReducedMotion(context: Context): Boolean =
     runCatching {

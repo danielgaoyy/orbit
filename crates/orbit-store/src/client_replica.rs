@@ -391,23 +391,6 @@ impl OrbitStore {
         Ok(seq.unwrap_or(0).max(0) as u64)
     }
 
-    pub fn get_replica_has_older(&self, agent_id: &str) -> Result<bool, StoreError> {
-        let conn = self.read_conn()?;
-        let resolved = Self::resolve_legacy_replica_host_id(&conn, agent_id)?;
-        let res: Option<i64> = conn
-            .query_row(
-                "SELECT has_older
-                 FROM client_replica_cursors
-                 WHERE agent_id = ?1
-                 ORDER BY CASE WHEN host_id = ?2 THEN 0 ELSE 1 END
-                 LIMIT 1",
-                params![agent_id, resolved],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(res.is_some_and(|v| v != 0))
-    }
-
     pub fn get_replica_has_older_for_host(
         &self,
         host_id: &str,
@@ -424,20 +407,6 @@ impl OrbitStore {
             )
             .optional()?;
         Ok(res.is_some_and(|v| v != 0))
-    }
-
-    pub fn set_replica_has_older(&self, agent_id: &str, has_older: bool) -> Result<(), StoreError> {
-        let mut conn = self.write_conn()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let resolved = Self::resolve_legacy_replica_host_id(&tx, agent_id)?;
-        tx.execute(
-            "INSERT INTO client_replica_cursors (host_id, agent_id, contiguous_seq, has_older)
-             VALUES (?1, ?2, 0, ?3)
-             ON CONFLICT(host_id, agent_id) DO UPDATE SET has_older = excluded.has_older",
-            params![resolved, agent_id, i32::from(has_older)],
-        )?;
-        tx.commit()?;
-        Ok(())
     }
 
     pub fn set_replica_has_older_for_host(
@@ -487,18 +456,6 @@ impl OrbitStore {
              ON CONFLICT(host_id, agent_id) DO UPDATE SET contiguous_seq = excluded.contiguous_seq",
             params![host_id, agent_id, seq_i64],
         )?;
-        Ok(())
-    }
-
-    pub fn clear_replica_contiguous_seq(&self, agent_id: &str) -> Result<(), StoreError> {
-        let mut conn = self.write_conn()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let resolved = Self::resolve_legacy_replica_host_id(&tx, agent_id)?;
-        tx.execute(
-            "DELETE FROM client_replica_cursors WHERE host_id = ?1 AND agent_id = ?2",
-            params![resolved, agent_id],
-        )?;
-        tx.commit()?;
         Ok(())
     }
 
@@ -904,29 +861,8 @@ impl OrbitStore {
         Ok(found.is_some())
     }
 
-    /// Fetch the entire locally replicated timeline for an agent without an artificial row cap
-    /// (used for full-fidelity conversation export and code-block extraction).
-    pub fn fetch_replica_timeline_all(
-        &self,
-        agent_id: &str,
-    ) -> Result<Vec<TimelineEvent>, StoreError> {
-        let conn = self.read_conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT seq, epoch, agent_id, turn_id, timestamp, payload_json
-             FROM client_replica_events
-             WHERE agent_id = ?1
-             ORDER BY seq ASC",
-        )?;
-        let (events, _) = Self::collect_timeline_rows_budgeted(
-            &mut stmt,
-            params![agent_id],
-            usize::MAX,
-            usize::MAX,
-        )?;
-        Ok(events)
-    }
-
-    /// Host-scoped variant of [`OrbitStore::fetch_replica_timeline_all`].
+    /// Fetch the entire locally replicated timeline for a `(host_id, agent_id)` without an
+    /// artificial row cap (used for full-fidelity conversation export and code-block extraction).
     pub fn fetch_replica_timeline_all_for_host(
         &self,
         host_id: &str,

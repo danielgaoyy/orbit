@@ -20,15 +20,13 @@ import {
   OrbitScopedActionOutcome,
   isHostConnectionOnline,
   isSubagentSettledStatus,
-  parseProviderSubagentTimelineJson,
   parseRfc3339Ms,
   ProviderSubagentDescriptorDto,
   resolveSubagentActualHostId,
   resolveSubagentDirectParentAgentId,
   resolveSubagentDirectParentHostId,
   SessionSubagentEntryDto,
-  StageTurnDto,
-  TimelineItemDto
+  StageTurnDto
 } from '../OrbitTypes';
 import { OrbitFleetStore } from './OrbitFleetStore';
 import { OrbitShellStore } from './OrbitShellStore';
@@ -1268,31 +1266,6 @@ export class OrbitSubagentCrewStore {
       return Array.isArray(parsed) ? parsed : [];
     } catch (err) {
       orbitLogWarn('OrbitStore', 'loadScopedProviderSubagentTurns failed', err as Object);
-      return [];
-    }
-  }
-
-  public loadScopedProviderSubagentTimeline(
-    directParentHostId: string,
-    directParentAgentId: string,
-    providerSubagentId: string,
-    subscribe: boolean = false
-  ): TimelineItemDto[] {
-    const bridge = this.host.getBridge();
-    const cleanHost = directParentHostId.trim();
-    const cleanParent = directParentAgentId.trim();
-    const cleanSub = providerSubagentId.trim();
-    if (bridge === null || cleanHost.length === 0 || cleanParent.length === 0 || cleanSub.length === 0) {
-      return [];
-    }
-    try {
-      if (subscribe) {
-        bridge.openProviderSubagentTimeline(cleanHost, cleanParent, cleanSub);
-      }
-      const raw = bridge.providerSubagentTimelineJson(cleanHost, cleanParent, cleanSub);
-      return parseProviderSubagentTimelineJson(raw);
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'loadScopedProviderSubagentTimeline failed', err as Object);
       return [];
     }
   }

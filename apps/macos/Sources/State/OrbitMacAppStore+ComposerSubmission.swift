@@ -131,14 +131,6 @@ extension OrbitMacAppStore {
         }
     }
 
-    public func submitComposerWithDirective(
-        directive: OrbitSlashDirectiveKind?,
-        steerOverride: Bool?
-    ) async {
-        let prepared = prepareComposerSubmission(directive: directive, steerOverride: steerOverride)
-        await executePreparedComposerSubmission(prepared)
-    }
-
     private func prepareComposerSubmission(
         directive: OrbitSlashDirectiveKind?,
         steerOverride: Bool?
@@ -1521,37 +1513,6 @@ extension OrbitMacAppStore {
             lastActionError = error.localizedDescription
             showToast(error.localizedDescription, style: .error)
         }
-    }
-
-    private func prepareStartGoalFromComposer(
-        objective: String,
-        target: SubmissionTarget,
-        core: OrbitMobileCore,
-        draftAlreadyCleared: Bool = false
-    ) -> PreparedComposerSubmission {
-        let trimmed = objective.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            showToast(OrbitL10n.tr("Enter an objective after /goal"), style: .warning)
-            return .done
-        }
-        guard let scope = target.existingScope.map(resolvedCanonicalScope(for:)) else {
-            showToast(OrbitL10n.tr("Start a conversation before launching an autonomous goal"), style: .warning)
-            return .done
-        }
-        if let existingGoal = activeGoalForSession(hostId: scope.hostId, agentId: scope.agentId) {
-            composerParity.pendingReplaceGoalRequest = OrbitMacReplaceGoalRequest(
-                hostId: scope.hostId,
-                agentId: scope.agentId,
-                currentGoal: existingGoal,
-                newObjective: trimmed
-            )
-            return .done
-        }
-        composer.recordSubmittedPrompt("/goal \(trimmed)")
-        if !draftAlreadyCleared {
-            clearSubmittedDraft(draftKey: target.draftKey, core: core)
-        }
-        return .startGoal(scope: scope, objective: trimmed)
     }
 
     @discardableResult

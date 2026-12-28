@@ -182,8 +182,6 @@ export function useGlobalErgonomicKeybindings(): void {
           snap.activeView === "settings" ||
           snap.commandPaletteOpen ||
           snap.quickOpenFilesOpen ||
-          snap.pairDialogOpen ||
-          snap.relayDialogOpen ||
           snap.remoteFolderPickerHostId !== null ||
           snap.exportDialogTarget !== null ||
           snap.copyCodeBlocksTarget !== null ||
@@ -237,8 +235,6 @@ export function useGlobalErgonomicKeybindings(): void {
       if (e.key === "Escape" && snap.activeView === "settings") {
         const hasBlockingOverlay =
           innerEscapes.has(e) ||
-          snap.pairDialogOpen ||
-          snap.relayDialogOpen ||
           snap.remoteFolderPickerHostId !== null ||
           snap.mediaPreviewTarget !== null ||
           hasOpenSettingsBlockingOverlay();
@@ -276,8 +272,6 @@ export function useGlobalErgonomicKeybindings(): void {
       const isModalOverlayOpen =
         snap.commandPaletteOpen ||
         snap.quickOpenFilesOpen ||
-        snap.pairDialogOpen ||
-        snap.relayDialogOpen ||
         snap.remoteFolderPickerHostId !== null ||
         snap.exportDialogTarget !== null ||
         snap.copyCodeBlocksTarget !== null ||
@@ -445,8 +439,6 @@ export function useGlobalErgonomicKeybindings(): void {
         if (
           !inSecondaryEditable &&
           !snap.commandPaletteOpen &&
-          !snap.pairDialogOpen &&
-          !snap.relayDialogOpen &&
           !snap.exportDialogTarget &&
           !snap.copyCodeBlocksTarget &&
           !snap.handoffDialogTarget &&
@@ -550,8 +542,6 @@ export function useGlobalErgonomicKeybindings(): void {
         e.key === "Escape" &&
         !e.defaultPrevented &&
         !snap.commandPaletteOpen &&
-        !snap.pairDialogOpen &&
-        !snap.relayDialogOpen &&
         !snap.exportDialogTarget &&
         !snap.copyCodeBlocksTarget &&
         !snap.handoffDialogTarget &&

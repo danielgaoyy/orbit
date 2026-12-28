@@ -791,12 +791,6 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
     },
 
 
-    /** Backward-compatible alias for diff navigation hooks */
-    toggleInspector(openOverride?: boolean): void {
-      ctx.actions.toggleReviewTab(openOverride);
-    },
-
-
     /** Backward-compatible alias for jumping straight to a file diff in Review tab */
     openInspectorForFile(path: string, scope: ReviewScope = "session_turns"): void {
       ctx.actions.openReviewTab({ path, scope });
@@ -2819,11 +2813,6 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
       } catch (err) {
         notifyToast(t("store.failedMergeGroups", { detail: String(err) }));
       }
-    },
-
-
-    async dismissClusterSuggestion(hostId: string, agentId: string): Promise<void> {
-      await orbitIpc.dismissClusterSuggestion(hostId, agentId);
     },
 
 

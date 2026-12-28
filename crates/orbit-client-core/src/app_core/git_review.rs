@@ -521,15 +521,6 @@ impl OrbitAppCore {
         })
     }
 
-    pub fn inspect_git_repos_blocking(
-        self: &Arc<Self>,
-        host_id: &str,
-        path: &str,
-        extra_dirs: Vec<String>,
-    ) -> Result<GitReposInspectionView, String> {
-        self.run_mobile_rpc(self.inspect_git_repos_on_host(host_id, path, extra_dirs))
-    }
-
     pub fn fetch_git_status(self: &Arc<Self>, host_id: &str, cwd: &str) {
         let request_id = Uuid::new_v4();
         if let Ok(mut guard) = self.hosts.write()

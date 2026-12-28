@@ -57,8 +57,6 @@ import type {
   ResolvedTheme,
   SettingsSection,
   SettingsSectionTarget,
-  TerminalCursorStyle,
-  TerminalThemeMode,
   ThemeMode,
   ToastAction,
 } from "../store-types";
@@ -348,25 +346,6 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
     },
 
 
-    setPairDialogOpen(open: boolean): void {
-      if (open) {
-        ctx.actions.openSettings("add_host");
-      } else {
-        setState((s) => ({ ...s, pairDialogOpen: false }));
-      }
-    },
-
-
-    async openRelayDialog(): Promise<void> {
-      ctx.actions.openSettings("hosts");
-    },
-
-
-    setRelayDialogOpen(open: boolean): void {
-      setState((s) => ({ ...s, relayDialogOpen: open }));
-    },
-
-
     setLocale(locale: OrbitLocale): void {
       const resolved = resolveLocale(locale);
       setI18nLocale(resolved);
@@ -379,13 +358,6 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
       const resolved = applyThemeWithUnlockSync(theme);
       setState((s) => ({ ...s, theme, resolvedTheme: resolved }), true);
       void pushUiPrefPatch({ theme_mode: theme });
-    },
-
-
-    cycleTheme(): void {
-      const order: ThemeMode[] = ["system", "light", "dark"];
-      const next = order[(order.indexOf(getState().theme) + 1) % order.length];
-      ctx.actions.setTheme(next);
     },
 
 
@@ -479,28 +451,6 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
       const sanitized = sanitizeCustomKeybindings(next);
       setState((s) => ({ ...s, customKeybindings: sanitized }), true);
       void pushUiPrefPatch({ custom_keybindings: sanitized });
-    },
-
-
-    resetCustomKeybinding(actionId: ShortcutActionId): void {
-      let nextBindings: Record<string, string> = {};
-      setState((s) => {
-        if (!(actionId in s.customKeybindings)) {
-          nextBindings = s.customKeybindings;
-          return s;
-        }
-        const next = { ...s.customKeybindings };
-        delete next[actionId];
-        nextBindings = next;
-        return { ...s, customKeybindings: next };
-      }, true);
-      void pushUiPrefPatch({ custom_keybindings: nextBindings });
-    },
-
-
-    resetAllCustomKeybindings(): void {
-      setState((s) => ({ ...s, customKeybindings: {} }), true);
-      void pushUiPrefPatch({ custom_keybindings: {} });
     },
 
 
@@ -680,16 +630,6 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
       } catch {
         return null;
       }
-    },
-
-
-    setTerminalPrefs(_patch: {
-      fontSize?: number;
-      cursorStyle?: TerminalCursorStyle;
-      scrollback?: number;
-      themeMode?: TerminalThemeMode;
-    }): void {
-      // Terminal always uses Orbit's curated factory defaults and is not user-configurable.
     },
 
 

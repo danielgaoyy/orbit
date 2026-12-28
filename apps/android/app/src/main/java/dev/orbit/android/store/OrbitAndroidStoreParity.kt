@@ -223,42 +223,6 @@ private suspend fun <T> OrbitAndroidStore.runScopedCoreCwdRpc(
 // Group 1: Stage & Composer (9 + 1 Helper)
 // ---------------------------------------------------------------------------
 
-suspend fun OrbitAndroidStore.fetchStagePrependDelta(
-    req: FfiAgentStagePrependRequest,
-): FfiAgentStagePrependDelta? {
-    val activeCore = core ?: coreReady.await() ?: return null
-    return withContext(Dispatchers.IO) {
-        activeCore.agentStagePrependDelta(req = req)
-    }
-}
-
-suspend fun OrbitAndroidStore.fetchStageTurnsSlice(
-    hostId: String,
-    agentId: String,
-    startTurnIndex: UInt,
-    count: UInt,
-): List<FfiStageTurn> {
-    val activeCore = core ?: coreReady.await() ?: return emptyList()
-    return withContext(Dispatchers.IO) {
-        activeCore.agentStageTurnsSlice(
-            hostId = hostId,
-            agentId = agentId,
-            startTurnIndex = startTurnIndex,
-            count = count,
-        )
-    }
-}
-
-suspend fun OrbitAndroidStore.fetchContextOccupancy(
-    hostId: String? = null,
-    agentId: String,
-): OrbitScopedOutcome<FfiContextOccupancyBreakdown> = runScopedCoreRpc(
-    hostId = hostId,
-    fallbackError = "Failed to load context occupancy",
-) { activeCore, hid ->
-    activeCore.getContextOccupancy(hostId = hid, agentId = agentId)
-}
-
 suspend fun OrbitAndroidStore.compactAgentContextScoped(
     hostId: String? = null,
     agentId: String,
@@ -362,30 +326,6 @@ suspend fun OrbitAndroidStore.fetchPersonalAgentBriefing(
         val resolvedHostId = primaryRouterHostId?.takeIf { it.isNotBlank() }
             ?: runCatching { activeCore.getPrimaryRouterSelection()?.hostId }.getOrNull()
         activeCore.personalAgentBriefing(primaryRouterHostId = resolvedHostId)
-    }
-}
-
-suspend fun OrbitAndroidStore.getPrimaryRouterSelection(): FfiPrimaryRouterSelection? {
-    val activeCore = core ?: coreReady.await() ?: return null
-    return withContext(Dispatchers.IO) {
-        runCatching { activeCore.getPrimaryRouterSelection() }.getOrNull()
-    }
-}
-
-suspend fun OrbitAndroidStore.setPrimaryRouterSelection(
-    hostId: String?,
-    agentId: String? = null,
-): FfiPrimaryRouterSelection? {
-    val activeCore = core ?: coreReady.await() ?: return null
-    val selection = hostId?.trim()?.takeIf { it.isNotEmpty() }?.let { cleanHost ->
-        FfiPrimaryRouterSelection(
-            hostId = cleanHost,
-            agentId = agentId,
-            updatedAtMs = System.currentTimeMillis().coerceAtLeast(0L).toULong(),
-        )
-    }
-    return withContext(Dispatchers.IO) {
-        runCatching { activeCore.setPrimaryRouterSelection(selection) }.getOrNull()
     }
 }
 
@@ -782,16 +722,6 @@ suspend fun OrbitAndroidStore.fetchUsageInsights(
     fallbackError = "Failed to load usage insights",
 ) { activeCore, hid ->
     activeCore.getUsageInsights(hostId = hid, days = days)
-}
-
-suspend fun OrbitAndroidStore.fetchControlOperationStatus(
-    hostId: String? = null,
-    opId: String,
-): OrbitScopedOutcome<FfiControlOperationStatus> = runScopedCoreRpc(
-    hostId = hostId,
-    fallbackError = "Failed to check control operation status",
-) { activeCore, hid ->
-    activeCore.getControlOperationStatus(hostId = hid, opId = opId)
 }
 
 suspend fun OrbitAndroidStore.fetchManagedSkills(

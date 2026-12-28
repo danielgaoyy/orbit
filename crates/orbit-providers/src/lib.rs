@@ -383,8 +383,7 @@ pub use acp_registry::{
     has_any_installed_acp_agent, list_acp_agents, load_acp_models_cache,
     load_persisted_acp_registry, merged_acp_specs, parse_remote_registry_json, probe_acp_agent,
     probe_acp_agent_models, refresh_acp_registry, resolve_acp_agent_command, save_acp_agent_models,
-    save_persisted_acp_registry, upsert_custom_acp_agent, validate_acp_agent_spec,
-    validate_remote_registry_url,
+    upsert_custom_acp_agent, validate_acp_agent_spec, validate_remote_registry_url,
 };
 pub use antigravity::{
     AntigravityLoginStatus, parse_agy_login_status_output, probe_antigravity_login_status,
@@ -414,7 +413,7 @@ pub use driver::{
 pub use harness_install::{
     InstallPlanPreview, InstallProgressCallback, ManagedHarnessRecord, ManagedToolsManifest,
     can_harness_guided_login, default_user_local_bin_dir, get_managed_harness_record,
-    inspect_install_plan, install_cli_harness, is_harness_installed, load_managed_manifest,
+    inspect_install_plan, install_cli_harness, load_managed_manifest,
     managed_tools_runtime_path_dirs, orbit_managed_tools_root, uninstall_cli_harness,
     update_orbit_managed_harness,
 };
@@ -432,7 +431,6 @@ pub use shell_snapshot::{
     ShellSnapshotCache, ShellSnapshotStats, apply_cached_shell_env, apply_cached_std_shell_env,
     invalidate_shell_snapshot, merge_cached_shell_env_into_map, resolve_login_shell_env,
     resolve_login_shell_env_cached, set_snapshot_orbit_home, shell_snapshot_stats,
-    warm_login_shell_env_in_background,
 };
 pub use side_question::{
     HardenedGuardianCommandSpec, SideQuestionSpec, build_hardened_guardian_command_spec,
@@ -2025,11 +2023,6 @@ pub async fn probe_all_provider_models_with_overrides(
 /// (fast live probes for Claude Code, Codex, Antigravity, and Pi + instant catalogs for installed ACP providers).
 pub async fn probe_all_provider_models() -> Vec<ProviderModelCatalog> {
     probe_all_provider_models_with_options(false).await
-}
-
-/// Alias for `probe_all_provider_models` returning model catalogs for installed providers.
-pub async fn discover_all_provider_models() -> Vec<ProviderModelCatalog> {
-    probe_all_provider_models().await
 }
 
 fn resolve_catalog_model_spec<'a>(

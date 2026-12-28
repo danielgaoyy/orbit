@@ -17,10 +17,6 @@ class TauriIpcBackend implements T.OrbitTransportBackend {
 const nativeBackend = new TauriIpcBackend();
 let browserBackend: T.OrbitTransportBackend | undefined;
 
-export function installWebBackend(backend: T.OrbitTransportBackend): void {
-  browserBackend = backend;
-}
-
 export function isWebRuntime(): boolean {
   return !!browserBackend && !isTauriRuntime();
 }
@@ -251,8 +247,6 @@ export const orbitIpc = {
   getFallbackProviderCatalogs: (): Promise<T.ProviderModelCatalog[]> => invokeArray("get_fallback_provider_catalogs"),
   resolveModelSelection: (req: T.ModelSelectionRequest): Promise<T.ResolvedModelSelectionView | null> =>
     invokeOrFallback("resolve_model_selection", null, { req }),
-  getSlashCommands: (platform: T.ClientPlatform = "desktop", query?: string | null): Promise<T.SlashCommandView[]> =>
-    invokeArray("get_slash_commands", { platform, query: query ?? null }),
   querySlashCommands: (req: T.CommandCatalogQuery): Promise<T.SlashCommandDescriptorView[]> =>
     invokeArray("query_slash_commands", { req: { platform: "desktop", ...req } }),
   suggestWorkspaceVerifyCommand: (hostId: string, cwd: string): Promise<string | null> =>
@@ -487,7 +481,6 @@ export const orbitIpc = {
   updateHostRelay: (hostId: string, relayUrl: string | null): Promise<void> => invokeVoid("update_host_relay", { hostId, relayUrl }),
   applyRelayToAllHosts: (rawRelayUrl: string): Promise<number> => invokeOrFallback("apply_relay_to_all_hosts", 0, { rawRelayUrl }),
   connectHost: hostVoid("connect_host"),
-  connectAllHosts: voidCmd("connect_all_hosts"),
   refreshHost: hostVoid("refresh_host"),
   refreshQuotas: hostVoid("refresh_quotas"),
   refreshProviderModels: (hostId: string, forceRefresh = false): Promise<void> => invokeVoid("refresh_provider_models", { hostId, forceRefresh }),
@@ -590,7 +583,6 @@ export const orbitIpc = {
   flushQueuedPromptNow: (hostId: string, agentId: string, queueId: string): Promise<void> => invokeVoid("flush_queued_prompt_now", { hostId, agentId, queueId }),
   reorderQueuedPrompts: (hostId: string, agentId: string, queueIds: string[]): Promise<void> => invokeVoid("reorder_queued_prompts", { hostId, agentId, queueIds }),
   interruptAgent: agentVoid("interrupt_agent"),
-  interruptAgentAndContinue: agentVoid("interrupt_agent_and_continue"),
   setSessionMode: (hostId: string, agentId: string, mode: T.SessionMode): Promise<void> => invokeVoid("set_session_mode", { hostId, agentId, mode }),
   setAgentConfig: (hostId: string, agentId: string, model: string | null, effort: T.ReasoningEffort | null, fastMode?: boolean | null): Promise<void> =>
     invokeVoid("set_agent_config", { hostId, agentId, model, effort, ...(fastMode !== undefined ? { fastMode } : {}) }),
@@ -642,7 +634,6 @@ export const orbitIpc = {
     invokeVoid("create_mission_workspace", withDefaults(params, { missionGoal: null, isolation: "local", worktreeBranch: null, baseRef: null })),
   mergeWorkspaces: (hostId: string, sourceWorkspaceId: string, targetWorkspaceId: string): Promise<void> =>
     invokeVoid("merge_workspaces", { hostId, sourceWorkspaceId, targetWorkspaceId }),
-  dismissClusterSuggestion: agentVoid("dismiss_cluster_suggestion"),
   spawnWorkspacePeer: (req: T.SpawnWorkspacePeerRequest): Promise<string> => invokeOrFallback("spawn_workspace_peer", "", { req }),
   renameWorkspace: (hostId: string, workspaceId: string, title: string): Promise<void> => invokeVoid("rename_workspace", { hostId, workspaceId, title }),
   archiveWorkspace: (hostId: string, workspaceId: string, keepAgentsUnclassified = false): Promise<void> =>
@@ -678,14 +669,6 @@ export const orbitIpc = {
   callArtifactMcpTool: (hostId: string, artifactId: string, artifactVersion: number | null, toolName: string, argumentsObj: Record<string, unknown>): Promise<T.McpToolCallOutcome> =>
     invokeRequired("call_artifact_mcp_tool", { hostId, artifactId, artifactVersion: artifactVersion ?? null, toolName, arguments: argumentsObj }),
   refreshAcpAgents: hostVoid("refresh_acp_agents"),
-  upsertCustomAcpAgent: (hostId: string, spec: T.AcpAgentSpec): Promise<T.AcpAgentAvailability[]> => invokeArray("upsert_custom_acp_agent", { hostId, spec }),
-  deleteCustomAcpAgent: (hostId: string, agentId: string): Promise<T.AcpAgentAvailability[]> => invokeArray("delete_custom_acp_agent", { hostId, agentId }),
-  testAcpAgent: (hostId: string, agentId: string, cwd?: string | null): Promise<T.AcpProbeResult> =>
-    invokeOrFallback("test_acp_agent", () => ({
-      agent_id: agentId, ok: false, capabilities_summary: [], auth_methods: [], latency_ms: 0, error: "Desktop runtime unavailable",
-    }), { hostId, agentId, cwd: cwd ?? null }),
-  refreshAcpRegistry: (hostId: string, registryUrl?: string | null): Promise<T.AcpRegistryRefreshView> =>
-    invokeOrFallback("refresh_acp_registry", () => ({ agents: [], warning: null }), { hostId, registryUrl: registryUrl ?? null }),
   listExternalMcpServers: (hostId: string, cwd?: string | null): Promise<T.ExternalMcpServerRecord[]> =>
     invokeArray("list_external_mcp_servers", { hostId, cwd: cwd ?? null }),
   upsertExternalMcpServer: (request: T.UpsertExternalMcpServerRequest): Promise<T.ExternalMcpServerRecord[]> =>
@@ -942,8 +925,6 @@ export const orbitIpc = {
     invokeRequired("upsert_path_rule", withDefaults(p as unknown as Record<string, unknown>, { expectedEtag: null }), "Desktop runtime required to save path rules."),
   deletePathRule: (p: HostCwd & { path: string }): Promise<T.PathRulesSnapshotView> =>
     invokeRequired("delete_path_rule", p, "Desktop runtime required to delete path rules."),
-  matchPathRules: (p: HostCwd & { activePaths: string[]; manualRuleNames: string[] }): Promise<T.MatchedPathRulesView> =>
-    invokeOrFallback("match_path_rules", () => ({ host_id: p.hostId, cwd: p.cwd, matched: [], injected_markdown: "", total_tokens: 0 }), p),
   listLspServers: (hostId: string, cwd: string): Promise<T.LspServerStatus[]> => invokeArray("list_lsp_servers", { hostId, cwd }),
   lspGetDiagnostics: (hostId: string, cwd: string, path?: string | null): Promise<T.LspDiagnostic[]> =>
     invokeArray("lsp_get_diagnostics", { hostId, cwd, path: path ?? null }),
@@ -1310,8 +1291,6 @@ export const orbitIpc = {
   listGoalRuns: (hostId: string, agentId?: string | null): Promise<T.GoalRunRecord[]> => invokeArray("list_goal_runs", { hostId, agentId: agentId ?? null }),
   controlGoalRun: (hostId: string, goalId: string, action: T.GoalControlAction): Promise<T.GoalRunRecord> =>
     invoke("control_goal_run", { hostId, goalId, action }),
-  startMonitorWatch: (req: { hostId: string; agentId: string; name: string; kind: T.MonitorKind; expiresInSecs?: number | null }): Promise<T.MonitorWatchRecord> =>
-    invoke("start_monitor_watch", withDefaults(req, { expiresInSecs: null })),
   listMonitorWatches: (hostId: string, agentId?: string | null): Promise<T.MonitorWatchRecord[]> =>
     invokeArray("list_monitor_watches", { hostId, agentId: agentId ?? null }),
   stopMonitorWatch: (hostId: string, monitorId: string): Promise<T.MonitorWatchRecord> => invoke("stop_monitor_watch", { hostId, monitorId }),
@@ -1336,8 +1315,6 @@ export const orbitIpc = {
     invoke("execute_browser_action", req),
   closeBrowserSession: (hostId: string, sessionId: string): Promise<T.BrowserSessionsSnapshotView> =>
     invoke("close_browser_session", { hostId, sessionId }),
-  updateBrowserPolicy: (hostId: string, policy: T.BrowserPolicyConfig): Promise<T.BrowserSessionsSnapshotView> =>
-    invoke("update_browser_policy", { hostId, policy }),
   openRemotePreviewTunnel: (hostId: string, targetPort: number, proxyHost?: string | null): Promise<T.RemotePreviewTunnelView> =>
     invokeOrFallback("open_remote_preview_tunnel", () => ({
       host_id: hostId, target_port: targetPort, proxy_host: proxyHost ?? null,
@@ -1385,20 +1362,6 @@ export const orbitIpc = {
   onUiZoomChanged: (handler: (payload: T.UiZoomChangedPayload) => void): Promise<() => void> => listenTauri("orbit://zoom-changed", handler),
   probeLocalProviderReadiness: (): Promise<T.ProviderReadinessInfo[]> => invokeArray("probe_local_provider_readiness"),
   renderQrSvg: (content: string): Promise<string> => invokeRequired("render_qr_svg", { content }, "QR rendering requires the Orbit Desktop runtime"),
-  listPushDevices: (hostId: string): Promise<T.PushDevicesSnapshotView> =>
-    invokeOrFallback("list_push_devices", () => ({
-      devices: [],
-      preferences: {
-        enabled: true, notify_permission_required: true, notify_turn_completed: true, notify_agent_error: true,
-        notify_goal_finished: true, notify_timer_fired: true, include_message_preview: false,
-        quiet_hours_enabled: false, quiet_start_hour: 23, quiet_end_hour: 7, push_gateway_url: null, has_gateway_auth_token: false,
-      },
-    }), { hostId }),
-  unregisterPushDevice: (hostId: string, deviceId: string): Promise<T.PushDevicesSnapshotView> => invoke("unregister_push_device", { hostId, deviceId }),
-  updatePushPreferences: (hostId: string, request: T.UpdatePushPreferencesRequest): Promise<T.PushDevicesSnapshotView> =>
-    invoke("update_push_preferences", { hostId, request }),
-  testPushNotification: (hostId: string, deviceId?: string | null): Promise<T.PushTestResultView> =>
-    invoke("test_push_notification", { hostId, deviceId: deviceId ?? null }),
   getSandboxConfig: (hostId: string): Promise<T.SandboxPolicy | null> => invokeNullable("get_sandbox_config", { hostId }),
   updateSandboxConfig: (hostId: string, sandboxPolicy: T.SandboxPolicy | null): Promise<T.SandboxPolicy | null> =>
     invokeOrFallback("update_sandbox_config", () => sandboxPolicy, { hostId, sandboxPolicy }),

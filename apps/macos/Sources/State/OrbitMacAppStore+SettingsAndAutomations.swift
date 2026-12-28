@@ -4,10 +4,6 @@ import Foundation
 // MARK: - MenuBar Approvals (Fail-Safe Gate), 16-Section Settings, Cloud Sync & Automations
 
 extension OrbitMacAppStore {
-    public var totalPendingApprovalCount: Int {
-        Int(fleet.totalPendingApprovals)
-    }
-
     public var effectiveSettingsHostId: String? {
         if let hid = ui.settingsHostId?.trimmingCharacters(in: .whitespacesAndNewlines), !hid.isEmpty {
             return hid
@@ -264,112 +260,6 @@ extension OrbitMacAppStore {
             }
             await self.fleet.refreshSidebar(core: core)
             self.syncDerivedActiveState()
-        }
-    }
-
-    /// Resolves the first safe pending approval for `(hostId, agentId)` from the MenuBar HUD:
-    /// skips `planApproval` and high/critical/`requireHuman` approvals on blind approve (focusing
-    /// the session for human visual review instead), and maps allow/deny tokens via `allowedDecisions`.
-    public func resolveFirstPendingApproval(hostId: String, agentId: String, decision: String) {
-        guard let core = session?.core else { return }
-        let normDecision = decision.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let isApproveAction = normDecision == "allow"
-            || normDecision == "allow_once"
-            || normDecision == "accept"
-            || normDecision == "approve"
-
-        Task { @MainActor [weak self] in
-            let delta: FfiAgentStageDelta = await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
-                core.agentStageDeltaRequest(
-                    req: FfiAgentStageDeltaRequest(
-                        hostId: hostId,
-                        agentId: agentId,
-                        sinceRevision: 0,
-                        sinceAuxRevision: nil,
-                        turnLimit: 1,
-                        sinceWindowStartTurnIndex: nil
-                    )
-                )
-            }
-            guard let self, self.session != nil else { return }
-
-            var skippedRequiresHumanReview = false
-            for item in delta.pendingPermissions {
-                guard case let .permissionRequest(
-                    _,
-                    requestId,
-                    title,
-                    commandOrPath,
-                    detail,
-                    allowedDecisions,
-                    resolvedDecision,
-                    guardianAssessment,
-                    planApproval,
-                    _,
-                    _
-                ) = item,
-                      resolvedDecision == nil,
-                      !requestId.isEmpty else {
-                    continue
-                }
-
-                let toolName = Self.extractToolName(from: detail)
-                let argsJson = Self.extractToolArgumentsJson(from: detail)
-                let isPlan = planApproval != nil
-                    || OrbitPlanApprovalLogic.isPlanApprovalPermission(
-                        title: title,
-                        commandOrPath: commandOrPath,
-                        toolName: toolName,
-                        argumentsJson: argsJson
-                    )
-                let assessedRisk = Self.resolveEffectivePermissionRisk(
-                    guardianAssessment: guardianAssessment,
-                    title: title,
-                    commandOrPath: commandOrPath,
-                    toolName: toolName
-                )
-                let requiresHuman = isPlan
-                    || guardianAssessment?.decision == .requireHuman
-                    || assessedRisk == .high
-                    || assessedRisk == .critical
-
-                if isPlan || (isApproveAction && requiresHuman) {
-                    skippedRequiresHumanReview = true
-                    continue
-                }
-
-                let wireDecision: String = {
-                    if isApproveAction {
-                        return Self.resolveWireAllowDecision(from: allowedDecisions) ?? "allow"
-                    }
-                    return Self.resolveWireDenyDecision(from: allowedDecisions) ?? "deny"
-                }()
-
-                self.resolveApproval(
-                    hostId: hostId,
-                    agentId: agentId,
-                    requestId: requestId,
-                    decision: wireDecision
-                )
-                self.showToast(
-                    isApproveAction
-                        ? OrbitL10n.tr("Approved tool request")
-                        : OrbitL10n.tr("Denied tool request"),
-                    style: isApproveAction ? .success : .info
-                )
-                return
-            }
-
-            if skippedRequiresHumanReview {
-                self.selectSession(hostId: hostId, agentId: agentId)
-                NSApp?.activate(ignoringOtherApps: true)
-                self.showToast(
-                    OrbitL10n.tr("High-risk or plan approval requires review in session"),
-                    style: .warning
-                )
-            } else {
-                self.showToast(OrbitL10n.tr("Approval already resolved"))
-            }
         }
     }
 
@@ -690,19 +580,6 @@ extension OrbitMacAppStore {
         ui.cancelActiveCloudAuthFlow()
     }
 
-    public func triggerCloudSyncNow() async {
-        guard let core = session?.core else { return }
-        do {
-            _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try core.cloudSyncNow()
-            }
-            await reconcileAfterCloudSyncCompletion()
-            showToast(OrbitL10n.tr("Cloud Sync completed"))
-        } catch {
-            showToast(error.localizedDescription)
-        }
-    }
-
     public func refreshActiveHostQuotas(hostId explicitHostId: String? = nil) async {
         guard let core = session?.core,
               let hostId = Self.nonEmptyTrimmed(explicitHostId) ?? effectiveSettingsHostId else { return }
@@ -768,42 +645,4 @@ extension OrbitMacAppStore {
         showToast("\(OrbitL10n.tr("Triggered schedule")) \(schedule.name)")
     }
 
-    public func unarchiveAgent(agentId: String, hostId explicitHostId: String? = nil) async {
-        guard let core = session?.core,
-              let hostId = Self.nonEmptyTrimmed(explicitHostId) ?? effectiveSettingsHostId else { return }
-        await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
-            core.unarchiveAgent(hostId: hostId, agentId: agentId)
-        }
-        await refreshAndReconcileHostDetail(hostId: hostId, core: core)
-        await refreshFleetAndActiveStage()
-        showToast(OrbitL10n.tr("Restored archived session"))
-    }
-
-    public func saveTaskRoutingPolicyJson(_ json: String, hostId explicitHostId: String? = nil) async {
-        guard let core = session?.core,
-              let hostId = Self.nonEmptyTrimmed(explicitHostId) ?? effectiveSettingsHostId else { return }
-        do {
-            let updated = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try core.updateTaskRoutingPolicyJson(hostId: hostId, policyJson: json)
-            }
-            taskRoutingPolicyJsonByHost[hostId] = updated
-            showToast(OrbitL10n.tr("Updated Task Routing policy"))
-        } catch {
-            showToast(error.localizedDescription)
-        }
-    }
-
-    public func saveVoiceConfigJson(_ json: String, hostId explicitHostId: String? = nil) async {
-        guard let desktop = session?.desktop,
-              let hostId = Self.nonEmptyTrimmed(explicitHostId) ?? effectiveSettingsHostId else { return }
-        do {
-            let updated = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try desktop.updateVoiceConfigJson(hostId: hostId, configJson: json)
-            }
-            voiceConfigJsonByHost[hostId] = updated
-            showToast(OrbitL10n.tr("Updated Voice configuration"))
-        } catch {
-            showToast(error.localizedDescription)
-        }
-    }
 }

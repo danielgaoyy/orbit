@@ -101,31 +101,6 @@ extension OrbitMacAppStore {
         return comps.host ?? ""
     }
 
-    public func fetchGitConflictDetail(
-        path: String,
-        hostId: String? = nil,
-        cwd: String? = nil
-    ) async -> FfiGitConflictContent? {
-        guard let core = session?.core,
-              let targetHostId = resolvedWorkbenchHostId(hostId) else { return nil }
-        let targetCwd = Self.nonEmptyPath(cwd) ?? activeCwd
-        let wsKey = OrbitMacWorkbenchDomainStore.workspaceCacheKey(hostId: targetHostId, cwd: targetCwd)
-        let startGen = sessionGeneration
-        do {
-            let result = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try core.gitConflicts(hostId: targetHostId, cwd: targetCwd)
-            }
-            if session != nil, sessionGeneration == startGen {
-                workbench.gitConflictsByWorkspaceKey[wsKey] = result.files
-            }
-            return result.files.first(where: { $0.path == path })
-        } catch {
-            lastActionError = error.localizedDescription
-            showToast(error.localizedDescription, style: .error)
-            return nil
-        }
-    }
-
     @discardableResult
     public func resolveGitConflictBlock(
         path: String,
@@ -169,49 +144,6 @@ extension OrbitMacAppStore {
             lastActionError = error.localizedDescription
             showToast(error.localizedDescription, style: .error)
             return false
-        }
-    }
-
-    @discardableResult
-    public func resolveGitConflictWithContent(
-        path: String,
-        resolvedContent: String,
-        expectedBaseHash: String?,
-        hostId: String? = nil,
-        cwd: String? = nil
-    ) async -> Bool {
-        await resolveGitConflictBlock(
-            path: path,
-            blockIndex: nil,
-            resolution: .manualContent(content: resolvedContent),
-            autoStage: true,
-            expectedSha256: expectedBaseHash,
-            hostId: hostId,
-            cwd: cwd
-        )
-    }
-
-    @discardableResult
-    public func fetchGitRebaseStatus(
-        hostId: String? = nil,
-        cwd: String? = nil
-    ) async -> GitRebaseStatus? {
-        guard let core = session?.core,
-              let targetHostId = resolvedWorkbenchHostId(hostId) else { return nil }
-        let targetCwd = Self.nonEmptyPath(cwd) ?? activeCwd
-        let wsKey = OrbitMacWorkbenchDomainStore.workspaceCacheKey(hostId: targetHostId, cwd: targetCwd)
-        let startGen = sessionGeneration
-        do {
-            let status = try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
-                try core.gitRebaseStatus(hostId: targetHostId, cwd: targetCwd)
-            }
-            if session != nil, sessionGeneration == startGen {
-                workbench.gitRebaseStatusByWorkspaceKey[wsKey] = status
-            }
-            return status
-        } catch {
-            lastActionError = error.localizedDescription
-            return nil
         }
     }
 

@@ -1694,20 +1694,6 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
     },
 
 
-    attachActiveTerminalOutput(): boolean {
-      const snap = ctx.actions.captureActiveTerminalTail();
-      if (!snap) return false;
-      ctx.actions.addContextMention({
-        id: `term_${Date.now()}`,
-        kind: "terminal_output",
-        label: snap.label,
-        lineCount: snap.lineCount,
-        content: snap.content,
-      });
-      return true;
-    },
-
-
     async stageAndAttachFile(file: File, valid?: () => boolean): Promise<void> {
       if (valid && !valid()) return;
       if (file.size > MAX_ATTACHMENT_BYTES) {

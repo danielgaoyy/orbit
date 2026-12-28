@@ -336,56 +336,6 @@ impl RpcBindingStoreHandle {
         .map_err(|e| format!("rpc binding persist task failed: {e}"))?
     }
 
-    pub async fn reserve_and_persist_bindings_batch(
-        &self,
-        shim_generation_id: String,
-        shim_instance_id: String,
-        min_id: i64,
-        items: Vec<(RpcBindingKind, String, String)>,
-    ) -> Result<Vec<i64>, String> {
-        let inner = Arc::clone(&self.0);
-        tokio::task::spawn_blocking(move || {
-            let refs: Vec<(RpcBindingKind, &str, &str)> = items
-                .iter()
-                .map(|(k, tid, m)| (*k, tid.as_str(), m.as_str()))
-                .collect();
-            inner.reserve_and_persist_rpc_bindings_batch(
-                &shim_generation_id,
-                &shim_instance_id,
-                min_id,
-                &refs,
-            )
-        })
-        .await
-        .map_err(|e| format!("rpc batch binding persist task failed: {e}"))?
-    }
-
-    pub async fn reserve_and_persist_control_op_batch(
-        &self,
-        shim_generation_id: String,
-        shim_instance_id: String,
-        min_id: i64,
-        op_id: Option<String>,
-        items: Vec<(RpcBindingKind, String, String, String, String)>,
-    ) -> Result<Vec<i64>, String> {
-        let inner = Arc::clone(&self.0);
-        tokio::task::spawn_blocking(move || {
-            let refs: Vec<(RpcBindingKind, &str, &str, &str, &str)> = items
-                .iter()
-                .map(|(k, tid, m, tf, tv)| (*k, tid.as_str(), m.as_str(), tf.as_str(), tv.as_str()))
-                .collect();
-            inner.reserve_and_persist_control_op_batch(
-                &shim_generation_id,
-                &shim_instance_id,
-                min_id,
-                op_id.as_deref(),
-                &refs,
-            )
-        })
-        .await
-        .map_err(|e| format!("rpc control op batch persist task failed: {e}"))?
-    }
-
     pub async fn reserve_and_persist_control_op_batch_with_payloads(
         &self,
         shim_generation_id: String,
@@ -998,81 +948,6 @@ impl SessionRpcRegistry {
         self.max_persisted_rpc_id = self.max_persisted_rpc_id.max(allocated);
         self.control_rpcs.insert(key.clone());
         Ok((allocated, key))
-    }
-
-    /// Atomically reserves contiguous monotonic RPC IDs and persists ALL control bindings for a
-    /// combined settings update inside ONE SQLite transaction BEFORE writing ANY bytes to shim
-    /// stdin (`R36-02`). On any rejection, rolls back everything and leaves local registry state
-    /// completely untouched.
-    pub async fn allocate_and_persist_control_rpcs_batch(
-        &mut self,
-        next_rpc_id: &mut i64,
-        methods: &[&str],
-    ) -> Result<Vec<(i64, String)>, String> {
-        let wrapped: Vec<(&str, &str, &str)> = methods.iter().map(|m| (*m, "", "")).collect();
-        self.allocate_and_persist_control_op_batch(next_rpc_id, None, &wrapped)
-            .await
-    }
-
-    /// Atomically reserves contiguous monotonic RPC IDs, persists ALL control `shim_rpc_bindings`
-    /// rows + optional durable `shim_control_operations` rows under `op_id`, and advances
-    /// `shim_rpc_id_watermarks` inside ONE SQLite transaction BEFORE writing ANY bytes to shim
-    /// stdin (`R36-02` / `R37-01` / `R37-02`).
-    pub async fn allocate_and_persist_control_op_batch(
-        &mut self,
-        next_rpc_id: &mut i64,
-        op_id: Option<&str>,
-        items: &[(&str, &str, &str)],
-    ) -> Result<Vec<(i64, String)>, String> {
-        if items.is_empty() {
-            return Ok(Vec::new());
-        }
-        let min_id = (*next_rpc_id).max(1);
-        let allocated_ids = if let Some(ref store) = self.store {
-            let owned: Vec<(RpcBindingKind, String, String, String, String)> = items
-                .iter()
-                .map(|(m, tf, tv)| {
-                    (
-                        RpcBindingKind::Control,
-                        String::new(),
-                        (*m).to_string(),
-                        (*tf).to_string(),
-                        (*tv).to_string(),
-                    )
-                })
-                .collect();
-            store
-                .reserve_and_persist_control_op_batch(
-                    self.shim_generation_id.clone(),
-                    self.shim_instance_id.clone(),
-                    min_id,
-                    op_id.map(ToOwned::to_owned),
-                    owned,
-                )
-                .await?
-        } else {
-            (0..items.len())
-                .map(|i| min_id.saturating_add(i as i64))
-                .collect()
-        };
-        let mut out = Vec::with_capacity(allocated_ids.len());
-        let mut max_alloc = 0_i64;
-        for id in allocated_ids {
-            let key = RpcId::Num(id).as_key();
-            max_alloc = max_alloc.max(id);
-            self.max_persisted_rpc_id = self.max_persisted_rpc_id.max(id);
-            self.control_rpcs.insert(key.clone());
-            out.push((id, key));
-        }
-        if max_alloc > 0 {
-            let next_after = max_alloc.saturating_add(1);
-            *next_rpc_id = (*next_rpc_id).max(next_after);
-            self.persisted_watermark = Some(
-                self.persisted_watermark
-                    .map_or(next_after, |w| w.max(next_after)),
-            );
-        }
-        Ok(out)
     }
 
     /// Atomically reserves contiguous monotonic RPC/control IDs, persists ALL `shim_rpc_bindings`

@@ -111,24 +111,6 @@ extension OrbitIosStore {
         #endif
     }
 
-    public func startNewTerminal() {
-        guard let hid = selectedHostId, let core else { return }
-        let dims = lastTerminalDimensions
-        let cwd = activeCwd
-        coreWriteQueue.async { [weak self] in
-            core.startTerminal(hostId: hid, cwd: cwd, cols: dims.cols, rows: dims.rows)
-            let tid = core.hostDetail(hostId: hid)?.activeTerminalId
-            let nextScreen = tid == nil ? nil : core.terminalScreen(hostId: hid)
-            let scrollback = tid == nil ? [] : core.terminalScrollback(hostId: hid)
-            Task { @MainActor [weak self] in
-                guard let self, self.core === core, self.selectedHostId == hid else { return }
-                self.reloadHostDetail(hid)
-                self.terminalState.setTerminalScreen(nextScreen, terminalId: tid, hostId: hid, coreScrollback: scrollback)
-            }
-        }
-        hapticLight()
-    }
-
     public func attachTerminal(_ terminalId: String) {
         guard let hid = selectedHostId, let core else { return }
         let dims = lastTerminalDimensions
@@ -173,27 +155,6 @@ extension OrbitIosStore {
         hapticMedium()
     }
 
-    public func resizeTerminalIfNeeded(cols: UInt16, rows: UInt16) {
-        let clampedCols = max(24, min(220, cols))
-        let clampedRows = max(6, min(100, rows))
-        guard clampedCols != lastTerminalDimensions.cols || clampedRows != lastTerminalDimensions.rows else {
-            return
-        }
-        lastTerminalDimensions = (clampedCols, clampedRows)
-        guard let hid = selectedHostId, let core else { return }
-        let cachedTid = selectedHostDetail?.activeTerminalId ?? selectedHostDetail?.terminals.first?.terminalId
-        coreWriteQueue.async { [weak self] in
-            core.resizeTerminal(hostId: hid, cols: clampedCols, rows: clampedRows)
-            guard let tid = cachedTid ?? core.hostDetail(hostId: hid)?.activeTerminalId else { return }
-            let nextScreen = core.terminalScreen(hostId: hid)
-            let scrollback = core.terminalScrollback(hostId: hid)
-            Task { @MainActor [weak self] in
-                guard let self, self.core === core, self.selectedHostId == hid else { return }
-                self.terminalState.setTerminalScreen(nextScreen, terminalId: tid, hostId: hid, coreScrollback: scrollback)
-            }
-        }
-    }
-
     public func sendTerminalKeys(_ keys: String) {
         guard let hid = selectedHostId, !keys.isEmpty, let core else { return }
         coreWriteQueue.async {
@@ -224,37 +185,4 @@ extension OrbitIosStore {
         return nonEmpty.isEmpty ? nil : nonEmpty
     }
 
-    @discardableResult
-    public func copyTerminalOutput() -> Bool {
-        guard let snapshot = captureTerminalSnapshotText(), !snapshot.isEmpty else {
-            hapticWarning()
-            showToast(OrbitL10n.tr("Terminal output is empty"))
-            return false
-        }
-        UIPasteboard.general.string = snapshot
-        refreshPasteboardAvailability()
-        hapticLight()
-        showToast(OrbitL10n.tr("Copied terminal output"))
-        return true
-    }
-
-    public func quoteTerminalOutputToComposer() {
-        let rawSnapshot = captureTerminalSnapshotText() ?? ""
-        let nonEmptyLines = rawSnapshot
-            .components(separatedBy: .newlines)
-            .map { $0.replacingOccurrences(of: "\\s+$", with: "", options: .regularExpression) }
-            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        let tailLines = Array(nonEmptyLines.suffix(35))
-        let content = tailLines.isEmpty
-            ? "Inspect active terminal output."
-            : tailLines.joined(separator: "\n")
-
-        attachedContexts.removeAll { item in
-            if case .terminalOutput = item { return true }
-            return false
-        }
-        attachedContexts.append(.terminalOutput(label: "@terminal", content: content))
-        hapticLight()
-        showToast(OrbitL10n.tr("Attached @terminal to composer"))
-    }
 }

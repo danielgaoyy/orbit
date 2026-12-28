@@ -247,18 +247,6 @@ extension OrbitMacAppStore {
         openInspectorTab(.subagent, title: title.isEmpty ? OrbitL10n.tr("Subagent") : title, targetId: childAgentId)
     }
 
-    public func loadOlderTurnsForActiveStage() {
-        guard let core = session?.core, let scope = activeScope else { return }
-        let stageStore = stagePool.store(for: scope)
-        guard stageStore.effectiveHasOlderHistory, !stageStore.isLoadingOlderTurns else { return }
-        Task { @MainActor in
-            await stageStore.loadOlderTurns(
-                core: core,
-                pageSize: OrbitStagePaginationPrewarmer.defaultPageSize
-            )
-        }
-    }
-
     // MARK: - Inspector & Stage Overview Helpers
 
     public func toggleOverviewPanel(

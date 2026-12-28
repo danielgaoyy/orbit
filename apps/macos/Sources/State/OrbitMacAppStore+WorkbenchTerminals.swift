@@ -273,28 +273,6 @@ extension OrbitMacAppStore {
         }
     }
 
-    public func writeTerminalBytes(hostId: String, terminalId: String, data: Data) {
-        guard !data.isEmpty, let desktop = session?.desktop else { return }
-        let useDirectId = !terminalId.isEmpty && !terminalId.hasPrefix("slot-")
-        let slotNum: UInt8 = useDirectId
-            ? 1
-            : (UInt8(terminalId.replacingOccurrences(of: "slot-", with: "")) ?? 1)
-        OrbitCoreExecutor.shared.enqueue(lane: .terminalInput) { [weak self] in
-            do {
-                if useDirectId {
-                    try desktop.writeTerminalInputByIdBytes(hostId: hostId, terminalId: terminalId, bytes: data)
-                } else {
-                    try desktop.writeTerminalInputBytes(hostId: hostId, slot: slotNum, bytes: data)
-                }
-            } catch {
-                let msg = error.localizedDescription
-                Task { @MainActor [weak self] in
-                    self?.lastActionError = msg
-                }
-            }
-        }
-    }
-
     public func killTerminalSession(hostId: String, terminalId: String) async {
         OrbitTerminalSurfaceRegistry.shared.closeSurface(hostId: hostId, terminalId: terminalId)
 
@@ -425,13 +403,6 @@ extension OrbitMacAppStore {
                 return core.terminalScrollback(hostId: cleanHost)
             }
             return []
-        }
-    }
-
-    public func fetchHostTerminalScrollbackLines(hostId: String) async -> [String] {
-        guard let core = session?.core, !hostId.isEmpty else { return [] }
-        return await OrbitCoreExecutor.shared.run(lane: .utility) {
-            core.terminalScrollback(hostId: hostId)
         }
     }
 

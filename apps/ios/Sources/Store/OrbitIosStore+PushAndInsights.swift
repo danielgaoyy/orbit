@@ -288,15 +288,6 @@ extension OrbitIosStore {
         }
     }
 
-    public func handlePushNotificationTap(userInfo: [AnyHashable: Any]) {
-        guard let action = OrbitPushDeepLinkLogic.parseNotificationUserInfo(userInfo) else { return }
-        guard core != nil else {
-            OrbitDeferredPushRegistry.shared.enqueuePushAction(action, for: self)
-            return
-        }
-        dispatchPushDeepLinkAction(action)
-    }
-
     fileprivate func dispatchPushDeepLinkAction(_ action: OrbitDeepLinkAction) {
         switch action {
         case let .openSession(hostId, agentId):
@@ -351,57 +342,6 @@ extension OrbitIosStore {
                   let selectedHost = self.selectedHostId,
                   let matchingSnap = snapshotsByHostId[selectedHost] else { return }
             self.pushDevicesSnapshot = matchingSnap
-        }
-    }
-
-    public func refreshPushDevices() {
-        guard let core, let hid = selectedHostId else { return }
-        let hostEpoch = hostSelectionEpoch
-        pushBusy = true
-        Task { @MainActor [weak self] in
-            let snap: FfiPushDevicesSnapshot? = await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
-                try? core.listPushDevices(hostId: hid)
-            }
-            guard let self,
-                  self.core === core,
-                  self.selectedHostId == hid,
-                  self.hostSelectionEpoch == hostEpoch else { return }
-            self.pushBusy = false
-            if let snap {
-                self.pushDevicesSnapshot = snap
-            }
-        }
-    }
-
-    public func updatePushPreferences(_ prefs: PushPreferences) {
-        guard let core, let hid = selectedHostId else { return }
-        let hostEpoch = hostSelectionEpoch
-        pushBusy = true
-        let req = UpdatePushPreferencesRequest(
-            preferences: prefs,
-            gatewayAuthToken: nil,
-            keepExistingGatewayToken: true
-        )
-        Task { @MainActor [weak self] in
-            do {
-                let snap: FfiPushDevicesSnapshot = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                    try core.updatePushPreferences(hostId: hid, req: req)
-                }
-                guard let self,
-                      self.core === core,
-                      self.selectedHostId == hid,
-                      self.hostSelectionEpoch == hostEpoch else { return }
-                self.pushBusy = false
-                self.pushDevicesSnapshot = snap
-                self.hapticLight()
-            } catch {
-                guard let self,
-                      self.core === core,
-                      self.selectedHostId == hid,
-                      self.hostSelectionEpoch == hostEpoch else { return }
-                self.pushBusy = false
-                self.lastError = OrbitErrorFormatter.humanize(error)
-            }
         }
     }
 
@@ -535,36 +475,6 @@ extension OrbitIosStore {
 
     // MARK: - Transcript Export & Session Usage
 
-    public func exportActiveTranscript(
-        format: FfiExportFormat,
-        includeThinking: Bool,
-        includeToolCalls: Bool,
-        includeTimestamps: Bool
-    ) async throws -> (exported: FfiExportedTranscript, fileURL: URL) {
-        guard let core, let hid = selectedHostId, let aid = selectedAgentId else {
-            throw OrbitStorageError.applicationSupportUnavailable
-        }
-        let options = FfiExportOptions(
-            format: format,
-            includeThinking: includeThinking,
-            includeToolCalls: includeToolCalls,
-            includeTimestamps: includeTimestamps
-        )
-        let exported: FfiExportedTranscript = try await runOnCoreRpcQueue(lane: .userInitiated) {
-            try core.exportAgentTranscript(hostId: hid, agentId: aid, options: options)
-        }
-
-        let safeName = (exported.suggestedFilename as NSString).lastPathComponent
-        let finalName = ["", ".", "..", "/"].contains(safeName) ? "orbit-transcript.md" : safeName
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("orbit-exports", isDirectory: true)
-            .appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-        let fileURL = tempDir.appendingPathComponent(finalName)
-        try Data(exported.content.utf8).write(to: fileURL, options: [.atomic])
-        return (exported, fileURL)
-    }
-
     public func refreshActiveSessionUsage() {
         guard let core, let hid = selectedHostId, let aid = selectedAgentId, !aid.hasPrefix("opt_") else {
             activeSessionUsage = nil
@@ -668,14 +578,6 @@ extension OrbitIosStore {
         }
     }
 
-    public func setUsageInsightsDays(_ days: UInt32) {
-        let clamped: UInt32 = (days == 7) ? 7 : 30
-        if usageInsightsDays != clamped {
-            usageInsightsDays = clamped
-        }
-        refreshUsageInsights(days: clamped)
-    }
-
     public func refreshUsageInsights(days: UInt32? = nil) {
         let targetDays: UInt32 = (days ?? usageInsightsDays) == 7 ? 7 : 30
         if usageInsightsDays != targetDays {
@@ -706,74 +608,4 @@ extension OrbitIosStore {
         }
     }
 
-    public func compactActiveSessionContext() {
-        guard let core, let hid = selectedHostId, let aid = selectedAgentId, !aid.hasPrefix("opt_") else {
-            hapticWarning()
-            showToast("Start a session first to compact context")
-            return
-        }
-        let providerSnap = selectedProvider
-        let cwdSnap = activeCwd
-        let busySnap = isActiveAgentTurnBusy
-        let useServerQueue = selectedHostDetail?.host.supportsServerQueue == true
-        hapticLight()
-        Task { @MainActor [weak self] in
-            let item = QueuedPromptItem(
-                text: "/compact",
-                slashDirective: .compact,
-                attachedContexts: [],
-                quotedDiffSnippets: []
-            )
-            let composed: FfiComposedPrompt = await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
-                let composed = core.composePrompt(
-                    req: FfiComposePromptRequest(
-                        provider: providerSnap,
-                        rawText: "/compact",
-                        explicitDirective: .compact,
-                        hostId: hid,
-                        cwd: cwdSnap,
-                        contexts: [],
-                        quotes: [],
-                        pastes: []
-                    )
-                )
-                guard !composed.isEmpty else { return composed }
-                if busySnap {
-                    if useServerQueue {
-                        _ = core.enqueuePrompt(
-                            hostId: hid,
-                            agentId: aid,
-                            prompt: composed.wirePrompt,
-                            displayPrompt: composed.displayPrompt,
-                            badges: composed.badges,
-                            queueId: item.id
-                        )
-                    }
-                } else {
-                    core.sendPromptWithMeta(
-                        hostId: hid,
-                        agentId: aid,
-                        prompt: composed.wirePrompt,
-                        displayPrompt: composed.displayPrompt,
-                        badges: composed.badges
-                    )
-                }
-                return composed
-            }
-            guard let self, self.core === core, !composed.isEmpty else { return }
-            if busySnap {
-                let key = "\(hid)::\(aid)"
-                var queue = self.queuedPromptsByAgent[key] ?? []
-                queue.append(item)
-                self.queuedPromptsByAgent[key] = queue
-                self.showToast("Queued /compact after current turn")
-            } else {
-                if self.selectedHostId == hid && aid == self.selectedAgentId {
-                    self.reloadAgentStage(hostId: hid, agentId: aid)
-                }
-                self.timelineChangedSubject.send((hostId: hid, agentId: aid))
-                self.showToast("Compacting context…")
-            }
-        }
-    }
 }

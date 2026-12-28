@@ -153,37 +153,9 @@ impl OrbitStore {
         Ok((ev, mutated, cursor_advanced))
     }
     /// Appends a timeline event AND advances `pending_turn_replay_checkpoints` to
-    /// `(spill_index, next_byte_offset)` in ONE atomic SQLite transaction (R10-02 / R10-03).
-    /// Returns `Ok(None)` without mutating `timeline_events` if `committed_spill_count >= spill_index`
-    /// was already committed earlier (idempotent crash/restart replay with zero duplicates).
-    #[allow(clippy::too_many_arguments)]
-    pub fn append_timeline_event_deduped_with_replay_checkpoint(
-        &self,
-        agent_id: &str,
-        epoch: u32,
-        turn_id: Option<&str>,
-        payload: TimelinePayload,
-        message_id: &str,
-        checkpoint_turn_id: &str,
-        spill_index: u64,
-        next_byte_offset: u64,
-    ) -> Result<Option<(TimelineEvent, bool)>, StoreError> {
-        self.append_timeline_event_deduped_with_replay_checkpoint_and_shim_source(
-            agent_id,
-            epoch,
-            turn_id,
-            payload,
-            message_id,
-            checkpoint_turn_id,
-            spill_index,
-            next_byte_offset,
-            0,
-            "",
-        )
-    }
-    /// Same as [`Self::append_timeline_event_deduped_with_replay_checkpoint`], additionally
-    /// recording `(source_shim_seq, source_shim_gen)` on the committed `timeline_events` row
-    /// (R18-03 / R18-04).
+    /// `(spill_index, next_byte_offset)` in ONE atomic SQLite transaction while recording
+    /// `(source_shim_seq, source_shim_gen)` on the committed `timeline_events` row
+    /// (R10-02 / R10-03 / R18-03 / R18-04).
     #[allow(clippy::too_many_arguments)]
     pub fn append_timeline_event_deduped_with_replay_checkpoint_and_shim_source(
         &self,
@@ -1161,26 +1133,6 @@ impl OrbitStore {
             find_user_prompt_by_message_id_conn(&conn, agent_id, message_id)?
                 .map(|(turn_id, _, _, _)| turn_id),
         )
-    }
-    /// Returns true if `timeline_events` already contains any event attributed to `(agent_id, turn_id)`,
-    /// providing durable receipt evidence that the driver received and processed `turn_id` (R8-01).
-    pub fn has_timeline_event_for_turn(
-        &self,
-        agent_id: &str,
-        turn_id: &str,
-    ) -> Result<bool, StoreError> {
-        if turn_id.trim().is_empty() {
-            return Ok(false);
-        }
-        let conn = self.read_conn()?;
-        let found: Option<i64> = conn
-            .query_row(
-                "SELECT 1 FROM timeline_events WHERE agent_id = ?1 AND turn_id = ?2 LIMIT 1",
-                params![agent_id, turn_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(found.is_some())
     }
     /// Rolls back a just-persisted, unbroadcast `UserPrompt` timeline event (and its FTS5 entry,
     /// checkpoint, and `latest_seq`/`read_seq` advance) when protective dispatch discovers the

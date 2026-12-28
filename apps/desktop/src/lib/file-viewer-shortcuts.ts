@@ -1,7 +1,6 @@
 export const SIDE_PANEL_SELECTOR = '[data-orbit-side-panel="true"]';
 export const CODE_EDITOR_SELECTOR = '[data-orbit-code-editor="true"]';
 export const SIDEBAR_SELECTOR = '[data-orbit-sidebar="true"]';
-export const STAGE_SELECTOR = '[data-orbit-stage="true"]';
 export const COMPOSER_INPUT_SELECTOR = '[data-orbit-composer-input="true"]';
 export const SETTINGS_ESCAPE_OVERLAY_SELECTOR =
   '[data-slot="dialog-content"], [role="dialog"]:not([data-slot="settings-view"]), [role="alertdialog"], [data-slot="popover-content"], [role="menu"], [role="listbox"]';

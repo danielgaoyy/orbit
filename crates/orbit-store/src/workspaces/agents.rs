@@ -584,25 +584,6 @@ impl OrbitStore {
         Ok(())
     }
 
-    /// Update an existing agent's active account slot and monotonic generation in `labels_json`,
-    /// optionally clearing `persistence_ref` when switching falls back to Tier-2 structured handoff.
-    pub fn update_agent_account_slot(
-        &self,
-        agent_id: &str,
-        slot_id: &str,
-        generation: u64,
-        clear_persistence_ref: bool,
-    ) -> Result<Option<AgentSummary>, StoreError> {
-        self.update_agent_account_slot_with_options(
-            agent_id,
-            slot_id,
-            generation,
-            clear_persistence_ref,
-            false,
-            false,
-        )
-    }
-
     /// Update an existing agent's active account slot and monotonic generation in `labels_json`
     /// with optional `updated_at` preservation (for silent cold-thread host switches) and
     /// stale `AgentStatus::Error` recovery (resetting to `Idle` once credentials are replaced).

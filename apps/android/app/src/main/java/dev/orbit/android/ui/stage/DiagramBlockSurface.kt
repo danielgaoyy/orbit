@@ -243,17 +243,6 @@ internal object OrbitDiagramCache {
         synchronized(lock) { memory.put(key, view) }
     }
 
-    fun trimMemory(fraction: Float = 0.5f) {
-        val ratio = fraction.coerceIn(0f, 1f)
-        synchronized(lock) {
-            memory.trimToSize((MAX_MEMORY_KB * ratio).toInt())
-        }
-    }
-
-    fun clearMemory() {
-        synchronized(lock) { memory.evictAll() }
-    }
-
     suspend fun getFromDisk(
         context: Context,
         key: String,
@@ -359,19 +348,6 @@ internal object OrbitDiagramBitmapCache {
         if (byteCount <= 0 || image.width <= 0 || image.height <= 0) return
         synchronized(lock) {
             memory.put(bitmapKey, CachedBitmapEntry(image = image, byteCount = byteCount))
-        }
-    }
-
-    fun trimMemory(fraction: Float = 0.5f) {
-        val ratio = fraction.coerceIn(0f, 1f)
-        synchronized(lock) {
-            memory.trimToSize((MAX_MEMORY_KB * ratio).toInt())
-        }
-    }
-
-    fun clearMemory() {
-        synchronized(lock) {
-            memory.evictAll()
         }
     }
 
@@ -616,14 +592,6 @@ internal object OrbitDiagramOffscreenRasterizer {
                 cancelWaiter(bitmapKey, waiter)
             }
             throw ce
-        }
-    }
-
-    fun destroyIdleWebView() {
-        mainScope.launch {
-            if (activeJob != null || queue.isNotEmpty()) return@launch
-            webView?.let(::destroyWebViewInstance)
-            detachHostContainerIfIdle(clearBlank = false)
         }
     }
 
@@ -1944,26 +1912,6 @@ internal fun OrbitMediaLightboxDialog(
             }
         }
     }
-}
-
-/**
- * Convenience entry point for Math fullscreen inspection delegating to unified
- * [OrbitMediaLightboxDialog] (`H-18`).
- */
-@Composable
-internal fun OrbitMathLightboxDialog(
-    tex: String,
-    mathMl: String,
-    onDismiss: () -> Unit,
-) {
-    OrbitMediaLightboxDialog(
-        content = OrbitMediaLightboxContent.Math(
-            title = stringResource(R.string.stage_w1_math_label),
-            tex = tex,
-            mathMl = mathMl,
-        ),
-        onDismiss = onDismiss,
-    )
 }
 
 @Composable

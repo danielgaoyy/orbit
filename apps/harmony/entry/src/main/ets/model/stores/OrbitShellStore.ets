@@ -1239,16 +1239,6 @@ export class OrbitShellStore {
     );
   }
 
-  public resolvedSidebarWidthVp(): number {
-    if (this.breakpoint === 'sm') {
-      return Math.min(320, Math.max(280, Math.floor(this.windowWidthVp * 0.82)));
-    }
-    if (this.breakpoint === 'md') {
-      return ORBIT_SIDEBAR_MD_WIDTH_VP;
-    }
-    return clampSidebarLgWidth(this.sidebarWidthLgVp);
-  }
-
   public resolvedMinSideBarWidth(): number {
     return this.breakpoint === 'lg' ? ORBIT_SIDEBAR_LG_MIN_WIDTH_VP : ORBIT_SIDEBAR_MD_WIDTH_VP;
   }

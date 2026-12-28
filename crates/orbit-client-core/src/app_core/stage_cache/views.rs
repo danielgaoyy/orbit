@@ -333,26 +333,6 @@ impl OrbitAppCore {
         )
     }
 
-    pub fn agent_stage_delta_for_desktop(
-        &self,
-        host_id: &str,
-        agent_id: &str,
-        since_revision: u64,
-        since_aux_revision: Option<u64>,
-        tail_turn_limit: Option<usize>,
-    ) -> stage::AgentStageDeltaView {
-        self.agent_stage_delta_for_desktop_with_tail_hint(
-            host_id,
-            agent_id,
-            since_revision,
-            since_aux_revision,
-            tail_turn_limit,
-            None,
-            None,
-            None,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn agent_stage_delta_for_desktop_with_tail_hint(
         &self,

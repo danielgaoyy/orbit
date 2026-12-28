@@ -250,42 +250,6 @@ object OrbitPromptImageCache {
         }
     }
 
-    fun seedFromBytes(
-        hostId: String,
-        path: String,
-        bytes: ByteArray,
-        cwd: String = "",
-    ) {
-        if (hostId.isBlank() || path.isBlank() || bytes.isEmpty()) return
-        val fullDecoded = decodeSampledBitmap(bytes, MAX_DECODE_DIMENSION_PX)
-        val thumbDecoded = decodeSampledBitmap(bytes, THUMB_DECODE_DIMENSION_PX)
-        val resolved = path.trim()
-        synchronized(lock) {
-            if (thumbDecoded != null) {
-                cache.put(
-                    buildKey(hostId, path, cwd, thumbnail = true),
-                    OrbitPromptImageEntry(
-                        status = PromptImageStatus.READY,
-                        bitmap = thumbDecoded.first,
-                        resolvedPath = resolved,
-                        byteCount = thumbDecoded.second,
-                    ),
-                )
-            }
-            if (fullDecoded != null) {
-                cache.put(
-                    buildKey(hostId, path, cwd, thumbnail = false),
-                    OrbitPromptImageEntry(
-                        status = PromptImageStatus.READY,
-                        bitmap = fullDecoded.first,
-                        resolvedPath = resolved,
-                        byteCount = fullDecoded.second,
-                    ),
-                )
-            }
-        }
-    }
-
     fun invalidate(
         hostId: String,
         path: String,

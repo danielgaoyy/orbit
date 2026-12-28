@@ -218,7 +218,6 @@ object OrbitSpacing {
     val sm = 8.dp
     val md = 12.dp
     val lg = 16.dp
-    val section = 20.dp
     val xl = 24.dp
     val xxl = 32.dp
     val touchTarget = 48.dp
@@ -792,52 +791,6 @@ fun OrbitTheme(
             content = content,
         )
     }
-}
-
-/**
- * Minimalist two-square geometric Copy icon matching Desktop Lucide `Copy` & iOS `square.on.square`.
- */
-val OrbitCopyIcon: ImageVector by lazy {
-    ImageVector.Builder(
-        name = "OrbitCopy",
-        defaultWidth = 24.dp,
-        defaultHeight = 24.dp,
-        viewportWidth = 24f,
-        viewportHeight = 24f,
-    ).apply {
-        path(
-            fill = null,
-            stroke = SolidColor(Color.Black),
-            strokeLineWidth = 1.9f,
-            strokeLineCap = StrokeCap.Round,
-            strokeLineJoin = StrokeJoin.Round,
-        ) {
-            moveTo(10f, 8f)
-            lineTo(20f, 8f)
-            reflectiveCurveToRelative(2f, 0f, 2f, 2f)
-            lineTo(22f, 20f)
-            reflectiveCurveToRelative(0f, 2f, -2f, 2f)
-            lineTo(10f, 22f)
-            reflectiveCurveToRelative(-2f, 0f, -2f, -2f)
-            lineTo(8f, 10f)
-            reflectiveCurveToRelative(0f, -2f, 2f, -2f)
-            close()
-        }
-        path(
-            fill = null,
-            stroke = SolidColor(Color.Black),
-            strokeLineWidth = 1.9f,
-            strokeLineCap = StrokeCap.Round,
-            strokeLineJoin = StrokeJoin.Round,
-        ) {
-            moveTo(4f, 16f)
-            curveToRelative(-1.1f, 0f, -2f, -0.9f, -2f, -2f)
-            verticalLineTo(4f)
-            curveToRelative(0f, -1.1f, 0.9f, -2f, 2f, -2f)
-            horizontalLineTo(14f)
-            curveToRelative(1.1f, 0f, 2f, 0.9f, 2f, 2f)
-        }
-    }.build()
 }
 
 private val OrbitLockfileNames = setOf(

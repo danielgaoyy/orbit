@@ -1008,31 +1008,6 @@ where
     None
 }
 
-/// Select an intra-provider model tier when a provider exposes multiple catalog models;
-/// returns `None` (100% transparent passthrough) if the provider exposes <= 1 models.
-pub fn pick_intra_provider_model(
-    role: &TaskRole,
-    provider: ProviderKind,
-    catalogs: &[ProviderModelCatalog],
-) -> Option<String> {
-    pick_intra_provider_model_for_preset(
-        role,
-        provider,
-        catalogs,
-        TaskRoutingPreset::AutoZeroConfig,
-    )
-}
-
-/// Provider-scoped and preset-aware intra-provider model tier selector using the built-in manifest.
-pub fn pick_intra_provider_model_for_preset(
-    role: &TaskRole,
-    provider: ProviderKind,
-    catalogs: &[ProviderModelCatalog],
-    preset: TaskRoutingPreset,
-) -> Option<String> {
-    pick_intra_provider_model_for_preset_with_bundle(role, provider, catalogs, preset, None)
-}
-
 fn resolve_bundle_patterns<'a>(
     rankings: &'a RecommendedProviderModelRankings,
     role: &TaskRole,
@@ -1792,25 +1767,6 @@ fn resolve_task_route_with_policy_and_bundle_opt(
         reason_detail,
         classifier_confidence: confidence,
     }
-}
-
-pub fn compute_effective_route_table(
-    policy: &TaskRoutingPolicy,
-    readiness: &[ProviderReadinessInfo],
-    catalogs: &[ProviderModelCatalog],
-    quotas: &[ProviderQuotaSnapshot],
-    account_slots: &[RoutingSlotAvailability],
-    workspace_cwd: Option<&str>,
-) -> (Vec<EffectiveTaskRouteView>, usize, usize) {
-    compute_effective_route_table_with_bundle_opt(
-        policy,
-        None,
-        readiness,
-        catalogs,
-        quotas,
-        account_slots,
-        workspace_cwd,
-    )
 }
 
 pub fn compute_effective_route_table_with_bundle(

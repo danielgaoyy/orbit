@@ -1419,21 +1419,6 @@ impl ReattachJournalRingMerger {
     }
 }
 
-/// Loads all frames with `seq > after_seq` (or unsequenced) from a verified attribution journal
-/// file in strict ascending, deduplicated, version-checked order.
-pub fn load_attribution_journal_frames(
-    path: &std::path::Path,
-    after_seq: u64,
-) -> Result<Vec<orbit_shim::ShimFrame>, String> {
-    let mut stream =
-        AttributionJournalKWayStream::open(std::slice::from_ref(&path.to_path_buf()), after_seq)?;
-    let mut out = Vec::new();
-    while let ReplayPopOutcome::Frame(frame) = stream.next_frame()? {
-        out.push(frame);
-    }
-    Ok(out)
-}
-
 /// Lists all valid persisted attribution journals in `dir` matching `prefix` (`pending_attr_<hash>`),
 /// sorted in ascending `(min_seq, filename)` order (R27-01 / R27-03).
 pub fn list_attribution_journals(

@@ -45,10 +45,6 @@ impl Sha256Hasher {
         self.inner.update(data);
     }
 
-    pub fn finalize_bytes(self) -> [u8; 32] {
-        self.inner.finalize().into()
-    }
-
     pub fn finalize_hex(self) -> String {
         format!("{:x}", self.inner.finalize())
     }

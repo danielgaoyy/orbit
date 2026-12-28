@@ -69,12 +69,4 @@ function ScrollArea({
   );
 }
 
-/** Compatibility stub retained for callers importing `ScrollBar`; native composited scrollbars require no extra DOM element. */
-function ScrollBar(_props: {
-  className?: string;
-  orientation?: "vertical" | "horizontal";
-}) {
-  return null;
-}
-
-export { ScrollArea, ScrollBar };
+export { ScrollArea };

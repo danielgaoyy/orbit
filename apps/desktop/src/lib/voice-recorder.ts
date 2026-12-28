@@ -76,10 +76,6 @@ function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
   return w.SpeechRecognition ?? w.webkitSpeechRecognition ?? null;
 }
 
-export function isBrowserSpeechRecognitionAvailable(): boolean {
-  return getSpeechRecognitionCtor() !== null;
-}
-
 export function mapVoiceLanguageToBcp47(language: string | null | undefined): string {
   switch (language) {
     case "zh":

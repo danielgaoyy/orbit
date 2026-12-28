@@ -16,7 +16,6 @@ export type PersonalAgentSelectorState = Pick<
 };
 
 export const PERSONAL_AGENT_ROLE_LABEL_KEY = "orbit.role";
-export const PERSONAL_AGENT_ROLE_VALUE = "personal_router";
 
 const DEFAULT_PERSONAL_AGENT_TITLE_RE =
   /^(?:personal\s+(?:router|agent)|@?router|个人代理|パーソナルエージェント)$/i;

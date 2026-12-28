@@ -126,54 +126,6 @@ export function isAgentAsyncWorkRunning(agent: AgentCardDto | null | undefined):
   return isAsyncWorkRunningNonRunning(agent, timerWaiting);
 }
 
-export function isAgentSessionInFlight(agent: AgentCardDto | null | undefined): boolean {
-  if (agent === null || agent === undefined) {
-    return false;
-  }
-  if (
-    agent.has_running_subagents === true ||
-    agent.has_pending_async_work === true ||
-    mapAgentCardToListStatus(agent) === 'running'
-  ) {
-    return true;
-  }
-  return (
-    isTimerOnlyWaitingNonRunning(agent) ||
-    isAgentBackgroundWaiting(agent.has_background_tasks, agent.status_label)
-  );
-}
-
-export function isSidebarConversationEffectiveUnread(
-  agent: AgentCardDto,
-  convUnread: boolean,
-  isSelected: boolean
-): boolean {
-  if (isSelected || agent.is_awaiting_permission) {
-    return false;
-  }
-  if (mapAgentCardToListStatus(agent) === 'running') {
-    return false;
-  }
-  if (agent.attention === 'manual_unread' || agent.attention === 'error') {
-    return true;
-  }
-  if (!convUnread) {
-    return false;
-  }
-  return !isSessionInFlightNonRunning(agent);
-}
-
-export function mapAgentCardToSidebarRowStatus(agent: AgentCardDto): string {
-  const base = mapAgentCardToListStatus(agent);
-  if (base === 'awaiting_permission' || base === 'failed' || base === 'running') {
-    return base;
-  }
-  if (isAsyncWorkRunningNonRunning(agent, isTimerOnlyWaitingNonRunning(agent))) {
-    return 'running';
-  }
-  return base;
-}
-
 export function resolveSidebarRowDisplayState(
   agent: AgentCardDto,
   convUnread: boolean,

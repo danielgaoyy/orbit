@@ -634,14 +634,6 @@ export class OrbitComposerStore {
     this.markDirtyAndSchedule();
   }
 
-  public setPastedAttachments(items: PersistedPastedAttachmentDto[]): void {
-    if (items.length === 0 && this.pastedAttachments.length === 0) {
-      return;
-    }
-    this.pastedAttachments = items;
-    this.markDirtyAndSchedule();
-  }
-
   public setDiffQuotes(items: PersistedDiffQuoteDto[]): void {
     if (items.length === 0 && this.diffQuotes.length === 0) {
       return;
@@ -773,10 +765,6 @@ export class OrbitComposerStore {
     }
     const found = this.draftsByScope.get(scopeKey);
     return found !== undefined ? found : null;
-  }
-
-  public isHydrated(): boolean {
-    return this.hydrated;
   }
 
   public flushNow(nowMs: number = Date.now()): boolean {

@@ -27,7 +27,7 @@ pub use dispatch::{
 };
 pub use mentions::{
     MentionCandidateView, PathRuleMentionInput, WorkspacePeerMentionInput, rank_mention_candidates,
-    rank_mention_candidates_with_peers, rank_mention_candidates_with_peers_and_rules,
+    rank_mention_candidates_with_peers_and_rules,
 };
 pub use slash_commands::{
     ClientPlatform, FastModeSlashAction, ParsedForkCommand, SlashCommandView, SlashDirective,

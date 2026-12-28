@@ -2032,20 +2032,6 @@ pub fn parse_markdown_blocks(markdown: &str, streaming: bool) -> Vec<RichBlockVi
     )
 }
 
-/// Parse Markdown into native render blocks with explicit control over `$...$` / `$$...$$` math.
-pub fn parse_markdown_blocks_with_math(
-    markdown: &str,
-    streaming: bool,
-    enable_math: bool,
-) -> Vec<RichBlockView> {
-    parse_markdown_blocks_with_options(
-        markdown,
-        streaming,
-        enable_math,
-        DEFAULT_MARKDOWN_CODE_HIGHLIGHT_LINES,
-    )
-}
-
 /// Parse Markdown into native render blocks with explicit math and code-highlighting caps.
 pub fn parse_markdown_blocks_with_options(
     markdown: &str,

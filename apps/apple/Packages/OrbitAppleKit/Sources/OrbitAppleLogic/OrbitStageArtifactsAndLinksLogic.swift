@@ -643,24 +643,6 @@ public enum OrbitLinkTargetParser {
         return root + parts.joined(separator: "/")
     }
 
-    public static func resolvePathAgainstBase(
-        linkPath: String,
-        baseFilePath: String?
-    ) -> (direct: String, fallback: String) {
-        let path = slashPath(linkPath.trimmingCharacters(in: .whitespacesAndNewlines))
-        let clean = isAbsoluteHostPath(path) ? normalizeHostPath(path) : path
-        let base = slashPath(baseFilePath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
-        guard let slashIdx = base.lastIndex(of: "/"),
-              !isAbsoluteHostPath(clean),
-              !clean.hasPrefix("~/")
-        else {
-            return (clean, clean)
-        }
-        let prefix = String(base[...slashIdx])
-        let direct = normalizeHostPath(prefix + clean)
-        return (direct.isEmpty ? clean : direct, clean)
-    }
-
     public static func normalizeWorkspacePathCandidate(_ rawPath: String, cwd: String? = nil) -> String {
         let path = slashPath(rawPath.trimmingCharacters(in: .whitespacesAndNewlines))
         let clean = isAbsoluteHostPath(path) ? normalizeHostPath(path) : path

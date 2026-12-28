@@ -41,8 +41,6 @@ import type {
   PathRulesSnapshotView,
   PromptBadge,
   ProviderKind,
-  PushDeviceRecord,
-  PushPreferences,
   ReasoningEffort,
   ReleaseUpdateInfo,
   RichBlockView,
@@ -665,7 +663,6 @@ export interface OrbitUiState {
   isCompactViewport: boolean;
   isTightForDualSidebars: boolean;
   sidebarWidth: number;
-  collapsedHostIds: Record<string, boolean>;
   collapsedProjectIds: Record<string, boolean>;
   collapsedWorkspaceIds: Record<string, boolean>;
   lastSelectedAgentByWorkspace: Record<string, string>;
@@ -694,8 +691,6 @@ export interface OrbitUiState {
   settingsSection: SettingsSection;
   commandPaletteOpen: boolean;
   onboardingOpen: boolean;
-  pairDialogOpen: boolean;
-  relayDialogOpen: boolean;
   remoteFolderPickerHostId: string | null;
   exportDialogTarget: { hostId: string; agentId: string } | null;
   goalEditDialogTarget: GoalEditDialogTarget | null;
@@ -809,17 +804,6 @@ export interface OrbitUiState {
       bindings: ImThreadBinding[];
       baseWebhookUrl: string;
       saving?: boolean;
-      error?: string | null;
-    }
-  >;
-  pushByHost: Record<
-    string,
-    {
-      status: "idle" | "loading" | "ready" | "error";
-      devices: PushDeviceRecord[];
-      preferences: PushPreferences | null;
-      saving?: boolean;
-      testing?: boolean;
       error?: string | null;
     }
   >;

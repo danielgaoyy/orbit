@@ -12,6 +12,7 @@ import type {
   HostDetailView,
   ImChannelsSnapshotView,
   LspDiagnostic,
+  PromptBadge,
   ProviderKind,
   PushDevicesSnapshotView,
   ReasoningEffort,
@@ -190,6 +191,15 @@ export interface OrbitCrossSliceActions {
   setSidePanelSecondaryTab(tabId: string): void;
   openGlobalOverview(): void;
   openAutomations(): void;
+  rewindAgent(
+    hostId: string,
+    agentId: string,
+    toBeforeSeq: number,
+    restoreFiles: boolean,
+    fallbackPromptText?: string,
+    fallbackBadges?: readonly PromptBadge[],
+    restorePaths?: string[] | null,
+  ): Promise<boolean>;
   setPrimaryRouterHostId(hostId: string | null): void;
   refreshPrimaryRouterSelection(): Promise<string | null>;
   setCustomKeybinding(actionId: ShortcutActionId, chord: string | null): void;

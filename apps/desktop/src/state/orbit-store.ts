@@ -922,6 +922,7 @@ async function drainPromptQueueIfIdle(hostId: string, detail: HostDetailView): P
       await orbitIpc.sendPrompt(hostId, ag.agent_id, nextItem.wirePrompt, {
         displayPrompt: nextItem.displayText,
         badges: nextItem.badges,
+        commandInvocation: nextItem.commandInvocation ?? null,
       });
     }
   }

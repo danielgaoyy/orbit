@@ -1527,7 +1527,7 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_dismiss_cluster_suggestion(`ptr`: Long,`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
-    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_enqueue_prompt(`ptr`: Long,`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,`prompt`: RustBuffer.ByValue,`displayPrompt`: RustBuffer.ByValue,`badges`: RustBuffer.ByValue,`queueId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_enqueue_prompt(`ptr`: Long,`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,`prompt`: RustBuffer.ByValue,`displayPrompt`: RustBuffer.ByValue,`badges`: RustBuffer.ByValue,`queueId`: RustBuffer.ByValue,`commandInvocation`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_execute_worktree_handoff(`ptr`: Long,`req`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -2380,7 +2380,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_dismiss_cluster_suggestion() and 0xFFFF) != 28765) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_enqueue_prompt() and 0xFFFF) != 38455) {
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_enqueue_prompt() and 0xFFFF) != 64383) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_execute_worktree_handoff() and 0xFFFF) != 40008) {
@@ -4160,7 +4160,7 @@ public interface OrbitMobileCoreInterface {
     
     fun `dismissClusterSuggestion`(`hostId`: kotlin.String, `agentId`: kotlin.String)
     
-    fun `enqueuePrompt`(`hostId`: kotlin.String, `agentId`: kotlin.String, `prompt`: kotlin.String, `displayPrompt`: kotlin.String?, `badges`: List<FfiPromptBadge>, `queueId`: kotlin.String?): kotlin.String
+    fun `enqueuePrompt`(`hostId`: kotlin.String, `agentId`: kotlin.String, `prompt`: kotlin.String, `displayPrompt`: kotlin.String?, `badges`: List<FfiPromptBadge>, `queueId`: kotlin.String?, `commandInvocation`: FfiSlashCommandInvocation? = null): kotlin.String
     
     fun `executeWorktreeHandoff`(`req`: FfiExecuteWorktreeHandoffRequest): FfiWorktreeHandoffOutcome
     
@@ -5629,7 +5629,7 @@ open class OrbitMobileCore: Disposable, AutoCloseable, OrbitMobileCoreInterface
     
     
 
-    override fun `enqueuePrompt`(`hostId`: kotlin.String, `agentId`: kotlin.String, `prompt`: kotlin.String, `displayPrompt`: kotlin.String?, `badges`: List<FfiPromptBadge>, `queueId`: kotlin.String?): kotlin.String {
+    override fun `enqueuePrompt`(`hostId`: kotlin.String, `agentId`: kotlin.String, `prompt`: kotlin.String, `displayPrompt`: kotlin.String?, `badges`: List<FfiPromptBadge>, `queueId`: kotlin.String?, `commandInvocation`: FfiSlashCommandInvocation?): kotlin.String {
             return FfiConverterString.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -5641,7 +5641,8 @@ open class OrbitMobileCore: Disposable, AutoCloseable, OrbitMobileCoreInterface
         FfiConverterString.lower(`prompt`),
         FfiConverterOptionalString.lower(`displayPrompt`),
         FfiConverterSequenceTypeFfiPromptBadge.lower(`badges`),
-        FfiConverterOptionalString.lower(`queueId`),_status)
+        FfiConverterOptionalString.lower(`queueId`),
+        FfiConverterOptionalTypeFfiSlashCommandInvocation.lower(`commandInvocation`),_status)
 }
     }
     )

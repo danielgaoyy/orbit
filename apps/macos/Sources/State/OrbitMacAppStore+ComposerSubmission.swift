@@ -270,7 +270,11 @@ extension OrbitMacAppStore {
                     showToast(OrbitL10n.tr("Enter an objective after /goal"), style: .warning)
                     return .done
                 }
-                if let scope = capturedTarget.existingScope.map(resolvedCanonicalScope(for:)),
+                let goalControlSubcommands: Set<String> = [
+                    "pause", "resume", "status", "stop", "cancel", "clear", "edit", "open", "inspect",
+                ]
+                if !goalControlSubcommands.contains(objectiveText.lowercased()),
+                   let scope = capturedTarget.existingScope.map(resolvedCanonicalScope(for:)),
                    let existingGoal = activeGoalForSession(hostId: scope.hostId, agentId: scope.agentId) {
                     composerParity.pendingReplaceGoalRequest = OrbitMacReplaceGoalRequest(
                         hostId: scope.hostId,
@@ -375,18 +379,35 @@ extension OrbitMacAppStore {
                 }
             }
 
+            func resolveRestoreDraftKey() -> String {
+                if let existing = capturedTarget.existingScope {
+                    let canonical = resolvedCanonicalScope(for: existing)
+                    return OrbitComposerDomainStore.draftKey(
+                        hostId: canonical.hostId,
+                        agentId: canonical.agentId
+                    )
+                }
+                return draftSnapshot.draftKey
+            }
+
             func rollbackDraftIfNeeded() {
-                let restoreKey: String = {
-                    if let existing = capturedTarget.existingScope {
-                        let canonical = resolvedCanonicalScope(for: existing)
-                        return OrbitComposerDomainStore.draftKey(
-                            hostId: canonical.hostId,
-                            agentId: canonical.agentId
-                        )
-                    }
-                    return draftSnapshot.draftKey
-                }()
-                restoreSubmittedDraftSnapshot(draftSnapshot, toDraftKey: restoreKey, core: core)
+                restoreSubmittedDraftSnapshot(draftSnapshot, toDraftKey: resolveRestoreDraftKey(), core: core)
+            }
+
+            func restoreDraftAttachmentsOnly() {
+                guard !draftSnapshot.richAttachments.isEmpty || !draftSnapshot.legacyAttachments.isEmpty else {
+                    return
+                }
+                let attachmentsOnlySnapshot = SubmittedComposerDraftSnapshot(
+                    draftKey: draftSnapshot.draftKey,
+                    text: "",
+                    slashDirective: nil,
+                    inlineMentions: [],
+                    richAttachments: draftSnapshot.richAttachments,
+                    legacyAttachments: draftSnapshot.legacyAttachments,
+                    failedUploadSourceURLs: draftSnapshot.failedUploadSourceURLs
+                )
+                restoreSubmittedDraftSnapshot(attachmentsOnlySnapshot, toDraftKey: resolveRestoreDraftKey(), core: core)
             }
 
             let targetHostId = capturedTarget.hostId
@@ -474,6 +495,7 @@ extension OrbitMacAppStore {
                     let sub = plan.subaction ?? "open"
                     if let scope = existingScope,
                        let existingGoal = activeGoalForSession(hostId: scope.hostId, agentId: scope.agentId) {
+                        restoreDraftAttachmentsOnly()
                         switch sub {
                         case "stop":
                             await cancelGoal(hostId: scope.hostId, goalId: existingGoal.goalId)
@@ -496,20 +518,34 @@ extension OrbitMacAppStore {
                     return
 
                 case "set_mode":
+                    restoreDraftAttachmentsOnly()
                     if let nextMode = plan.targetMode {
-                        selectComposerMode(nextMode)
+                        applySlashTargetMode(nextMode, existingScope: existingScope, core: core)
                         showToast(
                             OrbitL10n.fmt("Switched mode to %@", OrbitMacComposerLogic.permissionModeLabel(nextMode)),
                             style: .info
                         )
+                    } else {
+                        requestedSettingsSection = .sandbox
+                        onOpenSettingsRequested?(.sandbox)
                     }
                     return
 
                 case "set_model":
+                    restoreDraftAttachmentsOnly()
                     let desired = (plan.targetModel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                     if desired.isEmpty {
                         requestedSettingsSection = .providers
                         onOpenSettingsRequested?(.providers)
+                    } else if let scope = existingScope {
+                        selectComposerModelAndEffort(
+                            provider: existingAgentCard?.provider,
+                            modelId: desired,
+                            effort: existingAgentCard?.effort,
+                            fastMode: nil,
+                            targetScope: scope
+                        )
+                        showToast(OrbitL10n.fmt("Switched model to %@", desired), style: .info)
                     } else {
                         selectComposerModel(desired)
                         showToast(OrbitL10n.fmt("Switched model to %@", desired), style: .info)
@@ -517,8 +553,19 @@ extension OrbitMacAppStore {
                     return
 
                 case "set_effort":
+                    restoreDraftAttachmentsOnly()
                     if let targetEffort = plan.targetEffort {
-                        selectComposerEffort(targetEffort)
+                        if let scope = existingScope {
+                            selectComposerModelAndEffort(
+                                provider: existingAgentCard?.provider,
+                                modelId: existingAgentCard?.model ?? "default",
+                                effort: targetEffort,
+                                fastMode: nil,
+                                targetScope: scope
+                            )
+                        } else {
+                            selectComposerEffort(targetEffort)
+                        }
                         showToast(OrbitL10n.tr("Updated reasoning effort"), style: .info)
                     } else {
                         requestedSettingsSection = .providers
@@ -527,6 +574,7 @@ extension OrbitMacAppStore {
                     return
 
                 case "set_fast_mode":
+                    restoreDraftAttachmentsOnly()
                     let act: FfiFastModeSlashAction = {
                         guard let enabled = plan.fastModeEnabled else { return .toggle }
                         return enabled ? .enable : .disable
@@ -535,6 +583,7 @@ extension OrbitMacAppStore {
                     return
 
                 case "ask_btw":
+                    restoreDraftAttachmentsOnly()
                     let q = plan.argumentText.trimmingCharacters(in: .whitespacesAndNewlines)
                     let threadKey = q.isEmpty ? "default" : "btw-\(UUID().uuidString.prefix(8).lowercased())"
                     if let panelScope = capturedInspectorScope ?? activeInspectorScope {
@@ -569,6 +618,7 @@ extension OrbitMacAppStore {
                         showToast(OrbitL10n.tr("Select a conversation to compact"), style: .warning)
                         return
                     }
+                    restoreDraftAttachmentsOnly()
                     await runCompactCommand(
                         scope: scope,
                         focus: plan.focus,
@@ -583,6 +633,7 @@ extension OrbitMacAppStore {
                         showToast(OrbitL10n.tr("Select a conversation to fork"), style: .warning)
                         return
                     }
+                    restoreDraftAttachmentsOnly()
                     forkScopedSession(
                         scope: scope,
                         upToSeq: nil,
@@ -613,19 +664,18 @@ extension OrbitMacAppStore {
                             let idx = max(0, turns.count - steps)
                             return turns[idx].anchorSeq
                         }
-                        _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                            try core.rewindAgentRequest(
-                                req: FfiRewindAgentRequest(
-                                    hostId: scope.hostId,
-                                    agentId: scope.agentId,
-                                    toBeforeSeq: anchorSeq,
-                                    restoreFiles: true,
-                                    restorePaths: nil
-                                )
-                            )
+                        let ok = await rewindSessionWithPaths(
+                            hostId: scope.hostId,
+                            agentId: scope.agentId,
+                            toBeforeSeq: anchorSeq,
+                            restoreFiles: true,
+                            restorePaths: nil
+                        )
+                        if ok {
+                            showToast(OrbitL10n.tr("Rewound conversation"), style: .success)
+                        } else {
+                            rollbackDraftIfNeeded()
                         }
-                        await refreshAndReconcileHostDetail(hostId: scope.hostId, core: core)
-                        showToast(OrbitL10n.tr("Rewound conversation"), style: .success)
                     } catch {
                         rollbackDraftIfNeeded()
                         showToast(error.localizedDescription, style: .error)
@@ -637,6 +687,7 @@ extension OrbitMacAppStore {
                     return
 
                 case "copy_last_reply":
+                    restoreDraftAttachmentsOnly()
                     if let scope = existingScope {
                         openCopyCodeBlocksSheet(hostId: scope.hostId, agentId: scope.agentId)
                     } else {
@@ -650,6 +701,7 @@ extension OrbitMacAppStore {
                         showToast(OrbitL10n.tr("Start a conversation before scheduling /loop"), style: .warning)
                         return
                     }
+                    restoreDraftAttachmentsOnly()
                     let sub = plan.subaction ?? "create"
                     if sub == "create", let cron = plan.cronExpr, let loopPrompt = plan.loopPrompt {
                         let label = plan.intervalLabel ?? cron
@@ -693,6 +745,7 @@ extension OrbitMacAppStore {
                         showToast(OrbitL10n.tr("Start a conversation before arming /monitor"), style: .warning)
                         return
                     }
+                    restoreDraftAttachmentsOnly()
                     let sub = plan.subaction ?? "create"
                     do {
                         if sub == "create", let dur = plan.durationSecs, let note = plan.monitorNote {
@@ -730,6 +783,7 @@ extension OrbitMacAppStore {
                     return
 
                 case "open_panel":
+                    restoreDraftAttachmentsOnly()
                     let hasInspector = (capturedInspectorScope ?? activeInspectorScope) != nil
                     switch plan.panel ?? "settings" {
                     case "diff":
@@ -737,9 +791,22 @@ extension OrbitMacAppStore {
                     case "files":
                         if hasInspector { openInspectorTab(.files) }
                     case "browser":
-                        if hasInspector { openInspectorTab(.browser) }
-                    case "terminal":
                         if hasInspector {
+                            if let url = plan.browserUrl, !url.isEmpty {
+                                openInspectorTab(.browser, title: OrbitL10n.tr("Browser"), targetId: url)
+                            } else {
+                                openInspectorTab(.browser)
+                            }
+                        }
+                    case "terminal":
+                        if let cmd = plan.terminalCommand, !cmd.isEmpty {
+                            runCodeBlockInTerminal(
+                                code: cmd,
+                                execute: true,
+                                hostId: targetHostId,
+                                cwd: targetCwd.isEmpty ? nil : targetCwd
+                            )
+                        } else if hasInspector {
                             openInspectorTab(.terminal)
                             startTerminalInActiveWorkspace()
                         }
@@ -961,8 +1028,8 @@ extension OrbitMacAppStore {
                     displayPrompt: displayPrompt.isEmpty ? nil : displayPrompt,
                     badges: finalBadges,
                     effectiveDirective: effectiveDirective,
-                    modeOverride: effectiveModeOverride,
-                    commandInvocation: resolvedCommandInvocation
+                    modeOverride: !supportsV2 ? effectiveModeOverride : nil,
+                    commandInvocation: supportsV2 ? resolvedCommandInvocation : nil
                 )
                 if !created, session != nil {
                     rollbackDraftIfNeeded()
@@ -1136,7 +1203,8 @@ extension OrbitMacAppStore {
                     prompt: prompt,
                     displayPrompt: displayPrompt,
                     badges: badges,
-                    queueId: nil
+                    queueId: nil,
+                    commandInvocation: commandInvocation
                 )
             }
             if session != nil {
@@ -1183,6 +1251,47 @@ extension OrbitMacAppStore {
 
     // MARK: - Standalone Slash Commands & New-Draft Creation Helpers
 
+    private func applySlashTargetMode(
+        _ nextMode: FfiSessionMode,
+        existingScope: OrbitSessionScopeKey?,
+        core: OrbitMobileCore
+    ) {
+        if nextMode == .plan {
+            if let scope = existingScope {
+                Task { @MainActor [weak self] in
+                    await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
+                        core.setSessionMode(hostId: scope.hostId, agentId: scope.agentId, mode: .plan)
+                    }
+                    guard let self, self.session != nil else { return }
+                    await self.refreshAndReconcileHostDetail(hostId: scope.hostId, core: core)
+                    if let stage = self.stagePool.existingStore(for: scope) {
+                        await stage.refreshDelta(core: core)
+                    }
+                    self.syncDerivedActiveState()
+                }
+            } else {
+                draftMode = .plan
+                hasHydratedLiveDraftConfig = true
+                syncDraftConfigToPeersAndPreferences(modeChanged: true)
+            }
+        } else {
+            selectComposerMode(nextMode, targetScope: existingScope)
+        }
+    }
+
+    private func clearSubmittedDraftTextOnly(draftKey: String, core: OrbitMobileCore) {
+        if composer.activeDraftKey == draftKey {
+            composerParity.activeSlashDirective = nil
+            composer.text = ""
+            composer.schedulePersist(core: core)
+        } else if var rec = composer.cachedDraftRecord(forKey: draftKey) {
+            rec.text = ""
+            rec.slashDirectiveRaw = nil
+            composer.restoreDraft(forKey: draftKey, record: rec, core: core)
+        }
+        publishLiveComposerDraft(forDraftKey: draftKey, text: "", immediate: true)
+    }
+
     private func handleLocalStandaloneSlashCommandSync(
         command: String,
         arguments: String,
@@ -1192,10 +1301,12 @@ extension OrbitMacAppStore {
     ) -> PreparedComposerSubmission? {
         let draftKey = target.draftKey
         let hasInspector = (inspectorScope ?? activeInspectorScope) != nil
+        let existingScope = target.existingScope.map(resolvedCanonicalScope(for:))
 
         switch command {
         case "diff":
-            clearSubmittedDraft(draftKey: draftKey, core: core)
+            if !arguments.isEmpty { return nil }
+            clearSubmittedDraftTextOnly(draftKey: draftKey, core: core)
             if hasInspector {
                 toggleOrOpenInspectorTab(.review)
             } else {
@@ -1204,7 +1315,8 @@ extension OrbitMacAppStore {
             return .done
 
         case "files":
-            clearSubmittedDraft(draftKey: draftKey, core: core)
+            if !arguments.isEmpty { return nil }
+            clearSubmittedDraftTextOnly(draftKey: draftKey, core: core)
             if hasInspector {
                 openInspectorTab(.files)
             } else {
@@ -1213,7 +1325,8 @@ extension OrbitMacAppStore {
             return .done
 
         case "browser":
-            clearSubmittedDraft(draftKey: draftKey, core: core)
+            if !arguments.isEmpty { return nil }
+            clearSubmittedDraftTextOnly(draftKey: draftKey, core: core)
             if hasInspector {
                 openInspectorTab(.browser)
             } else {
@@ -1222,7 +1335,8 @@ extension OrbitMacAppStore {
             return .done
 
         case "terminal":
-            clearSubmittedDraft(draftKey: draftKey, core: core)
+            if !arguments.isEmpty { return nil }
+            clearSubmittedDraftTextOnly(draftKey: draftKey, core: core)
             if hasInspector {
                 openInspectorTab(.terminal)
                 startTerminalInActiveWorkspace()
@@ -1232,14 +1346,14 @@ extension OrbitMacAppStore {
             return .done
 
         case "settings":
-            clearSubmittedDraft(draftKey: draftKey, core: core)
+            clearSubmittedDraftTextOnly(draftKey: draftKey, core: core)
             requestedSettingsSection = .general
             onOpenSettingsRequested?(.general)
             return .done
 
         case "export":
-            clearSubmittedDraft(draftKey: draftKey, core: core)
-            if let scope = target.existingScope.map(resolvedCanonicalScope(for:)) {
+            clearSubmittedDraftTextOnly(draftKey: draftKey, core: core)
+            if let scope = existingScope {
                 openExportTranscriptSheet(hostId: scope.hostId, agentId: scope.agentId)
             } else {
                 openExportTranscriptSheet()
@@ -1247,8 +1361,8 @@ extension OrbitMacAppStore {
             return .done
 
         case "copy":
-            clearSubmittedDraft(draftKey: draftKey, core: core)
-            if let scope = target.existingScope.map(resolvedCanonicalScope(for:)) {
+            clearSubmittedDraftTextOnly(draftKey: draftKey, core: core)
+            if let scope = existingScope {
                 openCopyCodeBlocksSheet(hostId: scope.hostId, agentId: scope.agentId)
             } else {
                 openCopyCodeBlocksSheet()
@@ -1261,7 +1375,7 @@ extension OrbitMacAppStore {
             return .done
 
         case "fast":
-            clearSubmittedDraft(draftKey: draftKey, core: core)
+            clearSubmittedDraftTextOnly(draftKey: draftKey, core: core)
             let argLower = arguments.lowercased()
             let action: FfiFastModeSlashAction
             if argLower == "on" || argLower == "enable" || argLower == "true" {
@@ -1275,26 +1389,26 @@ extension OrbitMacAppStore {
             return .done
 
         case "default", "supervised", "ask":
-            clearSubmittedDraft(draftKey: draftKey, core: core)
-            selectComposerMode(.default)
+            clearSubmittedDraftTextOnly(draftKey: draftKey, core: core)
+            applySlashTargetMode(.default, existingScope: existingScope, core: core)
             showToast(OrbitL10n.fmt("Switched mode to %@", OrbitMacComposerLogic.permissionModeLabel(.default)), style: .info)
             return .done
 
         case "auto":
-            clearSubmittedDraft(draftKey: draftKey, core: core)
-            selectComposerMode(.auto)
+            clearSubmittedDraftTextOnly(draftKey: draftKey, core: core)
+            applySlashTargetMode(.auto, existingScope: existingScope, core: core)
             showToast(OrbitL10n.fmt("Switched mode to %@", OrbitMacComposerLogic.permissionModeLabel(.auto)), style: .info)
             return .done
 
         case "accept-edits", "accept_edits", "edits":
-            clearSubmittedDraft(draftKey: draftKey, core: core)
-            selectComposerMode(.acceptEdits)
+            clearSubmittedDraftTextOnly(draftKey: draftKey, core: core)
+            applySlashTargetMode(.acceptEdits, existingScope: existingScope, core: core)
             showToast(OrbitL10n.fmt("Switched mode to %@", OrbitMacComposerLogic.permissionModeLabel(.acceptEdits)), style: .info)
             return .done
 
         case "bypass", "full", "full-access", "full_access":
-            clearSubmittedDraft(draftKey: draftKey, core: core)
-            selectComposerMode(.fullAccess)
+            clearSubmittedDraftTextOnly(draftKey: draftKey, core: core)
+            applySlashTargetMode(.fullAccess, existingScope: existingScope, core: core)
             showToast(OrbitL10n.fmt("Switched mode to %@", OrbitMacComposerLogic.permissionModeLabel(.fullAccess)), style: .info)
             return .done
 
@@ -1302,11 +1416,11 @@ extension OrbitMacAppStore {
             if !arguments.isEmpty {
                 return nil
             }
-            guard let scope = target.existingScope.map(resolvedCanonicalScope(for:)) else {
+            guard let scope = existingScope else {
                 showToast(OrbitL10n.tr("Select a conversation to fork"), style: .warning)
                 return .done
             }
-            clearSubmittedDraft(draftKey: draftKey, core: core)
+            clearSubmittedDraftTextOnly(draftKey: draftKey, core: core)
             forkScopedSession(scope: scope, upToSeq: nil, worktree: false, core: core)
             return .done
 
@@ -1318,8 +1432,8 @@ extension OrbitMacAppStore {
 
         case "plan":
             if arguments.isEmpty && richAttachments(forDraftKey: draftKey).isEmpty {
-                clearSubmittedDraft(draftKey: draftKey, core: core)
-                selectComposerMode(.plan)
+                clearSubmittedDraftTextOnly(draftKey: draftKey, core: core)
+                applySlashTargetMode(.plan, existingScope: existingScope, core: core)
                 showToast(OrbitL10n.fmt("Switched mode to %@", OrbitMacComposerLogic.permissionModeLabel(.plan)), style: .info)
                 return .done
             }

@@ -502,6 +502,7 @@ export interface QueuedPromptItem {
   quotedSnippets: QuotedDiffSnippet[];
   stagedAttachments: ComposerAttachmentItem[];
   inlineMentions: InlineMentionRegistration[];
+  commandInvocationJson?: string | null;
   createdAtMs: number;
 }
 

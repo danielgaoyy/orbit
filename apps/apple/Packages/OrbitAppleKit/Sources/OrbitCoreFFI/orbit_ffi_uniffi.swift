@@ -3333,7 +3333,7 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     
     func dismissClusterSuggestion(hostId: String, agentId: String) 
     
-    func enqueuePrompt(hostId: String, agentId: String, prompt: String, displayPrompt: String?, badges: [FfiPromptBadge], queueId: String?)  -> String
+    func enqueuePrompt(hostId: String, agentId: String, prompt: String, displayPrompt: String?, badges: [FfiPromptBadge], queueId: String?, commandInvocation: FfiSlashCommandInvocation?)  -> String
     
     func executeWorktreeHandoff(req: FfiExecuteWorktreeHandoffRequest) throws  -> FfiWorktreeHandoffOutcome
     
@@ -4559,7 +4559,7 @@ open func dismissClusterSuggestion(hostId: String, agentId: String)  {try! rustC
 }
 }
     
-open func enqueuePrompt(hostId: String, agentId: String, prompt: String, displayPrompt: String?, badges: [FfiPromptBadge], queueId: String?) -> String  {
+open func enqueuePrompt(hostId: String, agentId: String, prompt: String, displayPrompt: String?, badges: [FfiPromptBadge], queueId: String?, commandInvocation: FfiSlashCommandInvocation? = nil) -> String  {
     return try!  FfiConverterString.lift(try! rustCall() {
         uniffiCallStatus in
     uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_enqueue_prompt(
@@ -4569,7 +4569,8 @@ open func enqueuePrompt(hostId: String, agentId: String, prompt: String, display
         FfiConverterString.lower(prompt),
         FfiConverterOptionString.lower(displayPrompt),
         FfiConverterSequenceTypeFfiPromptBadge.lower(badges),
-        FfiConverterOptionString.lower(queueId),uniffiCallStatus
+        FfiConverterOptionString.lower(queueId),
+        FfiConverterOptionTypeFfiSlashCommandInvocation.lower(commandInvocation),uniffiCallStatus
     )
 })
 }
@@ -44118,7 +44119,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_dismiss_cluster_suggestion() != 28765) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_enqueue_prompt() != 38455) {
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_enqueue_prompt() != 64383) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_execute_worktree_handoff() != 40008) {

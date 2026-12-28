@@ -435,10 +435,25 @@ export const orbitIpc = {
       activeTurnBehavior: meta?.activeTurnBehavior ?? null,
       commandInvocation: meta?.commandInvocation ?? null,
     }),
-  enqueuePrompt: (hostId: string, agentId: string, prompt: string, meta?: { displayPrompt?: string; badges?: T.PromptBadge[]; queueId?: string }): Promise<string> =>
+  enqueuePrompt: (
+    hostId: string,
+    agentId: string,
+    prompt: string,
+    meta?: {
+      displayPrompt?: string;
+      badges?: T.PromptBadge[];
+      queueId?: string;
+      commandInvocation?: T.SlashCommandInvocation | null;
+    },
+  ): Promise<string> =>
     invokeOrFallback("enqueue_prompt", () => meta?.queueId ?? `q_${Date.now()}`, {
-      hostId, agentId, prompt,
-      displayPrompt: meta?.displayPrompt ?? null, badges: meta?.badges ?? [], queueId: meta?.queueId ?? null,
+      hostId,
+      agentId,
+      prompt,
+      displayPrompt: meta?.displayPrompt ?? null,
+      badges: meta?.badges ?? [],
+      queueId: meta?.queueId ?? null,
+      commandInvocation: meta?.commandInvocation ?? null,
     }),
   removeQueuedPrompt: (hostId: string, agentId: string, queueId: string): Promise<void> => invokeVoid("remove_queued_prompt", { hostId, agentId, queueId }),
   flushQueuedPromptNow: (hostId: string, agentId: string, queueId: string): Promise<void> => invokeVoid("flush_queued_prompt_now", { hostId, agentId, queueId }),

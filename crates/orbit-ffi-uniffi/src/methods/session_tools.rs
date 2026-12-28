@@ -106,6 +106,8 @@ impl OrbitMobileCore {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
+    #[uniffi::method(default(command_invocation = None))]
     pub fn enqueue_prompt(
         &self,
         host_id: String,
@@ -114,14 +116,16 @@ impl OrbitMobileCore {
         display_prompt: Option<String>,
         badges: Vec<FfiPromptBadge>,
         queue_id: Option<String>,
+        command_invocation: Option<FfiSlashCommandInvocation>,
     ) -> String {
-        self.inner.enqueue_prompt(
+        self.inner.enqueue_prompt_with_invocation(
             &host_id,
             &agent_id,
             &prompt,
             display_prompt,
             ffi_vec(badges),
             queue_id,
+            command_invocation.map(Into::into),
         )
     }
 

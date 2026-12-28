@@ -238,14 +238,16 @@ core_passthrough! {
         prompt: String,
         display_prompt: Option<String>,
         badges: Option<Vec<PromptBadge>>,
-        queue_id: Option<String>
-    ) -> String => |c| c.enqueue_prompt(
+        queue_id: Option<String>,
+        command_invocation: Option<SlashCommandInvocation>
+    ) -> String => |c| c.enqueue_prompt_with_invocation(
         &host_id,
         &agent_id,
         &prompt,
         display_prompt,
         badges.unwrap_or_default(),
         queue_id,
+        command_invocation,
     );
     flush_queued_prompt_now(host_id: String, agent_id: String, queue_id: String)
         => |c| c.flush_queued_prompt_now(&host_id, &agent_id, &queue_id);

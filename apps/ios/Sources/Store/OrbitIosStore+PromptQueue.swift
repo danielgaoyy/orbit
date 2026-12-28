@@ -129,6 +129,10 @@ extension OrbitIosStore {
         }
         let providerSnap = selectedProvider
         let cwdSnap = activeCwd
+        let supportsV2Snap = selectedHostDetail?.host.supportsCommandKernelV2 == true
+        let managedSkillsSnap = selectedHostDetail?.managedSkills ?? []
+        let activeModeSnap = activeAgent?.mode ?? selectedMode
+        let fastModeSnap = activeAgent?.fastMode ?? fastModeEnabled
         let inputs = buildFfiComposerInputs(
             contexts: mergedContexts,
             quotes: draftQuotes,
@@ -137,23 +141,95 @@ extension OrbitIosStore {
         let hostEpoch = hostSelectionEpoch
         Task { @MainActor [weak self] in
             let outcome: (preview: FfiComposedPrompt, startedGoal: FfiGoalRunRecord?) = await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
-                let preview = core.composePrompt(
-                    req: FfiComposePromptRequest(
-                        provider: providerSnap,
-                        rawText: draftText,
-                        explicitDirective: draftDirective?.ffiValue,
-                        hostId: hid,
-                        cwd: cwdSnap,
-                        contexts: inputs.contexts,
-                        quotes: inputs.quotes,
-                        pastes: inputs.pastes
+                let trimmedDraft = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let isSlash = draftDirective != nil || trimmedDraft.hasPrefix("/")
+                var commandInv: FfiSlashCommandInvocation? = nil
+                var leadingCmd: String? = nil
+                let preview: FfiComposedPrompt
+                if isSlash {
+                    let slashRaw = draftDirective.map {
+                        trimmedDraft.isEmpty ? "/\($0.rawValue)" : "/\($0.rawValue) \(draftText)"
+                    } ?? draftText
+                    let plan = core.resolveSlashInput(
+                        req: FfiResolveSlashInputRequest(
+                            hostId: hid,
+                            cwd: cwdSnap,
+                            rawText: slashRaw,
+                            contexts: inputs.contexts,
+                            quotes: inputs.quotes,
+                            pastes: inputs.pastes,
+                            platform: .ios,
+                            isDraftSession: false,
+                            isFromHuman: true,
+                            provider: providerSnap,
+                            activeMode: activeModeSnap,
+                            fastModeEnabled: fastModeSnap,
+                            supportsCommandKernelV2: supportsV2Snap,
+                            managedSkills: managedSkillsSnap
+                        )
                     )
-                )
+                    if plan.kind == "send_prompt" {
+                        commandInv = supportsV2Snap ? plan.commandInvocation : nil
+                        leadingCmd = plan.leadingCommand
+                        let inferredDir: FfiSlashDirective? = draftDirective?.ffiValue ?? {
+                            switch plan.leadingCommand {
+                            case "/goal": return .goal
+                            case "/plan": return .plan
+                            case "/review": return .review
+                            default: return nil
+                            }
+                        }()
+                        preview = FfiComposedPrompt(
+                            wirePrompt: plan.wirePrompt,
+                            displayPrompt: plan.displayPrompt,
+                            badges: plan.badges,
+                            effectiveDirective: inferredDir,
+                            isCompact: false,
+                            isBtw: false,
+                            btwQuestion: nil,
+                            isFork: false,
+                            forkWorktree: false,
+                            forkBranch: nil,
+                            forkPrompt: nil,
+                            fastModeAction: nil,
+                            isEmpty: plan.wirePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                && plan.displayPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                && plan.badges.isEmpty
+                                && plan.commandInvocation == nil
+                        )
+                    } else {
+                        preview = core.composePrompt(
+                            req: FfiComposePromptRequest(
+                                provider: providerSnap,
+                                rawText: draftText,
+                                explicitDirective: draftDirective?.ffiValue,
+                                hostId: hid,
+                                cwd: cwdSnap,
+                                contexts: inputs.contexts,
+                                quotes: inputs.quotes,
+                                pastes: inputs.pastes
+                            )
+                        )
+                    }
+                } else {
+                    preview = core.composePrompt(
+                        req: FfiComposePromptRequest(
+                            provider: providerSnap,
+                            rawText: draftText,
+                            explicitDirective: draftDirective?.ffiValue,
+                            hostId: hid,
+                            cwd: cwdSnap,
+                            contexts: inputs.contexts,
+                            quotes: inputs.quotes,
+                            pastes: inputs.pastes
+                        )
+                    )
+                }
                 guard !preview.isEmpty, !preview.isBtw else {
                     return (preview, nil)
                 }
                 var startedGoal: FfiGoalRunRecord? = nil
-                if preview.effectiveDirective == .goal {
+                if preview.effectiveDirective == .goal && (skipGoalReplaceConfirm || !supportsV2Snap || leadingCmd != "/goal") {
                     let obj = preview.displayPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !obj.isEmpty {
                         startedGoal = try? core.startGoal(
@@ -178,7 +254,8 @@ extension OrbitIosStore {
                         prompt: preview.wirePrompt,
                         displayPrompt: preview.displayPrompt,
                         badges: preview.badges,
-                        queueId: item.id
+                        queueId: item.id,
+                        commandInvocation: commandInv
                     )
                 }
                 return (preview, startedGoal)

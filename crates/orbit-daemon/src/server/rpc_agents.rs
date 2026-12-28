@@ -747,6 +747,7 @@ pub(crate) async fn handle_wire_rpc_agents_and_prompts(
             display_prompt,
             badges,
             queue_id,
+            command_invocation,
         } => {
             subscribe_agent(subscribed_agents, &agent_id);
             maybe_adopt_session_mesh_scope_for_master_agent_async(
@@ -756,6 +757,23 @@ pub(crate) async fn handle_wire_rpc_agents_and_prompts(
                 &agent_id,
             )
             .await;
+            let aid_lookup = agent_id.clone();
+            let target_cwd = run_blocking_store(&runtime.store, move |s| s.get_agent(&aid_lookup))
+                .await
+                .ok()
+                .flatten()
+                .map(|a| a.cwd)
+                .unwrap_or_default();
+            let expanded_enq = crate::server::command_expansion::expand_wire_command_invocation(
+                runtime,
+                &target_cwd,
+                prompt,
+                display_prompt,
+                command_invocation.as_deref(),
+            )
+            .await;
+            let prompt = expanded_enq.wire_prompt;
+            let display_prompt = expanded_enq.display_prompt;
             let effective_qid = queue_id
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| format!("q_{}", Uuid::new_v4().simple()));

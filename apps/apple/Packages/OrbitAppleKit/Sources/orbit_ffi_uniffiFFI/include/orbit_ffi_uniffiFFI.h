@@ -613,7 +613,7 @@ void uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_dismiss_cluster_suggestio
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ORBIT_FFI_UNIFFI_FN_METHOD_ORBITMOBILECORE_ENQUEUE_PROMPT
 #define UNIFFI_FFIDEF_UNIFFI_ORBIT_FFI_UNIFFI_FN_METHOD_ORBITMOBILECORE_ENQUEUE_PROMPT
-RustBuffer uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_enqueue_prompt(uint64_t ptr, RustBuffer host_id, RustBuffer agent_id, RustBuffer prompt, RustBuffer display_prompt, RustBuffer badges, RustBuffer queue_id, RustCallStatus *_Nonnull out_status
+RustBuffer uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_enqueue_prompt(uint64_t ptr, RustBuffer host_id, RustBuffer agent_id, RustBuffer prompt, RustBuffer display_prompt, RustBuffer badges, RustBuffer queue_id, RustBuffer command_invocation, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ORBIT_FFI_UNIFFI_FN_METHOD_ORBITMOBILECORE_EXECUTE_WORKTREE_HANDOFF

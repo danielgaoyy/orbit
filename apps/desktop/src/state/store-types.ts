@@ -55,6 +55,7 @@ import type {
   SideQuestionStepRecord,
   SideQuestionUsage,
   SideQuestionWriteBlockNotice,
+  SlashCommandInvocation,
   SlashCommandView,
   SlashDirective,
   SshHostItem,
@@ -184,6 +185,7 @@ export interface QueuedPromptItem {
   displayText: string;
   badges: PromptBadge[];
   slashDirective: SlashDirective | null;
+  commandInvocation?: SlashCommandInvocation | null;
   contexts: ContextMentionItem[];
   pastes: PastedAttachment[];
   quotes: DiffQuoteSnippet[];

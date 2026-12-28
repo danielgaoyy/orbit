@@ -707,10 +707,19 @@ export class OrbitCoreBridge
     prompt: string,
     displayPrompt?: string | null,
     badgesJson?: string | null,
-    queueId?: string | null
+    queueId?: string | null,
+    commandInvocationJson?: string | null
   ): string {
     return this.traceJsonSync('enqueuePrompt', (): string => {
-      return this.core.enqueuePrompt(hostId, agentId, prompt, displayPrompt, badgesJson, queueId);
+      return this.core.enqueuePrompt(
+        hostId,
+        agentId,
+        prompt,
+        displayPrompt,
+        badgesJson,
+        queueId,
+        commandInvocationJson
+      );
     });
   }
 

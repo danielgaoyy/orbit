@@ -1161,6 +1161,8 @@ pub enum WireMessage {
         badges: Vec<PromptBadge>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         queue_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command_invocation: Option<Box<SlashCommandInvocation>>,
     },
     RemoveQueuedPrompt {
         request_id: Uuid,

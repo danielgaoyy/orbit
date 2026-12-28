@@ -2462,8 +2462,12 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
             return;
           }
 
-          if (plan.kind === "set_mode" && plan.target_mode) {
+          if (plan.kind === "set_mode") {
             clearScopeDraft(submitTarget.scopeKey, true);
+            if (!plan.target_mode) {
+              ctx.actions.openSettings("permissions");
+              return;
+            }
             const nextMode = plan.target_mode;
             const toast = translateGlobal("composer.modeSwitchedToast", {
               mode: modeLabel(nextMode, translateGlobal),
@@ -2632,14 +2636,15 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
               return;
             }
             clearScopeDraft(submitTarget.scopeKey, true);
-            await orbitIpc.rewindAgent(
+            const rewound = await ctx.actions.rewindAgent(
               submitTarget.hostId,
               submitTarget.agentId,
               targetTurn.anchor_seq,
               true,
             );
-            await orbitIpc.refreshHost(submitTarget.hostId).catch(() => {});
-            notifyToast(translateGlobal("composer.toastRewindDone", { count: steps }));
+            if (rewound) {
+              notifyToast(translateGlobal("composer.toastRewindDone", { count: steps }));
+            }
             return;
           }
 
@@ -2945,25 +2950,39 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
           }
 
           if (plan.kind === "send_prompt") {
-            resolvedCommandInvocation = plan.command_invocation ?? null;
+            resolvedCommandInvocation = supportsCommandKernelV2
+              ? (plan.command_invocation ?? null)
+              : null;
             effectiveModeOverride = plan.effective_mode_override ?? null;
             forceQueueIfBusyNonPlan = Boolean(plan.force_queue_if_busy_non_plan);
             resolvedLeadingCommand = plan.leading_command ?? null;
-            // Fallback for older daemons without server-side `SlashCommandInvocation` expansion
+            // Fallback for older pre-v2 daemons without server-side `SlashCommandInvocation` expansion
             let wireFromPlan = plan.wire_prompt;
-            if (!supportsCommandKernelV2 && plan.command_invocation?.command_skill_id) {
-              const scopedCwd = cwd && cwd !== "~" ? cwd : null;
-              const cmdContent = await orbitIpc.readManagedSkill(
-                submitTarget.hostId,
-                plan.command_invocation.command_skill_id,
-                scopedCwd,
+            if (!supportsCommandKernelV2) {
+              const legacyMatch = /^\/(?:cmd:)?([a-z0-9][a-z0-9_:-]{0,63})(?:\s+([\s\S]*))?$/i.exec(
+                slashRawText.trimStart(),
               );
-              const expanded = expandClaudeCommandArguments(
-                cmdContent.content,
-                plan.command_invocation.command_args ?? "",
-              );
-              if (expanded) {
-                wireFromPlan = wireFromPlan ? `${expanded}\n\n${wireFromPlan}` : expanded;
+              if (legacyMatch) {
+                const legacySlug = legacyMatch[1].toLowerCase();
+                const legacyArgs = (legacyMatch[2] ?? "").trim();
+                const matchedLegacyCmd = hostSkills.find(
+                  (s) => s.is_command && s.enabled && s.slug.toLowerCase() === legacySlug,
+                );
+                if (matchedLegacyCmd) {
+                  const scopedCwd = cwd && cwd !== "~" ? cwd : null;
+                  const cmdContent = await orbitIpc.readManagedSkill(
+                    submitTarget.hostId,
+                    matchedLegacyCmd.id,
+                    scopedCwd,
+                  );
+                  const expanded = expandClaudeCommandArguments(cmdContent.content, legacyArgs);
+                  if (expanded) {
+                    const ctxIdx = wireFromPlan.indexOf("<ATTACHED_CONTEXT>");
+                    const attachedTail = ctxIdx >= 0 ? wireFromPlan.slice(ctxIdx) : "";
+                    wireFromPlan = attachedTail ? `${expanded}\n\n${attachedTail}` : expanded;
+                    customCommandDisplayText = legacyArgs;
+                  }
+                }
               }
             }
             const inferredDirective: SlashDirective | null =
@@ -3595,7 +3614,10 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
               model: resolvedModel,
               effort: resolvedEffort,
               fastMode: Boolean(submitTarget.draftFastMode && supportsFast),
-              mode: effectiveModeOverride ?? submitTarget.draftMode,
+              mode:
+                !supportsCommandKernelV2 && effectiveModeOverride
+                  ? effectiveModeOverride
+                  : submitTarget.draftMode,
               initialPrompt: assembledWirePrompt,
               initialDisplayPrompt: cleanUserText,
               initialBadges: badges,
@@ -3603,7 +3625,7 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
               profileId: submitTarget.draftProfileId,
               workspaceId: submitTarget.draftWorkspaceId,
               accountSlotId: resolvedCreateAccountSlot,
-              commandInvocation: resolvedCommandInvocation,
+              commandInvocation: supportsCommandKernelV2 ? resolvedCommandInvocation : null,
             });
           } catch (err) {
             if (localPendingRef && ctx.getPendingDraftCreate() === localPendingRef) {
@@ -3720,6 +3742,7 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
                 displayPrompt: cleanUserText,
                 badges,
                 queueId,
+                commandInvocation: supportsCommandKernelV2 ? resolvedCommandInvocation : null,
               });
             } catch (err) {
               localQueuedDraftExtras.delete(queueId);
@@ -3733,6 +3756,7 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
               displayText: cleanUserText,
               badges,
               slashDirective: effectiveDirective,
+              commandInvocation: supportsCommandKernelV2 ? resolvedCommandInvocation : null,
               contexts: stripPendingPreviewUrls(mergedContexts, pendingRevokeUrls),
               pastes,
               quotes,
@@ -3929,6 +3953,7 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
         displayPrompt: target.displayText,
         badges: target.badges,
         activeTurnBehavior: awaitingPermission ? "interrupt" : "steer",
+        commandInvocation: target.commandInvocation ?? null,
       });
     },
 

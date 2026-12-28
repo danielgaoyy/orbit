@@ -68,6 +68,28 @@ impl OrbitAppCore {
         badges: Vec<PromptBadge>,
         queue_id: Option<String>,
     ) -> String {
+        self.enqueue_prompt_with_invocation(
+            host_id,
+            agent_id,
+            prompt,
+            display_prompt,
+            badges,
+            queue_id,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_prompt_with_invocation(
+        self: &Arc<Self>,
+        host_id: &str,
+        agent_id: &str,
+        prompt: &str,
+        display_prompt: Option<String>,
+        badges: Vec<PromptBadge>,
+        queue_id: Option<String>,
+        command_invocation: Option<orbit_protocol::SlashCommandInvocation>,
+    ) -> String {
         let qid = queue_id
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| format!("q_{}", Uuid::new_v4().simple()));
@@ -125,6 +147,7 @@ impl OrbitAppCore {
                 display_prompt,
                 badges,
                 queue_id: Some(qid.clone()),
+                command_invocation: command_invocation.map(Box::new),
             },
         );
         qid

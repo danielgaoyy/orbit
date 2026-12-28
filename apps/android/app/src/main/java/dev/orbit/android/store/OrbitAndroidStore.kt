@@ -245,6 +245,7 @@ data class QueuedPromptItem(
     val includeTerminal: Boolean = false,
     val activeSlashCommand: String? = null,
     val quotedSnippets: List<QuotedDiffSnippet> = emptyList(),
+    val commandInvocation: FfiSlashCommandInvocation? = null,
 )
 
 @Immutable
@@ -4854,23 +4855,121 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
 
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val preview = composePromptViaCore(
-                    hostId = hostId,
-                    activeCwd = verified.activeCwd,
-                    provider = verified.activeAgent?.provider ?: draft.provider,
-                    gitReview = verified.gitReview,
-                    gitStagedMode = verified.gitStagedMode,
-                    terminalScreen = verified.terminalScreen,
-                    text = draft.text,
-                    mentionedFiles = draft.mentionedFiles,
-                    stagedAttachments = draft.stagedAttachments,
-                    inlineMentions = draft.inlineMentions,
-                    includeGitDiff = draft.includeGitDiff,
-                    includeStagedDiff = draft.includeStagedDiff,
-                    includeTerminal = draft.includeTerminal,
-                    activeSlashCommand = draft.activeSlashCommand,
-                    quotedSnippets = draft.quotedSnippets,
-                ) ?: return@launch
+                val supportsV2 = verified.hostDetail?.host?.supportsCommandKernelV2 == true
+                val managedSkills = verified.hostDetail?.managedSkills.orEmpty()
+                val providerForCompose = verified.activeAgent?.provider ?: draft.provider
+                val trimmedText = draft.text.trim()
+                val isSlashCandidate = !draft.activeSlashCommand.isNullOrBlank() || trimmedText.startsWith("/")
+
+                val needsGitDiff = (!supportsV2 && (
+                    draft.activeSlashCommand.equals("/review", ignoreCase = true) ||
+                        matchesLeadingSlashCommand(draft.text, "/review")
+                    )) ||
+                    draft.includeGitDiff || draft.includeStagedDiff ||
+                    draft.inlineMentions.any { it.kind == "git_diff" && draft.text.contains(it.token) }
+                var effectiveReview = verified.gitReview
+                if (needsGitDiff && (effectiveReview == null || !OrbitFormatters.pathsEquivalent(effectiveReview.cwd, verified.activeCwd))) {
+                    runCatching { core?.fetchGitStatus(hostId, verified.activeCwd) }
+                    runCatching { core?.fetchGitDiff(hostId, verified.activeCwd, null, draft.includeStagedDiff || verified.gitStagedMode) }
+                    effectiveReview = runCatching { core?.gitReview(hostId, verified.activeCwd, null) }.getOrNull() ?: effectiveReview
+                }
+
+                var resolvedPlan: FfiResolvedSlashPlan? = null
+                if (isSlashCandidate) {
+                    val (ctxInputs, quoteInputs) = buildComposerContextAndQuoteInputs(
+                        hostId = hostId,
+                        gitReview = effectiveReview,
+                        gitStagedMode = verified.gitStagedMode,
+                        terminalScreen = verified.terminalScreen,
+                        text = draft.text,
+                        mentionedFiles = draft.mentionedFiles,
+                        stagedAttachments = draft.stagedAttachments,
+                        inlineMentions = draft.inlineMentions,
+                        includeGitDiff = draft.includeGitDiff,
+                        includeStagedDiff = draft.includeStagedDiff,
+                        includeTerminal = draft.includeTerminal,
+                        quotedSnippets = draft.quotedSnippets,
+                    )
+                    val slashRaw = if (!draft.activeSlashCommand.isNullOrBlank()) {
+                        val prefix = if (draft.activeSlashCommand.startsWith("/")) draft.activeSlashCommand else "/${draft.activeSlashCommand}"
+                        if (trimmedText.isEmpty()) prefix else "$prefix ${draft.text}"
+                    } else {
+                        draft.text
+                    }
+                    resolvedPlan = runCatching {
+                        core?.resolveSlashInput(
+                            FfiResolveSlashInputRequest(
+                                hostId = hostId,
+                                cwd = verified.activeCwd,
+                                rawText = slashRaw,
+                                contexts = ctxInputs,
+                                quotes = quoteInputs,
+                                pastes = emptyList(),
+                                platform = FfiClientPlatform.ANDROID,
+                                isDraftSession = false,
+                                isFromHuman = true,
+                                provider = providerForCompose,
+                                activeMode = verified.activeAgent?.mode ?: draft.mode,
+                                fastModeEnabled = verified.activeAgent?.fastMode ?: draft.fastMode,
+                                supportsCommandKernelV2 = supportsV2,
+                                managedSkills = managedSkills,
+                            )
+                        )
+                    }.getOrNull()
+                }
+
+                if (resolvedPlan != null && handleLocalResolvedSlashPlan(
+                        hostId = hostId,
+                        sourceAgentId = agentId,
+                        isNewSession = false,
+                        draft = draft,
+                        cur = verified,
+                        resolvedPlan = resolvedPlan,
+                    )
+                ) {
+                    return@launch
+                }
+
+                val preview: FfiComposedPrompt = if (resolvedPlan != null && resolvedPlan.kind == "send_prompt") {
+                    val inferredDir = parseSlashDirectiveEnum(draft.activeSlashCommand)
+                        ?: parseSlashDirectiveEnum(resolvedPlan.leadingCommand)
+                    FfiComposedPrompt(
+                        wirePrompt = resolvedPlan.wirePrompt,
+                        displayPrompt = resolvedPlan.displayPrompt,
+                        badges = resolvedPlan.badges,
+                        effectiveDirective = inferredDir,
+                        isCompact = false,
+                        isBtw = false,
+                        btwQuestion = null,
+                        isFork = false,
+                        forkWorktree = false,
+                        forkBranch = null,
+                        forkPrompt = null,
+                        fastModeAction = null,
+                        isEmpty = resolvedPlan.wirePrompt.isBlank() &&
+                            resolvedPlan.displayPrompt.isBlank() &&
+                            resolvedPlan.badges.isEmpty() &&
+                            resolvedPlan.commandInvocation == null,
+                    )
+                } else {
+                    composePromptViaCore(
+                        hostId = hostId,
+                        activeCwd = verified.activeCwd,
+                        provider = providerForCompose,
+                        gitReview = effectiveReview,
+                        gitStagedMode = verified.gitStagedMode,
+                        terminalScreen = verified.terminalScreen,
+                        text = draft.text,
+                        mentionedFiles = draft.mentionedFiles,
+                        stagedAttachments = draft.stagedAttachments,
+                        inlineMentions = draft.inlineMentions,
+                        includeGitDiff = draft.includeGitDiff,
+                        includeStagedDiff = draft.includeStagedDiff,
+                        includeTerminal = draft.includeTerminal,
+                        activeSlashCommand = draft.activeSlashCommand,
+                        quotedSnippets = draft.quotedSnippets,
+                    ) ?: return@launch
+                }
                 if (preview.isEmpty) return@launch
                 if (preview.isBtw) {
                     clearDraftForScope(hostId, agentId, false, draft, clearAttachments = false)
@@ -4903,6 +5002,29 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                     return@launch
                 }
 
+                if (preview.effectiveDirective == FfiSlashDirective.GOAL && !supportsV2) {
+                    val goalObjective = preview.displayPrompt.trim()
+                    if (goalObjective.isNotEmpty()) {
+                        runCatching {
+                            core?.startGoal(
+                                StartGoalRunRequest(
+                                    hostId = hostId,
+                                    agentId = agentId,
+                                    objective = goalObjective,
+                                    criteria = emptyList(),
+                                    verifyCommand = null,
+                                    maxIterations = null,
+                                    maxDurationSecs = null,
+                                    replaceExisting = false,
+                                    dispatchInitialPrompt = false,
+                                )
+                            )
+                        }
+                        reloadHostDetailIfSelected(hostId)
+                    }
+                }
+
+                val commandInvocation = if (supportsV2) resolvedPlan?.commandInvocation else null
                 val item = QueuedPromptItem(
                     text = draft.text,
                     previewText = preview.displayPrompt.lineSequence().firstOrNull()?.trim().orEmpty()
@@ -4915,6 +5037,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                     includeTerminal = draft.includeTerminal,
                     activeSlashCommand = draft.activeSlashCommand,
                     quotedSnippets = draft.quotedSnippets,
+                    commandInvocation = commandInvocation,
                 )
 
                 val key = agentQueueKey(hostId, agentId)
@@ -4945,6 +5068,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                             displayPrompt = preview.displayPrompt,
                             badges = preview.badges,
                             queueId = item.id,
+                            commandInvocation = commandInvocation,
                         )
                     }
                 }
@@ -5147,8 +5271,14 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
             ?: cur.activeAgent?.takeIf { cur.selectedHostId == hostId && it.agentId == agentId }?.provider
             ?: cur.composer.provider
 
-        val needsGitDiff = item.activeSlashCommand.equals("/review", ignoreCase = true) ||
-            matchesLeadingSlashCommand(item.text, "/review") ||
+        val supportsV2 = detailForHost?.host?.supportsCommandKernelV2 == true
+        val managedSkills = detailForHost?.managedSkills.orEmpty()
+        val trimmedItemText = item.text.trim()
+        val isSlashCandidate = !item.activeSlashCommand.isNullOrBlank() || trimmedItemText.startsWith("/")
+        val needsGitDiff = (!supportsV2 && (
+            item.activeSlashCommand.equals("/review", ignoreCase = true) ||
+                matchesLeadingSlashCommand(item.text, "/review")
+            )) ||
             item.includeGitDiff || item.includeStagedDiff ||
             item.inlineMentions.any { it.kind == "git_diff" && item.text.contains(it.token) }
         var effectiveReview = cur.gitReview?.takeIf {
@@ -5159,37 +5289,108 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
             runCatching { core?.fetchGitDiff(hostId, targetCwd, null, item.includeStagedDiff || cur.gitStagedMode) }
             effectiveReview = runCatching { core?.gitReview(hostId, targetCwd, null) }.getOrNull() ?: effectiveReview
         }
-        val composed = composePromptViaCore(
-            hostId = hostId,
-            activeCwd = targetCwd,
-            provider = targetProvider,
-            gitReview = effectiveReview,
-            gitStagedMode = cur.gitStagedMode,
-            terminalScreen = cur.terminalScreen?.takeIf { cur.selectedHostId == hostId },
-            text = item.text,
-            mentionedFiles = item.mentionedFiles,
-            stagedAttachments = item.stagedAttachments,
-            inlineMentions = item.inlineMentions,
-            includeGitDiff = item.includeGitDiff,
-            includeStagedDiff = item.includeStagedDiff,
-            includeTerminal = item.includeTerminal,
-            activeSlashCommand = item.activeSlashCommand,
-            quotedSnippets = item.quotedSnippets,
-        )
+        var resolvedPlan: FfiResolvedSlashPlan? = null
+        if (isSlashCandidate) {
+            val (ctxInputs, quoteInputs) = buildComposerContextAndQuoteInputs(
+                hostId = hostId,
+                gitReview = effectiveReview,
+                gitStagedMode = cur.gitStagedMode,
+                terminalScreen = cur.terminalScreen?.takeIf { cur.selectedHostId == hostId },
+                text = item.text,
+                mentionedFiles = item.mentionedFiles,
+                stagedAttachments = item.stagedAttachments,
+                inlineMentions = item.inlineMentions,
+                includeGitDiff = item.includeGitDiff,
+                includeStagedDiff = item.includeStagedDiff,
+                includeTerminal = item.includeTerminal,
+                quotedSnippets = item.quotedSnippets,
+            )
+            val slashRaw = if (!item.activeSlashCommand.isNullOrBlank()) {
+                val prefix = if (item.activeSlashCommand.startsWith("/")) item.activeSlashCommand else "/${item.activeSlashCommand}"
+                if (trimmedItemText.isEmpty()) prefix else "$prefix ${item.text}"
+            } else {
+                item.text
+            }
+            resolvedPlan = runCatching {
+                core?.resolveSlashInput(
+                    FfiResolveSlashInputRequest(
+                        hostId = hostId,
+                        cwd = targetCwd,
+                        rawText = slashRaw,
+                        contexts = ctxInputs,
+                        quotes = quoteInputs,
+                        pastes = emptyList(),
+                        platform = FfiClientPlatform.ANDROID,
+                        isDraftSession = false,
+                        isFromHuman = true,
+                        provider = targetProvider,
+                        activeMode = targetAgent?.mode ?: cur.composer.mode,
+                        fastModeEnabled = targetAgent?.fastMode ?: cur.composer.fastMode,
+                        supportsCommandKernelV2 = supportsV2,
+                        managedSkills = managedSkills,
+                    )
+                )
+            }.getOrNull()
+        }
+        val composed: FfiComposedPrompt? = if (resolvedPlan != null && resolvedPlan.kind == "send_prompt") {
+            val inferredDir = parseSlashDirectiveEnum(item.activeSlashCommand)
+                ?: parseSlashDirectiveEnum(resolvedPlan.leadingCommand)
+            FfiComposedPrompt(
+                wirePrompt = resolvedPlan.wirePrompt,
+                displayPrompt = resolvedPlan.displayPrompt,
+                badges = resolvedPlan.badges,
+                effectiveDirective = inferredDir,
+                isCompact = false,
+                isBtw = false,
+                btwQuestion = null,
+                isFork = false,
+                forkWorktree = false,
+                forkBranch = null,
+                forkPrompt = null,
+                fastModeAction = null,
+                isEmpty = resolvedPlan.wirePrompt.isBlank() &&
+                    resolvedPlan.displayPrompt.isBlank() &&
+                    resolvedPlan.badges.isEmpty() &&
+                    resolvedPlan.commandInvocation == null,
+            )
+        } else {
+            composePromptViaCore(
+                hostId = hostId,
+                activeCwd = targetCwd,
+                provider = targetProvider,
+                gitReview = effectiveReview,
+                gitStagedMode = cur.gitStagedMode,
+                terminalScreen = cur.terminalScreen?.takeIf { cur.selectedHostId == hostId },
+                text = item.text,
+                mentionedFiles = item.mentionedFiles,
+                stagedAttachments = item.stagedAttachments,
+                inlineMentions = item.inlineMentions,
+                includeGitDiff = item.includeGitDiff,
+                includeStagedDiff = item.includeStagedDiff,
+                includeTerminal = item.includeTerminal,
+                activeSlashCommand = item.activeSlashCommand,
+                quotedSnippets = item.quotedSnippets,
+            )
+        }
         if (composed == null) {
             restorePoppedQueuedPrompt(key, item)
             return
         }
-        if (composed.isEmpty || composed.isBtw) return
+        val resolvedInv = if (supportsV2) (resolvedPlan?.commandInvocation ?: item.commandInvocation) else null
+        if (composed.isEmpty && resolvedInv == null) return
+        if (composed.isBtw) return
         try {
             runningAgentKeys.add(key)
             val activeCore = core ?: throw IllegalStateException("Orbit core is not ready")
-            activeCore.sendPromptWithMeta(
-                hostId = hostId,
-                agentId = agentId,
-                prompt = composed.wirePrompt,
-                displayPrompt = composed.displayPrompt,
-                badges = composed.badges,
+            activeCore.sendPromptRequest(
+                FfiSendPromptRequest(
+                    hostId = hostId,
+                    agentId = agentId,
+                    prompt = composed.wirePrompt,
+                    displayPrompt = composed.displayPrompt,
+                    badges = composed.badges,
+                    commandInvocation = resolvedInv,
+                )
             )
             if (_state.value.selectedHostId == hostId && _state.value.selectedAgentId == agentId) {
                 reloadStageInternal(hostId, agentId)
@@ -5275,187 +5476,16 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                     }.getOrNull()
                 }
 
-                if (resolvedPlan != null && resolvedPlan.kind != "send_prompt" && resolvedPlan.kind != "not_slash") {
-                    when (resolvedPlan.kind) {
-                        "error" -> {
-                            postToast(resolvedPlan.errorMessage ?: "Invalid slash command")
-                            return@launch
-                        }
-                        "set_mode" -> {
-                            clearDraftForScope(hostId, sourceAgentId, isNewSession, draft, clearAttachments = false)
-                            resolvedPlan.targetMode?.let { selectSessionMode(it) }
-                            return@launch
-                        }
-                        "set_fast_mode" -> {
-                            clearDraftForScope(hostId, sourceAgentId, isNewSession, draft, clearAttachments = false)
-                            when (resolvedPlan.fastModeEnabled) {
-                                true -> setFastMode(true)
-                                false -> setFastMode(false)
-                                null -> toggleFastMode()
-                            }
-                            return@launch
-                        }
-                        "ask_btw" -> {
-                            clearDraftForScope(hostId, sourceAgentId, isNewSession, draft, clearAttachments = false)
-                            requestSheet("btw")
-                            resolvedPlan.argumentText.trim().takeIf { it.isNotEmpty() }?.let { submitSideQuestion(it) }
-                            return@launch
-                        }
-                        "fork" -> {
-                            clearDraftForScope(hostId, sourceAgentId, isNewSession, draft, clearAttachments = false)
-                            forkActiveAgent(
-                                worktree = resolvedPlan.forkWorktree,
-                                branch = resolvedPlan.forkBranch,
-                                title = null,
-                                initialPrompt = resolvedPlan.followUpPrompt,
-                            )
-                            return@launch
-                        }
-                        "compact" -> {
-                            clearDraftForScope(hostId, sourceAgentId, isNewSession, draft, clearAttachments = false)
-                            submitSlashCompact(resolvedPlan.focus.orEmpty(), resolvedPlan.followUpPrompt)
-                            return@launch
-                        }
-                        "rewind" -> {
-                            val aid = sourceAgentId ?: run {
-                                postToast("Start an active session first to rewind")
-                                return@launch
-                            }
-                            val turns = cur.agentStage?.turns ?: runCatching { core?.agentStage(hostId, aid)?.turns }.getOrNull().orEmpty()
-                            if (turns.isEmpty()) {
-                                postToast("No completed turns available to rewind")
-                                return@launch
-                            }
-                            clearDraftForScope(hostId, sourceAgentId, isNewSession, draft, clearAttachments = false)
-                            val steps = (resolvedPlan.rewindSteps?.toInt() ?: 1).coerceIn(1, turns.size)
-                            val anchor = turns[(turns.size - steps).coerceAtLeast(0)].anchorSeq
-                            runCatching {
-                                core?.rewindAgentRequest(
-                                    FfiRewindAgentRequest(
-                                        hostId = hostId,
-                                        agentId = aid,
-                                        toBeforeSeq = anchor,
-                                        restoreFiles = true,
-                                        restorePaths = null,
-                                    )
-                                )
-                            }
-                            reloadHostDetailIfSelected(hostId)
-                            reloadStageInternal(hostId, aid)
-                            postToast("Rewound $steps turn(s)")
-                            return@launch
-                        }
-                        "new_session" -> {
-                            clearDraftForScope(hostId, sourceAgentId, isNewSession, draft, clearAttachments = true)
-                            startNewSession()
-                            return@launch
-                        }
-                        "loop_action" -> {
-                            val aid = sourceAgentId ?: run {
-                                postToast("Start an active session first to schedule /loop")
-                                return@launch
-                            }
-                            clearDraftForScope(hostId, sourceAgentId, isNewSession, draft, clearAttachments = false)
-                            val sub = resolvedPlan.subaction ?: "create"
-                            if (sub == "create" && !resolvedPlan.cronExpr.isNullOrBlank() && !resolvedPlan.loopPrompt.isNullOrBlank()) {
-                                val label = resolvedPlan.intervalLabel ?: resolvedPlan.cronExpr!!
-                                core?.createAgentHeartbeatSchedule(
-                                    hostId = hostId,
-                                    agentId = aid,
-                                    name = "Loop ($label)",
-                                    cronExpr = resolvedPlan.cronExpr!!,
-                                    prompt = resolvedPlan.loopPrompt!!,
-                                    maxRuns = resolvedPlan.maxRuns,
-                                )
-                                reloadHostDetailIfSelected(hostId)
-                                postToast("Started recurring loop ($label)")
-                            } else {
-                                val loops = cur.hostDetail?.schedules.orEmpty().filter { it.targetAgentId == aid }
-                                loops.forEach { sc ->
-                                    when (sub) {
-                                        "pause" -> core?.pauseSchedule(hostId, sc.scheduleId)
-                                        "resume" -> core?.resumeSchedule(hostId, sc.scheduleId)
-                                        "stop" -> core?.deleteSchedule(hostId, sc.scheduleId)
-                                    }
-                                }
-                                reloadHostDetailIfSelected(hostId)
-                                postToast("Updated session loop")
-                            }
-                            return@launch
-                        }
-                        "monitor_action" -> {
-                            val aid = sourceAgentId ?: run {
-                                postToast("Start an active session first to arm /monitor")
-                                return@launch
-                            }
-                            clearDraftForScope(hostId, sourceAgentId, isNewSession, draft, clearAttachments = false)
-                            val sub = resolvedPlan.subaction ?: "create"
-                            if (sub == "create" && resolvedPlan.durationSecs != null && !resolvedPlan.monitorNote.isNullOrBlank()) {
-                                runCatching {
-                                    core?.createTimer(
-                                        hostId = hostId,
-                                        agentId = aid,
-                                        durationSeconds = resolvedPlan.durationSecs!!,
-                                        prompt = resolvedPlan.monitorNote!!,
-                                        condition = TimerCondition.Never,
-                                    )
-                                }
-                                reloadHostDetailIfSelected(hostId)
-                                postToast("Armed session monitor")
-                            } else {
-                                val timers = runCatching { core?.listConditionalTimers(hostId, aid, false) }.getOrNull().orEmpty()
-                                timers.forEach { tm -> runCatching { core?.cancelConditionalTimer(hostId, tm.timerId) } }
-                                reloadHostDetailIfSelected(hostId)
-                                postToast("Canceled session monitor")
-                            }
-                            return@launch
-                        }
-                        "copy_last_reply" -> {
-                            clearDraftForScope(hostId, sourceAgentId, isNewSession, draft, clearAttachments = false)
-                            val replyText = cur.agentStage?.turns
-                                ?.asReversed()
-                                ?.firstNotNullOfOrNull { turn ->
-                                    val term = (turn.terminalReply as? FfiTimelineItem.AssistantMessage)?.text?.trim()
-                                    val last = (turn.lastAssistantReply as? FfiTimelineItem.AssistantMessage)?.text?.trim()
-                                    term?.takeIf { it.isNotEmpty() } ?: last?.takeIf { it.isNotEmpty() }
-                                }
-                            if (!replyText.isNullOrEmpty()) {
-                                copyTextToClipboard(replyText, "Copied last reply")
-                            } else {
-                                postToast("No assistant reply available to copy")
-                            }
-                            return@launch
-                        }
-                        "open_panel" -> {
-                            clearDraftForScope(hostId, sourceAgentId, isNewSession, draft, clearAttachments = false)
-                            when (resolvedPlan.panel) {
-                                "diff" -> toggleDiffInspector()
-                                "terminal" -> requestSheet("terminal")
-                                "schedule", "arena" -> requestSheet("automations")
-                                else -> requestSheet("settings")
-                            }
-                            return@launch
-                        }
-                        "open_goal_panel" -> {
-                            clearDraftForScope(hostId, sourceAgentId, isNewSession, draft, clearAttachments = false)
-                            val activeGoal = cur.hostDetail?.goalRuns.orEmpty().firstOrNull {
-                                it.agentId == sourceAgentId &&
-                                    (it.status == FfiGoalStatus.RUNNING || it.status == FfiGoalStatus.PAUSED || it.status == FfiGoalStatus.VERIFYING)
-                            }
-                            if (activeGoal != null) {
-                                when (resolvedPlan.subaction) {
-                                    "stop" -> runCatching { core?.controlGoalRun(hostId, activeGoal.goalId, FfiGoalControlAction.CANCEL) }
-                                    "pause" -> runCatching { core?.controlGoalRun(hostId, activeGoal.goalId, FfiGoalControlAction.PAUSE) }
-                                    "resume" -> runCatching { core?.controlGoalRun(hostId, activeGoal.goalId, FfiGoalControlAction.RESUME) }
-                                    else -> requestSheet("automations")
-                                }
-                                reloadHostDetailIfSelected(hostId)
-                            } else {
-                                postToast("No active goal on this session")
-                            }
-                            return@launch
-                        }
-                    }
+                if (resolvedPlan != null && handleLocalResolvedSlashPlan(
+                        hostId = hostId,
+                        sourceAgentId = sourceAgentId,
+                        isNewSession = isNewSession,
+                        draft = draft,
+                        cur = cur,
+                        resolvedPlan = resolvedPlan,
+                    )
+                ) {
+                    return@launch
                 }
 
                 val composed: FfiComposedPrompt = if (resolvedPlan != null && resolvedPlan.kind == "send_prompt") {
@@ -5532,8 +5562,8 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
 
                 // Clear composer text, per-scope draft map, and synced live draft before network dispatch
                 clearDraftForScope(hostId, sourceAgentId, isNewSession, draft, clearAttachments = true)
-                val commandInvocation = resolvedPlan?.commandInvocation
-                val modeOverride = resolvedPlan?.effectiveModeOverride
+                val commandInvocation = if (supportsV2) resolvedPlan?.commandInvocation else null
+                val modeOverride = if (!supportsV2) resolvedPlan?.effectiveModeOverride else null
 
                 if (sourceAgentId == null) {
                     val createdId = core?.createSession(
@@ -5607,6 +5637,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                         includeTerminal = draft.includeTerminal,
                         activeSlashCommand = draft.activeSlashCommand,
                         quotedSnippets = draft.quotedSnippets,
+                        commandInvocation = commandInvocation,
                     )
                     if (useServerQueue) {
                         core?.enqueuePrompt(
@@ -5616,6 +5647,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                             displayPrompt = composed.displayPrompt,
                             badges = composed.badges,
                             queueId = queueItem.id,
+                            commandInvocation = commandInvocation,
                         )
                         reloadHostDetailIfSelected(hostId)
                         reloadStageInternal(hostId, sourceAgentId)
@@ -5676,6 +5708,233 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                 _state.update { it.copy(lastError = extractErrorMessage(t, "Failed to send prompt")) }
             } finally {
                 isDispatchingPrompt.set(false)
+            }
+        }
+    }
+
+    private fun handleLocalResolvedSlashPlan(
+        hostId: String,
+        sourceAgentId: String?,
+        isNewSession: Boolean,
+        draft: ComposerDraftState,
+        cur: OrbitAndroidUiState,
+        resolvedPlan: FfiResolvedSlashPlan,
+    ): Boolean {
+        if (resolvedPlan.kind == "send_prompt" || resolvedPlan.kind == "not_slash") {
+            return false
+        }
+        when (resolvedPlan.kind) {
+            "error" -> {
+                postToast(resolvedPlan.errorMessage ?: "Invalid slash command")
+                return true
+            }
+            "set_mode" -> {
+                clearDraftForScope(hostId, sourceAgentId, isNewSession, draft, clearAttachments = false)
+                val targetMode = resolvedPlan.targetMode
+                if (targetMode != null) {
+                    selectSessionMode(targetMode)
+                } else {
+                    requestSheet("settings")
+                }
+                return true
+            }
+            "set_model" -> {
+                clearDraftForScope(hostId, sourceAgentId, isNewSession, draft, clearAttachments = false)
+                val targetModel = resolvedPlan.targetModel?.trim()?.takeIf { it.isNotEmpty() }
+                if (targetModel != null) {
+                    val provider = cur.activeAgent?.provider ?: draft.provider
+                    selectProviderModelAndEffort(provider, targetModel, cur.composer.effort)
+                    postToast("Model: $targetModel")
+                } else {
+                    requestSheet("settings")
+                }
+                return true
+            }
+            "set_effort" -> {
+                clearDraftForScope(hostId, sourceAgentId, isNewSession, draft, clearAttachments = false)
+                val targetEffort = resolvedPlan.targetEffort
+                if (targetEffort != null) {
+                    selectEffort(targetEffort)
+                    postToast("Effort: ${formatEffortLabel(targetEffort)}")
+                } else {
+                    requestSheet("settings")
+                }
+                return true
+            }
+            "set_fast_mode" -> {
+                clearDraftForScope(hostId, sourceAgentId, isNewSession, draft, clearAttachments = false)
+                when (resolvedPlan.fastModeEnabled) {
+                    true -> setFastMode(true)
+                    false -> setFastMode(false)
+                    null -> toggleFastMode()
+                }
+                return true
+            }
+            "ask_btw" -> {
+                clearDraftForScope(hostId, sourceAgentId, isNewSession, draft, clearAttachments = false)
+                requestSheet("btw")
+                resolvedPlan.argumentText.trim().takeIf { it.isNotEmpty() }?.let { submitSideQuestion(it) }
+                return true
+            }
+            "fork" -> {
+                clearDraftForScope(hostId, sourceAgentId, isNewSession, draft, clearAttachments = false)
+                forkActiveAgent(
+                    worktree = resolvedPlan.forkWorktree,
+                    branch = resolvedPlan.forkBranch,
+                    title = null,
+                    initialPrompt = resolvedPlan.followUpPrompt,
+                )
+                return true
+            }
+            "compact" -> {
+                clearDraftForScope(hostId, sourceAgentId, isNewSession, draft, clearAttachments = false)
+                submitSlashCompact(resolvedPlan.focus.orEmpty(), resolvedPlan.followUpPrompt)
+                return true
+            }
+            "rewind" -> {
+                val aid = sourceAgentId ?: run {
+                    postToast("Start an active session first to rewind")
+                    return true
+                }
+                val turns = cur.agentStage?.turns ?: runCatching { core?.agentStage(hostId, aid)?.turns }.getOrNull().orEmpty()
+                if (turns.isEmpty()) {
+                    postToast("No completed turns available to rewind")
+                    return true
+                }
+                clearDraftForScope(hostId, sourceAgentId, isNewSession, draft, clearAttachments = false)
+                val steps = (resolvedPlan.rewindSteps?.toInt() ?: 1).coerceIn(1, turns.size)
+                val anchor = turns[(turns.size - steps).coerceAtLeast(0)].anchorSeq
+                runCatching {
+                    core?.rewindAgentRequest(
+                        FfiRewindAgentRequest(
+                            hostId = hostId,
+                            agentId = aid,
+                            toBeforeSeq = anchor,
+                            restoreFiles = true,
+                            restorePaths = null,
+                        )
+                    )
+                }
+                reloadHostDetailIfSelected(hostId)
+                reloadStageInternal(hostId, aid)
+                postToast("Rewound $steps turn(s)")
+                return true
+            }
+            "new_session" -> {
+                clearDraftForScope(hostId, sourceAgentId, isNewSession, draft, clearAttachments = true)
+                startNewSession()
+                return true
+            }
+            "loop_action" -> {
+                val aid = sourceAgentId ?: run {
+                    postToast("Start an active session first to schedule /loop")
+                    return true
+                }
+                clearDraftForScope(hostId, sourceAgentId, isNewSession, draft, clearAttachments = false)
+                val sub = resolvedPlan.subaction ?: "create"
+                if (sub == "create" && !resolvedPlan.cronExpr.isNullOrBlank() && !resolvedPlan.loopPrompt.isNullOrBlank()) {
+                    val label = resolvedPlan.intervalLabel ?: resolvedPlan.cronExpr!!
+                    core?.createAgentHeartbeatSchedule(
+                        hostId = hostId,
+                        agentId = aid,
+                        name = "Loop ($label)",
+                        cronExpr = resolvedPlan.cronExpr!!,
+                        prompt = resolvedPlan.loopPrompt!!,
+                        maxRuns = resolvedPlan.maxRuns,
+                    )
+                    reloadHostDetailIfSelected(hostId)
+                    postToast("Started recurring loop ($label)")
+                } else if (sub == "list") {
+                    requestSheet("automations")
+                } else {
+                    val loops = cur.hostDetail?.schedules.orEmpty().filter { it.targetAgentId == aid }
+                    loops.forEach { sc ->
+                        when (sub) {
+                            "pause" -> core?.pauseSchedule(hostId, sc.scheduleId)
+                            "resume" -> core?.resumeSchedule(hostId, sc.scheduleId)
+                            "stop" -> core?.deleteSchedule(hostId, sc.scheduleId)
+                        }
+                    }
+                    reloadHostDetailIfSelected(hostId)
+                    postToast(if (loops.isEmpty()) "No active loop on this session" else "Updated session loop")
+                }
+                return true
+            }
+            "monitor_action" -> {
+                val aid = sourceAgentId ?: run {
+                    postToast("Start an active session first to arm /monitor")
+                    return true
+                }
+                clearDraftForScope(hostId, sourceAgentId, isNewSession, draft, clearAttachments = false)
+                val sub = resolvedPlan.subaction ?: "create"
+                if (sub == "create" && resolvedPlan.durationSecs != null && !resolvedPlan.monitorNote.isNullOrBlank()) {
+                    runCatching {
+                        core?.createTimer(
+                            hostId = hostId,
+                            agentId = aid,
+                            durationSeconds = resolvedPlan.durationSecs!!,
+                            prompt = resolvedPlan.monitorNote!!,
+                            condition = TimerCondition.Never,
+                        )
+                    }
+                    reloadHostDetailIfSelected(hostId)
+                    postToast("Armed session monitor")
+                } else {
+                    val timers = runCatching { core?.listConditionalTimers(hostId, aid, false) }.getOrNull().orEmpty()
+                    timers.forEach { tm -> runCatching { core?.cancelConditionalTimer(hostId, tm.timerId) } }
+                    reloadHostDetailIfSelected(hostId)
+                    postToast(if (timers.isEmpty()) "No armed monitor on this session" else "Canceled session monitor")
+                }
+                return true
+            }
+            "copy_last_reply" -> {
+                clearDraftForScope(hostId, sourceAgentId, isNewSession, draft, clearAttachments = false)
+                val replyText = cur.agentStage?.turns
+                    ?.asReversed()
+                    ?.firstNotNullOfOrNull { turn ->
+                        val term = (turn.terminalReply as? FfiTimelineItem.AssistantMessage)?.text?.trim()
+                        val last = (turn.lastAssistantReply as? FfiTimelineItem.AssistantMessage)?.text?.trim()
+                        term?.takeIf { it.isNotEmpty() } ?: last?.takeIf { it.isNotEmpty() }
+                    }
+                if (!replyText.isNullOrEmpty()) {
+                    copyTextToClipboard(replyText, "Copied last reply")
+                } else {
+                    postToast("No assistant reply available to copy")
+                }
+                return true
+            }
+            "open_panel" -> {
+                clearDraftForScope(hostId, sourceAgentId, isNewSession, draft, clearAttachments = false)
+                when (resolvedPlan.panel) {
+                    "diff" -> toggleDiffInspector()
+                    "terminal" -> requestSheet("terminal")
+                    "schedule", "arena" -> requestSheet("automations")
+                    else -> requestSheet("settings")
+                }
+                return true
+            }
+            "open_goal_panel" -> {
+                clearDraftForScope(hostId, sourceAgentId, isNewSession, draft, clearAttachments = false)
+                val activeGoal = cur.hostDetail?.goalRuns.orEmpty().firstOrNull {
+                    it.agentId == sourceAgentId &&
+                        (it.status == FfiGoalStatus.RUNNING || it.status == FfiGoalStatus.PAUSED || it.status == FfiGoalStatus.VERIFYING)
+                }
+                if (activeGoal != null) {
+                    when (resolvedPlan.subaction) {
+                        "stop" -> runCatching { core?.controlGoalRun(hostId, activeGoal.goalId, FfiGoalControlAction.CANCEL) }
+                        "pause" -> runCatching { core?.controlGoalRun(hostId, activeGoal.goalId, FfiGoalControlAction.PAUSE) }
+                        "resume" -> runCatching { core?.controlGoalRun(hostId, activeGoal.goalId, FfiGoalControlAction.RESUME) }
+                        else -> requestSheet("automations")
+                    }
+                    reloadHostDetailIfSelected(hostId)
+                } else {
+                    postToast("No active goal on this session")
+                }
+                return true
+            }
+            else -> {
+                clearDraftForScope(hostId, sourceAgentId, isNewSession, draft, clearAttachments = false)
+                return true
             }
         }
     }

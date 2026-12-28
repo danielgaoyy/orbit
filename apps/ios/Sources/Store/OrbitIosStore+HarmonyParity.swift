@@ -277,7 +277,8 @@ extension OrbitIosStore {
         displayPrompt: String? = nil,
         badges: [FfiPromptBadge] = [],
         behavior: FfiActiveTurnBehavior,
-        messageId: String? = nil
+        messageId: String? = nil,
+        commandInvocation: FfiSlashCommandInvocation? = nil
     ) async -> OrbitScopedOutcome<Void> {
         await runScopedCoreRpc(hostId: hostId) { core, hid in
             try core.sendPromptWithBehavior(
@@ -288,7 +289,8 @@ extension OrbitIosStore {
                     displayPrompt: displayPrompt,
                     badges: badges,
                     behavior: behavior,
-                    messageId: messageId
+                    messageId: messageId,
+                    commandInvocation: commandInvocation
                 )
             )
         }

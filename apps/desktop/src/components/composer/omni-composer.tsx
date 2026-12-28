@@ -91,6 +91,7 @@ import {
   type ProviderModelCatalog,
   type SessionMode,
   type SlashCommandView,
+  type SlashDirective,
   type VoiceTranscriptionResult,
   isAgentForegroundRunning,
   isAgentTurnBusy,
@@ -1224,11 +1225,19 @@ export const OmniComposer = memo(function OmniComposer({
     };
     const hasSession = !isDraft && hasCurrentAgent && Boolean(selectedHostId) && Boolean(selectedAgentId);
 
+    const directiveAlias: Record<string, SlashDirective> = {
+      committee: "orbit-committee",
+      advisor: "orbit-advisor",
+      handoff: "orbit-handoff",
+    };
+
     if (modeBySlash[cmd.id]) {
       handleSelectMode(modeBySlash[cmd.id], true);
     } else if (cmd.id === "compact") {
       if (!isDraft && hasCurrentAgent) orbitActions.setSlashDirective("compact");
       else orbitActions.showToast(t("composer.toastSessionRequiredCompact"));
+    } else if (directiveAlias[cmd.id]) {
+      orbitActions.setSlashDirective(directiveAlias[cmd.id]);
     } else if (isComposerInlineDirective(cmd.id)) {
       orbitActions.setSlashDirective(cmd.id);
     } else if (

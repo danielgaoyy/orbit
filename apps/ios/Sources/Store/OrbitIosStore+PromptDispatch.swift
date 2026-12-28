@@ -143,6 +143,8 @@ extension OrbitIosStore {
         let hostDetailSnap = detail(forHostId: hid)
         let supportsV2Snap = hostDetailSnap?.host.supportsCommandKernelV2 ?? false
         let managedSkillsSnap = hostDetailSnap?.managedSkills ?? []
+        let schedulesSnap = hostDetailSnap?.schedules ?? []
+        let goalRunsSnap = hostDetailSnap?.goalRuns ?? []
         let trimmedRaw = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         let isSlashCandidate = explicitDirective != nil || trimmedRaw.hasPrefix("/")
         let needsGitDiff = (!supportsV2Snap && (explicitDirective == .review
@@ -252,28 +254,117 @@ extension OrbitIosStore {
                     self.gitReview = refreshedGitReview
                 }
 
+                @MainActor
+                func restoreDraftOnLocalOutcome(includeTextAndDirective: Bool) {
+                    guard isSameActiveSession else { return }
+                    if includeTextAndDirective {
+                        if self.composerText.isEmpty { self.composerText = rawInput }
+                        if self.slashDirective == nil { self.slashDirective = explicitDirective }
+                    }
+                    if self.attachedContexts.isEmpty && !contexts.isEmpty {
+                        self.attachedContexts = contexts
+                    }
+                    if self.quotedDiffSnippets.isEmpty && !quotes.isEmpty {
+                        self.quotedDiffSnippets = quotes
+                    }
+                }
+
                 if let plan = resolvedPlan, plan.kind != "send_prompt" && plan.kind != "not_slash" {
                     switch plan.kind {
                     case "error":
+                        restoreDraftOnLocalOutcome(includeTextAndDirective: true)
                         if isSameActiveSession {
                             self.hapticWarning()
                             self.showToast(plan.errorMessage ?? OrbitL10n.tr("Invalid slash command"), isWarning: true)
                         }
                     case "set_mode":
+                        restoreDraftOnLocalOutcome(includeTextAndDirective: false)
                         if let m = plan.targetMode {
-                            self.applySessionMode(m)
+                            if let aid = agentId {
+                                if isSameActiveSession {
+                                    self.applySessionMode(m)
+                                } else {
+                                    self.coreWriteQueue.async {
+                                        core.setSessionMode(hostId: hid, agentId: aid, mode: m)
+                                    }
+                                }
+                            } else if isSameActiveSession {
+                                self.applySessionMode(m)
+                            }
+                        } else if isSameActiveSession {
+                            self.presentSheetSafely(.settings)
+                        }
+                    case "set_model":
+                        restoreDraftOnLocalOutcome(includeTextAndDirective: false)
+                        let desired = (plan.targetModel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        if desired.isEmpty {
+                            if isSameActiveSession { self.presentSheetSafely(.settings) }
+                        } else if let aid = agentId {
+                            let eff = targetCard?.effort ?? effortSnap
+                            let fm: Bool? = targetCard?.fastMode ?? (fastModeSnap ? true : nil)
+                            self.coreWriteQueue.async { [weak self] in
+                                core.setAgentConfigWithFastMode(
+                                    hostId: hid,
+                                    agentId: aid,
+                                    model: desired == "default" ? nil : desired,
+                                    effort: eff,
+                                    fastMode: fm
+                                )
+                                Task { @MainActor [weak self] in
+                                    self?.reloadHostDetail(hid)
+                                }
+                            }
+                            if isSameActiveSession {
+                                self.selectedModel = desired == "default" ? nil : desired
+                                self.showToast(OrbitL10n.fmt("Switched model to %@", desired))
+                            }
+                        } else if isSameActiveSession {
+                            self.selectedModel = desired == "default" ? nil : desired
+                            self.showToast(OrbitL10n.fmt("Switched model to %@", desired))
+                        }
+                    case "set_effort":
+                        restoreDraftOnLocalOutcome(includeTextAndDirective: false)
+                        if let targetEff = plan.targetEffort {
+                            if let aid = agentId {
+                                let mod = targetCard?.model ?? modelSnap
+                                let fm: Bool? = targetCard?.fastMode ?? (fastModeSnap ? true : nil)
+                                self.coreWriteQueue.async { [weak self] in
+                                    core.setAgentConfigWithFastMode(
+                                        hostId: hid,
+                                        agentId: aid,
+                                        model: mod,
+                                        effort: targetEff,
+                                        fastMode: fm
+                                    )
+                                    Task { @MainActor [weak self] in
+                                        self?.reloadHostDetail(hid)
+                                    }
+                                }
+                            }
+                            if isSameActiveSession {
+                                self.selectedEffort = targetEff
+                                self.showToast(OrbitL10n.tr("Updated reasoning effort"))
+                            }
+                        } else if isSameActiveSession {
+                            self.presentSheetSafely(.settings)
                         }
                     case "set_fast_mode":
-                        if let en = plan.fastModeEnabled {
-                            self.setFastMode(en)
-                        } else {
-                            self.setFastMode(!self.fastModeEnabled)
+                        restoreDraftOnLocalOutcome(includeTextAndDirective: false)
+                        let nextFast = plan.fastModeEnabled ?? !(targetCard?.fastMode ?? self.fastModeEnabled)
+                        if let aid = agentId, !isSameActiveSession {
+                            self.coreWriteQueue.async {
+                                core.setAgentFastMode(hostId: hid, agentId: aid, fastMode: nextFast)
+                            }
+                        } else if isSameActiveSession {
+                            self.setFastMode(nextFast)
                         }
                     case "ask_btw":
+                        restoreDraftOnLocalOutcome(includeTextAndDirective: false)
                         guard isSameActiveSession else { return }
                         let q = plan.argumentText.trimmingCharacters(in: .whitespacesAndNewlines)
                         self.openSideQuestion(prefillAndSubmit: q.isEmpty ? nil : q)
                     case "compact":
+                        restoreDraftOnLocalOutcome(includeTextAndDirective: false)
                         guard let aid = agentId else {
                             if isSameActiveSession {
                                 self.hapticWarning()
@@ -300,6 +391,7 @@ extension OrbitIosStore {
                             }
                         }
                     case "fork":
+                        restoreDraftOnLocalOutcome(includeTextAndDirective: false)
                         guard let aid = agentId else {
                             if isSameActiveSession {
                                 self.showToast(OrbitL10n.tr("Start an active session first to fork"), isWarning: true)
@@ -330,7 +422,10 @@ extension OrbitIosStore {
                             }
                         }
                     case "rewind":
-                        guard let aid = agentId else { return }
+                        guard let aid = agentId else {
+                            restoreDraftOnLocalOutcome(includeTextAndDirective: true)
+                            return
+                        }
                         let steps = Int(max(1, plan.rewindSteps ?? 1))
                         self.coreWriteQueue.async { [weak self] in
                             let turns = core.agentStage(hostId: hid, agentId: aid).turns
@@ -356,8 +451,14 @@ extension OrbitIosStore {
                             self.startNewSessionDraft()
                         }
                     case "loop_action":
+                        restoreDraftOnLocalOutcome(includeTextAndDirective: false)
                         guard let aid = agentId else { return }
                         let sub = plan.subaction ?? "create"
+                        if sub == "list" {
+                            if isSameActiveSession { self.presentSheetSafely(.automations) }
+                            return
+                        }
+                        let loops = schedulesSnap.filter { $0.targetAgentId == aid }
                         self.coreWriteQueue.async { [weak self] in
                             if sub == "create", let cron = plan.cronExpr, let lp = plan.loopPrompt {
                                 let label = plan.intervalLabel ?? cron
@@ -370,9 +471,6 @@ extension OrbitIosStore {
                                     maxRuns: plan.maxRuns
                                 )
                             } else {
-                                let loops = (self?.detail(forHostId: hid)?.schedules ?? []).filter {
-                                    $0.targetAgentId == aid
-                                }
                                 for sc in loops {
                                     if sub == "pause" {
                                         core.pauseSchedule(hostId: hid, scheduleId: sc.scheduleId)
@@ -388,6 +486,7 @@ extension OrbitIosStore {
                             }
                         }
                     case "monitor_action":
+                        restoreDraftOnLocalOutcome(includeTextAndDirective: false)
                         guard let aid = agentId else { return }
                         let sub = plan.subaction ?? "create"
                         self.coreWriteQueue.async { [weak self] in
@@ -413,17 +512,37 @@ extension OrbitIosStore {
                             }
                         }
                     case "open_goal_panel":
+                        restoreDraftOnLocalOutcome(includeTextAndDirective: false)
                         let sub = plan.subaction ?? "open"
-                        if sub == "stop", let active = self.activeGoalRunForSelectedAgent {
-                            self.controlGoal(goalId: active.goalId, action: .cancel)
-                        } else if sub == "pause", let active = self.activeGoalRunForSelectedAgent {
-                            self.controlGoal(goalId: active.goalId, action: .pause)
-                        } else if sub == "resume", let active = self.activeGoalRunForSelectedAgent {
-                            self.controlGoal(goalId: active.goalId, action: .resume)
+                        let scopedGoal = agentId.flatMap { aid in
+                            goalRunsSnap.first {
+                                $0.agentId == aid && ($0.status == .running || $0.status == .paused || $0.status == .verifying)
+                            }
+                        }
+                        if let active = scopedGoal {
+                            let actionOpt: FfiGoalControlAction? = {
+                                switch sub {
+                                case "stop": return .cancel
+                                case "pause": return .pause
+                                case "resume": return .resume
+                                default: return nil
+                                }
+                            }()
+                            if let act = actionOpt {
+                                self.coreWriteQueue.async { [weak self] in
+                                    _ = try? core.controlGoalRun(hostId: hid, goalId: active.goalId, action: act)
+                                    Task { @MainActor [weak self] in
+                                        self?.reloadHostDetail(hid)
+                                    }
+                                }
+                            } else if isSameActiveSession {
+                                self.requestEditActiveGoal()
+                            }
                         } else if isSameActiveSession {
-                            self.requestEditActiveGoal()
+                            self.showToast(OrbitL10n.tr("No active goal on this session"), isWarning: true)
                         }
                     case "open_panel":
+                        restoreDraftOnLocalOutcome(includeTextAndDirective: false)
                         guard isSameActiveSession else { return }
                         switch plan.panel ?? "settings" {
                         case "diff": self.openGitDiff()
@@ -439,7 +558,7 @@ extension OrbitIosStore {
                             self.presentSheetSafely(.settings)
                         }
                     default:
-                        break
+                        restoreDraftOnLocalOutcome(includeTextAndDirective: false)
                     }
                     return
                 }
@@ -552,12 +671,12 @@ extension OrbitIosStore {
                         model: modelSnap,
                         effort: effortSnap,
                         fastMode: fastModeSnap ? true : nil,
-                        mode: modeOverride ?? modeSnap,
+                        mode: (!supportsV2Snap ? modeOverride : nil) ?? modeSnap,
                         initialPrompt: composed.wirePrompt,
                         initialDisplayPrompt: composed.displayPrompt,
                         initialBadges: composed.badges,
                         worktreeBranch: (canWorktree && useWorktreeSnap) ? "auto" : nil,
-                        commandInvocation: commandInvocation
+                        commandInvocation: supportsV2Snap ? commandInvocation : nil
                     )
                     if isSameActiveSession {
                         self.isStageHydrating = true

@@ -256,6 +256,7 @@ impl OhosCoreFacade {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn enqueue_prompt(
         &self,
         host_id: &str,
@@ -264,11 +265,25 @@ impl OhosCoreFacade {
         display_prompt: Option<String>,
         badges_json: Option<&str>,
         queue_id: Option<String>,
+        command_invocation_json: Option<&str>,
     ) -> Result<String, String> {
         let badges = parse_badges_json(badges_json)?;
-        Ok(self
-            .inner
-            .enqueue_prompt(host_id, agent_id, prompt, display_prompt, badges, queue_id))
+        let command_invocation: Option<orbit_protocol::SlashCommandInvocation> =
+            match command_invocation_json.map(str::trim) {
+                Some(s) if !s.is_empty() && s != "null" => {
+                    Some(from_json_ctx(s, "command_invocation_json")?)
+                }
+                _ => None,
+            };
+        Ok(self.inner.enqueue_prompt_with_invocation(
+            host_id,
+            agent_id,
+            prompt,
+            display_prompt,
+            badges,
+            queue_id,
+            command_invocation,
+        ))
     }
 
     pub fn remove_queued_prompt(

@@ -111,8 +111,11 @@ export const SLASH_DESC_KEY_BY_ID: Readonly<Record<string, MessageKey>> = {
   fast: "composer.slashDescFast",
   orbit: "composer.slashDescOrbit",
   "orbit-handoff": "composer.slashDescOrbitHandoff",
+  handoff: "composer.slashDescOrbitHandoff",
   "orbit-committee": "composer.slashDescOrbitCommittee",
+  committee: "composer.slashDescOrbitCommittee",
   "orbit-advisor": "composer.slashDescOrbitAdvisor",
+  advisor: "composer.slashDescOrbitAdvisor",
   supervised: "composer.slashDescSupervised",
   auto: "composer.slashDescAuto",
   edits: "composer.slashDescEdits",
@@ -197,8 +200,11 @@ export function resolveSlashCommandGroup(cmd: AnySlashCommandItem): SlashCommand
       return "automation";
     case "orbit":
     case "orbit-handoff":
+    case "handoff":
     case "orbit-committee":
+    case "committee":
     case "orbit-advisor":
+    case "advisor":
     case "arena":
       return "orchestration";
     case "diff":

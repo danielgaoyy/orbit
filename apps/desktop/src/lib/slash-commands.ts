@@ -141,6 +141,15 @@ export function isSlashCommandSessionRequired(cmd: SlashCommandView): boolean {
   return SESSION_REQUIRED_IDS.has(cmd.id);
 }
 
+export function isSlashPermissionModeSelected(id: string, activeMode?: string | { custom: string } | null): boolean {
+  if (!activeMode || typeof activeMode !== "string") return false;
+  if (id === "supervised") return activeMode === "default";
+  if (id === "auto") return activeMode === "auto";
+  if (id === "edits") return activeMode === "accept_edits";
+  if (id === "full") return activeMode === "full_access";
+  return false;
+}
+
 export function resolveSlashDescription(
   cmd: SlashCommandView,
   translate: (key: MessageKey) => string,

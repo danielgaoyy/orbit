@@ -504,15 +504,15 @@ pub(crate) fn compose_prompt_with_diff<'a>(
             path: None,
         }];
         let wire_prompt = match req.provider {
-            ProviderKind::ClaudeCode | ProviderKind::Antigravity => {
+            ProviderKind::ClaudeCode
+            | ProviderKind::Antigravity
+            | ProviderKind::Codex
+            | ProviderKind::Pi => {
                 if clean_user_text.is_empty() {
                     "/compact".to_string()
                 } else {
                     format!("/compact {clean_user_text}")
                 }
-            }
-            ProviderKind::Codex | ProviderKind::Pi if clean_user_text.is_empty() => {
-                "/compact".to_string()
             }
             _ => {
                 let instr = build_workflow_instruction(SlashDirective::Compact);

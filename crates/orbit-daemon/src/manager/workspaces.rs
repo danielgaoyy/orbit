@@ -1696,14 +1696,17 @@ impl AgentOrchestrator {
                     .iter()
                     .any(|(aid, _)| aid == agent_id)
         };
-        let cooldown = self
-            .slots
-            .with_existing_state(agent_id, |st| {
-                st.last_compaction.is_some_and(|(t, seq)| {
-                    seq == last_prompt || t.elapsed() < std::time::Duration::from_secs(300)
+        let cooldown = if threshold.is_some() {
+            self.slots
+                .with_existing_state(agent_id, |st| {
+                    st.last_compaction.is_some_and(|(t, seq)| {
+                        seq == last_prompt || t.elapsed() < std::time::Duration::from_secs(300)
+                    })
                 })
-            })
-            .unwrap_or(false);
+                .unwrap_or(false)
+        } else {
+            false
+        };
         anyhow::ensure!(
             crate::usage::may_compact(
                 &agent.status,
@@ -1722,7 +1725,10 @@ impl AgentOrchestrator {
         let aid = agent_id.to_string();
         let native = matches!(
             agent.provider,
-            ProviderKind::Codex | ProviderKind::ClaudeCode | ProviderKind::Pi
+            ProviderKind::Codex
+                | ProviderKind::ClaudeCode
+                | ProviderKind::Pi
+                | ProviderKind::Antigravity
         );
         if native {
             tx.try_send(DriverCommand::SendPrompt {

@@ -48,7 +48,8 @@ impl CodexActorState {
             next_had_plan_collab = true;
         }
 
-        let method_str = if prompt.trim() == "/compact" {
+        let is_compact = orbit_protocol::parse_native_compact_command(prompt).is_some();
+        let method_str = if is_compact {
             "thread/compact/start"
         } else {
             "turn/start"
@@ -70,7 +71,7 @@ impl CodexActorState {
         if let Some(slot) = out_rpc_id {
             *slot = Some(req_id);
         }
-        let req_line = if prompt.trim() == "/compact" {
+        let req_line = if is_compact {
             json!({"id":req_id,"method":"thread/compact/start","params":{"threadId":self.thread_id}})
                 .to_string()
         } else {

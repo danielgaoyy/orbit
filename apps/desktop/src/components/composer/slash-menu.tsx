@@ -8,6 +8,7 @@ import {
   SLASH_GROUP_LABEL_KEY,
   filterSlashCommands,
   isSlashCommandSessionRequired,
+  isSlashPermissionModeSelected,
   resolveSlashCommandGroup,
   resolveSlashDescription,
   type SlashCommandGroupId,
@@ -78,15 +79,6 @@ export function SlashCommandMenu({
 
   if (items.length === 0) return null;
 
-  const isModeSelected = (id: string): boolean => {
-    if (!activeMode || typeof activeMode !== "string") return false;
-    if (id === "supervised") return activeMode === "default" || activeMode === "plan";
-    if (id === "auto") return activeMode === "auto";
-    if (id === "edits") return activeMode === "accept_edits";
-    if (id === "full") return activeMode === "full_access";
-    return false;
-  };
-
   return (
     <div
       id={SLASH_MENU_LISTBOX_ID}
@@ -101,7 +93,7 @@ export function SlashCommandMenu({
           const groupHeader = groupStartIndices.get(idx);
           const shortcut = cmd.shortcut_key ? `${mod}${cmd.shortcut_key}` : null;
           const localizedDesc = resolveSlashDescription(cmd, t);
-          const modeActive = isModeSelected(cmd.id);
+          const modeActive = isSlashPermissionModeSelected(cmd.id, activeMode);
           const isFastCmd = cmd.id === "fast";
 
           return (

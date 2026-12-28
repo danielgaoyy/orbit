@@ -555,6 +555,25 @@ pub fn is_compaction_command(raw: &str, badges: &[PromptBadge]) -> bool {
     is_compact_prompt(text, directive, badges)
 }
 
+/// If `raw` (after unwrapping any leading Orbit context/rules envelopes) is a native `/compact`
+/// command, returns `Some(optional_focus_instructions)`.
+pub fn parse_native_compact_command(raw: &str) -> Option<&str> {
+    const COMMAND: &str = "/compact";
+    let (text, _) = display_prompt_parts(raw);
+    let prefix = text.get(..COMMAND.len())?;
+    if !prefix.eq_ignore_ascii_case(COMMAND) {
+        return None;
+    }
+    let rest = &text[COMMAND.len()..];
+    if rest.is_empty() {
+        return Some("");
+    }
+    if rest.starts_with(char::is_whitespace) {
+        return Some(rest.trim());
+    }
+    None
+}
+
 fn is_compact_prompt(text: &str, directive: Option<&str>, badges: &[PromptBadge]) -> bool {
     const COMMAND: &str = "/compact";
     text.get(..COMMAND.len())
@@ -738,4 +757,27 @@ pub struct RemoteMessageSearchHit {
     pub agent_title: String,
     #[serde(default)]
     pub cwd: String,
+}
+
+#[cfg(test)]
+mod compact_command_tests {
+    use super::parse_native_compact_command;
+
+    #[test]
+    fn parse_native_compact_command_unwraps_envelopes_and_extracts_focus() {
+        assert_eq!(parse_native_compact_command("/compact"), Some(""));
+        assert_eq!(parse_native_compact_command("  /COMPACT  "), Some(""));
+        assert_eq!(
+            parse_native_compact_command("/compact focus on auth schema"),
+            Some("focus on auth schema")
+        );
+        assert_eq!(
+            parse_native_compact_command(
+                "<orbit-workspace id=\"ws_1\">meta</orbit-workspace>\n\n<WORKSPACE_RULES>\nrule\n</WORKSPACE_RULES>\n\n/compact keep rpc types"
+            ),
+            Some("keep rpc types")
+        );
+        assert_eq!(parse_native_compact_command("/compactor"), None);
+        assert_eq!(parse_native_compact_command("please run /compact"), None);
+    }
 }

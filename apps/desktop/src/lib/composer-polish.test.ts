@@ -23,6 +23,7 @@ import {
 import {
   filterSlashCommands,
   isSlashCommandSessionRequired,
+  isSlashPermissionModeSelected,
   normalizeDirectiveLabel,
   resolveSlashCommandGroup,
   resolveSlashDescription,
@@ -458,5 +459,13 @@ describe("composer right-bottom action mode", () => {
     };
     assert.equal(resolveComposerActionMode(busyEmpty), "stop");
     assert.equal(resolveComposerActionMode(busyWithDraft), "send");
+  });
+
+  it("never marks /ask (supervised) active when session mode is plan", () => {
+    assert.equal(isSlashPermissionModeSelected("supervised", "default"), true);
+    assert.equal(isSlashPermissionModeSelected("supervised", "plan"), false);
+    assert.equal(isSlashPermissionModeSelected("auto", "auto"), true);
+    assert.equal(isSlashPermissionModeSelected("edits", "accept_edits"), true);
+    assert.equal(isSlashPermissionModeSelected("full", "full_access"), true);
   });
 });

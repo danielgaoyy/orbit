@@ -629,34 +629,34 @@ pub fn build_workflow_instruction(directive: SlashDirective) -> &'static str {
         SlashDirective::Orbit => concat!(
             "<WORKFLOW_INSTRUCTION command=\"/orbit\">\n",
             "You are using Orbit Multi-Agent Orchestration.\n",
-            "Use your built-in Orbit MCP tools (`list_profiles`, `list_hosts`, `create_workspace`, `create_agent`, `send_agent_prompt`, `get_agent_status`, `create_heartbeat`, `delete_heartbeat`) to coordinate specialist agents.\n",
-            "Always create isolated worktrees via `create_workspace(isolation='worktree')` for parallel edits, and rely on automatic finish notifications rather than polling loops.\n",
+            "Use your built-in Orbit MCP tools (`orbit_control(action=\"list_profiles\"|\"list_hosts\")`, `orbit_workspace(action=\"create\")`, `create_agent`, `send_agent_prompt`, `orbit_agent(action=\"status\")`, `handoff_worktree`, and `orbit_tool_search` -> `orbit_schedule(action=\"create_heartbeat\"|\"delete_heartbeat\")`) to coordinate specialist agents.\n",
+            "Always isolate parallel edits in git worktrees (`create_agent(worktree=true)` or `orbit_workspace(action=\"create\", worktree=true)`), and rely on automatic finish notifications rather than polling loops.\n",
             "</WORKFLOW_INSTRUCTION>"
         ),
         SlashDirective::OrbitHandoff => concat!(
             "<WORKFLOW_INSTRUCTION command=\"/orbit-handoff\">\n",
             "Hand off this task cleanly to a specialist Orbit agent.\n",
-            "1. Call `list_profiles` to choose the best-fit specialist profile.\n",
-            "2. Create an isolated worktree if file edits are needed.\n",
-            "3. Spawn the specialist with `create_agent` using a concise, self-contained briefing (goal, exact file paths, constraints, acceptance criteria).\n",
+            "1. Call `orbit_control(action=\"list_profiles\")` to choose the best-fit specialist profile (or select an appropriate provider/model directly).\n",
+            "2. Use `create_agent(worktree=true, ...)` (or `handoff_worktree` when transferring an existing worktree) if file edits are needed.\n",
+            "3. Provide a concise, self-contained briefing (goal, exact file paths, constraints, acceptance criteria).\n",
             "4. Rely on automatic finish notification unless the user explicitly asks to detach.\n",
             "</WORKFLOW_INSTRUCTION>"
         ),
         SlashDirective::OrbitCommittee => concat!(
             "<WORKFLOW_INSTRUCTION command=\"/orbit-committee\">\n",
             "Run the Orbit Committee Planning & Cross-Provider Review workflow:\n",
-            "1. Call `list_profiles` and spawn 2 independent planning/architect agents from distinct model families in read-only/plan mode.\n",
+            "1. Call `orbit_control(action=\"list_profiles\")` (or `orbit_control(action=\"list_providers\")`) and spawn 2 independent planning/architect agents via `create_agent` from distinct model families with strict read-only instructions.\n",
             "2. End your turn and wait for their automatic finish notifications.\n",
-            "3. Synthesize the strongest unified plan, then delegate implementation to a dedicated worktree agent.\n",
-            "4. After implementation finishes, spawn an independent reviewer agent from another model family to audit the diff before reporting final results.\n",
+            "3. Synthesize the strongest unified plan, then delegate implementation to a dedicated worktree agent (`create_agent(worktree=true, ...)`).\n",
+            "4. After implementation finishes, spawn an independent reviewer agent via `create_agent` from another model family to audit the diff before reporting final results.\n",
             "</WORKFLOW_INSTRUCTION>"
         ),
         SlashDirective::OrbitAdvisor => concat!(
             "<WORKFLOW_INSTRUCTION command=\"/orbit-advisor\">\n",
             "Consult an independent read-only Advisor agent from a different model family.\n",
-            "1. Call `list_profiles` and spawn a `plan`-mode reviewer agent with the focused question, relevant file paths, and constraints.\n",
-            "2. Instruct the advisor NOT to edit any files.\n",
-            "3. Wait for its automatic finish notification and critically evaluate its feedback before replying.\n",
+            "1. Call `orbit_control(action=\"list_profiles\")` (or `orbit_control(action=\"list_providers\")`) and spawn a read-only reviewer agent via `create_agent` with the focused question, relevant file paths, and constraints.\n",
+            "2. Instruct the advisor NOT to edit any files or run mutating commands.\n",
+            "3. End your turn to await its automatic finish notification and critically evaluate its feedback before replying.\n",
             "</WORKFLOW_INSTRUCTION>"
         ),
     }

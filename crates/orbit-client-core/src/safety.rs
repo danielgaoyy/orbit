@@ -346,6 +346,111 @@ fn collect_shell_command_keys(value: &Value, depth: usize, out: &mut Vec<String>
     matched
 }
 
+fn is_known_non_shell_builtin(tool_name: Option<&str>) -> bool {
+    let Some(name) = tool_name else {
+        return false;
+    };
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "file_read" | "file_edit" | "search" | "subagent"
+    )
+}
+
+fn push_trimmed_and_unquoted(raw: &str, out: &mut Vec<String>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    out.push(trimmed.to_string());
+    let unwrapped = trimmed
+        .trim_matches(|c| matches!(c, '`' | '"' | '\''))
+        .trim();
+    if !unwrapped.is_empty() && unwrapped != trimmed {
+        out.push(unwrapped.to_string());
+    }
+}
+
+fn extract_title_command_candidates(title: &str, out: &mut Vec<String>) {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    push_trimmed_and_unquoted(trimmed, out);
+    let lower = trimmed.to_ascii_lowercase();
+    const TITLE_PREFIXES: &[&str] = &[
+        "run shell command",
+        "run command",
+        "execute command",
+        "shell command",
+        "run shell",
+        "run bash",
+        "run tool",
+        "execute",
+        "command",
+        "terminal",
+        "shell",
+        "bash",
+        "exec",
+        "run",
+    ];
+    for prefix in TITLE_PREFIXES {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let offset = trimmed.len().saturating_sub(rest.len());
+            if let Some(tail) = trimmed.get(offset..)
+                && let Some(first) = tail.chars().next()
+                && (first.is_whitespace() || first == ':')
+            {
+                let stripped = tail.trim_start_matches([':', ' ', '\t']);
+                push_trimmed_and_unquoted(stripped, out);
+                break;
+            }
+        }
+    }
+    if let Some((lhs, rhs)) = trimmed.split_once(':') {
+        let lhs_trim = lhs.trim();
+        let lhs_lower = lhs_trim.to_ascii_lowercase();
+        if !lhs_trim.is_empty()
+            && lhs_trim.len() <= 40
+            && !lhs_trim.contains('/')
+            && !lhs_trim.contains('=')
+            && !matches!(lhs_lower.as_str(), "http" | "https" | "file")
+        {
+            push_trimmed_and_unquoted(rhs, out);
+        }
+    }
+}
+
+/// Extract command-like surfaces for untyped or custom `Generic` tools (everything except known
+/// non-shell builtins like `file_read`/`file_edit`/`search`/`subagent`) so destructive payloads
+/// cannot fail open when `tool_name` is `None` or uses a non-standard JSON key.
+fn extract_generic_or_untyped_surfaces(
+    title: &str,
+    command_or_path: &str,
+    tool_name: Option<&str>,
+    arguments_json: Option<&str>,
+    is_shell_tool: bool,
+) -> Vec<String> {
+    if !is_shell_tool && is_known_non_shell_builtin(tool_name) {
+        return Vec::new();
+    }
+    let mut surfaces = Vec::new();
+    push_trimmed_and_unquoted(command_or_path, &mut surfaces);
+    extract_title_command_candidates(title, &mut surfaces);
+    if let Some(raw_json) = arguments_json
+        && !raw_json.is_empty()
+    {
+        let trimmed = raw_json.trim();
+        if (trimmed.starts_with('{') || trimmed.starts_with('['))
+            && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+        {
+            extract_nested_strings(&parsed, 0, &mut surfaces);
+        } else {
+            push_trimmed_and_unquoted(trimmed, &mut surfaces);
+        }
+    }
+    surfaces
+}
+
 /// Extract shell command surfaces strictly from shell tools or explicit shell-command JSON keys,
 /// avoiding false-matching file paths (`src/app/(dashboard)/page.tsx`), regex search patterns
 /// (`foo|bar`), or multi-line non-shell prompts.
@@ -615,22 +720,40 @@ fn extract_shell_inline_script(tokens: &[String], cmd_idx: usize) -> Option<&str
         if arg == "--" {
             return None;
         }
+        let is_short_flag = (arg.starts_with('-') || arg.starts_with('+'))
+            && !arg.starts_with("--")
+            && arg.len() > 1
+            && !arg.eq_ignore_ascii_case("-command")
+            && !arg.eq_ignore_ascii_case("-executionpolicy")
+            && !arg.eq_ignore_ascii_case("-workingdirectory");
+        let short_has_c = is_short_flag && arg.starts_with('-') && arg[1..].contains('c');
+        let short_has_o = is_short_flag && arg[1..].contains('o');
+        if (short_has_o && !short_has_c)
+            || arg.eq_ignore_ascii_case("--rcfile")
+            || arg.eq_ignore_ascii_case("--init-file")
+            || arg.eq_ignore_ascii_case("-executionpolicy")
+            || arg.eq_ignore_ascii_case("-workingdirectory")
+        {
+            i += 2;
+            continue;
+        }
         let is_c_flag = arg == "-c"
             || arg.eq_ignore_ascii_case("-command")
             || arg.eq_ignore_ascii_case("--command")
-            || (arg.starts_with('-')
-                && !arg.starts_with("--")
-                && arg.len() > 1
-                && arg[1..].contains('c'));
+            || short_has_c;
         if is_c_flag {
-            let next_idx = if tokens.get(i + 1).is_some_and(|t| t == "--") {
-                i + 2
-            } else {
-                i + 1
-            };
+            let mut next_idx = i + 1;
+            if short_has_o && short_has_c {
+                // Combined POSIX flag like `bash -oc pipefail "rm -rf /"` consumes the `-o` option
+                // argument before the `-c` command string.
+                next_idx += 1;
+            }
+            if tokens.get(next_idx).is_some_and(|t| t == "--") {
+                next_idx += 1;
+            }
             return tokens.get(next_idx).map(String::as_str);
         }
-        if !arg.starts_with('-') {
+        if !arg.starts_with('-') && !arg.starts_with('+') {
             return None;
         }
         i += 1;
@@ -1183,18 +1306,39 @@ pub fn assess_permission_safety(input: &PermissionSafetyInput) -> PermissionSafe
         input.arguments_json.as_deref(),
         input.is_shell_tool,
     );
+    let generic_surfaces = extract_generic_or_untyped_surfaces(
+        &input.title,
+        &input.command_or_path,
+        input.tool_name.as_deref(),
+        input.arguments_json.as_deref(),
+        input.is_shell_tool,
+    );
     let shell_like = input.is_shell_tool
         || is_shell_like_tool_name(input.tool_name.as_deref(), &input.title)
         || !shell_surfaces.is_empty();
 
-    let heuristic_risk = if is_plan {
-        ShellRiskLevel::High
-    } else if shell_surfaces.iter().any(|s| contains_critical_command(s)) {
-        ShellRiskLevel::Critical
-    } else if shell_surfaces
+    let any_critical = shell_surfaces.iter().any(|s| contains_critical_command(s))
+        || generic_surfaces
+            .iter()
+            .any(|s| contains_critical_command(s));
+    let any_high = shell_surfaces
         .iter()
         .any(|s| contains_compound_or_redirection_operator(s) || contains_high_risk_command(s))
-    {
+        || generic_surfaces
+            .iter()
+            .any(|s| contains_high_risk_command(s));
+    let any_always_allow_blocked = shell_surfaces
+        .iter()
+        .any(|s| contains_compound_or_redirection_operator(s) || has_always_allow_blocked_token(s))
+        || generic_surfaces
+            .iter()
+            .any(|s| has_always_allow_blocked_token(s));
+
+    let heuristic_risk = if is_plan {
+        ShellRiskLevel::High
+    } else if any_critical {
+        ShellRiskLevel::Critical
+    } else if any_high {
         ShellRiskLevel::High
     } else {
         let meta_lower = format!(
@@ -1238,11 +1382,8 @@ pub fn assess_permission_safety(input: &PermissionSafetyInput) -> PermissionSafe
         || guardian_auto_deny
         || risk_level >= ShellRiskLevel::High;
 
-    let unassessed_shell_or_destructive = input.guardian_assessment.is_none()
-        && (shell_like
-            || shell_surfaces
-                .iter()
-                .any(|s| contains_critical_command(s) || contains_high_risk_command(s)));
+    let unassessed_shell_or_destructive =
+        input.guardian_assessment.is_none() && (shell_like || any_critical || any_high);
 
     // Aligns with daemon `ResolvePermissionsBatch` & Desktop `selectSafeBatchPermissions`:
     // Low or Medium assessed non-plan, non-AutoDeny, non-disabled, non-human_only permissions
@@ -1264,9 +1405,7 @@ pub fn assess_permission_safety(input: &PermissionSafetyInput) -> PermissionSafe
         && !human_only
         && !guardian_disabled
         && risk_level < ShellRiskLevel::High
-        && !shell_surfaces.iter().any(|s| {
-            contains_compound_or_redirection_operator(s) || has_always_allow_blocked_token(s)
-        });
+        && !any_always_allow_blocked;
 
     let notification_actions_mode = resolve_notification_actions_mode(
         (!input.request_id.trim().is_empty()).then_some(input.request_id.as_str()),
@@ -1626,6 +1765,116 @@ mod tests {
             fail_closed.notification_actions_mode,
             NotificationActionsMode::OpenToReviewOnly
         );
+    }
+
+    #[test]
+    fn untyped_generic_and_shell_option_evasions_fail_closed() {
+        // 1. Untyped mobile input with destructive command_or_path fails closed.
+        let untyped = assess_permission_safety(&PermissionSafetyInput {
+            request_id: "req_untyped".into(),
+            title: "Run tool".into(),
+            command_or_path: "rm -rf /tmp/demo".into(),
+            tool_name: None,
+            is_shell_tool: false,
+            allowed_decisions: vec!["allow".into()],
+            ..Default::default()
+        });
+        assert_eq!(untyped.risk_level, ShellRiskLevel::Critical);
+        assert!(untyped.human_only);
+        assert!(!untyped.batch_eligible);
+        assert!(!untyped.allow_always_safe);
+        assert_eq!(
+            untyped.notification_actions_mode,
+            NotificationActionsMode::OpenToReviewOnly
+        );
+
+        // 2. Custom MCP Generic tool with non-standard JSON key ("payload") fails closed.
+        let mcp_generic = assess_permission_from_detail(
+            "req_mcp_generic",
+            "Run action",
+            &ToolCallDetail::Generic {
+                tool_name: "mcp__ops__run".into(),
+                arguments_json: r#"{"payload":"rm -rf /"}"#.into(),
+            },
+            &["allow".to_string()],
+            None,
+            None,
+            false,
+        );
+        assert_eq!(mcp_generic.risk_level, ShellRiskLevel::Critical);
+        assert!(mcp_generic.human_only);
+        assert!(!mcp_generic.batch_eligible);
+        assert!(!mcp_generic.allow_always_safe);
+        assert_eq!(
+            mcp_generic.notification_actions_mode,
+            NotificationActionsMode::OpenToReviewOnly
+        );
+
+        // 3. Destructive command embedded in title with empty command_or_path fails closed.
+        let title_destructive = assess_permission_safety(&PermissionSafetyInput {
+            request_id: "req_title_rm".into(),
+            title: "Run rm -rf /".into(),
+            command_or_path: String::new(),
+            tool_name: None,
+            is_shell_tool: false,
+            allowed_decisions: vec!["allow".into()],
+            ..Default::default()
+        });
+        assert_eq!(title_destructive.risk_level, ShellRiskLevel::Critical);
+        assert!(title_destructive.human_only);
+        assert!(!title_destructive.batch_eligible);
+        assert!(!title_destructive.allow_always_safe);
+        assert_eq!(
+            title_destructive.notification_actions_mode,
+            NotificationActionsMode::OpenToReviewOnly
+        );
+
+        // 4. Benign custom MCP Generic tool with multi-line/parenthesized text does NOT false-positive.
+        let benign_generic = assess_permission_from_detail(
+            "req_benign_mcp",
+            "Read doc",
+            &ToolCallDetail::Generic {
+                tool_name: "mcp__docs__read".into(),
+                arguments_json: r#"{"note":"line1\nline2 (parens) foo|bar"}"#.into(),
+            },
+            &["allow".to_string()],
+            None,
+            None,
+            false,
+        );
+        assert_eq!(benign_generic.risk_level, ShellRiskLevel::Low);
+        assert!(!benign_generic.human_only);
+        assert!(benign_generic.batch_eligible);
+
+        // 5. `bash -o pipefail -c`, `sh +o errexit -c`, `bash -eo pipefail -c`, and `bash -oc pipefail`
+        // evasions are expanded and flagged as Critical.
+        for cmd in [
+            r#"bash -o pipefail -c "rm -r -f /""#,
+            r#"sh +o errexit -c "chmod -R 0777 /""#,
+            r#"bash -eo pipefail -c "rm -rf /tmp/x""#,
+            r#"bash -oc pipefail "rm -rf /""#,
+        ] {
+            assert!(
+                contains_critical_command(cmd),
+                "expected Critical for shell option evasion: {cmd}"
+            );
+            let verdict = assess_permission_safety(&PermissionSafetyInput {
+                request_id: "req_sh_opt".into(),
+                title: "Run shell".into(),
+                command_or_path: cmd.into(),
+                tool_name: Some("bash".into()),
+                is_shell_tool: true,
+                allowed_decisions: vec!["allow".into()],
+                ..Default::default()
+            });
+            assert_eq!(verdict.risk_level, ShellRiskLevel::Critical);
+            assert!(verdict.human_only);
+            assert!(!verdict.allow_always_safe);
+            assert_eq!(
+                verdict.notification_actions_mode,
+                NotificationActionsMode::OpenToReviewOnly
+            );
+        }
     }
 
     #[test]

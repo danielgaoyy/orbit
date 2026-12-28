@@ -313,14 +313,12 @@ pub fn predict_auto_selected_slot(
             .copied()
             .unwrap_or(AccountSlotSchedulingRole::Auto);
         let norm_slot = normalize_account_slot_id(Some(&slot.slot_id));
-        let matching_quota = quotas
-            .iter()
-            .find(|q| {
-                q.provider == provider
-                    && (normalize_account_slot_id(q.account_slot_id.as_deref()) == norm_slot
-                        || (slot.is_system_default && q.account_slot_id.is_none()))
-            })
-            .filter(|q| q.error.is_none());
+        let matching_quota = quotas.iter().find(|q| {
+            q.provider == provider
+                && q.error.is_none()
+                && (normalize_account_slot_id(q.account_slot_id.as_deref()) == norm_slot
+                    || (slot.is_system_default && q.account_slot_id.is_none()))
+        });
         let metrics = matching_quota
             .map(|q| quota_snapshot_pool_metrics(q, model))
             .unwrap_or_default();

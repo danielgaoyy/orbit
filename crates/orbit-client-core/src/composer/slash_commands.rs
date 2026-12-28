@@ -630,7 +630,7 @@ pub fn build_workflow_instruction(directive: SlashDirective) -> &'static str {
             "<WORKFLOW_INSTRUCTION command=\"/orbit\">\n",
             "You are using Orbit Multi-Agent Orchestration.\n",
             "Use your built-in Orbit MCP tools (`orbit_control(action=\"list_profiles\"|\"list_hosts\")`, `orbit_workspace(action=\"create\")`, `create_agent`, `send_agent_prompt`, `orbit_agent(action=\"status\")`, `handoff_worktree`, and `orbit_tool_search` -> `orbit_schedule(action=\"create_heartbeat\"|\"delete_heartbeat\")`) to coordinate specialist agents.\n",
-            "Always isolate parallel edits in git worktrees (`create_agent(worktree=true)` or `orbit_workspace(action=\"create\", worktree=true)`), and rely on automatic finish notifications rather than polling loops.\n",
+            "Always isolate parallel edits in git worktrees (`create_agent(worktree=true)` or `orbit_workspace(action=\"create\", isolation=\"worktree\")`), and rely on automatic finish notifications rather than polling loops.\n",
             "</WORKFLOW_INSTRUCTION>"
         ),
         SlashDirective::OrbitHandoff => concat!(

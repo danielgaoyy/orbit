@@ -579,7 +579,7 @@ private struct OrbitMacComposerAutocompleteActiveContent: View {
         let selectedId = items.indices.contains(selectedIdx) ? items[selectedIdx].id : nil
         let palette = preferences.resolvedPalette(for: colorScheme)
         let isUnfilteredSlash = token.trigger == .slash && token.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let activeMode = store.effectiveComposerMode
+        let activeMode = (!store.isDraftNewSession ? store.activeAgent?.mode : nil) ?? store.draftMode
         let isFastActive = store.effectiveComposerFastMode
         let firstSymbolIndex = token.trigger == .at ? items.firstIndex(where: { $0.kind == .codeSymbol }) : nil
 

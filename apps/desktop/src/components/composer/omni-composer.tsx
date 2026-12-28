@@ -649,9 +649,8 @@ export const OmniComposer = memo(function OmniComposer({
     };
   }, [slashDirective, selectedHostId, typographyKey]);
 
-  const activeMode: SessionMode = normalizePermissionMode(
-    !isDraft && activeAgentMode ? activeAgentMode : draftMode,
-  );
+  const rawActiveMode: SessionMode = !isDraft && activeAgentMode ? activeAgentMode : draftMode;
+  const activeMode: SessionMode = normalizePermissionMode(rawActiveMode);
 
   // Warm path-scoped rules lazily after cold boot settles.
   useEffect(() => {
@@ -2198,7 +2197,7 @@ export const OmniComposer = memo(function OmniComposer({
                 items={slashTrigger.items}
                 query={slashTrigger.query}
                 activeIndex={Math.min(menuHighlightIdx, slashTrigger.items.length - 1)}
-                activeMode={activeMode}
+                activeMode={rawActiveMode}
                 fastModeActive={fastModeActive}
                 onHoverIndex={setMenuHighlightIdx}
                 onSelect={(cmd) => executeSlashCommand(cmd, "click")}

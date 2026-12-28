@@ -444,6 +444,9 @@ impl AgentOrchestrator {
         query: &str,
         prompt: String,
     ) -> String {
+        if orbit_protocol::is_compaction_command(&prompt, &[]) {
+            return prompt;
+        }
         match self
             .memory
             .build_confirmed_memory_context(

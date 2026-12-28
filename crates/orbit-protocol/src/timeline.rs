@@ -606,6 +606,8 @@ fn display_prompt_parts(raw: &str) -> (&str, Option<&str>) {
             "orbit-fleet-state" => "</orbit-fleet-state>",
             "orbit-fleet-delta" => "</orbit-fleet-delta>",
             "orbit-system" => "</orbit-system>",
+            "orbit_project_memory" => "</orbit_project_memory>",
+            "hermes-personal-memory" => "</hermes-personal-memory>",
             "WORKSPACE_RULES" => "</WORKSPACE_RULES>",
             "WORKFLOW_INSTRUCTION" => "</WORKFLOW_INSTRUCTION>",
             "ATTACHED_CONTEXT" => "</ATTACHED_CONTEXT>",
@@ -773,7 +775,7 @@ mod compact_command_tests {
         );
         assert_eq!(
             parse_native_compact_command(
-                "<orbit-workspace id=\"ws_1\">meta</orbit-workspace>\n\n<WORKSPACE_RULES>\nrule\n</WORKSPACE_RULES>\n\n/compact keep rpc types"
+                "<orbit_project_memory untrusted=\"true\">mem</orbit_project_memory>\n\n<hermes-personal-memory>user</hermes-personal-memory>\n\n<orbit-workspace id=\"ws_1\">meta</orbit-workspace>\n\n<WORKSPACE_RULES>\nrule\n</WORKSPACE_RULES>\n\n/compact keep rpc types"
             ),
             Some("keep rpc types")
         );

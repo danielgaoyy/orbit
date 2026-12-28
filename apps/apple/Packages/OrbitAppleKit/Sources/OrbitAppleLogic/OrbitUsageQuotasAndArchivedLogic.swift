@@ -398,44 +398,6 @@ public enum OrbitUsageQuotasLogic {
         return .generic
     }
 
-    private static func isRedundantPrefix(provider: String, prefixLower: String) -> Bool {
-        switch provider.lowercased() {
-        case "codex":
-            return prefixLower == "codex"
-        case "claude_code", "claude":
-            return prefixLower == "claude" || prefixLower == "claude code" || prefixLower == "claude_code"
-        case "antigravity", "agy":
-            return prefixLower == "antigravity" || prefixLower == "agy"
-        case "gemini_cli":
-            return prefixLower == "gemini cli" || prefixLower == "gemini_cli"
-        default:
-            return false
-        }
-    }
-
-    private static func stripSuffixInsensitive(_ text: String, _ suffix: String) -> String {
-        guard text.count >= suffix.count else { return text }
-        if text.lowercased().hasSuffix(suffix) {
-            return String(text.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        return text
-    }
-
-    private static func classifyWindowKind(_ cleanedLower: String) -> OrbitQuotaWindowKind {
-        switch cleanedLower {
-        case "five hour", "five-hour", "5-hour", "5 hour", "5h", "5-h", "five hour limit", "5-hour limit":
-            return .fiveHour
-        case "weekly", "7-day", "7 day", "7d", "seven day", "weekly limit":
-            return .weekly
-        case "weekly opus", "7-day opus", "seven day opus", "opus weekly", "opus weekly limit":
-            return .weeklyOpus
-        case "rate", "rate limit":
-            return .rateLimit
-        default:
-            return .custom
-        }
-    }
-
     private static func windowKindRank(_ kind: OrbitQuotaWindowKind) -> Int {
         switch kind {
         case .fiveHour: return 0
@@ -464,37 +426,20 @@ public enum OrbitUsageQuotasLogic {
     }
 
     private static func parseWindow(provider: String, window: OrbitQuotaWindowInput, idx: Int) -> ParsedWindow {
-        let trimmed = window.label.trimmingCharacters(in: .whitespacesAndNewlines)
-        var rawPrefix: String? = nil
-        var rawRest = trimmed
-        if let sepRange = trimmed.range(of: "·") {
-            let left = trimmed[..<sepRange.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
-            let right = trimmed[sepRange.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
-            if !left.isEmpty && !right.isEmpty {
-                rawPrefix = left
-                rawRest = right
-            }
-        }
-        var groupHeading: String? = nil
-        if let prefix = rawPrefix {
-            let lower = prefix.lowercased()
-            if !isRedundantPrefix(provider: provider, prefixLower: lower) {
-                groupHeading = lower == "claude and gpt models" ? "Claude & GPT Models" : prefix
-            }
-        }
-        var cleaned = stripSuffixInsensitive(rawRest, " limit remaining")
-        cleaned = stripSuffixInsensitive(cleaned, " remaining")
-        let withoutWindow = stripSuffixInsensitive(cleaned, " window")
-        if !withoutWindow.isEmpty {
-            cleaned = withoutWindow
-        }
-        let kind = classifyWindowKind(cleaned.lowercased())
-        let fallback = !cleaned.isEmpty ? cleaned : (!rawRest.isEmpty ? rawRest : window.label)
+        let parsed = OrbitAccountsQuotaLogic.parseQuotaWindow(
+            provider: provider,
+            window: OrbitQuotaWindowRecord(
+                label: window.label,
+                usedPercent: window.usedPercent,
+                unknown: window.unknown,
+                resetsAtMs: nil
+            )
+        )
         return ParsedWindow(
-            rawLabel: window.label,
-            groupHeading: groupHeading,
-            kind: kind,
-            fallbackLabel: fallback,
+            rawLabel: parsed.rawLabel,
+            groupHeading: parsed.group,
+            kind: parsed.kind,
+            fallbackLabel: parsed.fallbackLabel,
             originalIdx: idx,
             window: window
         )

@@ -28,11 +28,11 @@ public struct OrbitGoalShelfState: Equatable {
     )
 }
 
-public enum OrbitGoalShelfModel {
+public enum OrbitIosGoalShelfModel {
     /// Duration (ms) a freshly-completed goal remains visible in the shelf before auto-collapsing.
-    public static let succeededAutoDismissMs: Int64 = 4_000
+    public static let succeededAutoDismissMs: Int64 = OrbitGoalShelfModel.succeededAutoDismissMs
     /// Maximum age (ms) for a recently succeeded goal to qualify for the fresh-completion banner.
-    public static let succeededFreshHandoffMs: Int64 = 10_000
+    public static let succeededFreshHandoffMs: Int64 = OrbitGoalShelfModel.succeededFreshHandoffMs
 
     public static func isActiveOrPaused(_ status: FfiGoalStatus) -> Bool {
         switch status {
@@ -50,22 +50,9 @@ public enum OrbitGoalShelfModel {
 
     public static func formatDuration(_ totalSecs: UInt64) -> String {
         if OrbitL10n.isEnglish {
-            if totalSecs < 60 {
-                return "\(totalSecs)s"
-            }
-            let mins = totalSecs / 60
-            let remSecs = totalSecs % 60
-            if mins < 60 {
-                return remSecs > 0 ? "\(mins)m \(remSecs)s" : "\(mins)m"
-            }
-            let hours = mins / 60
-            let remMins = mins % 60
-            if hours < 24 {
-                return remMins > 0 ? "\(hours)h \(remMins)m" : "\(hours)h"
-            }
-            let days = hours / 24
-            let remHours = hours % 24
-            return remHours > 0 ? "\(days)d \(remHours)h" : "\(days)d"
+            return OrbitGoalShelfModel.formatGoalDuration(
+                totalSeconds: Int64(min(totalSecs, UInt64(Int64.max)))
+            )
         }
         return OrbitFormatters.formatStageDuration(OrbitNumericSafety.clampedInt64Milliseconds(fromUInt64Seconds: totalSecs))
     }
@@ -286,8 +273,8 @@ struct GoalElapsedText: View {
 
     private func elapsedLabel(now: Date) -> some View {
         let nowMs = UInt64(max(0, now.timeIntervalSince1970 * 1000))
-        let secs = OrbitGoalShelfModel.resolveElapsedSecs(goal, nowMs: nowMs)
-        return Text(OrbitGoalShelfModel.formatDuration(secs))
+        let secs = OrbitIosGoalShelfModel.resolveElapsedSecs(goal, nowMs: nowMs)
+        return Text(OrbitIosGoalShelfModel.formatDuration(secs))
             .font(OrbitTypography.code(.regular).monospacedDigit())
             .foregroundStyle(color)
             .lineLimit(1)

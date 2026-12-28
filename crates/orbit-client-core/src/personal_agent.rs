@@ -19,8 +19,9 @@ use crate::viewmodel::AgentCardView;
 /// Maximum number of non-PA foreground sessions included in `other_active`.
 pub const MAX_OTHER_ACTIVE_WORKERS: usize = 12;
 
-/// Canonical duration (ms) before a succeeded Goal shelf auto-dismisses across all 4 clients.
-pub const GOAL_SUCCEEDED_AUTO_DISMISS_MS: u64 = 4_000;
+/// Canonical duration (ms) before a succeeded Goal shelf auto-dismisses across all 5 clients.
+pub const GOAL_SUCCEEDED_AUTO_DISMISS_MS: u64 =
+    crate::composer::GOAL_SUCCEEDED_AUTO_DISMISS_MS as u64;
 
 /// Single source of truth for whether a Personal Agent briefing decision may be approved
 /// in a 1-tap low-risk batch across Desktop, iOS, Android, and HarmonyOS.

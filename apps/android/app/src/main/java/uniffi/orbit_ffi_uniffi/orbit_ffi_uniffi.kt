@@ -721,9 +721,17 @@ internal object IntegrityCheckingUniffiLib {
     }
 
     internal fun ensureInitialized() = Unit
+    external fun uniffi_orbit_ffi_uniffi_checksum_func_assess_permission_safety(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_func_assess_shell_command_risk(
+    ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_func_default_effort_description(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_func_detect_diagram_kind(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_func_extract_goal_criteria_from_plan_markdown(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_func_extract_plan_approval_from_text_or_json(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_func_fallback_provider_catalog(
     ): Int
@@ -733,11 +741,29 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_func_format_effort_label(
     ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_func_format_loop_cadence(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_func_is_hour_in_quiet_window(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_func_is_potentially_destructive_shell_snippet(
+    ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_func_orbit_mark_current_thread_large_stack(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_func_parse_hermes_slot_id(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_func_parse_markdown_preview(
     ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_func_parse_notification_action_token(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_func_parse_quota_window_label(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_func_resolve_notification_actions_mode(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_func_resolve_quota_error_key(
+    ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_func_resolve_supported_effort_for_model(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_func_sanitize_notification_text(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_func_suggest_verify_command_from_workspace_files(
     ): Int
@@ -2051,9 +2077,17 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_orbit_ffi_uniffi_fn_method_sidequestionlistener_on_side_question_event(`ptr`: Long,`event`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    external fun uniffi_orbit_ffi_uniffi_fn_func_assess_permission_safety(`requestId`: RustBuffer.ByValue,`title`: RustBuffer.ByValue,`commandOrPath`: RustBuffer.ByValue,`toolName`: RustBuffer.ByValue,`argumentsJson`: RustBuffer.ByValue,`allowedDecisions`: RustBuffer.ByValue,`isShellTool`: Byte,`isPlanApproval`: Byte,`explicitHumanOnly`: Byte,`guardianAssessment`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_func_assess_shell_command_risk(`command`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_func_default_effort_description(`effort`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_func_detect_diagram_kind(`language`: RustBuffer.ByValue,`source`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_func_extract_goal_criteria_from_plan_markdown(`markdown`: RustBuffer.ByValue,`maxItems`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_func_extract_plan_approval_from_text_or_json(`toolName`: RustBuffer.ByValue,`argumentsJson`: RustBuffer.ByValue,`fallbackText`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_func_fallback_provider_catalog(`provider`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -2063,11 +2097,29 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_func_format_effort_label(`effort`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_func_format_loop_cadence(`cronExpr`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_func_is_hour_in_quiet_window(`hour`: Int,`startHour`: Int,`endHour`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    ): Byte
+    external fun uniffi_orbit_ffi_uniffi_fn_func_is_potentially_destructive_shell_snippet(`command`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Byte
     external fun uniffi_orbit_ffi_uniffi_fn_func_orbit_mark_current_thread_large_stack(uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    external fun uniffi_orbit_ffi_uniffi_fn_func_parse_hermes_slot_id(`slotId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_func_parse_markdown_preview(`markdown`: RustBuffer.ByValue,`streaming`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_func_parse_notification_action_token(`raw`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_func_parse_quota_window_label(`provider`: RustBuffer.ByValue,`rawLabel`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_func_resolve_notification_actions_mode(`permissionRequestId`: RustBuffer.ByValue,`isPlanApproval`: Byte,`humanOnly`: Byte,`riskLevel`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_func_resolve_quota_error_key(`rawError`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_func_resolve_supported_effort_for_model(`spec`: RustBuffer.ByValue,`desired`: RustBuffer.ByValue,`catalogDefault`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_func_sanitize_notification_text(`raw`: RustBuffer.ByValue,`maxChars`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_func_suggest_verify_command_from_workspace_files(`files`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -2190,10 +2242,22 @@ private fun uniffiCheckContractApiVersion(lib: IntegrityCheckingUniffiLib) {
 }
 @Suppress("UNUSED_PARAMETER")
 private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_assess_permission_safety() and 0xFFFF) != 2533) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_assess_shell_command_risk() and 0xFFFF) != 45432) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_default_effort_description() and 0xFFFF) != 26237) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_detect_diagram_kind() and 0xFFFF) != 5809) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_extract_goal_criteria_from_plan_markdown() and 0xFFFF) != 9661) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_extract_plan_approval_from_text_or_json() and 0xFFFF) != 56831) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_fallback_provider_catalog() and 0xFFFF) != 1287) {
@@ -2208,13 +2272,40 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_format_effort_label() and 0xFFFF) != 50207) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_format_loop_cadence() and 0xFFFF) != 43323) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_is_hour_in_quiet_window() and 0xFFFF) != 45789) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_is_potentially_destructive_shell_snippet() and 0xFFFF) != 57934) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_orbit_mark_current_thread_large_stack() and 0xFFFF) != 5872) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_parse_hermes_slot_id() and 0xFFFF) != 5907) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_parse_markdown_preview() and 0xFFFF) != 53723) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_parse_notification_action_token() and 0xFFFF) != 48179) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_parse_quota_window_label() and 0xFFFF) != 9009) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_resolve_notification_actions_mode() and 0xFFFF) != 14065) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_resolve_quota_error_key() and 0xFFFF) != 49931) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_resolve_supported_effort_for_model() and 0xFFFF) != 151) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_sanitize_notification_text() and 0xFFFF) != 40460) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_suggest_verify_command_from_workspace_files() and 0xFFFF) != 39227) {
@@ -17812,6 +17903,97 @@ public object FfiConverterTypeFfiOrbitPluginUiSlotDecl: FfiConverterRustBuffer<F
 
 
 
+data class FfiParsedHermesSlot (
+    val `pool`: kotlin.String
+    , 
+    val `credentialId`: kotlin.String
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiParsedHermesSlot: FfiConverterRustBuffer<FfiParsedHermesSlot> {
+    override fun read(buf: ByteBuffer): FfiParsedHermesSlot {
+        return FfiParsedHermesSlot(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiParsedHermesSlot) = (
+            FfiConverterString.allocationSize(value.`pool`) +
+            FfiConverterString.allocationSize(value.`credentialId`)
+    )
+
+    override fun write(value: FfiParsedHermesSlot, buf: ByteBuffer) {
+            FfiConverterString.write(value.`pool`, buf)
+            FfiConverterString.write(value.`credentialId`, buf)
+    }
+}
+
+
+
+data class FfiParsedQuotaWindowLabel (
+    val `rawLabel`: kotlin.String
+    , 
+    val `group`: kotlin.String?
+    , 
+    val `groupRank`: kotlin.UInt
+    , 
+    val `kind`: kotlin.String
+    , 
+    val `fallbackLabel`: kotlin.String
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiParsedQuotaWindowLabel: FfiConverterRustBuffer<FfiParsedQuotaWindowLabel> {
+    override fun read(buf: ByteBuffer): FfiParsedQuotaWindowLabel {
+        return FfiParsedQuotaWindowLabel(
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiParsedQuotaWindowLabel) = (
+            FfiConverterString.allocationSize(value.`rawLabel`) +
+            FfiConverterOptionalString.allocationSize(value.`group`) +
+            FfiConverterUInt.allocationSize(value.`groupRank`) +
+            FfiConverterString.allocationSize(value.`kind`) +
+            FfiConverterString.allocationSize(value.`fallbackLabel`)
+    )
+
+    override fun write(value: FfiParsedQuotaWindowLabel, buf: ByteBuffer) {
+            FfiConverterString.write(value.`rawLabel`, buf)
+            FfiConverterOptionalString.write(value.`group`, buf)
+            FfiConverterUInt.write(value.`groupRank`, buf)
+            FfiConverterString.write(value.`kind`, buf)
+            FfiConverterString.write(value.`fallbackLabel`, buf)
+    }
+}
+
+
+
 data class FfiPendingPlanApproval (
     val `seq`: kotlin.ULong
     , 
@@ -17981,6 +18163,64 @@ public object FfiConverterTypeFfiPermissionRequestId: FfiConverterRustBuffer<Ffi
     override fun write(value: FfiPermissionRequestId, buf: ByteBuffer) {
             FfiConverterString.write(value.`agentId`, buf)
             FfiConverterString.write(value.`permissionRequestId`, buf)
+    }
+}
+
+
+
+data class FfiPermissionSafetyVerdict (
+    val `riskLevel`: FfiShellRiskLevel
+    , 
+    val `isPlanApproval`: kotlin.Boolean
+    , 
+    val `humanOnly`: kotlin.Boolean
+    , 
+    val `batchEligible`: kotlin.Boolean
+    , 
+    val `allowAlwaysSafe`: kotlin.Boolean
+    , 
+    val `notificationActionsMode`: FfiNotificationActionsMode
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiPermissionSafetyVerdict: FfiConverterRustBuffer<FfiPermissionSafetyVerdict> {
+    override fun read(buf: ByteBuffer): FfiPermissionSafetyVerdict {
+        return FfiPermissionSafetyVerdict(
+            FfiConverterTypeFfiShellRiskLevel.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterTypeFfiNotificationActionsMode.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiPermissionSafetyVerdict) = (
+            FfiConverterTypeFfiShellRiskLevel.allocationSize(value.`riskLevel`) +
+            FfiConverterBoolean.allocationSize(value.`isPlanApproval`) +
+            FfiConverterBoolean.allocationSize(value.`humanOnly`) +
+            FfiConverterBoolean.allocationSize(value.`batchEligible`) +
+            FfiConverterBoolean.allocationSize(value.`allowAlwaysSafe`) +
+            FfiConverterTypeFfiNotificationActionsMode.allocationSize(value.`notificationActionsMode`)
+    )
+
+    override fun write(value: FfiPermissionSafetyVerdict, buf: ByteBuffer) {
+            FfiConverterTypeFfiShellRiskLevel.write(value.`riskLevel`, buf)
+            FfiConverterBoolean.write(value.`isPlanApproval`, buf)
+            FfiConverterBoolean.write(value.`humanOnly`, buf)
+            FfiConverterBoolean.write(value.`batchEligible`, buf)
+            FfiConverterBoolean.write(value.`allowAlwaysSafe`, buf)
+            FfiConverterTypeFfiNotificationActionsMode.write(value.`notificationActionsMode`, buf)
     }
 }
 
@@ -30473,6 +30713,40 @@ public object FfiConverterTypeFfiMonitorStatus: FfiConverterRustBuffer<FfiMonito
 
 
 
+enum class FfiNotificationActionsMode {
+    
+    APPROVE_DENY_OPEN,
+    OPEN_TO_REVIEW_ONLY;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiNotificationActionsMode: FfiConverterRustBuffer<FfiNotificationActionsMode> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiNotificationActionsMode.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiNotificationActionsMode) = 4UL
+
+    override fun write(value: FfiNotificationActionsMode, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
 
 sealed class FfiOrbitException: kotlin.Exception() {
     
@@ -30561,6 +30835,42 @@ public object FfiConverterTypeFfiOrbitPluginUiSlot: FfiConverterRustBuffer<FfiOr
     override fun allocationSize(value: FfiOrbitPluginUiSlot) = 4UL
 
     override fun write(value: FfiOrbitPluginUiSlot, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
+enum class FfiParsedNotificationAction {
+    
+    APPROVE,
+    DENY,
+    OPEN,
+    DISMISSED;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiParsedNotificationAction: FfiConverterRustBuffer<FfiParsedNotificationAction> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiParsedNotificationAction.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiParsedNotificationAction) = 4UL
+
+    override fun write(value: FfiParsedNotificationAction, buf: ByteBuffer) {
         buf.putInt(value.ordinal + 1)
     }
 }
@@ -31472,6 +31782,42 @@ public object FfiConverterTypeFfiSessionTouchedFileAction: FfiConverterRustBuffe
     override fun allocationSize(value: FfiSessionTouchedFileAction) = 4UL
 
     override fun write(value: FfiSessionTouchedFileAction, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
+enum class FfiShellRiskLevel {
+    
+    LOW,
+    MEDIUM,
+    HIGH,
+    CRITICAL;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiShellRiskLevel: FfiConverterRustBuffer<FfiShellRiskLevel> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiShellRiskLevel.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiShellRiskLevel) = 4UL
+
+    override fun write(value: FfiShellRiskLevel, buf: ByteBuffer) {
         buf.putInt(value.ordinal + 1)
     }
 }
@@ -35624,6 +35970,38 @@ public object FfiConverterOptionalTypeFfiMcpProbeResult: FfiConverterRustBuffer<
         } else {
             buf.put(1)
             FfiConverterTypeFfiMcpProbeResult.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeFfiParsedHermesSlot: FfiConverterRustBuffer<FfiParsedHermesSlot?> {
+    override fun read(buf: ByteBuffer): FfiParsedHermesSlot? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeFfiParsedHermesSlot.read(buf)
+    }
+
+    override fun allocationSize(value: FfiParsedHermesSlot?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeFfiParsedHermesSlot.allocationSize(value)
+        }
+    }
+
+    override fun write(value: FfiParsedHermesSlot?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeFfiParsedHermesSlot.write(value, buf)
         }
     }
 }
@@ -41223,7 +41601,38 @@ public typealias FfiConverterTypeMobileCount = FfiConverterULong
 
 
 public typealias Rfc3339Timestamp = kotlin.String
-public typealias FfiConverterTypeRfc3339Timestamp = FfiConverterString fun `defaultEffortDescription`(`effort`: FfiReasoningEffort): kotlin.String {
+public typealias FfiConverterTypeRfc3339Timestamp = FfiConverterString fun `assessPermissionSafety`(`requestId`: kotlin.String, `title`: kotlin.String, `commandOrPath`: kotlin.String, `toolName`: kotlin.String?, `argumentsJson`: kotlin.String?, `allowedDecisions`: List<kotlin.String>, `isShellTool`: kotlin.Boolean, `isPlanApproval`: kotlin.Boolean, `explicitHumanOnly`: kotlin.Boolean, `guardianAssessment`: FfiGuardianAssessment?): FfiPermissionSafetyVerdict {
+            return FfiConverterTypeFfiPermissionSafetyVerdict.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_func_assess_permission_safety(
+    
+        
+        FfiConverterString.lower(`requestId`),
+        FfiConverterString.lower(`title`),
+        FfiConverterString.lower(`commandOrPath`),
+        FfiConverterOptionalString.lower(`toolName`),
+        FfiConverterOptionalString.lower(`argumentsJson`),
+        FfiConverterSequenceString.lower(`allowedDecisions`),
+        FfiConverterBoolean.lower(`isShellTool`),
+        FfiConverterBoolean.lower(`isPlanApproval`),
+        FfiConverterBoolean.lower(`explicitHumanOnly`),
+        FfiConverterOptionalTypeFfiGuardianAssessment.lower(`guardianAssessment`),_status)
+}
+    )
+    }
+    
+ fun `assessShellCommandRisk`(`command`: kotlin.String): FfiShellRiskLevel {
+            return FfiConverterTypeFfiShellRiskLevel.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_func_assess_shell_command_risk(
+    
+        
+        FfiConverterString.lower(`command`),_status)
+}
+    )
+    }
+    
+ fun `defaultEffortDescription`(`effort`: FfiReasoningEffort): kotlin.String {
             return FfiConverterString.lift(
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_orbit_ffi_uniffi_fn_func_default_effort_description(
@@ -41242,6 +41651,31 @@ public typealias FfiConverterTypeRfc3339Timestamp = FfiConverterString fun `defa
         
         FfiConverterString.lower(`language`),
         FfiConverterString.lower(`source`),_status)
+}
+    )
+    }
+    
+ fun `extractGoalCriteriaFromPlanMarkdown`(`markdown`: kotlin.String, `maxItems`: kotlin.UInt): List<kotlin.String> {
+            return FfiConverterSequenceString.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_func_extract_goal_criteria_from_plan_markdown(
+    
+        
+        FfiConverterString.lower(`markdown`),
+        FfiConverterUInt.lower(`maxItems`),_status)
+}
+    )
+    }
+    
+ fun `extractPlanApprovalFromTextOrJson`(`toolName`: kotlin.String, `argumentsJson`: kotlin.String?, `fallbackText`: kotlin.String?): FfiPlanApprovalPayload? {
+            return FfiConverterOptionalTypeFfiPlanApprovalPayload.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_func_extract_plan_approval_from_text_or_json(
+    
+        
+        FfiConverterString.lower(`toolName`),
+        FfiConverterOptionalString.lower(`argumentsJson`),
+        FfiConverterOptionalString.lower(`fallbackText`),_status)
 }
     )
     }
@@ -41290,6 +41724,41 @@ public typealias FfiConverterTypeRfc3339Timestamp = FfiConverterString fun `defa
     )
     }
     
+ fun `formatLoopCadence`(`cronExpr`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_func_format_loop_cadence(
+    
+        
+        FfiConverterString.lower(`cronExpr`),_status)
+}
+    )
+    }
+    
+ fun `isHourInQuietWindow`(`hour`: kotlin.Int, `startHour`: kotlin.Int, `endHour`: kotlin.Int): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_func_is_hour_in_quiet_window(
+    
+        
+        FfiConverterInt.lower(`hour`),
+        FfiConverterInt.lower(`startHour`),
+        FfiConverterInt.lower(`endHour`),_status)
+}
+    )
+    }
+    
+ fun `isPotentiallyDestructiveShellSnippet`(`command`: kotlin.String): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_func_is_potentially_destructive_shell_snippet(
+    
+        
+        FfiConverterString.lower(`command`),_status)
+}
+    )
+    }
+    
 
         /**
          * Marks the calling persistent `>= 2 MiB`-stack worker thread (e.g. an Apple `OrbitCoreExecutor`
@@ -41304,6 +41773,17 @@ public typealias FfiConverterTypeRfc3339Timestamp = FfiConverterString fun `defa
 }
     
     
+ fun `parseHermesSlotId`(`slotId`: kotlin.String): FfiParsedHermesSlot? {
+            return FfiConverterOptionalTypeFfiParsedHermesSlot.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_func_parse_hermes_slot_id(
+    
+        
+        FfiConverterString.lower(`slotId`),_status)
+}
+    )
+    }
+    
  fun `parseMarkdownPreview`(`markdown`: kotlin.String, `streaming`: kotlin.Boolean): List<FfiRichBlock> {
             return FfiConverterSequenceTypeFfiRichBlock.lift(
     uniffiRustCall() { _status ->
@@ -41312,6 +41792,54 @@ public typealias FfiConverterTypeRfc3339Timestamp = FfiConverterString fun `defa
         
         FfiConverterString.lower(`markdown`),
         FfiConverterBoolean.lower(`streaming`),_status)
+}
+    )
+    }
+    
+ fun `parseNotificationActionToken`(`raw`: kotlin.String): FfiParsedNotificationAction {
+            return FfiConverterTypeFfiParsedNotificationAction.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_func_parse_notification_action_token(
+    
+        
+        FfiConverterString.lower(`raw`),_status)
+}
+    )
+    }
+    
+ fun `parseQuotaWindowLabel`(`provider`: kotlin.String, `rawLabel`: kotlin.String): FfiParsedQuotaWindowLabel {
+            return FfiConverterTypeFfiParsedQuotaWindowLabel.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_func_parse_quota_window_label(
+    
+        
+        FfiConverterString.lower(`provider`),
+        FfiConverterString.lower(`rawLabel`),_status)
+}
+    )
+    }
+    
+ fun `resolveNotificationActionsMode`(`permissionRequestId`: kotlin.String?, `isPlanApproval`: kotlin.Boolean, `humanOnly`: kotlin.Boolean, `riskLevel`: kotlin.String?): FfiNotificationActionsMode {
+            return FfiConverterTypeFfiNotificationActionsMode.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_func_resolve_notification_actions_mode(
+    
+        
+        FfiConverterOptionalString.lower(`permissionRequestId`),
+        FfiConverterBoolean.lower(`isPlanApproval`),
+        FfiConverterBoolean.lower(`humanOnly`),
+        FfiConverterOptionalString.lower(`riskLevel`),_status)
+}
+    )
+    }
+    
+ fun `resolveQuotaErrorKey`(`rawError`: kotlin.String?): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_func_resolve_quota_error_key(
+    
+        
+        FfiConverterOptionalString.lower(`rawError`),_status)
 }
     )
     }
@@ -41325,6 +41853,18 @@ public typealias FfiConverterTypeRfc3339Timestamp = FfiConverterString fun `defa
         FfiConverterOptionalTypeFfiProviderModelSpec.lower(`spec`),
         FfiConverterOptionalTypeFfiReasoningEffort.lower(`desired`),
         FfiConverterOptionalTypeFfiReasoningEffort.lower(`catalogDefault`),_status)
+}
+    )
+    }
+    
+ fun `sanitizeNotificationText`(`raw`: kotlin.String, `maxChars`: kotlin.UInt): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_func_sanitize_notification_text(
+    
+        
+        FfiConverterString.lower(`raw`),
+        FfiConverterUInt.lower(`maxChars`),_status)
 }
     )
     }

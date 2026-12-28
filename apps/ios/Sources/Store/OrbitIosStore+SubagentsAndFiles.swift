@@ -185,7 +185,7 @@ extension OrbitIosStore {
         guard let aid = agentId, !aid.isEmpty else { return false }
         let detailGoals = detail(forHostId: hostId)?.goalRuns ?? []
         let isSameHost = (hostId ?? selectedHostId) == selectedHostId
-        guard let goal = OrbitGoalShelfModel.selectSessionGoalRun(
+        guard let goal = OrbitIosGoalShelfModel.selectSessionGoalRun(
             hostDetailGoals: detailGoals,
             storeGoals: isSameHost ? goalRuns : [],
             agentId: aid

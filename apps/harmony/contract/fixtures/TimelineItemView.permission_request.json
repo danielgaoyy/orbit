@@ -2,6 +2,7 @@
   "allowed_decisions": [
     "allow_once"
   ],
+  "batch_eligible": false,
   "detail": {
     "end_line": 10,
     "kind": "file_read",
@@ -17,12 +18,14 @@
     "risk_level": "low",
     "signals": []
   },
+  "human_only": true,
   "item_type": "permission_request",
   "plan_approval": {
     "plan_markdown": "Review the file."
   },
   "request_id": "approval",
   "resolved_decision": null,
+  "safety_risk_level": "high",
   "seq": 5,
   "timestamp_ms": 125,
   "title": "Review change",

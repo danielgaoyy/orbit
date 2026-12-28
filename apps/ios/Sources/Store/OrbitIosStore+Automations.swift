@@ -63,11 +63,11 @@ extension OrbitIosStore {
         let resolvedHostId = (trimmedHost?.isEmpty == false) ? trimmedHost : selectedHostId
         let detailGoals = detail(forHostId: resolvedHostId)?.goalRuns ?? []
         let scopedStoreGoals: [FfiGoalRunRecord] = (resolvedHostId != nil && resolvedHostId == selectedHostId) ? goalRuns : []
-        guard let goal = OrbitGoalShelfModel.selectSessionGoalRun(
+        guard let goal = OrbitIosGoalShelfModel.selectSessionGoalRun(
             hostDetailGoals: detailGoals,
             storeGoals: scopedStoreGoals,
             agentId: aid
-        ), OrbitGoalShelfModel.isActiveOrPaused(goal.status) else {
+        ), OrbitIosGoalShelfModel.isActiveOrPaused(goal.status) else {
             return nil
         }
         return goal

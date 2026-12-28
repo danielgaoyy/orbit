@@ -2479,6 +2479,8 @@ export type TimelineItemView =
       resolved_decision: string | null;
       guardian_assessment?: GuardianAssessment | null;
       human_only?: boolean;
+      batch_eligible?: boolean;
+      safety_risk_level?: "low" | "medium" | "high" | "critical" | null;
       plan_approval?: PlanApprovalPayload | null;
       diff_files?: DiffFileView[];
       timestamp_ms?: number | null;

@@ -33,7 +33,7 @@ struct SettingsAndQuotasSheet: View {
     }
 
     private var searchHits: [OrbitSettingsSearchHit] {
-        OrbitSettingsSearchCatalog.search(query: searchQuery, hasHost: !store.hosts.isEmpty)
+        OrbitIosSettingsSearchCatalog.search(query: searchQuery, hasHost: !store.hosts.isEmpty)
     }
 
     private var appVersionLabel: String {

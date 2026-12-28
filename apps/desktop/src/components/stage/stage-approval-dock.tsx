@@ -171,6 +171,7 @@ type QueuedDecision =
       allowedDecisions: string[];
       guardianAssessment?: GuardianAssessment | null;
       humanOnly?: boolean;
+      batchEligible?: boolean;
       subagent?: SessionSubagentWithAvatar;
       isPlanApproval?: boolean;
     }
@@ -1522,6 +1523,7 @@ export const DecisionDock = memo(
             allowedDecisions: item.allowed_decisions,
             guardianAssessment: item.guardian_assessment,
             humanOnly: Boolean(item.human_only),
+            batchEligible: item.batch_eligible,
           });
         }
       }

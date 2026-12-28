@@ -89,3 +89,52 @@ fn wave0_ohos_command_kernel_side_thread_key_and_rewind_restore_paths() {
         "expected host/connection error, got: {err}"
     );
 }
+
+#[test]
+fn wave1_ohos_safety_status_shelf_and_accounts_projection_exports() {
+    let facade = OhosCoreFacade::open_in_memory().expect("open facade");
+
+    assert_eq!(
+        facade.assess_shell_command_risk("git push --force"),
+        "critical"
+    );
+    assert!(facade.is_potentially_destructive_shell_snippet("echo hi > /dev/disk0"));
+    assert_eq!(
+        facade.resolve_notification_actions_mode(Some("req_1"), true, false, Some("low")),
+        "open_to_review_only"
+    );
+    assert_eq!(facade.parse_notification_action_token("deny"), "deny");
+    assert_eq!(
+        facade.sanitize_notification_text("hi\tthere", 20),
+        "hi there"
+    );
+    assert!(facade.is_hour_in_quiet_window(1, 23, 7));
+
+    let verdict_json = facade
+        .assess_permission_safety_json(
+            r#"{"request_id":"r1","title":"Run shell","command_or_path":"cargo test","is_shell_tool":true,"allowed_decisions":["allow"]}"#,
+        )
+        .expect("assess_permission_safety_json");
+    let verdict: serde_json::Value = serde_json::from_str(&verdict_json).expect("valid json");
+    assert_eq!(verdict["batch_eligible"], serde_json::Value::Bool(false));
+
+    let criteria_json = facade
+        .extract_goal_criteria_from_plan_markdown_json("- [ ] Ship wave 1\n- [ ] Verify", 10)
+        .expect("criteria json");
+    assert!(criteria_json.contains("Ship wave 1"));
+    assert_eq!(facade.format_loop_cadence("@every 120s"), "2m");
+
+    let window_json = facade
+        .parse_quota_window_label_json("codex", "Codex · Weekly Window")
+        .expect("window json");
+    assert!(window_json.contains(r#""kind":"weekly""#));
+    assert_eq!(
+        facade.resolve_quota_error_key(Some("HTTP 401 unauthorized")),
+        "usage.quotaErrorAuthExpired"
+    );
+    let hermes_json = facade
+        .parse_hermes_slot_id_json("hermes:anthropic:k1")
+        .expect("hermes json")
+        .expect("some hermes");
+    assert!(hermes_json.contains(r#""pool":"anthropic""#));
+}

@@ -657,6 +657,40 @@ export class OrbitCoreBridge
     return this.core.suggestWorkspaceVerifyCommand(hostId, cwd) ?? null;
   }
 
+  public assessShellCommandRisk(command: string): string {
+    return this.core.assessShellCommandRisk(command);
+  }
+
+  public assessPermissionSafetyJson(reqJson: string): string {
+    return this.core.assessPermissionSafetyJson(reqJson);
+  }
+
+  public isPotentiallyDestructiveShellSnippet(command: string): boolean {
+    return this.core.isPotentiallyDestructiveShellSnippet(command);
+  }
+
+  public resolveNotificationActionsMode(
+    permissionRequestId: string | null,
+    isPlanApproval: boolean,
+    humanOnly: boolean,
+    riskLevel: string | null
+  ): string {
+    return this.core.resolveNotificationActionsMode(
+      permissionRequestId,
+      isPlanApproval,
+      humanOnly,
+      riskLevel
+    );
+  }
+
+  public parseQuotaWindowLabelJson(provider: string, rawLabel: string): string {
+    return this.core.parseQuotaWindowLabelJson(provider, rawLabel);
+  }
+
+  public resolveQuotaErrorKey(rawError?: string | null): string {
+    return this.core.resolveQuotaErrorKey(rawError ?? null);
+  }
+
   public async compactAgentContextV2Json(reqJson: string): Promise<void> {
     await this.core.compactAgentContextV2Json(reqJson);
   }

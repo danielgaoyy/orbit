@@ -9,6 +9,7 @@
 
 #![cfg_attr(not(feature = "app-core"), allow(dead_code))]
 
+pub mod accounts_projection;
 #[cfg(feature = "app-core")]
 pub mod app_core;
 pub mod catalog;
@@ -20,6 +21,7 @@ pub mod contract;
 pub mod desktop_ops;
 #[cfg(feature = "diagram-renderer")]
 pub mod diagram;
+pub mod safety;
 #[cfg(not(feature = "diagram-renderer"))]
 pub mod diagram {
     use serde::{Deserialize, Serialize};

@@ -263,7 +263,7 @@ extension OrbitIosStore {
             .contains(where: { $0.status == .running })
         let hasRunningSubagents = agent.hasRunningSubagents || hasRunningManagedSubagents || hasRunningProviderSubagents
         let hasActiveGoal = (detail?.goalRuns ?? []).contains(where: {
-            $0.agentId == agent.agentId && OrbitGoalShelfModel.isActiveOrPaused($0.status)
+            $0.agentId == agent.agentId && OrbitIosGoalShelfModel.isActiveOrPaused($0.status)
         })
         let hasArmedTimers = agent.hasArmedTimers || (detail?.conditionalTimers ?? []).contains(where: {
             $0.agentId == agent.agentId && $0.state == .armed

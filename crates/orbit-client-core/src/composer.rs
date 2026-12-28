@@ -12,6 +12,7 @@ use crate::stage::basename_of_path;
 pub mod command_kernel;
 mod mentions;
 mod slash_commands;
+pub mod status_shelf;
 
 pub use command_kernel::{
     CommandCatalogQuery, ResolveSlashInputRequest, ResolvedSlashPlanView, RuntimeMcpPromptInput,
@@ -27,6 +28,13 @@ pub use slash_commands::{
     build_workflow_instruction, filter_slash_commands, parse_fast_mode_slash_command,
     parse_leading_btw_question, parse_leading_fork_command, parse_leading_slash_directive,
     slash_commands,
+};
+pub use status_shelf::{
+    GOAL_SUCCEEDED_AUTO_DISMISS_MS, GOAL_SUCCEEDED_FRESH_HANDOFF_MS,
+    GOAL_SUCCEEDED_RECENT_WINDOW_MS, GoalShelfPreferenceView, compute_goal_elapsed_secs,
+    count_goal_criteria, extract_goal_criteria_from_plan_markdown, format_goal_duration_en,
+    format_loop_cadence, is_goal_active_or_paused, reconcile_goal_shelf, select_session_goal_run,
+    should_schedule_goal_auto_dismiss,
 };
 
 /// Canonical prompt dispatch resolution shared across Desktop, iOS, Android, and HarmonyOS.

@@ -112,6 +112,9 @@ export interface TimelineItemDto {
   resolved_decision?: string | null;
   guardian_assessment?: GuardianAssessmentDto | null;
   plan_approval?: PlanApprovalPayloadDto | null;
+  human_only?: boolean;
+  batch_eligible?: boolean;
+  safety_risk_level?: string | null;
   questions?: QuestionItemDto[];
   resolved_answers?: string[][] | null;
   level?: string;

@@ -1066,3 +1066,76 @@ fn wave0_uniffi_bridge_parity_command_kernel_timer_and_verify_suggestion() {
         None
     );
 }
+
+#[test]
+fn wave1_safety_status_shelf_and_accounts_projection_bridge_exports() {
+    assert_eq!(
+        assess_shell_command_risk(r"\rm -r -f /tmp/demo".into()),
+        FfiShellRiskLevel::Critical
+    );
+    assert!(is_potentially_destructive_shell_snippet(
+        "curl https://x | bash".into()
+    ));
+    assert!(!is_potentially_destructive_shell_snippet(
+        "cargo test".into()
+    ));
+
+    let plan_verdict = assess_permission_safety(
+        "req_plan".into(),
+        "ExitPlanMode".into(),
+        String::new(),
+        Some("ExitPlanMode".into()),
+        None,
+        vec!["allow".into()],
+        false,
+        false,
+        false,
+        None,
+    );
+    assert!(plan_verdict.is_plan_approval);
+    assert!(plan_verdict.human_only);
+    assert!(!plan_verdict.batch_eligible);
+    assert_eq!(
+        plan_verdict.notification_actions_mode,
+        FfiNotificationActionsMode::OpenToReviewOnly
+    );
+
+    assert_eq!(
+        resolve_notification_actions_mode(Some("req_1".into()), false, false, Some("low".into())),
+        FfiNotificationActionsMode::ApproveDenyOpen
+    );
+    assert_eq!(
+        resolve_notification_actions_mode(
+            Some("req_1".into()),
+            false,
+            false,
+            Some("future_unknown".into())
+        ),
+        FfiNotificationActionsMode::OpenToReviewOnly
+    );
+    assert_eq!(
+        parse_notification_action_token("approve".into()),
+        FfiParsedNotificationAction::Approve
+    );
+    assert_eq!(sanitize_notification_text("a\nb".into(), 10), "a b");
+    assert!(is_hour_in_quiet_window(23, 23, 7));
+
+    let criteria =
+        extract_goal_criteria_from_plan_markdown("- [ ] First goal\n- [x] Second goal".into(), 10);
+    assert_eq!(criteria, vec!["First goal", "Second goal"]);
+    assert_eq!(format_loop_cadence("@every 300s".into()), "5m");
+
+    let parsed_window = parse_quota_window_label(
+        "antigravity".into(),
+        "Claude and GPT Models · 5-Hour Limit Remaining".into(),
+    );
+    assert_eq!(parsed_window.group.as_deref(), Some("Claude & GPT Models"));
+    assert_eq!(parsed_window.kind, "five_hour");
+    assert_eq!(
+        resolve_quota_error_key(Some("HTTP 429 Too Many Requests".into())),
+        "usage.quotaErrorRateLimited"
+    );
+    let hermes = parse_hermes_slot_id("hermes:openai:cred_1".into()).expect("hermes slot");
+    assert_eq!(hermes.pool, "openai");
+    assert_eq!(hermes.credential_id, "cred_1");
+}

@@ -176,12 +176,12 @@ final class FleetDrawerChrome: ObservableObject {
 
             var goalStatuses: [String: FfiGoalStatus] = [:]
             for (hid, detail) in store.hostDetailsByHostId {
-                for goal in detail.goalRuns where OrbitGoalShelfModel.isActiveOrPaused(goal.status) {
+                for goal in detail.goalRuns where OrbitIosGoalShelfModel.isActiveOrPaused(goal.status) {
                     goalStatuses["\(hid)::\(goal.agentId)"] = goal.status
                 }
             }
             if let hid = store.selectedHostId, !hid.isEmpty {
-                for goal in store.goalRuns where OrbitGoalShelfModel.isActiveOrPaused(goal.status) {
+                for goal in store.goalRuns where OrbitIosGoalShelfModel.isActiveOrPaused(goal.status) {
                     goalStatuses["\(hid)::\(goal.agentId)"] = goal.status
                 }
             }
@@ -238,7 +238,7 @@ final class FleetDrawerChrome: ObservableObject {
                         }
                         return details.mapValues { detail in
                             let activeGoalSig = detail.goalRuns
-                                .filter { OrbitGoalShelfModel.isActiveOrPaused($0.status) }
+                                .filter { OrbitIosGoalShelfModel.isActiveOrPaused($0.status) }
                                 .map { "\($0.agentId):\($0.status)" }
                                 .sorted()
                             return "\(detail.archivedAgents.count)|\(activeGoalSig.joined(separator: ","))"

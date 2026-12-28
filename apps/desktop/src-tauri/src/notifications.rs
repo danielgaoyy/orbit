@@ -187,23 +187,23 @@ impl NativeNotificationActions {
     }
 }
 
-/// Authoritative server-side policy deciding which OS notification actions are permitted.
+/// Authoritative server-side policy deciding which OS notification actions are permitted
+/// (delegated directly to `orbit_client_core::safety` SSOT).
 pub fn resolve_notification_actions(
     req: &NativeApprovalNotificationRequest,
 ) -> NativeNotificationActions {
-    let has_perm_id = req
-        .permission_request_id
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|s| !s.is_empty());
-    let is_high_risk = req.risk_level.as_deref().is_some_and(|r| {
-        let lower = r.trim().to_ascii_lowercase();
-        lower == "high" || lower == "critical"
-    });
-    if !has_perm_id || req.is_plan_approval || req.human_only || is_high_risk {
-        NativeNotificationActions::OpenToReviewOnly
-    } else {
-        NativeNotificationActions::ApproveDenyOpen
+    match orbit_client_core::safety::resolve_notification_actions_mode(
+        req.permission_request_id.as_deref(),
+        req.is_plan_approval,
+        req.human_only,
+        req.risk_level.as_deref(),
+    ) {
+        orbit_client_core::safety::NotificationActionsMode::ApproveDenyOpen => {
+            NativeNotificationActions::ApproveDenyOpen
+        }
+        orbit_client_core::safety::NotificationActionsMode::OpenToReviewOnly => {
+            NativeNotificationActions::OpenToReviewOnly
+        }
     }
 }
 
@@ -216,31 +216,21 @@ pub enum ParsedNotificationAction {
 }
 
 pub fn parse_action_token(raw: &str) -> ParsedNotificationAction {
-    let normalized = raw.trim().to_ascii_lowercase();
-    match normalized.as_str() {
-        "approve" | "allow" => ParsedNotificationAction::Approve,
-        "deny" | "reject" => ParsedNotificationAction::Deny,
-        "open" | "review" | "open to review" | "@contentclicked" | "default" => {
-            ParsedNotificationAction::Open
+    match orbit_client_core::safety::parse_notification_action_token(raw) {
+        orbit_client_core::safety::ParsedNotificationAction::Approve => {
+            ParsedNotificationAction::Approve
         }
-        _ => ParsedNotificationAction::Dismissed,
+        orbit_client_core::safety::ParsedNotificationAction::Deny => ParsedNotificationAction::Deny,
+        orbit_client_core::safety::ParsedNotificationAction::Open => ParsedNotificationAction::Open,
+        orbit_client_core::safety::ParsedNotificationAction::Dismissed => {
+            ParsedNotificationAction::Dismissed
+        }
     }
 }
 
-/// Sanitize arbitrary notification text: strip control characters and enforce a safe byte bound.
+/// Sanitize arbitrary notification text: strip control characters and enforce a safe character bound.
 pub fn sanitize_notification_text(raw: &str, max_chars: usize) -> String {
-    let cleaned: String = raw
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    let trimmed = cleaned.trim();
-    if trimmed.chars().count() <= max_chars {
-        trimmed.to_string()
-    } else {
-        let mut out: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
-        out.push('…');
-        out
-    }
+    orbit_client_core::safety::sanitize_notification_text(raw, max_chars)
 }
 
 #[cfg(any(target_os = "macos", test))]

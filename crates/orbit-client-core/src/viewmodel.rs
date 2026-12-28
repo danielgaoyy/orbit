@@ -631,6 +631,12 @@ pub enum TimelineItemView {
         guardian_assessment: Option<GuardianAssessment>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         plan_approval: Option<PlanApprovalPayload>,
+        #[serde(default)]
+        human_only: bool,
+        #[serde(default)]
+        batch_eligible: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        safety_risk_level: Option<crate::safety::ShellRiskLevel>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         diff_files: Vec<DiffFileView>,
         #[serde(default)]
@@ -2868,6 +2874,15 @@ fn render_timeline_event_view_in_session_core(
             plan_approval,
         } => {
             let (_, diff_files) = summarize_tool_detail(detail, highlight_diff);
+            let safety = crate::safety::assess_permission_from_detail(
+                request_id,
+                title,
+                detail,
+                allowed_decisions,
+                guardian_assessment.as_ref(),
+                plan_approval.as_ref(),
+                false,
+            );
             Some(TimelineItemView::PermissionRequest {
                 seq: ev.seq,
                 turn_id,
@@ -2878,6 +2893,9 @@ fn render_timeline_event_view_in_session_core(
                 resolved_decision: all_resolved_perms.get(request_id).cloned(),
                 guardian_assessment: guardian_assessment.clone(),
                 plan_approval: plan_approval.clone(),
+                human_only: safety.human_only,
+                batch_eligible: safety.batch_eligible,
+                safety_risk_level: Some(safety.risk_level),
                 diff_files,
                 timestamp_ms: ts_ms,
             })

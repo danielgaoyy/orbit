@@ -103,7 +103,7 @@ struct OrbitSettingsSearchHit: Identifiable {
     var id: String { entry.id }
 }
 
-enum OrbitSettingsSearchCatalog {
+enum OrbitIosSettingsSearchCatalog {
     static let entries: [OrbitSettingsSearchEntry] = [
         // Group 1: Preferences
         OrbitSettingsSearchEntry(

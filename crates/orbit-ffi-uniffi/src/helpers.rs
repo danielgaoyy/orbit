@@ -65,3 +65,191 @@ pub fn parse_markdown_preview(markdown: String, streaming: bool) -> Vec<FfiRichB
 pub fn suggest_verify_command_from_workspace_files(files: Vec<String>) -> Option<String> {
     orbit_client_core::composer::suggest_verify_command_from_workspace_files(&files)
 }
+
+fn map_shell_risk_level(level: orbit_client_core::safety::ShellRiskLevel) -> FfiShellRiskLevel {
+    match level {
+        orbit_client_core::safety::ShellRiskLevel::Low => FfiShellRiskLevel::Low,
+        orbit_client_core::safety::ShellRiskLevel::Medium => FfiShellRiskLevel::Medium,
+        orbit_client_core::safety::ShellRiskLevel::High => FfiShellRiskLevel::High,
+        orbit_client_core::safety::ShellRiskLevel::Critical => FfiShellRiskLevel::Critical,
+    }
+}
+
+fn map_notification_actions_mode(
+    mode: orbit_client_core::safety::NotificationActionsMode,
+) -> FfiNotificationActionsMode {
+    match mode {
+        orbit_client_core::safety::NotificationActionsMode::ApproveDenyOpen => {
+            FfiNotificationActionsMode::ApproveDenyOpen
+        }
+        orbit_client_core::safety::NotificationActionsMode::OpenToReviewOnly => {
+            FfiNotificationActionsMode::OpenToReviewOnly
+        }
+    }
+}
+
+#[uniffi::export]
+pub fn assess_shell_command_risk(command: String) -> FfiShellRiskLevel {
+    map_shell_risk_level(orbit_client_core::safety::assess_shell_command_risk(&command))
+}
+
+#[uniffi::export]
+#[allow(clippy::too_many_arguments)]
+pub fn assess_permission_safety(
+    request_id: String,
+    title: String,
+    command_or_path: String,
+    tool_name: Option<String>,
+    arguments_json: Option<String>,
+    allowed_decisions: Vec<String>,
+    is_shell_tool: bool,
+    is_plan_approval: bool,
+    explicit_human_only: bool,
+    guardian_assessment: Option<FfiGuardianAssessment>,
+) -> FfiPermissionSafetyVerdict {
+    let core_guardian = guardian_assessment.map(|g| orbit_protocol::GuardianAssessment {
+        risk_level: match g.risk_level {
+            FfiGuardianRiskLevel::Low => orbit_protocol::GuardianRiskLevel::Low,
+            FfiGuardianRiskLevel::Medium => orbit_protocol::GuardianRiskLevel::Medium,
+            FfiGuardianRiskLevel::High => orbit_protocol::GuardianRiskLevel::High,
+            FfiGuardianRiskLevel::Critical => orbit_protocol::GuardianRiskLevel::Critical,
+        },
+        decision: match g.decision {
+            FfiGuardianDecision::AutoAllow => orbit_protocol::GuardianDecision::AutoAllow,
+            FfiGuardianDecision::RequireHuman => orbit_protocol::GuardianDecision::RequireHuman,
+            FfiGuardianDecision::AutoDeny => orbit_protocol::GuardianDecision::AutoDeny,
+        },
+        confidence: g.confidence,
+        classifier_tier: g.classifier_tier,
+        reason: g.reason,
+        signals: g.signals,
+        latency_ms: g.latency_ms,
+    });
+    let verdict = orbit_client_core::safety::assess_permission_safety(
+        &orbit_client_core::safety::PermissionSafetyInput {
+            request_id,
+            title,
+            command_or_path,
+            tool_name,
+            arguments_json,
+            allowed_decisions,
+            is_shell_tool,
+            is_plan_approval,
+            explicit_human_only,
+            guardian_assessment: core_guardian,
+        },
+    );
+    FfiPermissionSafetyVerdict {
+        risk_level: map_shell_risk_level(verdict.risk_level),
+        is_plan_approval: verdict.is_plan_approval,
+        human_only: verdict.human_only,
+        batch_eligible: verdict.batch_eligible,
+        allow_always_safe: verdict.allow_always_safe,
+        notification_actions_mode: map_notification_actions_mode(verdict.notification_actions_mode),
+    }
+}
+
+#[uniffi::export]
+pub fn is_potentially_destructive_shell_snippet(command: String) -> bool {
+    orbit_client_core::safety::is_potentially_destructive_shell_snippet(&command)
+}
+
+#[uniffi::export]
+pub fn resolve_notification_actions_mode(
+    permission_request_id: Option<String>,
+    is_plan_approval: bool,
+    human_only: bool,
+    risk_level: Option<String>,
+) -> FfiNotificationActionsMode {
+    map_notification_actions_mode(orbit_client_core::safety::resolve_notification_actions_mode(
+        permission_request_id.as_deref(),
+        is_plan_approval,
+        human_only,
+        risk_level.as_deref(),
+    ))
+}
+
+#[uniffi::export]
+pub fn parse_notification_action_token(raw: String) -> FfiParsedNotificationAction {
+    match orbit_client_core::safety::parse_notification_action_token(&raw) {
+        orbit_client_core::safety::ParsedNotificationAction::Approve => {
+            FfiParsedNotificationAction::Approve
+        }
+        orbit_client_core::safety::ParsedNotificationAction::Deny => {
+            FfiParsedNotificationAction::Deny
+        }
+        orbit_client_core::safety::ParsedNotificationAction::Open => {
+            FfiParsedNotificationAction::Open
+        }
+        orbit_client_core::safety::ParsedNotificationAction::Dismissed => {
+            FfiParsedNotificationAction::Dismissed
+        }
+    }
+}
+
+#[uniffi::export]
+pub fn sanitize_notification_text(raw: String, max_chars: u32) -> String {
+    orbit_client_core::safety::sanitize_notification_text(&raw, max_chars as usize)
+}
+
+#[uniffi::export]
+pub fn is_hour_in_quiet_window(hour: i32, start_hour: i32, end_hour: i32) -> bool {
+    orbit_client_core::safety::is_hour_in_quiet_window(hour, start_hour, end_hour)
+}
+
+#[uniffi::export]
+pub fn extract_plan_approval_from_text_or_json(
+    tool_name: String,
+    arguments_json: Option<String>,
+    fallback_text: Option<String>,
+) -> Option<FfiPlanApprovalPayload> {
+    orbit_client_core::safety::extract_plan_approval_from_text_or_json(
+        &tool_name,
+        arguments_json.as_deref(),
+        fallback_text.as_deref(),
+    )
+    .map(Into::into)
+}
+
+#[uniffi::export]
+pub fn extract_goal_criteria_from_plan_markdown(markdown: String, max_items: u32) -> Vec<String> {
+    orbit_client_core::composer::extract_goal_criteria_from_plan_markdown(
+        &markdown,
+        max_items as usize,
+    )
+}
+
+#[uniffi::export]
+pub fn format_loop_cadence(cron_expr: String) -> String {
+    orbit_client_core::composer::format_loop_cadence(&cron_expr)
+}
+
+#[uniffi::export]
+pub fn parse_quota_window_label(provider: String, raw_label: String) -> FfiParsedQuotaWindowLabel {
+    let parsed = orbit_client_core::accounts_projection::parse_quota_window_label(
+        &provider, &raw_label,
+    );
+    FfiParsedQuotaWindowLabel {
+        raw_label: parsed.raw_label,
+        group: parsed.group,
+        group_rank: parsed.group_rank,
+        kind: parsed.kind.as_str().to_string(),
+        fallback_label: parsed.fallback_label,
+    }
+}
+
+#[uniffi::export]
+pub fn resolve_quota_error_key(raw_error: Option<String>) -> String {
+    orbit_client_core::accounts_projection::resolve_quota_error_key(raw_error.as_deref())
+        .to_string()
+}
+
+#[uniffi::export]
+pub fn parse_hermes_slot_id(slot_id: String) -> Option<FfiParsedHermesSlot> {
+    orbit_client_core::accounts_projection::parse_hermes_slot_id(&slot_id).map(|p| {
+        FfiParsedHermesSlot {
+            pool: p.pool,
+            credential_id: p.credential_id,
+        }
+    })
+}

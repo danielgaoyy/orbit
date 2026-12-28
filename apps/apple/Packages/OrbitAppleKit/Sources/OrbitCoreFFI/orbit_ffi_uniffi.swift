@@ -16669,6 +16669,126 @@ public func FfiConverterTypeFfiOrbitPluginUiSlotDecl_lower(_ value: FfiOrbitPlug
 }
 
 
+public struct FfiParsedHermesSlot: Equatable, Hashable {
+    public var pool: String
+    public var credentialId: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(pool: String, credentialId: String) {
+        self.pool = pool
+        self.credentialId = credentialId
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiParsedHermesSlot: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiParsedHermesSlot: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiParsedHermesSlot {
+        return
+            try FfiParsedHermesSlot(
+                pool: FfiConverterString.read(from: &buf), 
+                credentialId: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiParsedHermesSlot, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.pool, into: &buf)
+        FfiConverterString.write(value.credentialId, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiParsedHermesSlot_lift(_ buf: RustBuffer) throws -> FfiParsedHermesSlot {
+    return try FfiConverterTypeFfiParsedHermesSlot.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiParsedHermesSlot_lower(_ value: FfiParsedHermesSlot) -> RustBuffer {
+    return FfiConverterTypeFfiParsedHermesSlot.lower(value)
+}
+
+
+public struct FfiParsedQuotaWindowLabel: Equatable, Hashable {
+    public var rawLabel: String
+    public var group: String?
+    public var groupRank: UInt32
+    public var kind: String
+    public var fallbackLabel: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(rawLabel: String, group: String?, groupRank: UInt32, kind: String, fallbackLabel: String) {
+        self.rawLabel = rawLabel
+        self.group = group
+        self.groupRank = groupRank
+        self.kind = kind
+        self.fallbackLabel = fallbackLabel
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiParsedQuotaWindowLabel: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiParsedQuotaWindowLabel: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiParsedQuotaWindowLabel {
+        return
+            try FfiParsedQuotaWindowLabel(
+                rawLabel: FfiConverterString.read(from: &buf), 
+                group: FfiConverterOptionString.read(from: &buf), 
+                groupRank: FfiConverterUInt32.read(from: &buf), 
+                kind: FfiConverterString.read(from: &buf), 
+                fallbackLabel: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiParsedQuotaWindowLabel, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.rawLabel, into: &buf)
+        FfiConverterOptionString.write(value.group, into: &buf)
+        FfiConverterUInt32.write(value.groupRank, into: &buf)
+        FfiConverterString.write(value.kind, into: &buf)
+        FfiConverterString.write(value.fallbackLabel, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiParsedQuotaWindowLabel_lift(_ buf: RustBuffer) throws -> FfiParsedQuotaWindowLabel {
+    return try FfiConverterTypeFfiParsedQuotaWindowLabel.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiParsedQuotaWindowLabel_lower(_ value: FfiParsedQuotaWindowLabel) -> RustBuffer {
+    return FfiConverterTypeFfiParsedQuotaWindowLabel.lower(value)
+}
+
+
 public struct FfiPendingPlanApproval: Equatable, Hashable {
     public var seq: UInt64
     public var requestId: String
@@ -16876,6 +16996,76 @@ public func FfiConverterTypeFfiPermissionRequestId_lift(_ buf: RustBuffer) throw
 #endif
 public func FfiConverterTypeFfiPermissionRequestId_lower(_ value: FfiPermissionRequestId) -> RustBuffer {
     return FfiConverterTypeFfiPermissionRequestId.lower(value)
+}
+
+
+public struct FfiPermissionSafetyVerdict: Equatable, Hashable {
+    public var riskLevel: FfiShellRiskLevel
+    public var isPlanApproval: Bool
+    public var humanOnly: Bool
+    public var batchEligible: Bool
+    public var allowAlwaysSafe: Bool
+    public var notificationActionsMode: FfiNotificationActionsMode
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(riskLevel: FfiShellRiskLevel, isPlanApproval: Bool, humanOnly: Bool, batchEligible: Bool, allowAlwaysSafe: Bool, notificationActionsMode: FfiNotificationActionsMode) {
+        self.riskLevel = riskLevel
+        self.isPlanApproval = isPlanApproval
+        self.humanOnly = humanOnly
+        self.batchEligible = batchEligible
+        self.allowAlwaysSafe = allowAlwaysSafe
+        self.notificationActionsMode = notificationActionsMode
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiPermissionSafetyVerdict: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiPermissionSafetyVerdict: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiPermissionSafetyVerdict {
+        return
+            try FfiPermissionSafetyVerdict(
+                riskLevel: FfiConverterTypeFfiShellRiskLevel.read(from: &buf), 
+                isPlanApproval: FfiConverterBool.read(from: &buf), 
+                humanOnly: FfiConverterBool.read(from: &buf), 
+                batchEligible: FfiConverterBool.read(from: &buf), 
+                allowAlwaysSafe: FfiConverterBool.read(from: &buf), 
+                notificationActionsMode: FfiConverterTypeFfiNotificationActionsMode.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiPermissionSafetyVerdict, into buf: inout [UInt8]) {
+        FfiConverterTypeFfiShellRiskLevel.write(value.riskLevel, into: &buf)
+        FfiConverterBool.write(value.isPlanApproval, into: &buf)
+        FfiConverterBool.write(value.humanOnly, into: &buf)
+        FfiConverterBool.write(value.batchEligible, into: &buf)
+        FfiConverterBool.write(value.allowAlwaysSafe, into: &buf)
+        FfiConverterTypeFfiNotificationActionsMode.write(value.notificationActionsMode, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPermissionSafetyVerdict_lift(_ buf: RustBuffer) throws -> FfiPermissionSafetyVerdict {
+    return try FfiConverterTypeFfiPermissionSafetyVerdict.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPermissionSafetyVerdict_lower(_ value: FfiPermissionSafetyVerdict) -> RustBuffer {
+    return FfiConverterTypeFfiPermissionSafetyVerdict.lower(value)
 }
 
 
@@ -32713,6 +32903,72 @@ public func FfiConverterTypeFfiMonitorStatus_lower(_ value: FfiMonitorStatus) ->
 
 
 
+
+public enum FfiNotificationActionsMode: Equatable, Hashable {
+    
+    case approveDenyOpen
+    case openToReviewOnly
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiNotificationActionsMode: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiNotificationActionsMode: FfiConverterRustBuffer {
+    typealias SwiftType = FfiNotificationActionsMode
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiNotificationActionsMode {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .approveDenyOpen
+        
+        case 2: return .openToReviewOnly
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiNotificationActionsMode, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .approveDenyOpen:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .openToReviewOnly:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiNotificationActionsMode_lift(_ buf: RustBuffer) throws -> FfiNotificationActionsMode {
+    return try FfiConverterTypeFfiNotificationActionsMode.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiNotificationActionsMode_lower(_ value: FfiNotificationActionsMode) -> RustBuffer {
+    return FfiConverterTypeFfiNotificationActionsMode.lower(value)
+}
+
+
+
 public 
 enum FfiOrbitError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
 
@@ -32857,6 +33113,86 @@ public func FfiConverterTypeFfiOrbitPluginUiSlot_lift(_ buf: RustBuffer) throws 
 #endif
 public func FfiConverterTypeFfiOrbitPluginUiSlot_lower(_ value: FfiOrbitPluginUiSlot) -> RustBuffer {
     return FfiConverterTypeFfiOrbitPluginUiSlot.lower(value)
+}
+
+
+
+
+public enum FfiParsedNotificationAction: Equatable, Hashable {
+    
+    case approve
+    case deny
+    case `open`
+    case dismissed
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiParsedNotificationAction: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiParsedNotificationAction: FfiConverterRustBuffer {
+    typealias SwiftType = FfiParsedNotificationAction
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiParsedNotificationAction {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .approve
+        
+        case 2: return .deny
+        
+        case 3: return .`open`
+        
+        case 4: return .dismissed
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiParsedNotificationAction, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .approve:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .deny:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .`open`:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .dismissed:
+            writeInt(&buf, Int32(4))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiParsedNotificationAction_lift(_ buf: RustBuffer) throws -> FfiParsedNotificationAction {
+    return try FfiConverterTypeFfiParsedNotificationAction.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiParsedNotificationAction_lower(_ value: FfiParsedNotificationAction) -> RustBuffer {
+    return FfiConverterTypeFfiParsedNotificationAction.lower(value)
 }
 
 
@@ -34185,6 +34521,86 @@ public func FfiConverterTypeFfiSessionTouchedFileAction_lift(_ buf: RustBuffer) 
 #endif
 public func FfiConverterTypeFfiSessionTouchedFileAction_lower(_ value: FfiSessionTouchedFileAction) -> RustBuffer {
     return FfiConverterTypeFfiSessionTouchedFileAction.lower(value)
+}
+
+
+
+
+public enum FfiShellRiskLevel: Equatable, Hashable {
+    
+    case low
+    case medium
+    case high
+    case critical
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiShellRiskLevel: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiShellRiskLevel: FfiConverterRustBuffer {
+    typealias SwiftType = FfiShellRiskLevel
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiShellRiskLevel {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .low
+        
+        case 2: return .medium
+        
+        case 3: return .high
+        
+        case 4: return .critical
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiShellRiskLevel, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .low:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .medium:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .high:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .critical:
+            writeInt(&buf, Int32(4))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiShellRiskLevel_lift(_ buf: RustBuffer) throws -> FfiShellRiskLevel {
+    return try FfiConverterTypeFfiShellRiskLevel.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiShellRiskLevel_lower(_ value: FfiShellRiskLevel) -> RustBuffer {
+    return FfiConverterTypeFfiShellRiskLevel.lower(value)
 }
 
 
@@ -39068,6 +39484,30 @@ fileprivate struct FfiConverterOptionTypeFfiMcpProbeResult: FfiConverterRustBuff
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeFfiParsedHermesSlot: FfiConverterRustBuffer {
+    typealias SwiftType = FfiParsedHermesSlot?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiParsedHermesSlot.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiParsedHermesSlot.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeFfiPendingPlanApproval: FfiConverterRustBuffer {
     typealias SwiftType = FfiPendingPlanApproval?
 
@@ -43878,6 +44318,31 @@ public func FfiConverterTypeRfc3339Timestamp_lower(_ value: Rfc3339Timestamp) ->
     return FfiConverterTypeRfc3339Timestamp.lower(value)
 }
 
+public func assessPermissionSafety(requestId: String, title: String, commandOrPath: String, toolName: String?, argumentsJson: String?, allowedDecisions: [String], isShellTool: Bool, isPlanApproval: Bool, explicitHumanOnly: Bool, guardianAssessment: FfiGuardianAssessment?) -> FfiPermissionSafetyVerdict  {
+    return try!  FfiConverterTypeFfiPermissionSafetyVerdict_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_func_assess_permission_safety(
+        FfiConverterString.lower(requestId),
+        FfiConverterString.lower(title),
+        FfiConverterString.lower(commandOrPath),
+        FfiConverterOptionString.lower(toolName),
+        FfiConverterOptionString.lower(argumentsJson),
+        FfiConverterSequenceString.lower(allowedDecisions),
+        FfiConverterBool.lower(isShellTool),
+        FfiConverterBool.lower(isPlanApproval),
+        FfiConverterBool.lower(explicitHumanOnly),
+        FfiConverterOptionTypeFfiGuardianAssessment.lower(guardianAssessment),uniffiCallStatus
+    )
+})
+}
+public func assessShellCommandRisk(command: String) -> FfiShellRiskLevel  {
+    return try!  FfiConverterTypeFfiShellRiskLevel_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_func_assess_shell_command_risk(
+        FfiConverterString.lower(command),uniffiCallStatus
+    )
+})
+}
 public func defaultEffortDescription(effort: FfiReasoningEffort) -> String  {
     return try!  FfiConverterString.lift(try! rustCall() {
         uniffiCallStatus in
@@ -43892,6 +44357,25 @@ public func detectDiagramKind(language: String, source: String) -> FfiDiagramKin
     uniffi_orbit_ffi_uniffi_fn_func_detect_diagram_kind(
         FfiConverterString.lower(language),
         FfiConverterString.lower(source),uniffiCallStatus
+    )
+})
+}
+public func extractGoalCriteriaFromPlanMarkdown(markdown: String, maxItems: UInt32) -> [String]  {
+    return try!  FfiConverterSequenceString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_func_extract_goal_criteria_from_plan_markdown(
+        FfiConverterString.lower(markdown),
+        FfiConverterUInt32.lower(maxItems),uniffiCallStatus
+    )
+})
+}
+public func extractPlanApprovalFromTextOrJson(toolName: String, argumentsJson: String?, fallbackText: String?) -> FfiPlanApprovalPayload?  {
+    return try!  FfiConverterOptionTypeFfiPlanApprovalPayload.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_func_extract_plan_approval_from_text_or_json(
+        FfiConverterString.lower(toolName),
+        FfiConverterOptionString.lower(argumentsJson),
+        FfiConverterOptionString.lower(fallbackText),uniffiCallStatus
     )
 })
 }
@@ -43927,6 +44411,32 @@ public func formatEffortLabel(effort: FfiReasoningEffort) -> String  {
     )
 })
 }
+public func formatLoopCadence(cronExpr: String) -> String  {
+    return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_func_format_loop_cadence(
+        FfiConverterString.lower(cronExpr),uniffiCallStatus
+    )
+})
+}
+public func isHourInQuietWindow(hour: Int32, startHour: Int32, endHour: Int32) -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_func_is_hour_in_quiet_window(
+        FfiConverterInt32.lower(hour),
+        FfiConverterInt32.lower(startHour),
+        FfiConverterInt32.lower(endHour),uniffiCallStatus
+    )
+})
+}
+public func isPotentiallyDestructiveShellSnippet(command: String) -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_func_is_potentially_destructive_shell_snippet(
+        FfiConverterString.lower(command),uniffiCallStatus
+    )
+})
+}
 /**
  * Marks the calling persistent `>= 2 MiB`-stack worker thread (e.g. an Apple `OrbitCoreExecutor`
  * lane thread) so `OrbitAppCore::run_mobile_rpc` executes directly in-place with zero per-call
@@ -43938,12 +44448,56 @@ public func orbitMarkCurrentThreadLargeStack()  {try! rustCall() {
     )
 }
 }
+public func parseHermesSlotId(slotId: String) -> FfiParsedHermesSlot?  {
+    return try!  FfiConverterOptionTypeFfiParsedHermesSlot.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_func_parse_hermes_slot_id(
+        FfiConverterString.lower(slotId),uniffiCallStatus
+    )
+})
+}
 public func parseMarkdownPreview(markdown: String, streaming: Bool) -> [FfiRichBlock]  {
     return try!  FfiConverterSequenceTypeFfiRichBlock.lift(try! rustCall() {
         uniffiCallStatus in
     uniffi_orbit_ffi_uniffi_fn_func_parse_markdown_preview(
         FfiConverterString.lower(markdown),
         FfiConverterBool.lower(streaming),uniffiCallStatus
+    )
+})
+}
+public func parseNotificationActionToken(raw: String) -> FfiParsedNotificationAction  {
+    return try!  FfiConverterTypeFfiParsedNotificationAction_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_func_parse_notification_action_token(
+        FfiConverterString.lower(raw),uniffiCallStatus
+    )
+})
+}
+public func parseQuotaWindowLabel(provider: String, rawLabel: String) -> FfiParsedQuotaWindowLabel  {
+    return try!  FfiConverterTypeFfiParsedQuotaWindowLabel_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_func_parse_quota_window_label(
+        FfiConverterString.lower(provider),
+        FfiConverterString.lower(rawLabel),uniffiCallStatus
+    )
+})
+}
+public func resolveNotificationActionsMode(permissionRequestId: String?, isPlanApproval: Bool, humanOnly: Bool, riskLevel: String?) -> FfiNotificationActionsMode  {
+    return try!  FfiConverterTypeFfiNotificationActionsMode_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_func_resolve_notification_actions_mode(
+        FfiConverterOptionString.lower(permissionRequestId),
+        FfiConverterBool.lower(isPlanApproval),
+        FfiConverterBool.lower(humanOnly),
+        FfiConverterOptionString.lower(riskLevel),uniffiCallStatus
+    )
+})
+}
+public func resolveQuotaErrorKey(rawError: String?) -> String  {
+    return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_func_resolve_quota_error_key(
+        FfiConverterOptionString.lower(rawError),uniffiCallStatus
     )
 })
 }
@@ -43954,6 +44508,15 @@ public func resolveSupportedEffortForModel(spec: FfiProviderModelSpec?, desired:
         FfiConverterOptionTypeFfiProviderModelSpec.lower(spec),
         FfiConverterOptionTypeFfiReasoningEffort.lower(desired),
         FfiConverterOptionTypeFfiReasoningEffort.lower(catalogDefault),uniffiCallStatus
+    )
+})
+}
+public func sanitizeNotificationText(raw: String, maxChars: UInt32) -> String  {
+    return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_func_sanitize_notification_text(
+        FfiConverterString.lower(raw),
+        FfiConverterUInt32.lower(maxChars),uniffiCallStatus
     )
 })
 }
@@ -43981,10 +44544,22 @@ private let initializationResult: InitializationResult = {
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
     }
+    if (uniffi_orbit_ffi_uniffi_checksum_func_assess_permission_safety() != 2533) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_func_assess_shell_command_risk() != 45432) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_orbit_ffi_uniffi_checksum_func_default_effort_description() != 26237) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_func_detect_diagram_kind() != 5809) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_func_extract_goal_criteria_from_plan_markdown() != 9661) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_func_extract_plan_approval_from_text_or_json() != 56831) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_func_fallback_provider_catalog() != 1287) {
@@ -43999,13 +44574,40 @@ private let initializationResult: InitializationResult = {
     if (uniffi_orbit_ffi_uniffi_checksum_func_format_effort_label() != 50207) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_orbit_ffi_uniffi_checksum_func_format_loop_cadence() != 43323) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_func_is_hour_in_quiet_window() != 45789) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_func_is_potentially_destructive_shell_snippet() != 57934) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_orbit_ffi_uniffi_checksum_func_orbit_mark_current_thread_large_stack() != 5872) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_func_parse_hermes_slot_id() != 5907) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_func_parse_markdown_preview() != 53723) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_orbit_ffi_uniffi_checksum_func_parse_notification_action_token() != 48179) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_func_parse_quota_window_label() != 9009) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_func_resolve_notification_actions_mode() != 14065) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_func_resolve_quota_error_key() != 49931) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_orbit_ffi_uniffi_checksum_func_resolve_supported_effort_for_model() != 151) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_func_sanitize_notification_text() != 40460) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_func_suggest_verify_command_from_workspace_files() != 39227) {

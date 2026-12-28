@@ -97,6 +97,7 @@ mod git_terminal;
 pub(crate) use git_terminal::validate_ohos_git_discard_path;
 mod memory_cwd_cache;
 mod routing_accounts;
+mod safety;
 mod settings;
 mod settings_ext;
 mod stage;

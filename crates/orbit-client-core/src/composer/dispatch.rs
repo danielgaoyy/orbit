@@ -115,9 +115,11 @@ pub fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> &str {
 }
 
 /// Strip NUL bytes and enforce a strict UTF-8 byte budget on composer draft text.
+/// Pass `max_bytes: None` to apply [`DEFAULT_COMPOSER_DRAFT_MAX_BYTES`] (64 KiB), or
+/// `Some(n)` for an explicit byte limit (`Some(0)` strictly truncates to `""`).
 pub fn sanitize_composer_draft_utf8(
     raw_text: &str,
-    max_bytes: usize,
+    max_bytes: Option<usize>,
 ) -> SanitizedComposerDraftView {
     let original_bytes = u32::try_from(raw_text.len()).unwrap_or(u32::MAX);
     let cleaned: std::borrow::Cow<'_, str> = if raw_text.contains('\0') {
@@ -125,11 +127,7 @@ pub fn sanitize_composer_draft_utf8(
     } else {
         std::borrow::Cow::Borrowed(raw_text)
     };
-    let effective_limit = if max_bytes == 0 {
-        DEFAULT_COMPOSER_DRAFT_MAX_BYTES
-    } else {
-        max_bytes
-    };
+    let effective_limit = max_bytes.unwrap_or(DEFAULT_COMPOSER_DRAFT_MAX_BYTES);
     let sliced = truncate_utf8_bytes(&cleaned, effective_limit);
     let truncated = sliced.len() < cleaned.len();
     let sanitized_bytes = u32::try_from(sliced.len()).unwrap_or(u32::MAX);
@@ -225,13 +223,20 @@ mod tests {
         // Each CJK char is 3 bytes, rocket emoji is 4 bytes.
         let s = "你好🚀世界";
         assert_eq!(s.len(), 16);
-        let res = sanitize_composer_draft_utf8(s, 8);
+        let res = sanitize_composer_draft_utf8(s, Some(8));
         assert_eq!(res.text, "你好");
         assert_eq!(res.sanitized_bytes, 6);
         assert!(res.truncated);
 
+        let zero = sanitize_composer_draft_utf8("abc", Some(0));
+        assert_eq!(zero.text, "");
+        assert!(zero.truncated);
+        let default_cap = sanitize_composer_draft_utf8("abc", None);
+        assert_eq!(default_cap.text, "abc");
+        assert!(!default_cap.truncated);
+
         let with_nul = "hello\0world";
-        let clean = sanitize_composer_draft_utf8(with_nul, 64);
+        let clean = sanitize_composer_draft_utf8(with_nul, Some(64));
         assert_eq!(clean.text, "helloworld");
         assert!(!clean.truncated);
         assert_eq!(clean.original_bytes, 11);

@@ -265,7 +265,7 @@ export class OrbitHarmonyCore {
   parseOrbitLinkTargetJson(rawHref: string): string | null;
   extractInlineArtifactDirectivesJson(markdown: string): string;
   resolveComposerPromptDispatchJson(reqJson: string): string;
-  sanitizeComposerDraftUtf8Json(rawText: string, maxBytes: number): string;
+  sanitizeComposerDraftUtf8Json(rawText: string, maxBytes?: number | null): string;
   estimateContextWindowLabel(provider: string, modelId?: string | null): string | null;
   gitPushJson(reqJson: string): Promise<string>;
   gitDiscardFilesJson(reqJson: string): Promise<string>;

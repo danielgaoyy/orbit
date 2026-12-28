@@ -131,7 +131,7 @@ core_blocking! {
     sanitize_composer_draft_utf8(raw_text: String, max_bytes: Option<u32>) -> SanitizedComposerDraftView
         => |_c| orbit_client_core::composer::sanitize_composer_draft_utf8(
             &raw_text,
-            max_bytes.unwrap_or(0) as usize,
+            max_bytes.map(|n| n as usize),
         );
     estimate_context_window_label(provider: ProviderKind, model_id: Option<String>) -> Option<String>
         => |_c| orbit_client_core::catalog::estimate_context_window_label(

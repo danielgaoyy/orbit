@@ -2169,11 +2169,12 @@ export class OrbitCoreBridge
     return this.core.extractInlineArtifactDirectivesJson(markdown);
   }
 
+  /** Returns plain dispatch action slug (`send_idle` | `steer` | `enqueue_server` | `enqueue_local`). */
   public resolveComposerPromptDispatchJson(reqJson: string): string {
     return this.core.resolveComposerPromptDispatchJson(reqJson);
   }
 
-  public sanitizeComposerDraftUtf8Json(rawText: string, maxBytes: number): string {
+  public sanitizeComposerDraftUtf8Json(rawText: string, maxBytes: number | null = null): string {
     return this.core.sanitizeComposerDraftUtf8Json(rawText, maxBytes);
   }
 

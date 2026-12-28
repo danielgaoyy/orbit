@@ -39,7 +39,7 @@ impl OrbitHarmonyCore {
     pub fn sanitize_composer_draft_utf8_json(
         &self,
         raw_text: String,
-        max_bytes: u32,
+        max_bytes: Option<u32>,
     ) -> Result<String> {
         self.facade
             .sanitize_composer_draft_utf8_json(&raw_text, max_bytes)

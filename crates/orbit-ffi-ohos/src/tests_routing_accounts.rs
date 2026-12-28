@@ -222,11 +222,15 @@ fn wave3_ohos_links_dispatch_draft_and_context_window_exports() {
     assert_eq!(dispatch, "enqueue_server");
 
     let draft_json = facade
-        .sanitize_composer_draft_utf8_json("你好🚀世界", 8)
+        .sanitize_composer_draft_utf8_json("你好🚀世界", Some(8))
         .expect("sanitize draft");
     let draft: serde_json::Value = serde_json::from_str(&draft_json).expect("valid json");
     assert_eq!(draft["text"], serde_json::json!("你好"));
     assert_eq!(draft["truncated"], serde_json::json!(true));
+    let zero_json = facade
+        .sanitize_composer_draft_utf8_json("abc", Some(0))
+        .expect("sanitize zero");
+    assert!(zero_json.contains(r#""text":"""#));
 
     assert_eq!(
         facade.estimate_context_window_label("claude_code", Some("claude-sonnet-4-6")),

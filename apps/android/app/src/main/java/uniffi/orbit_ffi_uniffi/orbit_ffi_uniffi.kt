@@ -2159,7 +2159,7 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_func_resolve_supported_effort_for_model(`spec`: RustBuffer.ByValue,`desired`: RustBuffer.ByValue,`catalogDefault`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_orbit_ffi_uniffi_fn_func_sanitize_composer_draft_utf8(`rawText`: RustBuffer.ByValue,`maxBytes`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_orbit_ffi_uniffi_fn_func_sanitize_composer_draft_utf8(`rawText`: RustBuffer.ByValue,`maxBytes`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_func_sanitize_notification_text(`raw`: RustBuffer.ByValue,`maxChars`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -2376,7 +2376,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_resolve_supported_effort_for_model() and 0xFFFF) != 151) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_sanitize_composer_draft_utf8() and 0xFFFF) != 48872) {
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_sanitize_composer_draft_utf8() and 0xFFFF) != 6580) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_sanitize_notification_text() and 0xFFFF) != 40460) {
@@ -43401,14 +43401,14 @@ public typealias FfiConverterTypeRfc3339Timestamp = FfiConverterString fun `asse
     )
     }
     
- fun `sanitizeComposerDraftUtf8`(`rawText`: kotlin.String, `maxBytes`: kotlin.UInt): FfiSanitizedComposerDraft {
+ fun `sanitizeComposerDraftUtf8`(`rawText`: kotlin.String, `maxBytes`: kotlin.UInt?): FfiSanitizedComposerDraft {
             return FfiConverterTypeFfiSanitizedComposerDraft.lift(
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_orbit_ffi_uniffi_fn_func_sanitize_composer_draft_utf8(
     
         
         FfiConverterString.lower(`rawText`),
-        FfiConverterUInt.lower(`maxBytes`),_status)
+        FfiConverterOptionalUInt.lower(`maxBytes`),_status)
 }
     )
     }

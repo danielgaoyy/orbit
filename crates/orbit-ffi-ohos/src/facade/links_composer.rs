@@ -46,9 +46,12 @@ impl OhosCoreFacade {
     pub fn sanitize_composer_draft_utf8_json(
         &self,
         raw_text: &str,
-        max_bytes: u32,
+        max_bytes: Option<u32>,
     ) -> Result<String, String> {
-        to_json(&sanitize_composer_draft_utf8(raw_text, max_bytes as usize))
+        to_json(&sanitize_composer_draft_utf8(
+            raw_text,
+            max_bytes.map(|n| n as usize),
+        ))
     }
 
     pub fn estimate_context_window_label(

@@ -46382,12 +46382,12 @@ public func resolveSupportedEffortForModel(spec: FfiProviderModelSpec?, desired:
     )
 })
 }
-public func sanitizeComposerDraftUtf8(rawText: String, maxBytes: UInt32) -> FfiSanitizedComposerDraft  {
+public func sanitizeComposerDraftUtf8(rawText: String, maxBytes: UInt32?) -> FfiSanitizedComposerDraft  {
     return try!  FfiConverterTypeFfiSanitizedComposerDraft_lift(try! rustCall() {
         uniffiCallStatus in
     uniffi_orbit_ffi_uniffi_fn_func_sanitize_composer_draft_utf8(
         FfiConverterString.lower(rawText),
-        FfiConverterUInt32.lower(maxBytes),uniffiCallStatus
+        FfiConverterOptionUInt32.lower(maxBytes),uniffiCallStatus
     )
 })
 }
@@ -46522,7 +46522,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_orbit_ffi_uniffi_checksum_func_resolve_supported_effort_for_model() != 151) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_orbit_ffi_uniffi_checksum_func_sanitize_composer_draft_utf8() != 48872) {
+    if (uniffi_orbit_ffi_uniffi_checksum_func_sanitize_composer_draft_utf8() != 6580) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_func_sanitize_notification_text() != 40460) {

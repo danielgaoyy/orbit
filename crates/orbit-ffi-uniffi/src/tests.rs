@@ -1335,10 +1335,12 @@ fn wave3_uniffi_links_dispatch_draft_and_context_window_exports() {
         }),
         FfiComposerPromptDispatchAction::EnqueueServer
     );
-    let sanitized = sanitize_composer_draft_utf8("你好🚀世界".into(), 8);
+    let sanitized = sanitize_composer_draft_utf8("你好🚀世界".into(), Some(8));
     assert_eq!(sanitized.text, "你好");
     assert!(sanitized.truncated);
     assert_eq!(sanitized.sanitized_bytes, 6);
+    assert_eq!(sanitize_composer_draft_utf8("abc".into(), Some(0)).text, "");
+    assert_eq!(sanitize_composer_draft_utf8("abc".into(), None).text, "abc");
 
     assert_eq!(
         estimate_context_window_label(

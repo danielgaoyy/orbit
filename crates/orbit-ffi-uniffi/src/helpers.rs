@@ -420,10 +420,13 @@ pub fn resolve_composer_prompt_dispatch(
 }
 
 #[uniffi::export]
-pub fn sanitize_composer_draft_utf8(raw_text: String, max_bytes: u32) -> FfiSanitizedComposerDraft {
+pub fn sanitize_composer_draft_utf8(
+    raw_text: String,
+    max_bytes: Option<u32>,
+) -> FfiSanitizedComposerDraft {
     let res = orbit_client_core::composer::sanitize_composer_draft_utf8(
         &raw_text,
-        max_bytes as usize,
+        max_bytes.map(|n| n as usize),
     );
     FfiSanitizedComposerDraft {
         text: res.text,

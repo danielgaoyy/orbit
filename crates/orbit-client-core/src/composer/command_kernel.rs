@@ -26,7 +26,7 @@ use super::slash_commands::{
 };
 use super::{
     ComposePromptRequest, ComposedPromptView, ComposerContextInput, ComposerPasteInput,
-    ComposerQuoteInput, compose_prompt_with_diff,
+    ComposerQuoteInput, compose_prompt_literal_with_diff, compose_prompt_with_diff,
 };
 
 /// Optional MCP `prompts/list` entry supplied to [`CommandCatalogQuery`].
@@ -1354,6 +1354,21 @@ pub(crate) fn resolve_slash_input_with_diff<'a>(
             fallback_diff,
         )
     };
+    let compose_literal = |text: &str| -> ComposedPromptView {
+        compose_prompt_literal_with_diff(
+            &ComposePromptRequest {
+                provider: effective_provider,
+                raw_text: text.to_string(),
+                explicit_directive: None,
+                host_id: req.host_id.clone(),
+                cwd: req.cwd.clone(),
+                contexts: req.contexts.clone(),
+                quotes: req.quotes.clone(),
+                pastes: req.pastes.clone(),
+            },
+            fallback_diff,
+        )
+    };
 
     let draft_guard = |cmd_name: &str| -> Option<ResolvedSlashPlanView> {
         if req.is_draft_session {
@@ -1686,27 +1701,35 @@ pub(crate) fn resolve_slash_input_with_diff<'a>(
         }
         "review" => {
             let (scope, focus_tail) = parse_review_scope_and_focus(rest);
-            let display = if focus_tail.is_empty() {
-                format!("/review ({})", review_scope_badge_text(&scope))
-            } else {
-                focus_tail.clone()
-            };
             if req.supports_command_kernel_v2 {
-                return build_directive_send_plan(
-                    req,
-                    fallback_diff,
-                    "/review",
-                    None,
-                    &display,
-                    None,
-                    false,
-                    Some(SlashCommandInvocation {
+                let mut composed = compose_literal(&focus_tail);
+                composed.badges.insert(
+                    0,
+                    PromptBadge {
+                        kind: "slash".to_string(),
+                        label: "/review".to_string(),
+                        path: None,
+                    },
+                );
+                let display_prompt = if focus_tail.is_empty() {
+                    format!("/review ({})", review_scope_badge_text(&scope))
+                } else {
+                    composed.display_prompt
+                };
+                return ResolvedSlashPlanView {
+                    kind: "send_prompt".to_string(),
+                    leading_command: Some("/review".to_string()),
+                    wire_prompt: composed.wire_prompt,
+                    display_prompt,
+                    badges: composed.badges,
+                    command_invocation: Some(SlashCommandInvocation {
                         command_skill_id: None,
                         command_args: focus_tail,
                         skill_ids: Vec::new(),
                         review_scope: Some(scope),
                     }),
-                );
+                    ..Default::default()
+                };
             }
             // Fallback for older daemons without `supports_command_kernel_v2`
             let fallback_body = if rest.is_empty() {
@@ -2010,7 +2033,7 @@ pub(crate) fn resolve_slash_input_with_diff<'a>(
         } else {
             format!("/{provider_cmd} {rest}")
         };
-        let composed = compose_raw(&raw_forward);
+        let composed = compose_literal(&raw_forward);
         return ResolvedSlashPlanView {
             kind: "send_prompt".to_string(),
             leading_command: Some(format!("/provider:{provider_cmd}")),
@@ -2048,7 +2071,7 @@ pub(crate) fn resolve_slash_input_with_diff<'a>(
         } else {
             rest.to_string()
         };
-        let mut composed = compose_raw(&body);
+        let mut composed = compose_literal(&body);
         composed.badges.insert(
             0,
             PromptBadge {
@@ -2106,7 +2129,7 @@ fn build_directive_send_plan<'a>(
     command_invocation: Option<SlashCommandInvocation>,
 ) -> ResolvedSlashPlanView {
     let effective_provider = req.provider.unwrap_or(ProviderKind::ClaudeCode);
-    let mut composed = compose_prompt_with_diff(
+    let mut composed = compose_prompt_literal_with_diff(
         &ComposePromptRequest {
             provider: effective_provider,
             raw_text: body_text.trim().to_string(),
@@ -2804,6 +2827,44 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(too_fast.kind, "error");
+
+        // `/review staged` without focus has ONE `/review` badge, empty client wire_prompt, and zero working-tree diff injection
+        let rev_bare_staged = resolve_slash_input(&ResolveSlashInputRequest {
+            raw_text: "/review staged".to_string(),
+            is_draft_session: false,
+            supports_command_kernel_v2: true,
+            ..Default::default()
+        });
+        assert_eq!(rev_bare_staged.kind, "send_prompt");
+        assert_eq!(rev_bare_staged.badges.len(), 1);
+        assert_eq!(rev_bare_staged.badges[0].label, "/review");
+        assert_eq!(rev_bare_staged.display_prompt, "/review (staged)");
+        assert!(
+            rev_bare_staged.wire_prompt.is_empty(),
+            "v2 bare `/review staged` must not double-inject working-tree diff or workflow instructions on client: {}",
+            rev_bare_staged.wire_prompt
+        );
+
+        // `/provider:*` escape hatch forwards suppressed slugs verbatim without Orbit interception
+        for raw in [
+            "/provider:fork --branch exp",
+            "/provider:fast",
+            "/provider:btw hi",
+            "/provider:plan draft",
+        ] {
+            let p_plan = resolve_slash_input(&ResolveSlashInputRequest {
+                raw_text: raw.to_string(),
+                is_draft_session: false,
+                ..Default::default()
+            });
+            assert_eq!(p_plan.kind, "send_prompt", "failed for {raw}");
+            let expected = format!("/{}", raw.trim_start_matches("/provider:"));
+            assert_eq!(p_plan.wire_prompt, expected, "failed wire_prompt for {raw}");
+            assert!(
+                p_plan.badges.is_empty(),
+                "provider passthrough must not attach Orbit slash badges for {raw}"
+            );
+        }
 
         // `/review staged` populates `SlashCommandInvocation.review_scope` on v2 daemon
         let rev = resolve_slash_input(&ResolveSlashInputRequest {

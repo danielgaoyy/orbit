@@ -3928,8 +3928,35 @@ impl AgentOrchestrator {
                     .broadcast_tx
                     .send(DaemonBroadcast::AgentUpdated(refreshed));
             }
-            if orbit_protocol::badges_require_plan_mode(&next_item.badges) {
-                let _ = Box::pin(mgr.enter_slash_plan_mode(&agent_id)).await;
+            if orbit_protocol::badges_require_plan_mode(&next_item.badges)
+                && let Err(e) = mgr.enter_slash_plan_mode(&agent_id).await
+            {
+                drop(switch_guard);
+                tracing::warn!(
+                    agent_id = %agent_id,
+                    queue_id = %next_item.queue_id,
+                    error = %e,
+                    "Failed locking Plan mode before draining queued /plan prompt; re-queuing at front"
+                );
+                let aid_requeue = agent_id.clone();
+                let restore_item = next_item;
+                let restored_opt = {
+                    let queue_lock = mgr.agent_queue_lock(&agent_id).await;
+                    let _queue_guard = queue_lock.lock().await;
+                    mgr.with_store(move |s| {
+                        let _ = s.requeue_agent_prompt_front(&aid_requeue, &restore_item);
+                        s.get_agent(&aid_requeue).ok().flatten()
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                };
+                if let Some(restored_ag) = restored_opt {
+                    let _ = mgr
+                        .broadcast_tx
+                        .send(DaemonBroadcast::AgentUpdated(restored_ag));
+                }
+                return;
             }
             let drained_slash_goal = crate::server::session::extract_slash_goal_objective(
                 &next_item.badges,

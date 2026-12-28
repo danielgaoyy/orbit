@@ -149,16 +149,28 @@ impl ScheduleEngine {
             });
             match parsed_and_tz {
                 Ok((parsed, tz)) => {
+                    let lower_bound = sched.last_run_at.map_or(now, |last| now.max(last));
                     let keep_valid_due = sched.next_run_at.is_some_and(|existing| {
                         existing <= now
                             && sched.last_run_at.is_none_or(|last| existing > last)
                             && (sched.kind == ScheduleKind::Heartbeat
                                 || parsed.matches_in_timezone(existing, tz))
                     });
-                    if keep_valid_due {
+                    let keep_valid_future_interval = parsed.interval_secs().is_some_and(|secs| {
+                        let max_future_secs = (secs.saturating_mul(12) / 10).max(secs + 60);
+                        let upper_bound = lower_bound
+                            + chrono::Duration::seconds(
+                                i64::try_from(max_future_secs).unwrap_or(i64::MAX / 2),
+                            );
+                        sched.next_run_at.is_some_and(|existing| {
+                            existing > now
+                                && sched.last_run_at.is_none_or(|last| existing > last)
+                                && existing <= upper_bound
+                        })
+                    });
+                    if keep_valid_due || keep_valid_future_interval {
                         continue;
                     }
-                    let lower_bound = sched.last_run_at.map_or(now, |last| now.max(last));
                     let recomputed = compute_next_schedule_fire(
                         &parsed,
                         tz,
@@ -448,7 +460,7 @@ impl ScheduleEngine {
             .await
             .map_err(|e| anyhow::anyhow!("schedule lookup task failed: {e}"))??
             .ok_or_else(|| anyhow::anyhow!("schedule `{schedule_id}` not found"))?;
-        Ok(self.execute_schedule_run(sched, false).await)
+        Ok(self.execute_schedule_run(sched, false, false).await)
     }
 
     async fn persist_and_broadcast_async(&self, sched: &ScheduleSpec) -> bool {
@@ -560,13 +572,26 @@ impl ScheduleEngine {
                 }
             };
 
-            // For Heartbeat (`/loop`) targets, check upfront whether the target agent is busy
-            // or running an active `/goal` so skipped ticks advance `next_run_at` WITHOUT
-            // consuming `run_count` (`--max-runs` counts delivered heartbeats, not skipped polls).
-            let heartbeat_skip_reason = if sched.kind == ScheduleKind::Heartbeat
+            // For Heartbeat (`/loop`) targets, check upfront on `spawn_blocking` whether the
+            // target agent is busy or running an active `/goal`. When pre-skipped, record the
+            // `Skipped` run immediately without spawning `execute_schedule_run` or incrementing
+            // `run_count` (eliminating any TOCTOU mismatch between skip detection and `max_runs`).
+            let pre_skip = if sched.kind == ScheduleKind::Heartbeat
                 && let ScheduleTarget::ExistingAgent { ref agent_id } = sched.target
             {
-                self.heartbeat_skip_reason_for_agent(agent_id)
+                let store_chk = Arc::clone(&self.store);
+                let aid_chk = agent_id.clone();
+                tokio::task::spawn_blocking(move || {
+                    let ag = store_chk.get_agent(&aid_chk).ok().flatten()?;
+                    if ag.archived_at.is_some() {
+                        return None;
+                    }
+                    let reason = heartbeat_skip_reason_from_store_and_agent(&store_chk, &ag)?;
+                    Some((aid_chk, ag.workspace_id, reason))
+                })
+                .await
+                .ok()
+                .flatten()
             } else {
                 None
             };
@@ -574,10 +599,11 @@ impl ScheduleEngine {
             // Advance schedule cursor BEFORE spawning so a slow run never double-triggers
             let base = sched.last_run_at.map_or(now, |last| now.max(last));
             sched.last_run_at = Some(base);
-            if heartbeat_skip_reason.is_none() {
+            let pre_counted = pre_skip.is_none();
+            if pre_counted {
                 sched.run_count = sched.run_count.saturating_add(1);
             }
-            let exhausted = sched.max_runs.is_some_and(|max| sched.run_count >= max);
+            let exhausted = pre_counted && sched.max_runs.is_some_and(|max| sched.run_count >= max);
             if exhausted {
                 sched.status = ScheduleStatus::Completed;
                 sched.next_run_at = None;
@@ -605,9 +631,39 @@ impl ScheduleEngine {
                 }
             }
 
+            if let Some((skip_aid, skip_ws, skip_reason)) = pre_skip {
+                let store_skip = Arc::clone(&self.store);
+                let sid_skip = sched.schedule_id.clone();
+                tokio::task::spawn_blocking(move || {
+                    let run_id = format!("run_{}", &Uuid::new_v4().simple().to_string()[..10]);
+                    let started_at = Utc::now();
+                    let run = ScheduleRunRecord {
+                        run_id: run_id.clone(),
+                        schedule_id: sid_skip,
+                        agent_id: Some(skip_aid.clone()),
+                        workspace_id: Some(skip_ws.clone()),
+                        status: ScheduleRunStatus::Skipped,
+                        summary: Some(skip_reason.clone()),
+                        error: None,
+                        started_at,
+                        finished_at: Some(started_at),
+                    };
+                    let _ = store_skip.insert_schedule_run(&run);
+                    let _ = store_skip.finish_schedule_run(
+                        &run_id,
+                        ScheduleRunStatus::Skipped,
+                        Some(&skip_aid),
+                        Some(&skip_ws),
+                        Some(&skip_reason),
+                        None,
+                    );
+                });
+                continue;
+            }
+
             let engine = Arc::clone(self);
             tokio::spawn(async move {
-                let _ = engine.execute_schedule_run(sched, true).await;
+                let _ = engine.execute_schedule_run(sched, true, pre_counted).await;
             });
         }
         earliest_due
@@ -617,6 +673,7 @@ impl ScheduleEngine {
         self: &Arc<Self>,
         mut sched: ScheduleSpec,
         scheduled_tick: bool,
+        pre_counted: bool,
     ) -> ScheduleRunRecord {
         let run_id = format!("run_{}", &Uuid::new_v4().simple().to_string()[..10]);
         let _keep_awake_lease = self
@@ -662,7 +719,16 @@ impl ScheduleEngine {
                             );
                             return run;
                         }
-                        if let Some(skip_summary) = self.heartbeat_skip_reason_from_loaded(&ag) {
+                        if let Some(skip_summary) =
+                            heartbeat_skip_reason_from_store_and_agent(&self.store, &ag)
+                        {
+                            if scheduled_tick
+                                && pre_counted
+                                && sched.kind == ScheduleKind::Heartbeat
+                            {
+                                self.refund_skipped_heartbeat_count(&sched.schedule_id)
+                                    .await;
+                            }
                             run.status = ScheduleRunStatus::Skipped;
                             run.summary = Some(skip_summary);
                             run.finished_at = Some(Utc::now());
@@ -957,33 +1023,65 @@ impl ScheduleEngine {
         run
     }
 
-    fn heartbeat_skip_reason_for_agent(&self, agent_id: &str) -> Option<String> {
-        let ag = self.store.get_agent(agent_id).ok().flatten()?;
-        if ag.archived_at.is_some() {
-            return None;
+    async fn refund_skipped_heartbeat_count(&self, schedule_id: &str) {
+        let store = Arc::clone(&self.store);
+        let sid = schedule_id.to_string();
+        let refunded = tokio::task::spawn_blocking(move || -> Option<ScheduleSpec> {
+            let mut cur = store.get_schedule(&sid).ok().flatten()?;
+            cur.run_count = cur.run_count.saturating_sub(1);
+            if cur.status == ScheduleStatus::Completed
+                && cur.max_runs.is_some_and(|max| cur.run_count < max)
+                && cur.expires_at.is_none_or(|exp| Utc::now() < exp)
+                && let Ok(parsed) = CronSchedule::parse(&cur.cron_expr)
+                && let Ok(tz) = ScheduleTimezone::parse(cur.timezone.as_deref())
+            {
+                let now = Utc::now();
+                let base = cur.last_run_at.map_or(now, |last| now.max(last));
+                cur.status = ScheduleStatus::Active;
+                cur.next_run_at = compute_next_schedule_fire(
+                    &parsed,
+                    tz,
+                    cur.kind,
+                    &cur.schedule_id,
+                    cur.run_count,
+                    base,
+                );
+            }
+            cur.updated_at = Utc::now();
+            store.upsert_schedule(&cur).ok()?;
+            Some(cur)
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(updated) = refunded {
+            self.wake_notify.notify_one();
+            let _ = self
+                .orchestrator
+                .broadcast_tx
+                .send(DaemonBroadcast::ScheduleUpdated(updated));
         }
-        self.heartbeat_skip_reason_from_loaded(&ag)
     }
+}
 
-    fn heartbeat_skip_reason_from_loaded(
-        &self,
-        ag: &orbit_protocol::AgentSummary,
-    ) -> Option<String> {
-        if matches!(
-            ag.status,
-            AgentStatus::Running { .. }
-                | AgentStatus::Initializing
-                | AgentStatus::AwaitingPermission { .. }
-        ) {
-            return Some("Skipped heartbeat because agent is currently busy".into());
-        }
-        if let Ok(Some((goal, _))) = self.store.get_active_goal_for_agent(&ag.agent_id)
-            && matches!(goal.status, GoalStatus::Running | GoalStatus::Verifying)
-        {
-            return Some("Skipped heartbeat while active goal run is in progress".into());
-        }
-        None
+fn heartbeat_skip_reason_from_store_and_agent(
+    store: &OrbitStore,
+    ag: &orbit_protocol::AgentSummary,
+) -> Option<String> {
+    if matches!(
+        ag.status,
+        AgentStatus::Running { .. }
+            | AgentStatus::Initializing
+            | AgentStatus::AwaitingPermission { .. }
+    ) {
+        return Some("Skipped heartbeat because agent is currently busy".into());
     }
+    if let Ok(Some((goal, _))) = store.get_active_goal_for_agent(&ag.agent_id)
+        && matches!(goal.status, GoalStatus::Running | GoalStatus::Verifying)
+    {
+        return Some("Skipped heartbeat while active goal run is in progress".into());
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1346,6 +1444,53 @@ mod tests {
             corrupt_runs.is_empty(),
             "corrupted schedule must not dispatch"
         );
+
+        // 9. Monotonic `@every` future cursor is preserved across `recover_schedules` restarts,
+        //    and Heartbeat skips on busy agents do NOT consume `run_count` (`max_runs`).
+        let hb_loop = rt
+            .scheduler
+            .create_schedule(
+                "Loop 1h".into(),
+                "@every 1h",
+                None,
+                "check status".into(),
+                ScheduleTarget::ExistingAgent {
+                    agent_id: busy_agent.agent_id.clone(),
+                },
+                Some(2),
+                None,
+                None,
+            )
+            .expect("create @every 1h heartbeat");
+        let initial_next = hb_loop.next_run_at.expect("initial @every next_run_at");
+        let restart_10m_later = Utc::now() + chrono::Duration::minutes(10);
+        assert_eq!(
+            rt.scheduler
+                .recover_schedules(restart_10m_later)
+                .expect("recover future @every"),
+            0,
+            "future @every cursor must NOT be reset on daemon restart"
+        );
+        let after_restart = rt
+            .store
+            .get_schedule(&hb_loop.schedule_id)
+            .expect("get hb_loop")
+            .expect("exists");
+        assert_eq!(after_restart.next_run_at, Some(initial_next));
+
+        // Fire when due while `busy_agent` is still `Running`: must record `Skipped` WITHOUT incrementing `run_count`
+        rt.scheduler.tick_due_schedules(initial_next).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let after_busy_skip = rt
+            .store
+            .get_schedule(&hb_loop.schedule_id)
+            .expect("get after_busy_skip")
+            .expect("exists");
+        assert_eq!(
+            after_busy_skip.run_count, 0,
+            "skipped Heartbeat tick on busy agent must not consume max_runs"
+        );
+        assert_eq!(after_busy_skip.status, ScheduleStatus::Active);
 
         let _ = std::fs::remove_dir_all(&tmp_home);
     }

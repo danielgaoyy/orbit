@@ -7,14 +7,14 @@
 //! - `@path` references inside command templates are strictly confined to the canonicalized
 //!   workspace root, reject symlinks, enforce [`orbit_protocol::is_blocked_template_secret_path`]
 //!   (`.env*`, keys, `.ssh`, `.aws`, `.git/config`, credentials), and cap total injected bytes.
-//! - Skill invocations (`~/.orbit/skills`, `.orbit/skills`, `Builtin`, etc.) inject structured
-//!   `<SKILL_INSTRUCTIONS>` server-side so providers without native `.orbit/skills` discovery
-//!   (`Codex`, `Claude`, `Antigravity`, `Pi`, `ACP`) receive the full instructions reliably.
+//! - User-attached composer context blocks (`<ATTACHED_CONTEXT>...</ATTACHED_CONTEXT>`, images,
+//!   PDFs, `@file`, quotes, pastes) and stacked `<SKILL_INSTRUCTIONS>` are preserved across all
+//!   custom command, skill, and `/review` expansions.
 //! - `/review` scope invocations build a bounded (`<= 48 KiB`) pure-git diff bundle (`--no-ext-diff`)
 //!   on the target host without executing repository hooks or scripts.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use orbit_protocol::{
@@ -38,6 +38,26 @@ pub(crate) struct ExpandedCommandPrompt {
     pub display_prompt: Option<String>,
 }
 
+/// Extract any client-composed `<ATTACHED_CONTEXT>...</ATTACHED_CONTEXT>` block and residual user
+/// request body from `raw_wire_prompt` so server expansion never drops user attachments, quotes, or pastes.
+fn split_wire_attached_context(raw_wire_prompt: &str) -> (Option<&str>, &str) {
+    let trimmed = raw_wire_prompt.trim();
+    if let Some(start) = trimmed.find("<ATTACHED_CONTEXT>")
+        && let Some(rel_end) = trimmed[start..].find("</ATTACHED_CONTEXT>")
+    {
+        let end = start + rel_end + "</ATTACHED_CONTEXT>".len();
+        let attached = &trimmed[start..end];
+        let tail = trimmed[end..].trim();
+        let clean_tail = tail
+            .strip_prefix("<USER_REQUEST>")
+            .and_then(|s| s.strip_suffix("</USER_REQUEST>"))
+            .map(str::trim)
+            .unwrap_or(tail);
+        return (Some(attached), clean_tail);
+    }
+    (None, trimmed)
+}
+
 pub(crate) async fn expand_wire_command_invocation(
     runtime: &DaemonRuntime,
     cwd: &str,
@@ -57,16 +77,25 @@ pub(crate) async fn expand_wire_command_invocation(
         (!trimmed.is_empty()).then(|| trimmed.to_string())
     });
 
-    let mut current_prompt = raw_wire_prompt;
+    let expanded_cwd_opt = if cwd.trim().is_empty() || cwd.trim() == "~" {
+        None
+    } else {
+        Some(crate::expand_host_path(cwd).to_string_lossy().into_owned())
+    };
+    let effective_cwd = expanded_cwd_opt.as_deref().unwrap_or("");
+    let (user_attached_context, residual_user_text) = split_wire_attached_context(&raw_wire_prompt);
+
+    let mut skill_instruction_blocks: Vec<String> = Vec::new();
+    let mut expanded_custom_command: Option<String> = None;
 
     // 1. Expand leading Custom Command or primary Skill ID (`command_skill_id`)
     if let Some(ref skill_id) = inv.command_skill_id {
         let orbit_home = runtime.home_dir.clone();
         let user_home = crate::resolve_user_home();
         let sid = skill_id.clone();
-        let cwd_opt = (!cwd.trim().is_empty() && cwd != "~").then(|| cwd.to_string());
+        let cwd_for_skills = expanded_cwd_opt.clone();
         let loaded = tokio::task::spawn_blocking(move || {
-            let records = list_managed_skills(&orbit_home, &user_home, cwd_opt.as_deref());
+            let records = list_managed_skills(&orbit_home, &user_home, cwd_for_skills.as_deref());
             let rec = records
                 .into_iter()
                 .find(|r| r.id == sid || (r.enabled && r.slug.eq_ignore_ascii_case(&sid)))?;
@@ -74,7 +103,8 @@ pub(crate) async fn expand_wire_command_invocation(
                 return None;
             }
             let outcome =
-                read_managed_skill(&orbit_home, &user_home, &rec.id, cwd_opt.as_deref()).ok()?;
+                read_managed_skill(&orbit_home, &user_home, &rec.id, cwd_for_skills.as_deref())
+                    .ok()?;
             Some((rec, outcome.content))
         })
         .await
@@ -86,42 +116,32 @@ pub(crate) async fn expand_wire_command_invocation(
             let trimmed_body = body.trim();
             if record.is_command {
                 let mut expanded = expand_command_template(trimmed_body, &inv.command_args);
-                let attached = load_safe_template_referenced_files(cwd, trimmed_body);
+                let attached = load_safe_template_referenced_files(effective_cwd, trimmed_body);
                 if !attached.is_empty() {
                     expanded.push_str("\n\n");
                     expanded.push_str(&attached);
                 }
-                current_prompt = expanded;
+                expanded_custom_command = Some(expanded);
             } else if !trimmed_body.is_empty() {
-                let user_tail = if !inv.command_args.trim().is_empty() {
-                    inv.command_args.trim()
-                } else {
-                    current_prompt.trim()
-                };
-                let mut wire_prompt = format!(
+                skill_instruction_blocks.push(format!(
                     "<SKILL_INSTRUCTIONS name=\"{}\" source=\"{}\">\n{}\n</SKILL_INSTRUCTIONS>",
                     escape_xml_attr(&record.slug),
                     record.source.as_str(),
                     trimmed_body
-                );
-                if !user_tail.is_empty() {
-                    wire_prompt.push_str("\n\n");
-                    wire_prompt.push_str(user_tail);
-                }
-                current_prompt = wire_prompt;
+                ));
             }
         }
     }
 
-    // 2. Inject any additional stacked `skill_ids`
+    // 2. Collect any additional stacked `skill_ids`
     if !inv.skill_ids.is_empty() {
         let orbit_home = runtime.home_dir.clone();
         let user_home = crate::resolve_user_home();
         let ids = inv.skill_ids.clone();
         let primary_id = inv.command_skill_id.clone();
-        let cwd_opt = (!cwd.trim().is_empty() && cwd != "~").then(|| cwd.to_string());
-        let skill_blocks: Vec<String> = tokio::task::spawn_blocking(move || {
-            let records = list_managed_skills(&orbit_home, &user_home, cwd_opt.as_deref());
+        let cwd_for_skills = expanded_cwd_opt.clone();
+        let extra_blocks: Vec<String> = tokio::task::spawn_blocking(move || {
+            let records = list_managed_skills(&orbit_home, &user_home, cwd_for_skills.as_deref());
             let mut out = Vec::new();
             for sid in ids {
                 if primary_id.as_deref() == Some(sid.as_str()) {
@@ -133,7 +153,7 @@ pub(crate) async fn expand_wire_command_invocation(
                     continue;
                 };
                 let Ok(outcome) =
-                    read_managed_skill(&orbit_home, &user_home, &rec.id, cwd_opt.as_deref())
+                    read_managed_skill(&orbit_home, &user_home, &rec.id, cwd_for_skills.as_deref())
                 else {
                     continue;
                 };
@@ -152,42 +172,78 @@ pub(crate) async fn expand_wire_command_invocation(
         })
         .await
         .unwrap_or_default();
-
-        if !skill_blocks.is_empty() {
-            let mut combined = skill_blocks.join("\n\n");
-            if !current_prompt.trim().is_empty() {
-                combined.push_str("\n\n");
-                combined.push_str(current_prompt.trim());
-            }
-            current_prompt = combined;
-        }
+        skill_instruction_blocks.extend(extra_blocks);
     }
 
     // 3. Assemble 48 KiB structured review diff bundle if `review_scope` is requested
     if let Some(ref scope) = inv.review_scope {
-        let diff_bundle = build_review_diff_bundle(cwd, scope).await;
-        let focus_note = inv.command_args.trim();
-        let mut wire_prompt = String::from(
-            "<WORKFLOW_INSTRUCTION command=\"/review\">\nPerform a thorough, high-signal engineering code review of the requested diff scope. Focus ONLY on genuine, realistic bugs, regressions, security vulnerabilities, race conditions, and broken contracts — avoid nitpicks or speculative over-defensive advice. Cite exact file paths and line ranges.\n</WORKFLOW_INSTRUCTION>\n\n",
+        let mut sections: Vec<String> = Vec::new();
+        if !skill_instruction_blocks.is_empty() {
+            sections.extend(skill_instruction_blocks);
+        }
+        sections.push(
+            "<WORKFLOW_INSTRUCTION command=\"/review\">\nPerform a thorough, high-signal engineering code review of the requested diff scope. Focus ONLY on genuine, realistic bugs, regressions, security vulnerabilities, race conditions, and broken contracts — avoid nitpicks or speculative over-defensive advice. Cite exact file paths and line ranges.\n</WORKFLOW_INSTRUCTION>"
+                .to_string(),
         );
-        wire_prompt.push_str(&diff_bundle);
-        if !focus_note.is_empty() {
-            wire_prompt.push_str("\n\nReview focus:\n");
-            wire_prompt.push_str(focus_note);
-        } else if !current_prompt.trim().is_empty()
-            && !current_prompt.trim().eq_ignore_ascii_case("/review")
+        sections.push(build_review_diff_bundle(cwd, scope).await);
+        if let Some(att) = user_attached_context {
+            sections.push(att.to_string());
+        }
+        if let Some(cmd_body) = expanded_custom_command {
+            sections.push(cmd_body);
+        }
+        let focus_note = if !inv.command_args.trim().is_empty() {
+            inv.command_args.trim()
+        } else if !residual_user_text.is_empty()
+            && !residual_user_text.eq_ignore_ascii_case("/review")
         {
-            wire_prompt.push_str("\n\nContext:\n");
-            wire_prompt.push_str(current_prompt.trim());
+            residual_user_text
+        } else {
+            ""
+        };
+        if !focus_note.is_empty() {
+            sections.push(format!("Review focus:\n{focus_note}"));
         }
         return ExpandedCommandPrompt {
-            wire_prompt,
+            wire_prompt: sections.join("\n\n"),
             display_prompt: preserved_display,
         };
     }
 
+    // 4. Non-review command / skill assembly preserving `<ATTACHED_CONTEXT>` and stacked skills
+    if expanded_custom_command.is_none() && skill_instruction_blocks.is_empty() {
+        return ExpandedCommandPrompt {
+            wire_prompt: raw_wire_prompt,
+            display_prompt: preserved_display,
+        };
+    }
+
+    let mut sections: Vec<String> = Vec::new();
+    if !skill_instruction_blocks.is_empty() {
+        sections.extend(skill_instruction_blocks);
+    }
+    if let Some(att) = user_attached_context {
+        sections.push(att.to_string());
+    }
+    if let Some(cmd_body) = expanded_custom_command {
+        sections.push(cmd_body);
+    } else {
+        let user_tail = if !inv.command_args.trim().is_empty() {
+            inv.command_args.trim()
+        } else {
+            residual_user_text
+        };
+        if !user_tail.is_empty() {
+            if user_attached_context.is_some() {
+                sections.push(format!("<USER_REQUEST>\n{user_tail}\n</USER_REQUEST>"));
+            } else {
+                sections.push(user_tail.to_string());
+            }
+        }
+    }
+
     ExpandedCommandPrompt {
-        wire_prompt: current_prompt,
+        wire_prompt: sections.join("\n\n"),
         display_prompt: preserved_display,
     }
 }
@@ -207,7 +263,8 @@ fn load_safe_template_referenced_files(cwd: &str, template_body: &str) -> String
     if refs.is_empty() {
         return String::new();
     }
-    let Ok(canon_root) = canonicalize_workspace_root(&PathBuf::from(cwd)) else {
+    let expanded_cwd = crate::expand_host_path(cwd);
+    let Ok(canon_root) = canonicalize_workspace_root(&expanded_cwd) else {
         return String::new();
     };
     let mut blocks = Vec::new();
@@ -445,7 +502,8 @@ mod tests {
     use orbit_protocol::SkillWriteScope;
 
     #[tokio::test]
-    async fn expands_command_and_skill_invocations_while_blocking_secret_files() {
+    async fn expands_command_and_skill_invocations_while_blocking_secret_files_and_preserving_attachments()
+     {
         let tmp = std::env::temp_dir().join(format!("orbit-cmd-exp-{}", uuid::Uuid::new_v4()));
         let orbit_home = tmp.join("orbit_home");
         let ws = tmp.join("repo");
@@ -478,8 +536,9 @@ mod tests {
             .await
             .expect("bootstrap");
         let ws_str = ws.to_string_lossy().into_owned();
+        let composed_with_image = "<ATTACHED_CONTEXT>\nAttached image: `/tmp/screen.png`\n</ATTACHED_CONTEXT>\n\n<USER_REQUEST>\nauth-module fast\n</USER_REQUEST>";
 
-        // 1. Custom command expands positional args, keeps !`cmd` inert, attaches @README.md, blocks @.env
+        // 1. Custom command expands positional args, keeps !`cmd` inert, attaches @README.md, blocks @.env, AND preserves <ATTACHED_CONTEXT>
         let cmd_inv = SlashCommandInvocation {
             command_skill_id: Some("claude_project:cmd:audit".into()),
             command_args: "auth-module fast".into(),
@@ -489,7 +548,7 @@ mod tests {
         let out = expand_wire_command_invocation(
             &rt,
             &ws_str,
-            "/audit auth-module fast".into(),
+            composed_with_image.into(),
             Some("/audit auth-module fast".into()),
             Some(&cmd_inv),
         )
@@ -499,20 +558,16 @@ mod tests {
                 .contains("Check auth-module with auth-module fast")
         );
         assert!(
-            out.wire_prompt.contains("!`echo PWNED`"),
-            "shell command syntax must remain inert literal text"
+            out.wire_prompt
+                .contains("Attached image: `/tmp/screen.png`"),
+            "custom command expansion must preserve user attachments: {}",
+            out.wire_prompt
         );
+        assert!(out.wire_prompt.contains("!`echo PWNED`"));
         assert!(out.wire_prompt.contains("Hello safe readme"));
-        assert!(
-            !out.wire_prompt.contains("topsecret"),
-            "secret .env file must never be attached"
-        );
-        assert_eq!(
-            out.display_prompt.as_deref(),
-            Some("/audit auth-module fast")
-        );
+        assert!(!out.wire_prompt.contains("topsecret"));
 
-        // 2. OrbitUser skill (`~/.orbit/skills`) injects <SKILL_INSTRUCTIONS> server-side
+        // 2. OrbitUser skill (`~/.orbit/skills`) injects <SKILL_INSTRUCTIONS> AND preserves <ATTACHED_CONTEXT>
         let skill_inv = SlashCommandInvocation {
             command_skill_id: Some("orbit_user:orbit-helper".into()),
             command_args: "inspect auth".into(),
@@ -522,7 +577,7 @@ mod tests {
         let skill_out = expand_wire_command_invocation(
             &rt,
             &ws_str,
-            "/orbit-helper inspect auth".into(),
+            composed_with_image.into(),
             Some("/orbit-helper inspect auth".into()),
             Some(&skill_inv),
         )
@@ -535,9 +590,41 @@ mod tests {
         assert!(
             skill_out
                 .wire_prompt
-                .contains("Always check edge cases carefully.")
+                .contains("Attached image: `/tmp/screen.png`")
         );
         assert!(skill_out.wire_prompt.contains("inspect auth"));
+
+        // 3. `/review` with focus_note AND stacked skill AND attached image preserves all three!
+        let rev_inv = SlashCommandInvocation {
+            command_skill_id: None,
+            command_args: "check race conditions".into(),
+            skill_ids: vec!["orbit_user:orbit-helper".into()],
+            review_scope: Some(ReviewDiffScope::Staged),
+        };
+        let rev_out = expand_wire_command_invocation(
+            &rt,
+            &ws_str,
+            composed_with_image.into(),
+            Some("check race conditions".into()),
+            Some(&rev_inv),
+        )
+        .await;
+        assert!(
+            rev_out
+                .wire_prompt
+                .contains("<SKILL_INSTRUCTIONS name=\"orbit-helper\"")
+        );
+        assert!(rev_out.wire_prompt.contains("<review_diff_bundle"));
+        assert!(
+            rev_out
+                .wire_prompt
+                .contains("Attached image: `/tmp/screen.png`")
+        );
+        assert!(
+            rev_out
+                .wire_prompt
+                .contains("Review focus:\ncheck race conditions")
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

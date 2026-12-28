@@ -242,20 +242,34 @@ impl AgentOrchestrator {
         // 1. Option A: Never interrupt or scramble timeline while a human permission/question gate is live.
         // 2. Personal Router: Follow-ups sent while a turn is active queue non-destructively so
         //    Claude Code / Hermes ACP turns are never killed or misattributed even across fast double-texts.
-        // 3. Turn-scoped `/plan` / `/grill-me`: Never `Steer` mid-turn into an active non-Plan turn
-        //    where write tools remain unlocked; queue non-destructively until turn start.
+        // 3. Turn-scoped `/plan` / `/grill-me`: Never `Steer` or switch mode mid-turn while an
+        //    active non-Plan turn is running. Always enqueue (and if `Interrupt` was requested,
+        //    interrupt with `preserve_queue = true` so `spawn_queued_prompt_drain` locks
+        //    `SessionMode::Plan` only AFTER the active turn settles to idle).
         if let Some(ref ag) = existing_agent {
             let awaiting_gate = matches!(ag.status, AgentStatus::AwaitingPermission { .. })
                 || self.has_pending_human_gates(agent_id).await;
             let is_busy = ag.status.is_foreground_busy() || awaiting_gate;
-            let plan_busy_non_plan = requires_plan_mode
-                && is_busy
-                && !matches!(ag.mode, SessionMode::Plan)
-                && !matches!(behavior, ActiveTurnBehavior::Interrupt);
-            if plan_busy_non_plan
-                || (matches!(behavior, ActiveTurnBehavior::Steer)
-                    && (awaiting_gate
-                        || (ag.is_personal_router() && ag.status.is_foreground_busy())))
+            let plan_busy_non_plan =
+                requires_plan_mode && is_busy && !matches!(ag.mode, SessionMode::Plan);
+            if plan_busy_non_plan {
+                let want_interrupt = matches!(behavior, ActiveTurnBehavior::Interrupt);
+                let enq_res = Box::pin(self.enqueue_user_prompt_with_human_flag(
+                    agent_id,
+                    prompt,
+                    display_prompt,
+                    badges,
+                    message_id,
+                    record_human_prompt,
+                ))
+                .await;
+                if enq_res.is_ok() && want_interrupt {
+                    let _ = self.interrupt_agent_with_options(agent_id, true).await;
+                }
+                return enq_res;
+            }
+            if matches!(behavior, ActiveTurnBehavior::Steer)
+                && (awaiting_gate || (ag.is_personal_router() && ag.status.is_foreground_busy()))
             {
                 return Box::pin(self.enqueue_user_prompt_with_human_flag(
                     agent_id,
@@ -269,13 +283,11 @@ impl AgentOrchestrator {
             }
         }
         if requires_plan_mode
-            && existing_agent.as_ref().is_some_and(|ag| {
-                !matches!(ag.mode, SessionMode::Plan)
-                    && (!ag.status.is_foreground_busy()
-                        || matches!(behavior, ActiveTurnBehavior::Interrupt))
-            })
+            && existing_agent
+                .as_ref()
+                .is_some_and(|ag| !matches!(ag.mode, SessionMode::Plan))
         {
-            let _ = Box::pin(self.enter_slash_plan_mode(agent_id)).await;
+            self.enter_slash_plan_mode(agent_id).await?;
         }
         if existing_agent
             .as_ref()
@@ -1731,15 +1743,27 @@ impl AgentOrchestrator {
                     "Agent is awaiting human permission or question response; queued prompt preserved"
                 );
             }
-            if peeked_requires_plan
-                && existing_agent.as_ref().is_some_and(|ag| {
-                    ag.status.is_foreground_busy() && !matches!(ag.mode, SessionMode::Plan)
-                })
-            {
-                anyhow::bail!(
-                    "/plan requires a fresh turn to lock Plan mode; queued prompt preserved until active turn finishes"
-                );
-            }
+        }
+        if peeked_requires_plan
+            && existing_agent.as_ref().is_some_and(|ag| {
+                !matches!(ag.mode, SessionMode::Plan)
+                    && (ag.status.is_foreground_busy()
+                        || matches!(ag.status, AgentStatus::AwaitingPermission { .. })
+                        || !steer_only_if_no_pending_gates
+                            && matches!(
+                                ag.status,
+                                AgentStatus::Running { .. } | AgentStatus::Initializing
+                            ))
+            })
+        {
+            anyhow::bail!(
+                "/plan requires a fresh turn to lock Plan mode; queued prompt preserved until active turn finishes"
+            );
+        }
+        if peeked_requires_plan && self.has_pending_human_gates(agent_id).await {
+            anyhow::bail!(
+                "/plan requires pending permission or question gates to be resolved before locking Plan mode; queued prompt preserved"
+            );
         }
         let checked_prompt = self
             .run_pre_prompt_submit_hook(agent_id, existing_agent.as_ref(), peeked.wire_prompt)
@@ -1747,7 +1771,7 @@ impl AgentOrchestrator {
 
         if steer_only_if_no_pending_gates {
             if peeked_requires_plan {
-                let _ = Box::pin(self.enter_slash_plan_mode(agent_id)).await;
+                self.enter_slash_plan_mode(agent_id).await?;
             }
             let res = self
                 .flush_queued_user_prompt_protective_commit(
@@ -1821,8 +1845,26 @@ impl AgentOrchestrator {
         } else {
             ActiveTurnBehavior::Steer
         };
-        if peeked_requires_plan {
-            let _ = Box::pin(self.enter_slash_plan_mode(agent_id)).await;
+        if peeked_requires_plan && let Err(err) = self.enter_slash_plan_mode(agent_id).await {
+            if should_interrupt {
+                self.slots.with_existing_state_mut(agent_id, |st| {
+                    st.suppress_auto_drain = false;
+                });
+            }
+            let aid_requeue = agent_id.to_string();
+            let restore_item = item;
+            if let Ok(Some(restored_ag)) = self
+                .with_store(move |s| {
+                    let _ = s.requeue_agent_prompt_front(&aid_requeue, &restore_item);
+                    s.get_agent(&aid_requeue).ok().flatten()
+                })
+                .await
+            {
+                let _ = self
+                    .broadcast_tx
+                    .send(DaemonBroadcast::AgentUpdated(restored_ag));
+            }
+            return Err(err);
         }
         // Do not re-advance `last_human_prompt_at` when flushing an already-enqueued prompt.
         let restore_item = item.clone();

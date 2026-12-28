@@ -633,19 +633,13 @@ pub(crate) async fn handle_wire_rpc_agents_and_prompts(
                 )
                 .await;
                 let aid_lookup = r.agent_id.clone();
-                let pre_agent =
+                let target_cwd =
                     run_blocking_store(&runtime.store, move |s| s.get_agent(&aid_lookup))
                         .await
                         .ok()
-                        .flatten();
-                let target_cwd = pre_agent
-                    .as_ref()
-                    .map(|a| a.cwd.clone())
-                    .unwrap_or_default();
-                let pre_queue_len = pre_agent
-                    .as_ref()
-                    .map(|a| a.queued_prompts.len())
-                    .unwrap_or(0);
+                        .flatten()
+                        .map(|a| a.cwd)
+                        .unwrap_or_default();
                 let expanded_send =
                     crate::server::command_expansion::expand_wire_command_invocation(
                         runtime,
@@ -666,13 +660,17 @@ pub(crate) async fn handle_wire_rpc_agents_and_prompts(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(ToOwned::to_owned);
+                let effective_mid = r
+                    .message_id
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| format!("u_{}", Uuid::new_v4().simple()));
                 match Box::pin(orch.send_prompt_with_options(
                     &r.agent_id,
                     prompt,
                     display_prompt,
                     r.badges,
                     r.active_turn_behavior,
-                    r.message_id,
+                    Some(effective_mid.clone()),
                 ))
                 .await
                 {
@@ -684,12 +682,15 @@ pub(crate) async fn handle_wire_rpc_agents_and_prompts(
                             true,
                         );
                         let aid_post = r.agent_id.clone();
+                        let mid_chk = effective_mid;
                         let diverted_to_queue =
                             run_blocking_store(&runtime.store, move |s| s.get_agent(&aid_post))
                                 .await
                                 .ok()
                                 .flatten()
-                                .is_some_and(|ag| ag.queued_prompts.len() > pre_queue_len);
+                                .is_some_and(|ag| {
+                                    ag.queued_prompts.iter().any(|q| q.queue_id == mid_chk)
+                                });
                         if !diverted_to_queue {
                             handle_post_prompt_goal(runtime, &r.agent_id, slash_goal).await;
                         }
@@ -755,29 +756,33 @@ pub(crate) async fn handle_wire_rpc_agents_and_prompts(
                 &agent_id,
             )
             .await;
-            let aid_pre_q = agent_id.clone();
-            let pre_queue_len =
-                run_blocking_store(&runtime.store, move |s| s.get_agent(&aid_pre_q))
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|a| a.queued_prompts.len())
-                    .unwrap_or(0);
+            let effective_qid = queue_id
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("q_{}", Uuid::new_v4().simple()));
             let slash_goal =
                 extract_slash_goal_objective(&badges, display_prompt.as_deref(), &prompt);
             match orch
-                .enqueue_user_prompt(&agent_id, prompt, display_prompt, badges, queue_id)
+                .enqueue_user_prompt(
+                    &agent_id,
+                    prompt,
+                    display_prompt,
+                    badges,
+                    Some(effective_qid.clone()),
+                )
                 .await
             {
                 Ok(()) => {
                     orch.clear_live_composer_draft_with_options(session_id, &agent_id, false, true);
                     let aid_post_q = agent_id.clone();
+                    let qid_chk = effective_qid;
                     let parked_in_queue =
                         run_blocking_store(&runtime.store, move |s| s.get_agent(&aid_post_q))
                             .await
                             .ok()
                             .flatten()
-                            .is_some_and(|ag| ag.queued_prompts.len() > pre_queue_len);
+                            .is_some_and(|ag| {
+                                ag.queued_prompts.iter().any(|q| q.queue_id == qid_chk)
+                            });
                     if !parked_in_queue {
                         handle_post_prompt_goal(runtime, &agent_id, slash_goal).await;
                     }

@@ -8,14 +8,16 @@
 
 use std::collections::HashMap;
 
-use orbit_protocol::{
-    ProviderKind, SideQuestionContextStrategy, SideQuestionEntryStatus, SideQuestionStepRecord,
-};
+#[cfg(feature = "app-core")]
+use orbit_protocol::SideQuestionEntryStatus;
+use orbit_protocol::{ProviderKind, SideQuestionContextStrategy, SideQuestionStepRecord};
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "app-core")]
 use crate::app_core::SideQuestionStreamEvent;
+#[cfg(feature = "app-core")]
 use crate::render::parse_markdown_blocks;
+#[cfg(feature = "app-core")]
 use crate::viewmodel::SideQuestionEntryView;
 
 /// Canonical default thread key for `/btw` side question threads.

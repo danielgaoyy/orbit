@@ -3,9 +3,6 @@ package dev.orbit.android.notifications
 import android.content.Context
 import com.google.firebase.FirebaseApp
 import com.google.firebase.messaging.FirebaseMessaging
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import java.net.URLDecoder
 import java.util.Base64
 import java.util.Locale

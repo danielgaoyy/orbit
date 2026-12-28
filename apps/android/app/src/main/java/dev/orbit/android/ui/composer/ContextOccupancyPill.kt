@@ -53,7 +53,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.orbit.android.R
-import dev.orbit.android.store.OrbitAndroidStore
 import dev.orbit.android.ui.theme.OrbitChromeTokens
 import dev.orbit.android.ui.theme.OrbitGroupedInsetCard
 import dev.orbit.android.ui.theme.OrbitHapticTier

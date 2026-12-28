@@ -6,7 +6,6 @@ import {
   parseRfc3339Ms
 } from '../../model/OrbitTypes';
 import { ArchivedSessionEntryDto } from '../../model/OrbitHarmonyStore';
-import { ORBIT_COLOR, OrbitTokens } from '../../theme/OrbitTokens';
 import {
   mapAgentCardToListStatus,
   resolveAgentEffortDisplay,

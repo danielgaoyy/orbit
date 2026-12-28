@@ -1,7 +1,6 @@
 import AppKit
 import Foundation
 import SwiftUI
-import UniformTypeIdentifiers
 
 func orbitPeerAvatarStatus(for card: FfiAgentCard?) -> OrbitSubagentAvatarStatus {
     guard let card else { return .idle }

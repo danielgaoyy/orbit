@@ -126,8 +126,7 @@ interface ComposerGoalShelfProps {
 }
 
 /**
- * Unified single-row 36px `ComposerStatusShelf` (exported as both `ComposerGoalShelf` and
- * `ComposerStatusShelf` for full backwards compatibility). Consolidates active `/goal` runs,
+ * Unified single-row 36px `ComposerGoalShelf`. Consolidates active `/goal` runs,
  * `/loop` session Heartbeat schedules, and armed `/monitor` ConditionalTimers into one
  * non-stacking accordion shelf docked above `OmniComposer`.
  */

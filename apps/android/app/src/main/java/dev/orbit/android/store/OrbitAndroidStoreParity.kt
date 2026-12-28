@@ -6,10 +6,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.orbit_ffi_uniffi.FfiActiveTurnBehavior
-import uniffi.orbit_ffi_uniffi.FfiAgentStagePrependDelta
-import uniffi.orbit_ffi_uniffi.FfiAgentStagePrependRequest
-import uniffi.orbit_ffi_uniffi.FfiContextOccupancyBreakdown
-import uniffi.orbit_ffi_uniffi.FfiControlOperationStatus
 import uniffi.orbit_ffi_uniffi.FfiCreateWorkspaceV2Request
 import uniffi.orbit_ffi_uniffi.FfiExternalMcpServerRecord
 import uniffi.orbit_ffi_uniffi.FfiGitReview
@@ -21,7 +17,6 @@ import uniffi.orbit_ffi_uniffi.FfiMemoryCategory
 import uniffi.orbit_ffi_uniffi.FfiMemoryStatus
 import uniffi.orbit_ffi_uniffi.FfiPersonalAgentActivityEntry
 import uniffi.orbit_ffi_uniffi.FfiPersonalAgentBriefing
-import uniffi.orbit_ffi_uniffi.FfiPrimaryRouterSelection
 import uniffi.orbit_ffi_uniffi.FfiProjectMemoryItem
 import uniffi.orbit_ffi_uniffi.FfiPromptBadge
 import uniffi.orbit_ffi_uniffi.FfiReadWorkspaceFileRequest

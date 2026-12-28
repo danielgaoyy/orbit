@@ -15,13 +15,12 @@ class TauriIpcBackend implements T.OrbitTransportBackend {
 }
 
 const nativeBackend = new TauriIpcBackend();
-let browserBackend: T.OrbitTransportBackend | undefined;
 
 export function isWebRuntime(): boolean {
-  return !!browserBackend && !isTauriRuntime();
+  return false;
 }
 
-const transport = (): T.OrbitTransportBackend | undefined => (isTauriRuntime() ? nativeBackend : browserBackend);
+const transport = (): T.OrbitTransportBackend | undefined => (isTauriRuntime() ? nativeBackend : undefined);
 
 function invoke<R>(command: string, args?: InvokeArgs, options?: InvokeOptions): Promise<R> {
   const backend = transport();

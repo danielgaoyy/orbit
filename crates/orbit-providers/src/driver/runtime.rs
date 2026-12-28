@@ -28,7 +28,7 @@ pub const DEFAULT_TOOL_CALL_CACHE_CAPACITY: usize = 512;
 /// sleep future starting at `now + dur` on every loop iteration and starves indefinitely under
 /// continuous higher-priority event traffic — `ActorDeadline` anchors a single
 /// `tokio::time::Instant` when its guard condition first becomes active and keeps that exact
-/// deadline across select iterations until either the deadline fires (`clear` / `rearm`) or the
+/// deadline across select iterations until either the deadline fires (`clear`) or the
 /// guard condition becomes inactive.
 #[derive(Debug, Clone, Copy)]
 pub struct ActorDeadline {

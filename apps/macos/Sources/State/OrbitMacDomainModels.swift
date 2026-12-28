@@ -247,7 +247,7 @@ public struct OrbitSideQuestionTraceStep: Identifiable, Equatable, Sendable {
 }
 
 /// Lightweight Equatable active-subagent projection cached on `OrbitMacAppStore` so floating
-/// overlays (`OrbitMacSubagentCrewMiniDock`) never observe `fleet.hostDetailsById` directly.
+/// overlays never observe `fleet.hostDetailsById` directly.
 public struct OrbitActiveSubagentMiniSummary: Equatable, Identifiable, Sendable {
     public let id: String
     public let hostId: String

@@ -12,8 +12,6 @@ import uniffi.orbit_ffi_uniffi.FfiConnectionState
 import uniffi.orbit_ffi_uniffi.FfiHostCard
 import uniffi.orbit_ffi_uniffi.FfiPendingPlanApproval
 import uniffi.orbit_ffi_uniffi.FfiProviderKind
-import uniffi.orbit_ffi_uniffi.FfiPushPreferences
-import uniffi.orbit_ffi_uniffi.FfiReasoningEffort
 import uniffi.orbit_ffi_uniffi.FfiRewindAgentResult
 import uniffi.orbit_ffi_uniffi.FfiRewindPreview
 import uniffi.orbit_ffi_uniffi.FfiSessionMode
@@ -26,8 +24,6 @@ import uniffi.orbit_ffi_uniffi.GuardianRiskLevel
 import uniffi.orbit_ffi_uniffi.GuardianDecision
 import uniffi.orbit_ffi_uniffi.PlanApprovalAction
 import uniffi.orbit_ffi_uniffi.ProviderKind
-import uniffi.orbit_ffi_uniffi.PushPreferences
-import uniffi.orbit_ffi_uniffi.ReasoningEffort
 import uniffi.orbit_ffi_uniffi.SessionMode
 
 /**

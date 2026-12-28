@@ -143,7 +143,6 @@ import uniffi.orbit_ffi_uniffi.FfiTimelineItem
 import uniffi.orbit_ffi_uniffi.FfiToolCallDetail
 import uniffi.orbit_ffi_uniffi.FfiToolStepDescriptor
 import uniffi.orbit_ffi_uniffi.FfiUsageInsightsSnapshot
-import uniffi.orbit_ffi_uniffi.FfiWorkspaceFile
 import uniffi.orbit_ffi_uniffi.GitConflictFile
 import uniffi.orbit_ffi_uniffi.GitConflictResolution
 import uniffi.orbit_ffi_uniffi.GitPrStatus
@@ -156,9 +155,7 @@ import uniffi.orbit_ffi_uniffi.MobileCoreListener
 import uniffi.orbit_ffi_uniffi.MonitorKind
 import uniffi.orbit_ffi_uniffi.OrbitMobileCore
 import uniffi.orbit_ffi_uniffi.PermissionRuleRecord
-import uniffi.orbit_ffi_uniffi.PersonalRouterConfig
 import uniffi.orbit_ffi_uniffi.PlanApprovalAction
-import uniffi.orbit_ffi_uniffi.PushPreferences
 import uniffi.orbit_ffi_uniffi.RouterHostCapabilities
 import uniffi.orbit_ffi_uniffi.RouterStatusSnapshot
 import uniffi.orbit_ffi_uniffi.SearchMessagesRequest
@@ -167,7 +164,6 @@ import uniffi.orbit_ffi_uniffi.StartDagWorkflowRequest
 import uniffi.orbit_ffi_uniffi.StartGoalRunRequest
 import uniffi.orbit_ffi_uniffi.StartMonitorWatchRequest
 import uniffi.orbit_ffi_uniffi.TimerCondition
-import uniffi.orbit_ffi_uniffi.UpdatePushPreferencesRequest
 import uniffi.orbit_ffi_uniffi.UpsertPermissionRuleInput
 import uniffi.orbit_ffi_uniffi.defaultEffortDescription
 import uniffi.orbit_ffi_uniffi.fallbackProviderCatalog

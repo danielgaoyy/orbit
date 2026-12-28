@@ -1,6 +1,5 @@
 import {
   AgentCardDto,
-  AgentWaitingSummaryDto,
   SessionBackgroundTaskDto,
   SessionSubagentEntryDto
 } from '../../model/OrbitTypes';

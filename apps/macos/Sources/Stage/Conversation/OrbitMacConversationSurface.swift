@@ -199,6 +199,9 @@ struct OrbitMacStreamConversationSurface<StreamContent: View, EmptyOverlay: View
                                             controller.visibleTurnWindow = nextWindow
                                         }
                                     },
+                                    onTopSafeAreaInsetChanged: { topInset in
+                                        controller.updateTopSafeAreaInset(topInset)
+                                    },
                                     onFallbackScrollToTurn: { key in
                                         withAnimation(.easeOut(duration: 0.2)) {
                                             proxy.scrollTo(key, anchor: .top)
@@ -228,6 +231,13 @@ struct OrbitMacStreamConversationSurface<StreamContent: View, EmptyOverlay: View
                         }
                         .orbitGlassScrollEdgeEffect(.top)
                     }
+
+                    OrbitMacStageTopFadeMaskOverlay(
+                        controller: controller,
+                        canvasColor: palette.canvas,
+                        compactMode: true,
+                        fadeHeightOverride: topPadding
+                    )
 
                     OrbitMacStageBottomFadeMaskOverlay(
                         controller: controller,

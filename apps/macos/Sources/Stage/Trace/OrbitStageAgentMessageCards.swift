@@ -80,10 +80,12 @@ struct OrbitMacInlineAgentMessageCard: View {
                             Text(resolvedTitle)
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(palette.fgPrimary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 1.5)
                                 .background(palette.subtleFill, in: Capsule())
-                                .fixedSize()
+                                .layoutPriority(1)
 
                             if let delivery = deliveryStatus, delivery == .queued || delivery == .dropped {
                                 Text(delivery == .dropped ? OrbitL10n.tr("Dropped") : OrbitL10n.tr("Queued"))

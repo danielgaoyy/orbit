@@ -46,14 +46,19 @@ struct OrbitMacCompactionMilestoneRow: View {
                 }
                 Text(titleText)
                     .font(.system(size: 12, weight: .medium))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                 if let meta = parsed.meta, !meta.isEmpty {
                     Text("(from \(meta))")
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(palette.fgFaint)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                 }
             }
             .foregroundStyle(palette.fgMuted)
-            .fixedSize()
+            .fixedSize(horizontal: false, vertical: true)
+            .layoutPriority(1)
             Rectangle()
                 .fill(palette.hairline)
                 .frame(height: 0.5)
@@ -96,6 +101,8 @@ struct OrbitMacAccountSwitchMilestoneRow: View {
                     .font(.system(size: 11, weight: .medium))
                 Text(labelText)
                     .font(.system(size: 12, weight: .medium))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
             }
             .foregroundStyle(palette.fgMuted)
             .padding(.horizontal, 10)
@@ -105,7 +112,8 @@ struct OrbitMacAccountSwitchMilestoneRow: View {
                 Capsule()
                     .strokeBorder(palette.hairline, lineWidth: 0.5)
             )
-            .fixedSize()
+            .fixedSize(horizontal: false, vertical: true)
+            .layoutPriority(1)
             Rectangle()
                 .fill(palette.hairline)
                 .frame(height: 0.5)

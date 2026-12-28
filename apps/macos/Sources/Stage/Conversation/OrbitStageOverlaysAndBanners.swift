@@ -34,6 +34,82 @@ struct OrbitMacStageTopPaginationOverlay: View {
     }
 }
 
+/// Pure layout metrics for the Stage top scroll veil so scrolled bubbles and prose dissolve
+/// smoothly into `canvasColor` before reaching the unified floating Liquid Glass toolbar
+/// (`titleBreadcrumb`, `toggleOverview`, `conversationActions`) while keeping resting Turn 0
+/// crisp below `.padding(.top, 20)` and clearing the far-right overlay vertical scrollbar.
+struct OrbitMacStageTopFadeMetrics: Equatable {
+    static let scrollbarClearance: CGFloat = OrbitMacStageBottomFadeMetrics.scrollbarClearance
+    static let defaultFadeHeight: CGFloat = 20
+    static let compactFadeHeight: CGFloat = 14
+
+    let solidBackingHeight: CGFloat
+    let fadeHeight: CGFloat
+    let trailingInset: CGFloat
+
+    static func resolve(
+        topSafeAreaInset: CGFloat,
+        fadeHeight: CGFloat = defaultFadeHeight,
+        overviewReserveWidth: CGFloat
+    ) -> OrbitMacStageTopFadeMetrics {
+        let clampedTop = topSafeAreaInset.isFinite ? max(0, topSafeAreaInset) : 0
+        let clampedFade = fadeHeight.isFinite ? max(0, fadeHeight) : 0
+        let clampedOverview = overviewReserveWidth.isFinite ? max(0, overviewReserveWidth) : 0
+        return OrbitMacStageTopFadeMetrics(
+            solidBackingHeight: clampedTop,
+            fadeHeight: clampedFade,
+            trailingInset: max(scrollbarClearance, clampedOverview)
+        )
+    }
+}
+
+/// Non-hit-testing top scroll veil mirroring `OrbitMacStageBottomFadeMaskOverlay`: paints solid
+/// `canvasColor` across the unified toolbar safe area (`y = 0 .. safeAreaInsets.top`) so scrolled
+/// user prompt bubbles and prose never collide with or bleed behind floating Liquid Glass toolbar
+/// pills, followed by a soft downward feather matching the scroll-top resting margin while
+/// sparing the right-edge vertical scrollbar and any docked Overview panel.
+struct OrbitMacStageTopFadeMaskOverlay: View {
+    @Bindable var controller: OrbitMacStageConversationController
+    let canvasColor: Color
+    var compactMode: Bool = false
+    var fadeHeightOverride: CGFloat? = nil
+
+    var body: some View {
+        let metrics = OrbitMacStageTopFadeMetrics.resolve(
+            topSafeAreaInset: controller.topSafeAreaInset,
+            fadeHeight: fadeHeightOverride ?? (
+                compactMode
+                    ? OrbitMacStageTopFadeMetrics.compactFadeHeight
+                    : OrbitMacStageTopFadeMetrics.defaultFadeHeight
+            ),
+            overviewReserveWidth: compactMode ? 0 : controller.overviewReserveWidth
+        )
+        VStack(alignment: .leading, spacing: 0) {
+            if metrics.solidBackingHeight > 0 {
+                canvasColor
+                    .frame(height: metrics.solidBackingHeight)
+            }
+            if metrics.fadeHeight > 0 {
+                LinearGradient(
+                    stops: [
+                        .init(color: canvasColor, location: 0.0),
+                        .init(color: canvasColor.opacity(0.92), location: 0.18),
+                        .init(color: canvasColor.opacity(0.55), location: 0.52),
+                        .init(color: canvasColor.opacity(0.0), location: 1.0),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: metrics.fadeHeight)
+                .padding(.trailing, metrics.trailingInset)
+            }
+            Spacer(minLength: 0)
+        }
+        .ignoresSafeArea(edges: metrics.solidBackingHeight > 0 ? .top : [])
+        .allowsHitTesting(false)
+    }
+}
+
 /// Pure layout metrics for the Stage bottom scroll veil so the feather meets the topmost visible
 /// Composer / Plan / Decision rim cleanly with zero gap while clearing the macOS vertical scrollbar
 /// and any docked Overview panel on the trailing edge.

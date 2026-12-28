@@ -112926,6 +112926,314 @@
         }
       }
     },
+    "composer.placeholder": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ask anything, @ to mention, / for actions"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メッセージを入力（@ で参照、/ でアクション）"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "输入任意内容，@ 引用上下文，/ 执行指令"
+          }
+        }
+      }
+    },
+    "composer.placeholderAwaitingApproval": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Queue a follow-up while awaiting approval…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "承認待ちの間に入力するとキューに追加されます…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等待审批期间可先输入，消息将自动排队…"
+          }
+        }
+      }
+    },
+    "composer.placeholderBtw": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ask a side question…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "サイド質問を入力…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "输入侧栏速问…"
+          }
+        }
+      }
+    },
+    "composer.placeholderCompact": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Optional focus to preserve… (Enter to compact now)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "任意：残したい要点…（Enter で今すぐ圧縮）"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可选：输入需保留的重点…（按 Enter 立即压缩）"
+          }
+        }
+      }
+    },
+    "composer.placeholderFollowUp": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ask a follow-up, @ to mention, / for actions"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "続けて入力（@ で参照、/ でアクション）"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "继续提问，@ 引用上下文，/ 执行指令"
+          }
+        }
+      }
+    },
+    "composer.placeholderGoal": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Describe the goal…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "目標を入力…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "描述目标…"
+          }
+        }
+      }
+    },
+    "composer.placeholderOrbit": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Describe the task to orchestrate across agents…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "複数エージェントで連携するタスクを入力…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "描述需要多代理协作完成的任务…"
+          }
+        }
+      }
+    },
+    "composer.placeholderOrbitAdvisor": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ask for an independent review or second opinion…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "別モデルからのセカンドオピニオンや監査内容を入力…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "输入需要独立审查或参考意见的问题…"
+          }
+        }
+      }
+    },
+    "composer.placeholderOrbitCommittee": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Describe the feature or design for committee planning…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "複数モデルで協議・設計したい機能を入力…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "描述需要多模型协同规划的方案或功能…"
+          }
+        }
+      }
+    },
+    "composer.placeholderOrbitHandoff": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Describe the task to hand off to a specialist…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "専門エージェントへ引き継ぐタスクを入力…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "描述要交接给专职代理的任务…"
+          }
+        }
+      }
+    },
+    "composer.placeholderPlan": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Describe what you want to plan…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "計画したい内容を入力…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "描述要规划的需求…"
+          }
+        }
+      }
+    },
+    "composer.placeholderReview": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Optional review focus… (Enter to review working tree)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "任意：レビュー観点…（Enter で作業ツリーをレビュー）"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可选：输入审查重点…（按 Enter 审查工作区变更）"
+          }
+        }
+      }
+    },
+    "composer.placeholderRunning": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ask a follow-up, or {shortcut} to steer…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "続けて入力、または {shortcut} で今すぐ指示…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "继续提问，或按 {shortcut} 立即引导…"
+          }
+        }
+      }
+    },
+    "composer.placeholderRunningSteer": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Steer running agent, or {shortcut} to queue…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "実行中のエージェントへ指示、または {shortcut} でキューに追加…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "输入内容引导代理，或按 {shortcut} 排队发送…"
+          }
+        }
+      }
+    },
     "composer.profiles": {
       "localizations": {
         "en": {
@@ -115613,6 +115921,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "终端命令"
+          }
+        }
+      }
+    },
+    "personalAgent.placeholder": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tell me what you need—I'll route and follow through…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "何でもそのまま送ってください…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "随时说，想做什么直接发给我…"
           }
         }
       }

@@ -86,6 +86,7 @@ final class OrbitMacStageConversationController {
     var activeVisibleTurnKey: String?
     var visibleTurnWindow: OrbitVisibleTurnWindow?
     var highlightedTurnKey: String?
+    var topSafeAreaInset: CGFloat = 0
     var bottomDockInset: CGFloat = 118
     /// Resting effective reading-column width (`<= stageMaxReadingWidth`) quantized to
     /// `OrbitStageTurnHeightCache.widthBucket` steps, updated ONLY when Stage settles at rest
@@ -141,6 +142,13 @@ final class OrbitMacStageConversationController {
         syncReserveBox.trailingReserve = clamped
         if abs(overviewReserveWidth - clamped) > 0.5 {
             overviewReserveWidth = clamped
+        }
+    }
+
+    func updateTopSafeAreaInset(_ nextInset: CGFloat) {
+        let clamped = nextInset.isFinite ? max(0, nextInset) : 0
+        if abs(topSafeAreaInset - clamped) > 0.5 {
+            topSafeAreaInset = clamped
         }
     }
 

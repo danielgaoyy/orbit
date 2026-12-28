@@ -156,11 +156,13 @@ final class OrbitStageContainerViewController: NSViewController {
     private var lastAppliedOverviewLayout: OrbitOverviewDockLayout? = nil
     private var lastLayoutStageSize: CGSize = .zero
     private var lastLayoutTopInset: CGFloat = -1
+    private var lastMeasuredTopSafeAreaInset: CGFloat = -1
     private var lastMeasuredBottomDockHeight: CGFloat = 0
     private var lastOutlineScopeKey: String = ""
     private var lastOutlineFingerprint: String = ""
     private var isObserving = false
     private var observationGeneration: UInt64 = 0
+    private var pendingTopSafeAreaInset: CGFloat? = nil
     private var pendingDockInsetHeight: CGFloat? = nil
     private var pendingOverviewLayout: OrbitOverviewDockLayout? = nil
     private var overviewTransitionGeneration: UInt64 = 0
@@ -453,8 +455,14 @@ final class OrbitStageContainerViewController: NSViewController {
         workspacePanelHostingView = panelHost
     }
 
+    override func viewWillAppear() {
+        super.viewWillAppear()
+        syncTopSafeAreaInsetIfNeeded(immediate: true)
+    }
+
     override func viewDidAppear() {
         super.viewDidAppear()
+        syncTopSafeAreaInsetIfNeeded(immediate: true)
         syncStageState()
         if !isObserving {
             isObserving = true
@@ -496,6 +504,7 @@ final class OrbitStageContainerViewController: NSViewController {
         super.viewDidLayout()
         let currentSize = view.bounds.size
         let currentTopInset = view.safeAreaInsets.top + 12
+        syncTopSafeAreaInsetIfNeeded()
         if activeSplitTransitionPlan != nil {
             let heightChanged = abs(currentSize.height - lastLayoutStageSize.height) > 1.0
             if heightChanged || (view.window?.inLiveResize == true) {
@@ -853,6 +862,28 @@ final class OrbitStageContainerViewController: NSViewController {
         }
         if outlineRailModel.isVisible != showOutline {
             outlineRailModel.isVisible = showOutline
+        }
+    }
+
+    func syncTopSafeAreaInsetIfNeeded(immediate: Bool = false) {
+        let topSafe = view.safeAreaInsets.top.isFinite ? max(0, view.safeAreaInsets.top) : 0
+        if !immediate, abs(lastMeasuredTopSafeAreaInset - topSafe) <= 0.5 {
+            return
+        }
+        lastMeasuredTopSafeAreaInset = topSafe
+        if immediate {
+            pendingTopSafeAreaInset = nil
+            conversationController.updateTopSafeAreaInset(topSafe)
+            return
+        }
+        let needsSchedule = pendingTopSafeAreaInset == nil
+        pendingTopSafeAreaInset = topSafe
+        if needsSchedule {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let inset = self.pendingTopSafeAreaInset else { return }
+                self.pendingTopSafeAreaInset = nil
+                self.conversationController.updateTopSafeAreaInset(inset)
+            }
         }
     }
 

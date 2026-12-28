@@ -248,6 +248,7 @@ struct OrbitMacTurnWorkedDisclosure: View, Equatable {
                             )
                         )
                         .lineLimit(1)
+                        .truncationMode(.tail)
 
                     if hasFailure {
                         Text(
@@ -260,7 +261,7 @@ struct OrbitMacTurnWorkedDisclosure: View, Equatable {
                         .font(.system(size: 13, weight: .medium).monospacedDigit())
                         .foregroundStyle(palette.danger)
                         .fixedSize()
-                        .layoutPriority(1)
+                        .layoutPriority(2)
                     }
 
                     OrbitMacDisclosureChevron(
@@ -269,6 +270,7 @@ struct OrbitMacTurnWorkedDisclosure: View, Equatable {
                         isHovered: isHeaderHovered,
                         size: 11
                     )
+                    .layoutPriority(2)
                 }
                 .frame(minHeight: 24)
                 .contentShape(Rectangle())
@@ -716,11 +718,12 @@ struct OrbitMacStepGroupDisclosure: View, Equatable {
                                     )
                                 )
                                 .lineLimit(1)
+                                .truncationMode(.tail)
 
                             if isWorkActive, let startedAtMs = liveStartedAtMs {
                                 OrbitMacLiveElapsedLabel(startedAtMs: startedAtMs)
                                     .fixedSize()
-                                    .layoutPriority(1)
+                                    .layoutPriority(2)
                             } else if showFailureBadge {
                                 Text(
                                     "· " + OrbitL10n.fmtKey(
@@ -732,7 +735,7 @@ struct OrbitMacStepGroupDisclosure: View, Equatable {
                                 .font(.system(size: 13, weight: .medium).monospacedDigit())
                                 .foregroundStyle(palette.danger)
                                 .fixedSize()
-                                .layoutPriority(1)
+                                .layoutPriority(2)
                             }
 
                             OrbitMacDisclosureChevron(
@@ -741,6 +744,7 @@ struct OrbitMacStepGroupDisclosure: View, Equatable {
                                 isHovered: isHeaderHovered,
                                 size: 11
                             )
+                            .layoutPriority(2)
                         }
                         .frame(minHeight: 24)
                         .contentShape(Rectangle())

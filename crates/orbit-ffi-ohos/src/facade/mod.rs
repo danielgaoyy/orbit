@@ -95,6 +95,7 @@ mod fleet;
 mod git_terminal;
 #[cfg(test)]
 pub(crate) use git_terminal::validate_ohos_git_discard_path;
+mod links_composer;
 mod memory_cwd_cache;
 mod routing_accounts;
 mod safety;

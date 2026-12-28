@@ -121,6 +121,7 @@ pub mod diagram {
     }
 }
 pub mod export;
+pub mod links;
 #[cfg(feature = "native")]
 pub mod local_daemon;
 #[cfg(feature = "native")]

@@ -11838,6 +11838,84 @@ public func FfiConverterTypeFfiComposerPasteInput_lower(_ value: FfiComposerPast
 }
 
 
+public struct FfiComposerPromptDispatchInput: Equatable, Hashable {
+    public var hasActiveAgent: Bool
+    public var isForegroundRunning: Bool
+    public var isAwaitingPermission: Bool
+    public var hasPendingPermissions: Bool
+    public var hasPendingQuestions: Bool
+    public var supportsServerQueue: Bool
+    public var wantsSteer: Bool
+    public var isVoice: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(hasActiveAgent: Bool = false, isForegroundRunning: Bool = false, isAwaitingPermission: Bool = false, hasPendingPermissions: Bool = false, hasPendingQuestions: Bool = false, supportsServerQueue: Bool = false, wantsSteer: Bool = false, isVoice: Bool = false) {
+        self.hasActiveAgent = hasActiveAgent
+        self.isForegroundRunning = isForegroundRunning
+        self.isAwaitingPermission = isAwaitingPermission
+        self.hasPendingPermissions = hasPendingPermissions
+        self.hasPendingQuestions = hasPendingQuestions
+        self.supportsServerQueue = supportsServerQueue
+        self.wantsSteer = wantsSteer
+        self.isVoice = isVoice
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiComposerPromptDispatchInput: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiComposerPromptDispatchInput: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiComposerPromptDispatchInput {
+        return
+            try FfiComposerPromptDispatchInput(
+                hasActiveAgent: FfiConverterBool.read(from: &buf), 
+                isForegroundRunning: FfiConverterBool.read(from: &buf), 
+                isAwaitingPermission: FfiConverterBool.read(from: &buf), 
+                hasPendingPermissions: FfiConverterBool.read(from: &buf), 
+                hasPendingQuestions: FfiConverterBool.read(from: &buf), 
+                supportsServerQueue: FfiConverterBool.read(from: &buf), 
+                wantsSteer: FfiConverterBool.read(from: &buf), 
+                isVoice: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiComposerPromptDispatchInput, into buf: inout [UInt8]) {
+        FfiConverterBool.write(value.hasActiveAgent, into: &buf)
+        FfiConverterBool.write(value.isForegroundRunning, into: &buf)
+        FfiConverterBool.write(value.isAwaitingPermission, into: &buf)
+        FfiConverterBool.write(value.hasPendingPermissions, into: &buf)
+        FfiConverterBool.write(value.hasPendingQuestions, into: &buf)
+        FfiConverterBool.write(value.supportsServerQueue, into: &buf)
+        FfiConverterBool.write(value.wantsSteer, into: &buf)
+        FfiConverterBool.write(value.isVoice, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiComposerPromptDispatchInput_lift(_ buf: RustBuffer) throws -> FfiComposerPromptDispatchInput {
+    return try FfiConverterTypeFfiComposerPromptDispatchInput.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiComposerPromptDispatchInput_lower(_ value: FfiComposerPromptDispatchInput) -> RustBuffer {
+    return FfiConverterTypeFfiComposerPromptDispatchInput.lower(value)
+}
+
+
 public struct FfiComposerQuoteInput: Equatable, Hashable {
     public var path: String
     public var lineNumber: UInt32?
@@ -15326,6 +15404,68 @@ public func FfiConverterTypeFfiHostDetail_lift(_ buf: RustBuffer) throws -> FfiH
 #endif
 public func FfiConverterTypeFfiHostDetail_lower(_ value: FfiHostDetail) -> RustBuffer {
     return FfiConverterTypeFfiHostDetail.lower(value)
+}
+
+
+public struct FfiInlineArtifactDirective: Equatable, Hashable {
+    public var id: String?
+    public var title: String?
+    public var resourceUri: String?
+    public var index: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(id: String?, title: String?, resourceUri: String?, index: UInt32) {
+        self.id = id
+        self.title = title
+        self.resourceUri = resourceUri
+        self.index = index
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiInlineArtifactDirective: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiInlineArtifactDirective: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiInlineArtifactDirective {
+        return
+            try FfiInlineArtifactDirective(
+                id: FfiConverterOptionString.read(from: &buf), 
+                title: FfiConverterOptionString.read(from: &buf), 
+                resourceUri: FfiConverterOptionString.read(from: &buf), 
+                index: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiInlineArtifactDirective, into buf: inout [UInt8]) {
+        FfiConverterOptionString.write(value.id, into: &buf)
+        FfiConverterOptionString.write(value.title, into: &buf)
+        FfiConverterOptionString.write(value.resourceUri, into: &buf)
+        FfiConverterUInt32.write(value.index, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiInlineArtifactDirective_lift(_ buf: RustBuffer) throws -> FfiInlineArtifactDirective {
+    return try FfiConverterTypeFfiInlineArtifactDirective.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiInlineArtifactDirective_lower(_ value: FfiInlineArtifactDirective) -> RustBuffer {
+    return FfiConverterTypeFfiInlineArtifactDirective.lower(value)
 }
 
 
@@ -19558,10 +19698,11 @@ public struct FfiResolvedModelSelection: Equatable, Hashable {
     public var selectedEffortLabel: String?
     public var thinkingOptions: [FfiThinkingOptionSpec]
     public var supportsFastMode: Bool
+    public var contextWindowLabel: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(provider: FfiProviderKind, catalog: FfiProviderModelCatalog, selectedModelId: String?, selectedModelLabel: String, selectedEffort: FfiReasoningEffort?, selectedEffortLabel: String?, thinkingOptions: [FfiThinkingOptionSpec], supportsFastMode: Bool) {
+    public init(provider: FfiProviderKind, catalog: FfiProviderModelCatalog, selectedModelId: String?, selectedModelLabel: String, selectedEffort: FfiReasoningEffort?, selectedEffortLabel: String?, thinkingOptions: [FfiThinkingOptionSpec], supportsFastMode: Bool, contextWindowLabel: String? = nil) {
         self.provider = provider
         self.catalog = catalog
         self.selectedModelId = selectedModelId
@@ -19570,6 +19711,7 @@ public struct FfiResolvedModelSelection: Equatable, Hashable {
         self.selectedEffortLabel = selectedEffortLabel
         self.thinkingOptions = thinkingOptions
         self.supportsFastMode = supportsFastMode
+        self.contextWindowLabel = contextWindowLabel
     }
 
     
@@ -19595,7 +19737,8 @@ public struct FfiConverterTypeFfiResolvedModelSelection: FfiConverterRustBuffer 
                 selectedEffort: FfiConverterOptionTypeFfiReasoningEffort.read(from: &buf), 
                 selectedEffortLabel: FfiConverterOptionString.read(from: &buf), 
                 thinkingOptions: FfiConverterSequenceTypeFfiThinkingOptionSpec.read(from: &buf), 
-                supportsFastMode: FfiConverterBool.read(from: &buf)
+                supportsFastMode: FfiConverterBool.read(from: &buf), 
+                contextWindowLabel: FfiConverterOptionString.read(from: &buf)
         )
     }
 
@@ -19608,6 +19751,7 @@ public struct FfiConverterTypeFfiResolvedModelSelection: FfiConverterRustBuffer 
         FfiConverterOptionString.write(value.selectedEffortLabel, into: &buf)
         FfiConverterSequenceTypeFfiThinkingOptionSpec.write(value.thinkingOptions, into: &buf)
         FfiConverterBool.write(value.supportsFastMode, into: &buf)
+        FfiConverterOptionString.write(value.contextWindowLabel, into: &buf)
     }
 }
 
@@ -20376,6 +20520,68 @@ public func FfiConverterTypeFfiSandboxPolicy_lift(_ buf: RustBuffer) throws -> F
 #endif
 public func FfiConverterTypeFfiSandboxPolicy_lower(_ value: FfiSandboxPolicy) -> RustBuffer {
     return FfiConverterTypeFfiSandboxPolicy.lower(value)
+}
+
+
+public struct FfiSanitizedComposerDraft: Equatable, Hashable {
+    public var text: String
+    public var originalBytes: UInt32
+    public var sanitizedBytes: UInt32
+    public var truncated: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(text: String, originalBytes: UInt32, sanitizedBytes: UInt32, truncated: Bool) {
+        self.text = text
+        self.originalBytes = originalBytes
+        self.sanitizedBytes = sanitizedBytes
+        self.truncated = truncated
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiSanitizedComposerDraft: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiSanitizedComposerDraft: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiSanitizedComposerDraft {
+        return
+            try FfiSanitizedComposerDraft(
+                text: FfiConverterString.read(from: &buf), 
+                originalBytes: FfiConverterUInt32.read(from: &buf), 
+                sanitizedBytes: FfiConverterUInt32.read(from: &buf), 
+                truncated: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiSanitizedComposerDraft, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.text, into: &buf)
+        FfiConverterUInt32.write(value.originalBytes, into: &buf)
+        FfiConverterUInt32.write(value.sanitizedBytes, into: &buf)
+        FfiConverterBool.write(value.truncated, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiSanitizedComposerDraft_lift(_ buf: RustBuffer) throws -> FfiSanitizedComposerDraft {
+    return try FfiConverterTypeFfiSanitizedComposerDraft.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiSanitizedComposerDraft_lower(_ value: FfiSanitizedComposerDraft) -> RustBuffer {
+    return FfiConverterTypeFfiSanitizedComposerDraft.lower(value)
 }
 
 
@@ -31594,6 +31800,86 @@ public func FfiConverterTypeFfiComposerContextInput_lower(_ value: FfiComposerCo
 
 
 
+public enum FfiComposerPromptDispatchAction: Equatable, Hashable {
+    
+    case sendIdle
+    case steer
+    case enqueueServer
+    case enqueueLocal
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiComposerPromptDispatchAction: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiComposerPromptDispatchAction: FfiConverterRustBuffer {
+    typealias SwiftType = FfiComposerPromptDispatchAction
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiComposerPromptDispatchAction {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .sendIdle
+        
+        case 2: return .steer
+        
+        case 3: return .enqueueServer
+        
+        case 4: return .enqueueLocal
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiComposerPromptDispatchAction, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .sendIdle:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .steer:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .enqueueServer:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .enqueueLocal:
+            writeInt(&buf, Int32(4))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiComposerPromptDispatchAction_lift(_ buf: RustBuffer) throws -> FfiComposerPromptDispatchAction {
+    return try FfiConverterTypeFfiComposerPromptDispatchAction.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiComposerPromptDispatchAction_lower(_ value: FfiComposerPromptDispatchAction) -> RustBuffer {
+    return FfiConverterTypeFfiComposerPromptDispatchAction.lower(value)
+}
+
+
+
+
 public enum FfiConditionalTimerState: Equatable, Hashable {
     
     case armed
@@ -32447,6 +32733,86 @@ public func FfiConverterTypeFfiExternalEditorKind_lift(_ buf: RustBuffer) throws
 #endif
 public func FfiConverterTypeFfiExternalEditorKind_lower(_ value: FfiExternalEditorKind) -> RustBuffer {
     return FfiConverterTypeFfiExternalEditorKind.lower(value)
+}
+
+
+
+
+public enum FfiExternalLinkClassification: Equatable, Hashable {
+    
+    case unsupported
+    case publicWeb
+    case localOrPrivateWeb
+    case nonWebScheme
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiExternalLinkClassification: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiExternalLinkClassification: FfiConverterRustBuffer {
+    typealias SwiftType = FfiExternalLinkClassification
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiExternalLinkClassification {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .unsupported
+        
+        case 2: return .publicWeb
+        
+        case 3: return .localOrPrivateWeb
+        
+        case 4: return .nonWebScheme
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiExternalLinkClassification, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .unsupported:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .publicWeb:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .localOrPrivateWeb:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .nonWebScheme:
+            writeInt(&buf, Int32(4))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiExternalLinkClassification_lift(_ buf: RustBuffer) throws -> FfiExternalLinkClassification {
+    return try FfiConverterTypeFfiExternalLinkClassification.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiExternalLinkClassification_lower(_ value: FfiExternalLinkClassification) -> RustBuffer {
+    return FfiConverterTypeFfiExternalLinkClassification.lower(value)
 }
 
 
@@ -33652,6 +34018,101 @@ public func FfiConverterTypeFfiOrbitError_lift(_ buf: RustBuffer) throws -> FfiO
 public func FfiConverterTypeFfiOrbitError_lower(_ value: FfiOrbitError) -> RustBuffer {
     return FfiConverterTypeFfiOrbitError.lower(value)
 }
+
+
+
+public enum FfiOrbitLinkTarget: Equatable, Hashable {
+    
+    case anchor(fragment: String
+    )
+    case external(url: String
+    )
+    case browser(url: String
+    )
+    case file(rawPath: String, startLine: UInt32?, endLine: UInt32?, column: UInt32?
+    )
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiOrbitLinkTarget: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiOrbitLinkTarget: FfiConverterRustBuffer {
+    typealias SwiftType = FfiOrbitLinkTarget
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiOrbitLinkTarget {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .anchor(fragment: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 2: return .external(url: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 3: return .browser(url: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 4: return .file(rawPath: try FfiConverterString.read(from: &buf), startLine: try FfiConverterOptionUInt32.read(from: &buf), endLine: try FfiConverterOptionUInt32.read(from: &buf), column: try FfiConverterOptionUInt32.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiOrbitLinkTarget, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .anchor(fragment):
+            writeInt(&buf, Int32(1))
+            FfiConverterString.write(fragment, into: &buf)
+            
+        
+        case let .external(url):
+            writeInt(&buf, Int32(2))
+            FfiConverterString.write(url, into: &buf)
+            
+        
+        case let .browser(url):
+            writeInt(&buf, Int32(3))
+            FfiConverterString.write(url, into: &buf)
+            
+        
+        case let .file(rawPath,startLine,endLine,column):
+            writeInt(&buf, Int32(4))
+            FfiConverterString.write(rawPath, into: &buf)
+            FfiConverterOptionUInt32.write(startLine, into: &buf)
+            FfiConverterOptionUInt32.write(endLine, into: &buf)
+            FfiConverterOptionUInt32.write(column, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiOrbitLinkTarget_lift(_ buf: RustBuffer) throws -> FfiOrbitLinkTarget {
+    return try FfiConverterTypeFfiOrbitLinkTarget.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiOrbitLinkTarget_lower(_ value: FfiOrbitLinkTarget) -> RustBuffer {
+    return FfiConverterTypeFfiOrbitLinkTarget.lower(value)
+}
+
 
 
 
@@ -41411,6 +41872,30 @@ fileprivate struct FfiConverterOptionTypeFfiMemoryStatus: FfiConverterRustBuffer
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeFfiOrbitLinkTarget: FfiConverterRustBuffer {
+    typealias SwiftType = FfiOrbitLinkTarget?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiOrbitLinkTarget.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiOrbitLinkTarget.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeFfiProviderKind: FfiConverterRustBuffer {
     typealias SwiftType = FfiProviderKind?
 
@@ -42931,6 +43416,31 @@ fileprivate struct FfiConverterSequenceTypeFfiHostCard: FfiConverterRustBuffer {
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeFfiHostCard.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiInlineArtifactDirective: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiInlineArtifactDirective]
+
+    public static func write(_ value: [FfiInlineArtifactDirective], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiInlineArtifactDirective.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiInlineArtifactDirective] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiInlineArtifactDirective]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiInlineArtifactDirective.read(from: &buf))
         }
         return seq
     }
@@ -45639,6 +46149,14 @@ public func canonicalSideQuestionScopeKey(hostId: String, agentId: String?, cwd:
     )
 })
 }
+public func classifyExternalLink(rawUrl: String) -> FfiExternalLinkClassification  {
+    return try!  FfiConverterTypeFfiExternalLinkClassification_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_func_classify_external_link(
+        FfiConverterString.lower(rawUrl),uniffiCallStatus
+    )
+})
+}
 public func collectOverviewSideQuestionEntries(threads: [FfiOverviewSideQuestionThreadInput]) -> FfiOverviewSideQuestionSummary  {
     return try!  FfiConverterTypeFfiOverviewSideQuestionSummary_lift(try! rustCall() {
         uniffiCallStatus in
@@ -45672,12 +46190,29 @@ public func disambiguateFilePaths(paths: [String]) -> [String]  {
     )
 })
 }
+public func estimateContextWindowLabel(provider: FfiProviderKind, modelId: String?) -> String?  {
+    return try!  FfiConverterOptionString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_func_estimate_context_window_label(
+        FfiConverterTypeFfiProviderKind_lower(provider),
+        FfiConverterOptionString.lower(modelId),uniffiCallStatus
+    )
+})
+}
 public func extractGoalCriteriaFromPlanMarkdown(markdown: String, maxItems: UInt32) -> [String]  {
     return try!  FfiConverterSequenceString.lift(try! rustCall() {
         uniffiCallStatus in
     uniffi_orbit_ffi_uniffi_fn_func_extract_goal_criteria_from_plan_markdown(
         FfiConverterString.lower(markdown),
         FfiConverterUInt32.lower(maxItems),uniffiCallStatus
+    )
+})
+}
+public func extractInlineArtifactDirectives(markdown: String) -> [FfiInlineArtifactDirective]  {
+    return try!  FfiConverterSequenceTypeFfiInlineArtifactDirective.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_func_extract_inline_artifact_directives(
+        FfiConverterString.lower(markdown),uniffiCallStatus
     )
 })
 }
@@ -45749,6 +46284,14 @@ public func isPotentiallyDestructiveShellSnippet(command: String) -> Bool  {
     )
 })
 }
+public func isValidHttpsReferenceUrl(rawUrl: String) -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_func_is_valid_https_reference_url(
+        FfiConverterString.lower(rawUrl),uniffiCallStatus
+    )
+})
+}
 /**
  * Marks the calling persistent `>= 2 MiB`-stack worker thread (e.g. an Apple `OrbitCoreExecutor`
  * lane thread) so `OrbitAppCore::run_mobile_rpc` executes directly in-place with zero per-call
@@ -45785,12 +46328,28 @@ public func parseNotificationActionToken(raw: String) -> FfiParsedNotificationAc
     )
 })
 }
+public func parseOrbitLinkTarget(rawHref: String) -> FfiOrbitLinkTarget?  {
+    return try!  FfiConverterOptionTypeFfiOrbitLinkTarget.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_func_parse_orbit_link_target(
+        FfiConverterString.lower(rawHref),uniffiCallStatus
+    )
+})
+}
 public func parseQuotaWindowLabel(provider: String, rawLabel: String) -> FfiParsedQuotaWindowLabel  {
     return try!  FfiConverterTypeFfiParsedQuotaWindowLabel_lift(try! rustCall() {
         uniffiCallStatus in
     uniffi_orbit_ffi_uniffi_fn_func_parse_quota_window_label(
         FfiConverterString.lower(provider),
         FfiConverterString.lower(rawLabel),uniffiCallStatus
+    )
+})
+}
+public func resolveComposerPromptDispatch(input: FfiComposerPromptDispatchInput) -> FfiComposerPromptDispatchAction  {
+    return try!  FfiConverterTypeFfiComposerPromptDispatchAction_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_func_resolve_composer_prompt_dispatch(
+        FfiConverterTypeFfiComposerPromptDispatchInput_lower(input),uniffiCallStatus
     )
 })
 }
@@ -45820,6 +46379,15 @@ public func resolveSupportedEffortForModel(spec: FfiProviderModelSpec?, desired:
         FfiConverterOptionTypeFfiProviderModelSpec.lower(spec),
         FfiConverterOptionTypeFfiReasoningEffort.lower(desired),
         FfiConverterOptionTypeFfiReasoningEffort.lower(catalogDefault),uniffiCallStatus
+    )
+})
+}
+public func sanitizeComposerDraftUtf8(rawText: String, maxBytes: UInt32) -> FfiSanitizedComposerDraft  {
+    return try!  FfiConverterTypeFfiSanitizedComposerDraft_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_func_sanitize_composer_draft_utf8(
+        FfiConverterString.lower(rawText),
+        FfiConverterUInt32.lower(maxBytes),uniffiCallStatus
     )
 })
 }
@@ -45873,6 +46441,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_orbit_ffi_uniffi_checksum_func_canonical_side_question_scope_key() != 57090) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_orbit_ffi_uniffi_checksum_func_classify_external_link() != 20307) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_orbit_ffi_uniffi_checksum_func_collect_overview_side_question_entries() != 58409) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -45885,7 +46456,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_orbit_ffi_uniffi_checksum_func_disambiguate_file_paths() != 51031) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_orbit_ffi_uniffi_checksum_func_estimate_context_window_label() != 58140) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_orbit_ffi_uniffi_checksum_func_extract_goal_criteria_from_plan_markdown() != 9661) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_func_extract_inline_artifact_directives() != 45912) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_func_extract_plan_approval_from_text_or_json() != 56831) {
@@ -45912,6 +46489,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_orbit_ffi_uniffi_checksum_func_is_potentially_destructive_shell_snippet() != 57934) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_orbit_ffi_uniffi_checksum_func_is_valid_https_reference_url() != 36712) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_orbit_ffi_uniffi_checksum_func_orbit_mark_current_thread_large_stack() != 5872) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -45924,7 +46504,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_orbit_ffi_uniffi_checksum_func_parse_notification_action_token() != 48179) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_orbit_ffi_uniffi_checksum_func_parse_orbit_link_target() != 9047) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_orbit_ffi_uniffi_checksum_func_parse_quota_window_label() != 9009) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_func_resolve_composer_prompt_dispatch() != 38543) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_func_resolve_notification_actions_mode() != 14065) {
@@ -45934,6 +46520,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_func_resolve_supported_effort_for_model() != 151) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_func_sanitize_composer_draft_utf8() != 48872) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_func_sanitize_notification_text() != 40460) {

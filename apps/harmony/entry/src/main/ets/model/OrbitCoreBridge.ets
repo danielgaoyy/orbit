@@ -2152,4 +2152,32 @@ export class OrbitCoreBridge
   public collectOverviewSideQuestionEntriesJson(threadsJson: string): string {
     return this.core.collectOverviewSideQuestionEntriesJson(threadsJson);
   }
+
+  public classifyExternalLink(rawUrl: string): string {
+    return this.core.classifyExternalLink(rawUrl);
+  }
+
+  public isValidHttpsReferenceUrl(rawUrl: string): boolean {
+    return this.core.isValidHttpsReferenceUrl(rawUrl);
+  }
+
+  public parseOrbitLinkTargetJson(rawHref: string): string | null {
+    return this.core.parseOrbitLinkTargetJson(rawHref);
+  }
+
+  public extractInlineArtifactDirectivesJson(markdown: string): string {
+    return this.core.extractInlineArtifactDirectivesJson(markdown);
+  }
+
+  public resolveComposerPromptDispatchJson(reqJson: string): string {
+    return this.core.resolveComposerPromptDispatchJson(reqJson);
+  }
+
+  public sanitizeComposerDraftUtf8Json(rawText: string, maxBytes: number): string {
+    return this.core.sanitizeComposerDraftUtf8Json(rawText, maxBytes);
+  }
+
+  public estimateContextWindowLabel(provider: string, modelId: string | null = null): string | null {
+    return this.core.estimateContextWindowLabel(provider, modelId);
+  }
 }

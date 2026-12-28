@@ -1031,6 +1031,60 @@ pub struct ResolvedModelSelectionView {
     pub thinking_options: Vec<ThinkingOptionSpec>,
     #[serde(default)]
     pub supports_fast_mode: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window_label: Option<String>,
+}
+
+/// Compact context window badge label aligned with `orbit-daemon::usage::pricing_for_model`
+/// and Desktop `model-metadata.ts::estimateContextWindowLabel` (`200K`, `272K`, `400K`, `1M`, etc.).
+pub fn estimate_context_window_label(
+    provider: ProviderKind,
+    model_id: Option<&str>,
+) -> Option<&'static str> {
+    if provider == ProviderKind::Acp {
+        return None;
+    }
+    let m = model_id.unwrap_or("").trim().to_ascii_lowercase();
+    let is_1m = m.contains("1m") || m.contains("[1m]");
+
+    if m.contains("opus") || m.contains("sonnet") {
+        return Some(if is_1m { "1M" } else { "200K" });
+    }
+    if m.contains("haiku") {
+        return Some("200K");
+    }
+    if m.contains("gpt-5") && (m.contains("mini") || m.contains("nano")) {
+        return Some("400K");
+    }
+    if m.contains("gpt-5") || m.contains("codex") {
+        return Some("272K");
+    }
+    if m.contains("o4-mini") || m.contains("o3") {
+        return Some("200K");
+    }
+    if m.contains("gpt-4.1") {
+        return Some("1M");
+    }
+    if m.contains("gpt-4o") {
+        return Some("128K");
+    }
+    if m.contains("gemini") {
+        return Some("1M");
+    }
+    if m.contains("deepseek") {
+        return Some("128K");
+    }
+    if m.contains("kimi") || m.contains("moonshot") || m.contains("qwen") {
+        return Some("256K");
+    }
+
+    match provider {
+        ProviderKind::ClaudeCode => Some("200K"),
+        ProviderKind::Codex => Some("272K"),
+        ProviderKind::Antigravity | ProviderKind::GeminiCli => Some("1M"),
+        ProviderKind::Kimi => Some("256K"),
+        _ => None,
+    }
 }
 
 pub fn resolve_model_selection(
@@ -1071,6 +1125,9 @@ pub fn resolve_model_selection(
         .map(|s| s.thinking_options.clone())
         .unwrap_or_default();
     let supports_fast_mode = active_spec.is_some_and(|s| s.supports_fast_mode);
+    let context_window_label =
+        estimate_context_window_label(provider, selected_model_id.as_deref())
+            .map(ToString::to_string);
 
     ResolvedModelSelectionView {
         provider,
@@ -1081,6 +1138,7 @@ pub fn resolve_model_selection(
         selected_effort_label,
         thinking_options,
         supports_fast_mode,
+        context_window_label,
     }
 }
 
@@ -1637,6 +1695,22 @@ mod tests {
                 Some(ProviderKind::Dsh)
             ),
             "DeepSeek V4.1 Flash 1214"
+        );
+        assert_eq!(
+            estimate_context_window_label(ProviderKind::ClaudeCode, Some("claude-opus-4-6-1m")),
+            Some("1M")
+        );
+        assert_eq!(
+            estimate_context_window_label(ProviderKind::ClaudeCode, Some("claude-sonnet-4-6")),
+            Some("200K")
+        );
+        assert_eq!(
+            estimate_context_window_label(ProviderKind::Codex, Some("gpt-5.4")),
+            Some("272K")
+        );
+        assert_eq!(
+            estimate_context_window_label(ProviderKind::Acp, Some("any-model")),
+            None
         );
     }
 }

@@ -3,6 +3,7 @@ pub mod composer;
 pub mod core;
 pub mod fleet_stage;
 pub mod git_files_terminal;
+pub mod links_composer;
 pub mod pr5_tools;
 pub mod pr6_settings;
 pub mod routing_accounts;

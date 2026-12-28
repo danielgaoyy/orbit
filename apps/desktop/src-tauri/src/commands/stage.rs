@@ -11,7 +11,8 @@ use orbit_client_core::app_core::{
 use orbit_client_core::catalog::ResolvedModelSelectionView;
 use orbit_client_core::composer::{
     ClientPlatform, CommandCatalogQuery, ComposePromptRequest, ComposedPromptView,
-    MentionCandidateView, ResolveSlashInputRequest, ResolvedSlashPlanView,
+    ComposerPromptDispatchAction, ComposerPromptDispatchInput, MentionCandidateView,
+    ResolveSlashInputRequest, ResolvedSlashPlanView, SanitizedComposerDraftView,
     SlashCommandDescriptorView, SlashCommandView, suggest_verify_command_from_workspace_files,
 };
 use orbit_client_core::contract::{
@@ -22,6 +23,9 @@ use orbit_client_core::contract::{
 use orbit_client_core::desktop_ops::{list_local_workspace_files, resolve_user_home};
 use orbit_client_core::export::{
     ExportOptions, ExportedTranscript, ExtractedCodeBlock, write_file_atomically,
+};
+use orbit_client_core::links::{
+    ExternalLinkClassification, InlineArtifactDirectiveView, OrbitLinkTargetView,
 };
 use orbit_client_core::render::parse_markdown_blocks;
 use orbit_client_core::side_question::{
@@ -114,6 +118,27 @@ core_blocking! {
         threads: Vec<OverviewSideQuestionThreadInput>
     ) -> OverviewSideQuestionSummaryView
         => |_c| orbit_client_core::side_question::collect_overview_side_question_entries(&threads);
+    classify_external_link(raw_url: String) -> ExternalLinkClassification
+        => |_c| orbit_client_core::links::classify_external_link(&raw_url);
+    is_valid_https_reference_url(raw_url: String) -> bool
+        => |_c| orbit_client_core::links::is_valid_https_reference_url(&raw_url);
+    parse_orbit_link_target(raw_href: String) -> Option<OrbitLinkTargetView>
+        => |_c| orbit_client_core::links::parse_orbit_link_target(&raw_href);
+    extract_inline_artifact_directives(markdown: String) -> Vec<InlineArtifactDirectiveView>
+        => |_c| orbit_client_core::links::extract_inline_artifact_directives(&markdown);
+    resolve_composer_prompt_dispatch(req: ComposerPromptDispatchInput) -> ComposerPromptDispatchAction
+        => |_c| orbit_client_core::composer::resolve_composer_prompt_dispatch(&req);
+    sanitize_composer_draft_utf8(raw_text: String, max_bytes: Option<u32>) -> SanitizedComposerDraftView
+        => |_c| orbit_client_core::composer::sanitize_composer_draft_utf8(
+            &raw_text,
+            max_bytes.unwrap_or(0) as usize,
+        );
+    estimate_context_window_label(provider: ProviderKind, model_id: Option<String>) -> Option<String>
+        => |_c| orbit_client_core::catalog::estimate_context_window_label(
+            provider,
+            model_id.as_deref(),
+        )
+        .map(ToString::to_string);
     mark_agent_seen(host_id: String, agent_id: String, seq: u64) -> ()
         => |c| c.mark_agent_seen(&host_id, &agent_id, seq);
     mark_agent_unread(host_id: String, agent_id: String) -> ()

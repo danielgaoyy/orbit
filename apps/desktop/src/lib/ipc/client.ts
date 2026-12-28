@@ -271,6 +271,37 @@ export const orbitIpc = {
       { entries: [], any_streaming: false },
       { threads },
     ),
+  classifyExternalLink: (rawUrl: string): Promise<T.ExternalLinkClassification> =>
+    invokeOrFallback("classify_external_link", "unsupported", { rawUrl }),
+  isValidHttpsReferenceUrl: (rawUrl: string): Promise<boolean> =>
+    invokeOrFallback("is_valid_https_reference_url", false, { rawUrl }),
+  parseOrbitLinkTarget: (rawHref: string): Promise<T.OrbitLinkTargetView | null> =>
+    invokeOrFallback("parse_orbit_link_target", null, { rawHref }),
+  extractInlineArtifactDirectives: (
+    markdown: string,
+  ): Promise<T.InlineArtifactDirectiveView[]> =>
+    invokeOrFallback("extract_inline_artifact_directives", [], { markdown }),
+  resolveComposerPromptDispatch: (
+    req: T.ComposerPromptDispatchInput,
+  ): Promise<T.ComposerPromptDispatchAction> =>
+    invokeOrFallback("resolve_composer_prompt_dispatch", "send_idle", { req }),
+  sanitizeComposerDraftUtf8: (
+    rawText: string,
+    maxBytes?: number | null,
+  ): Promise<T.SanitizedComposerDraftView> =>
+    invokeOrFallback(
+      "sanitize_composer_draft_utf8",
+      { text: rawText, original_bytes: rawText.length, sanitized_bytes: rawText.length, truncated: false },
+      { rawText, maxBytes: maxBytes ?? null },
+    ),
+  estimateContextWindowLabel: (
+    provider: T.ProviderKind,
+    modelId?: string | null,
+  ): Promise<string | null> =>
+    invokeOrFallback("estimate_context_window_label", null, {
+      provider,
+      modelId: modelId ?? null,
+    }),
   resolveSlashInput: (req: T.ResolveSlashInputRequest): Promise<T.ResolvedSlashPlanView> =>
     invokeOrFallback<T.ResolvedSlashPlanView>(
       "resolve_slash_input",

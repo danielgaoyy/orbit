@@ -727,6 +727,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_func_canonical_side_question_scope_key(
     ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_func_classify_external_link(
+    ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_func_collect_overview_side_question_entries(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_func_default_effort_description(
@@ -735,7 +737,11 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_func_disambiguate_file_paths(
     ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_func_estimate_context_window_label(
+    ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_func_extract_goal_criteria_from_plan_markdown(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_func_extract_inline_artifact_directives(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_func_extract_plan_approval_from_text_or_json(
     ): Int
@@ -753,6 +759,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_func_is_potentially_destructive_shell_snippet(
     ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_func_is_valid_https_reference_url(
+    ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_func_orbit_mark_current_thread_large_stack(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_func_parse_hermes_slot_id(
@@ -761,13 +769,19 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_func_parse_notification_action_token(
     ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_func_parse_orbit_link_target(
+    ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_func_parse_quota_window_label(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_func_resolve_composer_prompt_dispatch(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_func_resolve_notification_actions_mode(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_func_resolve_quota_error_key(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_func_resolve_supported_effort_for_model(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_func_sanitize_composer_draft_utf8(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_func_sanitize_notification_text(
     ): Int
@@ -2091,6 +2105,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_func_canonical_side_question_scope_key(`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,`cwd`: RustBuffer.ByValue,`threadKey`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_func_classify_external_link(`rawUrl`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_func_collect_overview_side_question_entries(`threads`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_func_default_effort_description(`effort`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -2099,7 +2115,11 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_func_disambiguate_file_paths(`paths`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_func_estimate_context_window_label(`provider`: RustBuffer.ByValue,`modelId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_func_extract_goal_criteria_from_plan_markdown(`markdown`: RustBuffer.ByValue,`maxItems`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_func_extract_inline_artifact_directives(`markdown`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_func_extract_plan_approval_from_text_or_json(`toolName`: RustBuffer.ByValue,`argumentsJson`: RustBuffer.ByValue,`fallbackText`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -2117,6 +2137,8 @@ internal object UniffiLib {
     ): Byte
     external fun uniffi_orbit_ffi_uniffi_fn_func_is_potentially_destructive_shell_snippet(`command`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Byte
+    external fun uniffi_orbit_ffi_uniffi_fn_func_is_valid_https_reference_url(`rawUrl`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Byte
     external fun uniffi_orbit_ffi_uniffi_fn_func_orbit_mark_current_thread_large_stack(uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     external fun uniffi_orbit_ffi_uniffi_fn_func_parse_hermes_slot_id(`slotId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -2125,13 +2147,19 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_func_parse_notification_action_token(`raw`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_func_parse_orbit_link_target(`rawHref`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_func_parse_quota_window_label(`provider`: RustBuffer.ByValue,`rawLabel`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_func_resolve_composer_prompt_dispatch(`input`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_func_resolve_notification_actions_mode(`permissionRequestId`: RustBuffer.ByValue,`isPlanApproval`: Byte,`humanOnly`: Byte,`riskLevel`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_func_resolve_quota_error_key(`rawError`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_func_resolve_supported_effort_for_model(`spec`: RustBuffer.ByValue,`desired`: RustBuffer.ByValue,`catalogDefault`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_func_sanitize_composer_draft_utf8(`rawText`: RustBuffer.ByValue,`maxBytes`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_func_sanitize_notification_text(`raw`: RustBuffer.ByValue,`maxChars`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -2267,6 +2295,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_canonical_side_question_scope_key() and 0xFFFF) != 57090) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_classify_external_link() and 0xFFFF) != 20307) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_collect_overview_side_question_entries() and 0xFFFF) != 58409) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -2279,7 +2310,13 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_disambiguate_file_paths() and 0xFFFF) != 51031) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_estimate_context_window_label() and 0xFFFF) != 58140) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_extract_goal_criteria_from_plan_markdown() and 0xFFFF) != 9661) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_extract_inline_artifact_directives() and 0xFFFF) != 45912) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_extract_plan_approval_from_text_or_json() and 0xFFFF) != 56831) {
@@ -2306,6 +2343,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_is_potentially_destructive_shell_snippet() and 0xFFFF) != 57934) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_is_valid_https_reference_url() and 0xFFFF) != 36712) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_orbit_mark_current_thread_large_stack() and 0xFFFF) != 5872) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -2318,7 +2358,13 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_parse_notification_action_token() and 0xFFFF) != 48179) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_parse_orbit_link_target() and 0xFFFF) != 9047) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_parse_quota_window_label() and 0xFFFF) != 9009) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_resolve_composer_prompt_dispatch() and 0xFFFF) != 38543) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_resolve_notification_actions_mode() and 0xFFFF) != 14065) {
@@ -2328,6 +2374,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_resolve_supported_effort_for_model() and 0xFFFF) != 151) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_sanitize_composer_draft_utf8() and 0xFFFF) != 48872) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_sanitize_notification_text() and 0xFFFF) != 40460) {
@@ -13985,6 +14034,74 @@ public object FfiConverterTypeFfiComposerPasteInput: FfiConverterRustBuffer<FfiC
 
 
 
+data class FfiComposerPromptDispatchInput (
+    val `hasActiveAgent`: kotlin.Boolean = false 
+    , 
+    val `isForegroundRunning`: kotlin.Boolean = false 
+    , 
+    val `isAwaitingPermission`: kotlin.Boolean = false 
+    , 
+    val `hasPendingPermissions`: kotlin.Boolean = false 
+    , 
+    val `hasPendingQuestions`: kotlin.Boolean = false 
+    , 
+    val `supportsServerQueue`: kotlin.Boolean = false 
+    , 
+    val `wantsSteer`: kotlin.Boolean = false 
+    , 
+    val `isVoice`: kotlin.Boolean = false 
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiComposerPromptDispatchInput: FfiConverterRustBuffer<FfiComposerPromptDispatchInput> {
+    override fun read(buf: ByteBuffer): FfiComposerPromptDispatchInput {
+        return FfiComposerPromptDispatchInput(
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiComposerPromptDispatchInput) = (
+            FfiConverterBoolean.allocationSize(value.`hasActiveAgent`) +
+            FfiConverterBoolean.allocationSize(value.`isForegroundRunning`) +
+            FfiConverterBoolean.allocationSize(value.`isAwaitingPermission`) +
+            FfiConverterBoolean.allocationSize(value.`hasPendingPermissions`) +
+            FfiConverterBoolean.allocationSize(value.`hasPendingQuestions`) +
+            FfiConverterBoolean.allocationSize(value.`supportsServerQueue`) +
+            FfiConverterBoolean.allocationSize(value.`wantsSteer`) +
+            FfiConverterBoolean.allocationSize(value.`isVoice`)
+    )
+
+    override fun write(value: FfiComposerPromptDispatchInput, buf: ByteBuffer) {
+            FfiConverterBoolean.write(value.`hasActiveAgent`, buf)
+            FfiConverterBoolean.write(value.`isForegroundRunning`, buf)
+            FfiConverterBoolean.write(value.`isAwaitingPermission`, buf)
+            FfiConverterBoolean.write(value.`hasPendingPermissions`, buf)
+            FfiConverterBoolean.write(value.`hasPendingQuestions`, buf)
+            FfiConverterBoolean.write(value.`supportsServerQueue`, buf)
+            FfiConverterBoolean.write(value.`wantsSteer`, buf)
+            FfiConverterBoolean.write(value.`isVoice`, buf)
+    }
+}
+
+
+
 data class FfiComposerQuoteInput (
     val `path`: kotlin.String
     , 
@@ -16927,6 +17044,54 @@ public object FfiConverterTypeFfiHostDetail: FfiConverterRustBuffer<FfiHostDetai
             FfiConverterOptionalString.write(value.`providerReadinessJson`, buf)
             FfiConverterOptionalString.write(value.`cliInstallJobsJson`, buf)
             FfiConverterSequenceTypeFfiManagedSkillRecord.write(value.`managedSkills`, buf)
+    }
+}
+
+
+
+data class FfiInlineArtifactDirective (
+    val `id`: kotlin.String?
+    , 
+    val `title`: kotlin.String?
+    , 
+    val `resourceUri`: kotlin.String?
+    , 
+    val `index`: kotlin.UInt
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiInlineArtifactDirective: FfiConverterRustBuffer<FfiInlineArtifactDirective> {
+    override fun read(buf: ByteBuffer): FfiInlineArtifactDirective {
+        return FfiInlineArtifactDirective(
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterUInt.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiInlineArtifactDirective) = (
+            FfiConverterOptionalString.allocationSize(value.`id`) +
+            FfiConverterOptionalString.allocationSize(value.`title`) +
+            FfiConverterOptionalString.allocationSize(value.`resourceUri`) +
+            FfiConverterUInt.allocationSize(value.`index`)
+    )
+
+    override fun write(value: FfiInlineArtifactDirective, buf: ByteBuffer) {
+            FfiConverterOptionalString.write(value.`id`, buf)
+            FfiConverterOptionalString.write(value.`title`, buf)
+            FfiConverterOptionalString.write(value.`resourceUri`, buf)
+            FfiConverterUInt.write(value.`index`, buf)
     }
 }
 
@@ -20367,6 +20532,8 @@ data class FfiResolvedModelSelection (
     val `thinkingOptions`: List<FfiThinkingOptionSpec>
     , 
     val `supportsFastMode`: kotlin.Boolean
+    , 
+    val `contextWindowLabel`: kotlin.String? = null 
     
 ){
     
@@ -20391,6 +20558,7 @@ public object FfiConverterTypeFfiResolvedModelSelection: FfiConverterRustBuffer<
             FfiConverterOptionalString.read(buf),
             FfiConverterSequenceTypeFfiThinkingOptionSpec.read(buf),
             FfiConverterBoolean.read(buf),
+            FfiConverterOptionalString.read(buf),
         )
     }
 
@@ -20402,7 +20570,8 @@ public object FfiConverterTypeFfiResolvedModelSelection: FfiConverterRustBuffer<
             FfiConverterOptionalTypeFfiReasoningEffort.allocationSize(value.`selectedEffort`) +
             FfiConverterOptionalString.allocationSize(value.`selectedEffortLabel`) +
             FfiConverterSequenceTypeFfiThinkingOptionSpec.allocationSize(value.`thinkingOptions`) +
-            FfiConverterBoolean.allocationSize(value.`supportsFastMode`)
+            FfiConverterBoolean.allocationSize(value.`supportsFastMode`) +
+            FfiConverterOptionalString.allocationSize(value.`contextWindowLabel`)
     )
 
     override fun write(value: FfiResolvedModelSelection, buf: ByteBuffer) {
@@ -20414,6 +20583,7 @@ public object FfiConverterTypeFfiResolvedModelSelection: FfiConverterRustBuffer<
             FfiConverterOptionalString.write(value.`selectedEffortLabel`, buf)
             FfiConverterSequenceTypeFfiThinkingOptionSpec.write(value.`thinkingOptions`, buf)
             FfiConverterBoolean.write(value.`supportsFastMode`, buf)
+            FfiConverterOptionalString.write(value.`contextWindowLabel`, buf)
     }
 }
 
@@ -21059,6 +21229,54 @@ public object FfiConverterTypeFfiSandboxPolicy: FfiConverterRustBuffer<FfiSandbo
             FfiConverterBoolean.write(value.`allowNetwork`, buf)
             FfiConverterSequenceString.write(value.`allowedDomains`, buf)
             FfiConverterSequenceString.write(value.`deniedDomains`, buf)
+    }
+}
+
+
+
+data class FfiSanitizedComposerDraft (
+    val `text`: kotlin.String
+    , 
+    val `originalBytes`: kotlin.UInt
+    , 
+    val `sanitizedBytes`: kotlin.UInt
+    , 
+    val `truncated`: kotlin.Boolean
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiSanitizedComposerDraft: FfiConverterRustBuffer<FfiSanitizedComposerDraft> {
+    override fun read(buf: ByteBuffer): FfiSanitizedComposerDraft {
+        return FfiSanitizedComposerDraft(
+            FfiConverterString.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiSanitizedComposerDraft) = (
+            FfiConverterString.allocationSize(value.`text`) +
+            FfiConverterUInt.allocationSize(value.`originalBytes`) +
+            FfiConverterUInt.allocationSize(value.`sanitizedBytes`) +
+            FfiConverterBoolean.allocationSize(value.`truncated`)
+    )
+
+    override fun write(value: FfiSanitizedComposerDraft, buf: ByteBuffer) {
+            FfiConverterString.write(value.`text`, buf)
+            FfiConverterUInt.write(value.`originalBytes`, buf)
+            FfiConverterUInt.write(value.`sanitizedBytes`, buf)
+            FfiConverterBoolean.write(value.`truncated`, buf)
     }
 }
 
@@ -30094,6 +30312,42 @@ public object FfiConverterTypeFfiComposerContextInput : FfiConverterRustBuffer<F
 
 
 
+enum class FfiComposerPromptDispatchAction {
+    
+    SEND_IDLE,
+    STEER,
+    ENQUEUE_SERVER,
+    ENQUEUE_LOCAL;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiComposerPromptDispatchAction: FfiConverterRustBuffer<FfiComposerPromptDispatchAction> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiComposerPromptDispatchAction.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiComposerPromptDispatchAction) = 4UL
+
+    override fun write(value: FfiComposerPromptDispatchAction, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
 enum class FfiConditionalTimerState {
     
     ARMED,
@@ -30612,6 +30866,42 @@ public object FfiConverterTypeFfiExportFormat: FfiConverterRustBuffer<FfiExportF
     override fun allocationSize(value: FfiExportFormat) = 4UL
 
     override fun write(value: FfiExportFormat, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
+enum class FfiExternalLinkClassification {
+    
+    UNSUPPORTED,
+    PUBLIC_WEB,
+    LOCAL_OR_PRIVATE_WEB,
+    NON_WEB_SCHEME;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiExternalLinkClassification: FfiConverterRustBuffer<FfiExternalLinkClassification> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiExternalLinkClassification.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiExternalLinkClassification) = 4UL
+
+    override fun write(value: FfiExternalLinkClassification, buf: ByteBuffer) {
         buf.putInt(value.ordinal + 1)
     }
 }
@@ -31330,6 +31620,149 @@ public object FfiConverterTypeFfiOrbitError : FfiConverterRustBuffer<FfiOrbitExc
     }
 
 }
+
+
+
+sealed class FfiOrbitLinkTarget {
+    
+    data class Anchor(
+        val `fragment`: kotlin.String) : FfiOrbitLinkTarget()
+        
+    {
+        
+
+        companion object
+    }
+    
+    data class External(
+        val `url`: kotlin.String) : FfiOrbitLinkTarget()
+        
+    {
+        
+
+        companion object
+    }
+    
+    data class Browser(
+        val `url`: kotlin.String) : FfiOrbitLinkTarget()
+        
+    {
+        
+
+        companion object
+    }
+    
+    data class File(
+        val `rawPath`: kotlin.String, 
+        val `startLine`: kotlin.UInt?, 
+        val `endLine`: kotlin.UInt?, 
+        val `column`: kotlin.UInt?) : FfiOrbitLinkTarget()
+        
+    {
+        
+
+        companion object
+    }
+    
+
+    
+
+    
+    
+
+
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiOrbitLinkTarget : FfiConverterRustBuffer<FfiOrbitLinkTarget>{
+    override fun read(buf: ByteBuffer): FfiOrbitLinkTarget {
+        return when(buf.getInt()) {
+            1 -> FfiOrbitLinkTarget.Anchor(
+                FfiConverterString.read(buf),
+                )
+            2 -> FfiOrbitLinkTarget.External(
+                FfiConverterString.read(buf),
+                )
+            3 -> FfiOrbitLinkTarget.Browser(
+                FfiConverterString.read(buf),
+                )
+            4 -> FfiOrbitLinkTarget.File(
+                FfiConverterString.read(buf),
+                FfiConverterOptionalUInt.read(buf),
+                FfiConverterOptionalUInt.read(buf),
+                FfiConverterOptionalUInt.read(buf),
+                )
+            else -> throw RuntimeException("invalid enum value, something is very wrong!!")
+        }
+    }
+
+    override fun allocationSize(value: FfiOrbitLinkTarget): ULong = when(value) {
+        is FfiOrbitLinkTarget.Anchor -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterString.allocationSize(value.`fragment`)
+            )
+        }
+        is FfiOrbitLinkTarget.External -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterString.allocationSize(value.`url`)
+            )
+        }
+        is FfiOrbitLinkTarget.Browser -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterString.allocationSize(value.`url`)
+            )
+        }
+        is FfiOrbitLinkTarget.File -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterString.allocationSize(value.`rawPath`)
+                + FfiConverterOptionalUInt.allocationSize(value.`startLine`)
+                + FfiConverterOptionalUInt.allocationSize(value.`endLine`)
+                + FfiConverterOptionalUInt.allocationSize(value.`column`)
+            )
+        }
+    }
+
+    override fun write(value: FfiOrbitLinkTarget, buf: ByteBuffer) {
+        when(value) {
+            is FfiOrbitLinkTarget.Anchor -> {
+                buf.putInt(1)
+                FfiConverterString.write(value.`fragment`, buf)
+                Unit
+            }
+            is FfiOrbitLinkTarget.External -> {
+                buf.putInt(2)
+                FfiConverterString.write(value.`url`, buf)
+                Unit
+            }
+            is FfiOrbitLinkTarget.Browser -> {
+                buf.putInt(3)
+                FfiConverterString.write(value.`url`, buf)
+                Unit
+            }
+            is FfiOrbitLinkTarget.File -> {
+                buf.putInt(4)
+                FfiConverterString.write(value.`rawPath`, buf)
+                FfiConverterOptionalUInt.write(value.`startLine`, buf)
+                FfiConverterOptionalUInt.write(value.`endLine`, buf)
+                FfiConverterOptionalUInt.write(value.`column`, buf)
+                Unit
+            }
+        }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
+    }
+}
+
+
 
 
 
@@ -37752,6 +38185,38 @@ public object FfiConverterOptionalTypeFfiMemoryStatus: FfiConverterRustBuffer<Ff
 /**
  * @suppress
  */
+public object FfiConverterOptionalTypeFfiOrbitLinkTarget: FfiConverterRustBuffer<FfiOrbitLinkTarget?> {
+    override fun read(buf: ByteBuffer): FfiOrbitLinkTarget? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeFfiOrbitLinkTarget.read(buf)
+    }
+
+    override fun allocationSize(value: FfiOrbitLinkTarget?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeFfiOrbitLinkTarget.allocationSize(value)
+        }
+    }
+
+    override fun write(value: FfiOrbitLinkTarget?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeFfiOrbitLinkTarget.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterOptionalTypeFfiProviderKind: FfiConverterRustBuffer<FfiProviderKind?> {
     override fun read(buf: ByteBuffer): FfiProviderKind? {
         if (buf.get().toInt() == 0) {
@@ -39538,6 +40003,34 @@ public object FfiConverterSequenceTypeFfiHostCard: FfiConverterRustBuffer<List<F
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeFfiHostCard.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiInlineArtifactDirective: FfiConverterRustBuffer<List<FfiInlineArtifactDirective>> {
+    override fun read(buf: ByteBuffer): List<FfiInlineArtifactDirective> {
+        val len = buf.getInt()
+        return List<FfiInlineArtifactDirective>(len) {
+            FfiConverterTypeFfiInlineArtifactDirective.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiInlineArtifactDirective>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiInlineArtifactDirective.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiInlineArtifactDirective>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiInlineArtifactDirective.write(it, buf)
         }
     }
 }
@@ -42594,6 +43087,17 @@ public typealias FfiConverterTypeRfc3339Timestamp = FfiConverterString fun `asse
     )
     }
     
+ fun `classifyExternalLink`(`rawUrl`: kotlin.String): FfiExternalLinkClassification {
+            return FfiConverterTypeFfiExternalLinkClassification.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_func_classify_external_link(
+    
+        
+        FfiConverterString.lower(`rawUrl`),_status)
+}
+    )
+    }
+    
  fun `collectOverviewSideQuestionEntries`(`threads`: List<FfiOverviewSideQuestionThreadInput>): FfiOverviewSideQuestionSummary {
             return FfiConverterTypeFfiOverviewSideQuestionSummary.lift(
     uniffiRustCall() { _status ->
@@ -42639,6 +43143,18 @@ public typealias FfiConverterTypeRfc3339Timestamp = FfiConverterString fun `asse
     )
     }
     
+ fun `estimateContextWindowLabel`(`provider`: FfiProviderKind, `modelId`: kotlin.String?): kotlin.String? {
+            return FfiConverterOptionalString.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_func_estimate_context_window_label(
+    
+        
+        FfiConverterTypeFfiProviderKind.lower(`provider`),
+        FfiConverterOptionalString.lower(`modelId`),_status)
+}
+    )
+    }
+    
  fun `extractGoalCriteriaFromPlanMarkdown`(`markdown`: kotlin.String, `maxItems`: kotlin.UInt): List<kotlin.String> {
             return FfiConverterSequenceString.lift(
     uniffiRustCall() { _status ->
@@ -42647,6 +43163,17 @@ public typealias FfiConverterTypeRfc3339Timestamp = FfiConverterString fun `asse
         
         FfiConverterString.lower(`markdown`),
         FfiConverterUInt.lower(`maxItems`),_status)
+}
+    )
+    }
+    
+ fun `extractInlineArtifactDirectives`(`markdown`: kotlin.String): List<FfiInlineArtifactDirective> {
+            return FfiConverterSequenceTypeFfiInlineArtifactDirective.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_func_extract_inline_artifact_directives(
+    
+        
+        FfiConverterString.lower(`markdown`),_status)
 }
     )
     }
@@ -42743,6 +43270,17 @@ public typealias FfiConverterTypeRfc3339Timestamp = FfiConverterString fun `asse
     )
     }
     
+ fun `isValidHttpsReferenceUrl`(`rawUrl`: kotlin.String): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_func_is_valid_https_reference_url(
+    
+        
+        FfiConverterString.lower(`rawUrl`),_status)
+}
+    )
+    }
+    
 
         /**
          * Marks the calling persistent `>= 2 MiB`-stack worker thread (e.g. an Apple `OrbitCoreExecutor`
@@ -42791,6 +43329,17 @@ public typealias FfiConverterTypeRfc3339Timestamp = FfiConverterString fun `asse
     )
     }
     
+ fun `parseOrbitLinkTarget`(`rawHref`: kotlin.String): FfiOrbitLinkTarget? {
+            return FfiConverterOptionalTypeFfiOrbitLinkTarget.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_func_parse_orbit_link_target(
+    
+        
+        FfiConverterString.lower(`rawHref`),_status)
+}
+    )
+    }
+    
  fun `parseQuotaWindowLabel`(`provider`: kotlin.String, `rawLabel`: kotlin.String): FfiParsedQuotaWindowLabel {
             return FfiConverterTypeFfiParsedQuotaWindowLabel.lift(
     uniffiRustCall() { _status ->
@@ -42799,6 +43348,17 @@ public typealias FfiConverterTypeRfc3339Timestamp = FfiConverterString fun `asse
         
         FfiConverterString.lower(`provider`),
         FfiConverterString.lower(`rawLabel`),_status)
+}
+    )
+    }
+    
+ fun `resolveComposerPromptDispatch`(`input`: FfiComposerPromptDispatchInput): FfiComposerPromptDispatchAction {
+            return FfiConverterTypeFfiComposerPromptDispatchAction.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_func_resolve_composer_prompt_dispatch(
+    
+        
+        FfiConverterTypeFfiComposerPromptDispatchInput.lower(`input`),_status)
 }
     )
     }
@@ -42837,6 +43397,18 @@ public typealias FfiConverterTypeRfc3339Timestamp = FfiConverterString fun `asse
         FfiConverterOptionalTypeFfiProviderModelSpec.lower(`spec`),
         FfiConverterOptionalTypeFfiReasoningEffort.lower(`desired`),
         FfiConverterOptionalTypeFfiReasoningEffort.lower(`catalogDefault`),_status)
+}
+    )
+    }
+    
+ fun `sanitizeComposerDraftUtf8`(`rawText`: kotlin.String, `maxBytes`: kotlin.UInt): FfiSanitizedComposerDraft {
+            return FfiConverterTypeFfiSanitizedComposerDraft.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_func_sanitize_composer_draft_utf8(
+    
+        
+        FfiConverterString.lower(`rawText`),
+        FfiConverterUInt.lower(`maxBytes`),_status)
 }
     )
     }

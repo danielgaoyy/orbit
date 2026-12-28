@@ -65,7 +65,7 @@ ffi_from_struct!(FfiModelSelectionRequest => ModelSelectionRequest {
 });
 ffi_from_struct!(ResolvedModelSelectionView => FfiResolvedModelSelection {
     provider, catalog, selected_model_id, selected_model_label, opt selected_effort,
-    selected_effort_label, vec thinking_options, supports_fast_mode
+    selected_effort_label, vec thinking_options, supports_fast_mode, context_window_label
 });
 impl From<FfiSlashCommandInvocation> for SlashCommandInvocation {
     fn from(v: FfiSlashCommandInvocation) -> Self {

@@ -260,6 +260,13 @@ export class OrbitHarmonyCore {
   getPrimaryRouterSelectionJson(): string;
   setPrimaryRouterSelectionJson(selectionJson?: string | null): string;
   resolveMediaUrlJson(hostId: string, cwd: string, path: string): string;
+  classifyExternalLink(rawUrl: string): string;
+  isValidHttpsReferenceUrl(rawUrl: string): boolean;
+  parseOrbitLinkTargetJson(rawHref: string): string | null;
+  extractInlineArtifactDirectivesJson(markdown: string): string;
+  resolveComposerPromptDispatchJson(reqJson: string): string;
+  sanitizeComposerDraftUtf8Json(rawText: string, maxBytes: number): string;
+  estimateContextWindowLabel(provider: string, modelId?: string | null): string | null;
   gitPushJson(reqJson: string): Promise<string>;
   gitDiscardFilesJson(reqJson: string): Promise<string>;
   highlightWorkspaceCodeJson(reqJson: string): string;

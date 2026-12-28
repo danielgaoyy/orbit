@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::stage::basename_of_path;
 
 pub mod command_kernel;
+pub mod dispatch;
 mod mentions;
 mod slash_commands;
 pub mod status_shelf;
@@ -18,6 +19,11 @@ pub use command_kernel::{
     CommandCatalogQuery, ResolveSlashInputRequest, ResolvedSlashPlanView, RuntimeMcpPromptInput,
     RuntimeProviderCommandInput, SlashCommandDescriptorView, query_slash_commands,
     resolve_slash_input, suggest_verify_command_from_workspace_files,
+};
+pub use dispatch::{
+    ComposerPromptDispatchAction, ComposerPromptDispatchInput, DEFAULT_COMPOSER_DRAFT_MAX_BYTES,
+    SanitizedComposerDraftView, resolve_composer_prompt_dispatch, sanitize_composer_draft_utf8,
+    truncate_utf8_bytes,
 };
 pub use mentions::{
     MentionCandidateView, PathRuleMentionInput, WorkspacePeerMentionInput, rank_mention_candidates,

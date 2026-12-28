@@ -3825,6 +3825,56 @@ export interface ResolvedModelSelectionView {
   selected_effort_label: string | null;
   thinking_options: ThinkingOptionSpec[];
   supports_fast_mode?: boolean;
+  context_window_label?: string | null;
+}
+
+export type ExternalLinkClassification =
+  | "unsupported"
+  | "public_web"
+  | "local_or_private_web"
+  | "non_web_scheme";
+
+export type OrbitLinkTargetView =
+  | { kind: "anchor"; fragment: string }
+  | { kind: "external"; url: string }
+  | { kind: "browser"; url: string }
+  | {
+      kind: "file";
+      raw_path: string;
+      start_line?: number | null;
+      end_line?: number | null;
+      column?: number | null;
+    };
+
+export interface InlineArtifactDirectiveView {
+  id?: string | null;
+  title?: string | null;
+  resource_uri?: string | null;
+  index: number;
+}
+
+export type ComposerPromptDispatchAction =
+  | "send_idle"
+  | "steer"
+  | "enqueue_server"
+  | "enqueue_local";
+
+export interface ComposerPromptDispatchInput {
+  has_active_agent: boolean;
+  is_foreground_running: boolean;
+  is_awaiting_permission: boolean;
+  has_pending_permissions?: boolean;
+  has_pending_questions?: boolean;
+  supports_server_queue: boolean;
+  wants_steer: boolean;
+  is_voice?: boolean;
+}
+
+export interface SanitizedComposerDraftView {
+  text: string;
+  original_bytes: number;
+  sanitized_bytes: number;
+  truncated: boolean;
 }
 
 export type ClientPlatform = "desktop" | "ios" | "android" | "harmony" | "web";

@@ -1286,3 +1286,69 @@ fn wave2_uniffi_stage_activity_wave_clauses_predicates_and_side_question_exports
     assert!(!ffi_card.is_async_work_running);
     assert!(ffi_card.is_session_in_flight);
 }
+
+#[test]
+fn wave3_uniffi_links_dispatch_draft_and_context_window_exports() {
+    assert_eq!(
+        classify_external_link("https://docs.rs/tokio".into()),
+        FfiExternalLinkClassification::PublicWeb
+    );
+    assert_eq!(
+        classify_external_link("http://[::ffff:127.0.0.1]:8080".into()),
+        FfiExternalLinkClassification::LocalOrPrivateWeb
+    );
+    assert_eq!(
+        classify_external_link("javascript:alert(1)".into()),
+        FfiExternalLinkClassification::Unsupported
+    );
+    assert!(is_valid_https_reference_url(
+        "https://github.com/org/repo".into()
+    ));
+    assert!(!is_valid_https_reference_url(
+        "https://user:pass@github.com".into()
+    ));
+
+    assert_eq!(
+        parse_orbit_link_target("src/lib.rs:20-10".into()),
+        Some(FfiOrbitLinkTarget::File {
+            raw_path: "src/lib.rs".into(),
+            start_line: Some(10),
+            end_line: Some(20),
+            column: None,
+        })
+    );
+    let directives = extract_inline_artifact_directives(
+        "`<orbit-artifact id='skip' />` <orbit-artifact id='a1' title='X > Y' />".into(),
+    );
+    assert_eq!(directives.len(), 1);
+    assert_eq!(directives[0].id.as_deref(), Some("a1"));
+    assert_eq!(directives[0].title.as_deref(), Some("X > Y"));
+
+    assert_eq!(
+        resolve_composer_prompt_dispatch(FfiComposerPromptDispatchInput {
+            has_active_agent: true,
+            is_foreground_running: true,
+            is_awaiting_permission: true,
+            supports_server_queue: true,
+            wants_steer: true,
+            ..Default::default()
+        }),
+        FfiComposerPromptDispatchAction::EnqueueServer
+    );
+    let sanitized = sanitize_composer_draft_utf8("你好🚀世界".into(), 8);
+    assert_eq!(sanitized.text, "你好");
+    assert!(sanitized.truncated);
+    assert_eq!(sanitized.sanitized_bytes, 6);
+
+    assert_eq!(
+        estimate_context_window_label(
+            FfiProviderKind::ClaudeCode,
+            Some("claude-opus-4-6-1m".into())
+        ),
+        Some("1M".into())
+    );
+    assert_eq!(
+        estimate_context_window_label(FfiProviderKind::Acp, Some("any".into())),
+        None
+    );
+}

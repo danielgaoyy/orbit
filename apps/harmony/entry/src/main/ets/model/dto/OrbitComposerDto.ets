@@ -244,6 +244,7 @@ export interface ResolvedModelSelectionDto {
   selected_effort_label: string | null;
   thinking_options: ThinkingOptionSpecDto[];
   supports_fast_mode?: boolean;
+  context_window_label?: string | null;
 }
 
 /**

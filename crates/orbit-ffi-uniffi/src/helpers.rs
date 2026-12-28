@@ -326,3 +326,119 @@ pub fn collect_overview_side_question_entries(
         any_streaming: summary.any_streaming,
     }
 }
+
+#[uniffi::export]
+pub fn classify_external_link(raw_url: String) -> FfiExternalLinkClassification {
+    match orbit_client_core::links::classify_external_link(&raw_url) {
+        orbit_client_core::links::ExternalLinkClassification::Unsupported => {
+            FfiExternalLinkClassification::Unsupported
+        }
+        orbit_client_core::links::ExternalLinkClassification::PublicWeb => {
+            FfiExternalLinkClassification::PublicWeb
+        }
+        orbit_client_core::links::ExternalLinkClassification::LocalOrPrivateWeb => {
+            FfiExternalLinkClassification::LocalOrPrivateWeb
+        }
+        orbit_client_core::links::ExternalLinkClassification::NonWebScheme => {
+            FfiExternalLinkClassification::NonWebScheme
+        }
+    }
+}
+
+#[uniffi::export]
+pub fn is_valid_https_reference_url(raw_url: String) -> bool {
+    orbit_client_core::links::is_valid_https_reference_url(&raw_url)
+}
+
+#[uniffi::export]
+pub fn parse_orbit_link_target(raw_href: String) -> Option<FfiOrbitLinkTarget> {
+    orbit_client_core::links::parse_orbit_link_target(&raw_href).map(|t| match t {
+        orbit_client_core::links::OrbitLinkTargetView::Anchor { fragment } => {
+            FfiOrbitLinkTarget::Anchor { fragment }
+        }
+        orbit_client_core::links::OrbitLinkTargetView::External { url } => {
+            FfiOrbitLinkTarget::External { url }
+        }
+        orbit_client_core::links::OrbitLinkTargetView::Browser { url } => {
+            FfiOrbitLinkTarget::Browser { url }
+        }
+        orbit_client_core::links::OrbitLinkTargetView::File {
+            raw_path,
+            start_line,
+            end_line,
+            column,
+        } => FfiOrbitLinkTarget::File {
+            raw_path,
+            start_line,
+            end_line,
+            column,
+        },
+    })
+}
+
+#[uniffi::export]
+pub fn extract_inline_artifact_directives(markdown: String) -> Vec<FfiInlineArtifactDirective> {
+    orbit_client_core::links::extract_inline_artifact_directives(&markdown)
+        .into_iter()
+        .map(|d| FfiInlineArtifactDirective {
+            id: d.id,
+            title: d.title,
+            resource_uri: d.resource_uri,
+            index: d.index,
+        })
+        .collect()
+}
+
+#[uniffi::export]
+pub fn resolve_composer_prompt_dispatch(
+    input: FfiComposerPromptDispatchInput,
+) -> FfiComposerPromptDispatchAction {
+    let core_in = orbit_client_core::composer::ComposerPromptDispatchInput {
+        has_active_agent: input.has_active_agent,
+        is_foreground_running: input.is_foreground_running,
+        is_awaiting_permission: input.is_awaiting_permission,
+        has_pending_permissions: input.has_pending_permissions,
+        has_pending_questions: input.has_pending_questions,
+        supports_server_queue: input.supports_server_queue,
+        wants_steer: input.wants_steer,
+        is_voice: input.is_voice,
+    };
+    match orbit_client_core::composer::resolve_composer_prompt_dispatch(&core_in) {
+        orbit_client_core::composer::ComposerPromptDispatchAction::SendIdle => {
+            FfiComposerPromptDispatchAction::SendIdle
+        }
+        orbit_client_core::composer::ComposerPromptDispatchAction::Steer => {
+            FfiComposerPromptDispatchAction::Steer
+        }
+        orbit_client_core::composer::ComposerPromptDispatchAction::EnqueueServer => {
+            FfiComposerPromptDispatchAction::EnqueueServer
+        }
+        orbit_client_core::composer::ComposerPromptDispatchAction::EnqueueLocal => {
+            FfiComposerPromptDispatchAction::EnqueueLocal
+        }
+    }
+}
+
+#[uniffi::export]
+pub fn sanitize_composer_draft_utf8(raw_text: String, max_bytes: u32) -> FfiSanitizedComposerDraft {
+    let res = orbit_client_core::composer::sanitize_composer_draft_utf8(
+        &raw_text,
+        max_bytes as usize,
+    );
+    FfiSanitizedComposerDraft {
+        text: res.text,
+        original_bytes: res.original_bytes,
+        sanitized_bytes: res.sanitized_bytes,
+        truncated: res.truncated,
+    }
+}
+
+#[uniffi::export]
+pub fn estimate_context_window_label(
+    provider: FfiProviderKind,
+    model_id: Option<String>,
+) -> Option<String> {
+    let core_provider: orbit_protocol::ProviderKind = provider.into();
+    orbit_client_core::catalog::estimate_context_window_label(core_provider, model_id.as_deref())
+        .map(ToString::to_string)
+}

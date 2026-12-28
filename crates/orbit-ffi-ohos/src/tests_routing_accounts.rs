@@ -180,3 +180,60 @@ fn wave2_ohos_stage_activity_wave_disambiguation_and_side_question_exports() {
         serde_json::json!("/btw")
     );
 }
+
+#[test]
+fn wave3_ohos_links_dispatch_draft_and_context_window_exports() {
+    let facade = OhosCoreFacade::open_in_memory().expect("open facade");
+
+    assert_eq!(
+        facade.classify_external_link("https://docs.rs/tokio"),
+        "public_web"
+    );
+    assert_eq!(
+        facade.classify_external_link("http://192.168.1.5:3000"),
+        "local_or_private_web"
+    );
+    assert_eq!(
+        facade.classify_external_link("javascript:alert(1)"),
+        "unsupported"
+    );
+    assert!(facade.is_valid_https_reference_url("https://docs.rs/tokio"));
+    assert!(!facade.is_valid_https_reference_url("http://docs.rs/tokio"));
+
+    let target_json = facade
+        .parse_orbit_link_target_json("src/main.rs#L12-L20")
+        .expect("parse target")
+        .expect("some target");
+    assert!(target_json.contains(r#""kind":"file""#));
+    assert!(target_json.contains(r#""start_line":12"#));
+
+    let dir_json = facade
+        .extract_inline_artifact_directives_json(
+            "<orbit-artifact id=\"art_9\" title=\"A > B\" uri=\"ui://test\" />",
+        )
+        .expect("extract directives");
+    assert!(dir_json.contains(r#""id":"art_9""#));
+
+    let dispatch = facade
+        .resolve_composer_prompt_dispatch_json(
+            r#"{"has_active_agent":true,"is_foreground_running":true,"is_awaiting_permission":true,"supports_server_queue":true,"wants_steer":true}"#,
+        )
+        .expect("resolve dispatch");
+    assert_eq!(dispatch, "enqueue_server");
+
+    let draft_json = facade
+        .sanitize_composer_draft_utf8_json("你好🚀世界", 8)
+        .expect("sanitize draft");
+    let draft: serde_json::Value = serde_json::from_str(&draft_json).expect("valid json");
+    assert_eq!(draft["text"], serde_json::json!("你好"));
+    assert_eq!(draft["truncated"], serde_json::json!(true));
+
+    assert_eq!(
+        facade.estimate_context_window_label("claude_code", Some("claude-sonnet-4-6")),
+        Some("200K".into())
+    );
+    assert_eq!(
+        facade.estimate_context_window_label("unknown_provider", Some("any")),
+        None
+    );
+}

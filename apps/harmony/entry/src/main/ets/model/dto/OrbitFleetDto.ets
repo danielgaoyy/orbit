@@ -105,6 +105,7 @@ export interface HostCardDto {
   composer_draft_sync_supported?: boolean;
   supports_rich_side_sessions?: boolean;
   supports_cli_install?: boolean;
+  supports_command_kernel_v2?: boolean;
   is_local?: boolean;
   mesh_participate?: boolean;
 }

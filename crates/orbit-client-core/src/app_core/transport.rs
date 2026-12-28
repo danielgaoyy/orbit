@@ -2243,6 +2243,7 @@ impl OrbitAppCore {
                                     caller_host_id: None,
                                     caller_title: None,
                                     notify_on_finish: None,
+                                    command_invocation: None,
                                 },
                             ));
                             rollback_evicted_send_prompt(

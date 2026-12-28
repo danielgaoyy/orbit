@@ -2011,6 +2011,7 @@ export function buildShowcaseFixture(theme, opts = {}) {
           case "list_external_editors":
           case "list_ssh_hosts":
           case "get_slash_commands":
+          case "query_slash_commands":
           case "list_managed_skills":
           case "list_provider_subagents":
           case "list_conditional_timers":
@@ -2104,6 +2105,41 @@ export function buildShowcaseFixture(theme, opts = {}) {
             return { ok: true, host_id: args.hostId ?? "host_mac_studio", redacted: true };
           case "compact_agent_context":
             return null;
+          case "resolve_slash_input": {
+            const raw = String(args.req?.raw_text ?? "").trim();
+            return {
+              kind: raw.startsWith("/") ? "send_prompt" : "not_slash",
+              leading_command: null,
+              subaction: null,
+              wire_prompt: raw,
+              display_prompt: raw,
+              badges: [],
+              command_invocation: null,
+              effective_mode_override: null,
+              force_queue_if_busy_non_plan: false,
+              target_mode: null,
+              target_model: null,
+              target_effort: null,
+              fast_mode_enabled: null,
+              argument_text: "",
+              focus: null,
+              follow_up_prompt: null,
+              fork_worktree: false,
+              fork_branch: null,
+              rewind_steps: null,
+              cron_expr: null,
+              loop_prompt: null,
+              max_runs: null,
+              interval_label: null,
+              duration_secs: null,
+              monitor_note: null,
+              panel: null,
+              terminal_command: null,
+              browser_url: null,
+              diff_staged: false,
+              error_message: null,
+            };
+          }
           case "inspect_external_ide_migration":
           case "execute_external_ide_migration":
           case "list_project_memories":

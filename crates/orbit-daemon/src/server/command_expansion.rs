@@ -1,0 +1,544 @@
+//! Server-authoritative expansion for [`orbit_protocol::SlashCommandInvocation`] payloads on
+//! `CreateAgent` and `SendPrompt`.
+//!
+//! Security & isolation invariants:
+//! - Custom Command `.md` templates expand `$1..$9` and `$ARGUMENTS` purely in Rust via
+//!   [`orbit_protocol::expand_command_template`] — `` !`shell` `` expressions are NEVER executed.
+//! - `@path` references inside command templates are strictly confined to the canonicalized
+//!   workspace root, reject symlinks, enforce [`orbit_protocol::is_blocked_template_secret_path`]
+//!   (`.env*`, keys, `.ssh`, `.aws`, `.git/config`, credentials), and cap total injected bytes.
+//! - Skill invocations (`~/.orbit/skills`, `.orbit/skills`, `Builtin`, etc.) inject structured
+//!   `<SKILL_INSTRUCTIONS>` server-side so providers without native `.orbit/skills` discovery
+//!   (`Codex`, `Claude`, `Antigravity`, `Pi`, `ACP`) receive the full instructions reliably.
+//! - `/review` scope invocations build a bounded (`<= 48 KiB`) pure-git diff bundle (`--no-ext-diff`)
+//!   on the target host without executing repository hooks or scripts.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use orbit_protocol::{
+    ReviewDiffScope, SlashCommandInvocation, expand_command_template, extract_template_file_refs,
+    is_blocked_template_secret_path, truncate_utf8_bytes,
+};
+
+use crate::DaemonRuntime;
+use crate::skills_manager::{list_managed_skills, parse_skill_frontmatter, read_managed_skill};
+use crate::workspace_files::canonicalize_workspace_root;
+
+/// Maximum UTF-8 bytes per `@file` attachment injected from a command template (32 KiB).
+const MAX_TEMPLATE_REFERENCED_FILE_BYTES: usize = 32 * 1024;
+/// Maximum total UTF-8 bytes across all `@file` attachments in a single command expansion (64 KiB).
+const MAX_TEMPLATE_TOTAL_REFERENCED_BYTES: usize = 64 * 1024;
+/// Hard UTF-8 byte ceiling for a daemon-assembled `/review` diff bundle (48 KiB).
+pub(crate) const MAX_REVIEW_DIFF_BUNDLE_BYTES: usize = 48 * 1024;
+
+pub(crate) struct ExpandedCommandPrompt {
+    pub wire_prompt: String,
+    pub display_prompt: Option<String>,
+}
+
+pub(crate) async fn expand_wire_command_invocation(
+    runtime: &DaemonRuntime,
+    cwd: &str,
+    raw_wire_prompt: String,
+    raw_display_prompt: Option<String>,
+    invocation: Option<&SlashCommandInvocation>,
+) -> ExpandedCommandPrompt {
+    let Some(inv) = invocation else {
+        return ExpandedCommandPrompt {
+            wire_prompt: raw_wire_prompt,
+            display_prompt: raw_display_prompt,
+        };
+    };
+
+    let preserved_display = raw_display_prompt.or_else(|| {
+        let trimmed = raw_wire_prompt.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    });
+
+    let mut current_prompt = raw_wire_prompt;
+
+    // 1. Expand leading Custom Command or primary Skill ID (`command_skill_id`)
+    if let Some(ref skill_id) = inv.command_skill_id {
+        let orbit_home = runtime.home_dir.clone();
+        let user_home = crate::resolve_user_home();
+        let sid = skill_id.clone();
+        let cwd_opt = (!cwd.trim().is_empty() && cwd != "~").then(|| cwd.to_string());
+        let loaded = tokio::task::spawn_blocking(move || {
+            let records = list_managed_skills(&orbit_home, &user_home, cwd_opt.as_deref());
+            let rec = records
+                .into_iter()
+                .find(|r| r.id == sid || (r.enabled && r.slug.eq_ignore_ascii_case(&sid)))?;
+            if !rec.enabled {
+                return None;
+            }
+            let outcome =
+                read_managed_skill(&orbit_home, &user_home, &rec.id, cwd_opt.as_deref()).ok()?;
+            Some((rec, outcome.content))
+        })
+        .await
+        .ok()
+        .flatten();
+
+        if let Some((record, content)) = loaded {
+            let (_fm, body) = parse_skill_frontmatter(&content);
+            let trimmed_body = body.trim();
+            if record.is_command {
+                let mut expanded = expand_command_template(trimmed_body, &inv.command_args);
+                let attached = load_safe_template_referenced_files(cwd, trimmed_body);
+                if !attached.is_empty() {
+                    expanded.push_str("\n\n");
+                    expanded.push_str(&attached);
+                }
+                current_prompt = expanded;
+            } else if !trimmed_body.is_empty() {
+                let user_tail = if !inv.command_args.trim().is_empty() {
+                    inv.command_args.trim()
+                } else {
+                    current_prompt.trim()
+                };
+                let mut wire_prompt = format!(
+                    "<SKILL_INSTRUCTIONS name=\"{}\" source=\"{}\">\n{}\n</SKILL_INSTRUCTIONS>",
+                    escape_xml_attr(&record.slug),
+                    record.source.as_str(),
+                    trimmed_body
+                );
+                if !user_tail.is_empty() {
+                    wire_prompt.push_str("\n\n");
+                    wire_prompt.push_str(user_tail);
+                }
+                current_prompt = wire_prompt;
+            }
+        }
+    }
+
+    // 2. Inject any additional stacked `skill_ids`
+    if !inv.skill_ids.is_empty() {
+        let orbit_home = runtime.home_dir.clone();
+        let user_home = crate::resolve_user_home();
+        let ids = inv.skill_ids.clone();
+        let primary_id = inv.command_skill_id.clone();
+        let cwd_opt = (!cwd.trim().is_empty() && cwd != "~").then(|| cwd.to_string());
+        let skill_blocks: Vec<String> = tokio::task::spawn_blocking(move || {
+            let records = list_managed_skills(&orbit_home, &user_home, cwd_opt.as_deref());
+            let mut out = Vec::new();
+            for sid in ids {
+                if primary_id.as_deref() == Some(sid.as_str()) {
+                    continue;
+                }
+                let Some(rec) = records.iter().find(|r| {
+                    r.enabled && !r.is_command && (r.id == sid || r.slug.eq_ignore_ascii_case(&sid))
+                }) else {
+                    continue;
+                };
+                let Ok(outcome) =
+                    read_managed_skill(&orbit_home, &user_home, &rec.id, cwd_opt.as_deref())
+                else {
+                    continue;
+                };
+                let (_fm, body) = parse_skill_frontmatter(&outcome.content);
+                let trimmed_body = body.trim();
+                if !trimmed_body.is_empty() {
+                    out.push(format!(
+                        "<SKILL_INSTRUCTIONS name=\"{}\" source=\"{}\">\n{}\n</SKILL_INSTRUCTIONS>",
+                        escape_xml_attr(&rec.slug),
+                        rec.source.as_str(),
+                        trimmed_body
+                    ));
+                }
+            }
+            out
+        })
+        .await
+        .unwrap_or_default();
+
+        if !skill_blocks.is_empty() {
+            let mut combined = skill_blocks.join("\n\n");
+            if !current_prompt.trim().is_empty() {
+                combined.push_str("\n\n");
+                combined.push_str(current_prompt.trim());
+            }
+            current_prompt = combined;
+        }
+    }
+
+    // 3. Assemble 48 KiB structured review diff bundle if `review_scope` is requested
+    if let Some(ref scope) = inv.review_scope {
+        let diff_bundle = build_review_diff_bundle(cwd, scope).await;
+        let focus_note = inv.command_args.trim();
+        let mut wire_prompt = String::from(
+            "<WORKFLOW_INSTRUCTION command=\"/review\">\nPerform a thorough, high-signal engineering code review of the requested diff scope. Focus ONLY on genuine, realistic bugs, regressions, security vulnerabilities, race conditions, and broken contracts — avoid nitpicks or speculative over-defensive advice. Cite exact file paths and line ranges.\n</WORKFLOW_INSTRUCTION>\n\n",
+        );
+        wire_prompt.push_str(&diff_bundle);
+        if !focus_note.is_empty() {
+            wire_prompt.push_str("\n\nReview focus:\n");
+            wire_prompt.push_str(focus_note);
+        } else if !current_prompt.trim().is_empty()
+            && !current_prompt.trim().eq_ignore_ascii_case("/review")
+        {
+            wire_prompt.push_str("\n\nContext:\n");
+            wire_prompt.push_str(current_prompt.trim());
+        }
+        return ExpandedCommandPrompt {
+            wire_prompt,
+            display_prompt: preserved_display,
+        };
+    }
+
+    ExpandedCommandPrompt {
+        wire_prompt: current_prompt,
+        display_prompt: preserved_display,
+    }
+}
+
+fn escape_xml_attr(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn load_safe_template_referenced_files(cwd: &str, template_body: &str) -> String {
+    if cwd.trim().is_empty() || cwd == "~" {
+        return String::new();
+    }
+    let refs = extract_template_file_refs(template_body);
+    if refs.is_empty() {
+        return String::new();
+    }
+    let Ok(canon_root) = canonicalize_workspace_root(&PathBuf::from(cwd)) else {
+        return String::new();
+    };
+    let mut blocks = Vec::new();
+    let mut total_bytes = 0usize;
+
+    for rel in refs {
+        if is_blocked_template_secret_path(&rel) {
+            continue;
+        }
+        let candidate = canon_root.join(&rel);
+        let Ok(sym_meta) = fs::symlink_metadata(&candidate) else {
+            continue;
+        };
+        if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+            continue;
+        }
+        let Ok(canon_file) = crate::platform::canonicalize_clean(&candidate) else {
+            continue;
+        };
+        if !canon_file.starts_with(&canon_root) {
+            continue;
+        }
+        if let Ok(rel_canon) = canon_file.strip_prefix(&canon_root)
+            && is_blocked_template_secret_path(&rel_canon.to_string_lossy())
+        {
+            continue;
+        }
+        let Ok(raw_bytes) = fs::read(&canon_file) else {
+            continue;
+        };
+        let Ok(text) = String::from_utf8(raw_bytes) else {
+            continue;
+        };
+        let snippet = truncate_utf8_bytes(&text, MAX_TEMPLATE_REFERENCED_FILE_BYTES);
+        if total_bytes.saturating_add(snippet.len()) > MAX_TEMPLATE_TOTAL_REFERENCED_BYTES {
+            break;
+        }
+        total_bytes += snippet.len();
+        blocks.push(format!(
+            "<referenced_file path=\"{}\">\n{}\n</referenced_file>",
+            escape_xml_attr(&rel),
+            snippet
+        ));
+    }
+    blocks.join("\n\n")
+}
+
+/// Assemble a pure-git diff bundle (`<= 48 KiB`) for `scope` inside `cwd` without invoking external
+/// diff drivers or hooks.
+pub(crate) async fn build_review_diff_bundle(cwd: &str, scope: &ReviewDiffScope) -> String {
+    let expanded_cwd = crate::expand_host_path(cwd);
+    if !expanded_cwd.is_dir() {
+        return format!(
+            "<review_diff_bundle scope=\"{}\" status=\"unavailable\">\nWorkspace directory `{cwd}` is not accessible on this host.\n</review_diff_bundle>",
+            scope.as_str()
+        );
+    }
+
+    let scope_slug = scope.as_str();
+    let (stat_out, diff_out, resolved_label) = match scope {
+        ReviewDiffScope::Staged => {
+            let stat = run_git_readonly(
+                &expanded_cwd,
+                &["diff", "--no-ext-diff", "--no-color", "--cached", "--stat"],
+            )
+            .await;
+            let diff = run_git_readonly(
+                &expanded_cwd,
+                &["diff", "--no-ext-diff", "--no-color", "--cached", "-U3"],
+            )
+            .await;
+            (stat, diff, "staged".to_string())
+        }
+        ReviewDiffScope::Commit { sha } => {
+            let target = if is_safe_git_ref_token(sha.trim()) {
+                sha.trim()
+            } else {
+                "HEAD"
+            };
+            let stat = run_git_readonly(
+                &expanded_cwd,
+                &[
+                    "show",
+                    "--no-ext-diff",
+                    "--no-color",
+                    "--stat",
+                    "--format=short",
+                    target,
+                ],
+            )
+            .await;
+            let diff = run_git_readonly(
+                &expanded_cwd,
+                &[
+                    "show",
+                    "--no-ext-diff",
+                    "--no-color",
+                    "-U3",
+                    "--format=medium",
+                    target,
+                ],
+            )
+            .await;
+            (stat, diff, format!("commit ({target})"))
+        }
+        ReviewDiffScope::BaseBranch { base_ref } => {
+            let base = resolve_review_base_branch(&expanded_cwd, base_ref.as_deref()).await;
+            let range = format!("{base}...HEAD");
+            let stat = run_git_readonly(
+                &expanded_cwd,
+                &["diff", "--no-ext-diff", "--no-color", "--stat", &range],
+            )
+            .await;
+            let diff = run_git_readonly(
+                &expanded_cwd,
+                &["diff", "--no-ext-diff", "--no-color", "-U3", &range],
+            )
+            .await;
+            (stat, diff, format!("base_branch ({range})"))
+        }
+        ReviewDiffScope::Uncommitted => collect_uncommitted_diff(&expanded_cwd).await,
+        ReviewDiffScope::Smart => {
+            let (status, uncommitted, label) = collect_uncommitted_diff(&expanded_cwd).await;
+            if !status.trim().is_empty() || !uncommitted.trim().is_empty() {
+                (status, uncommitted, label)
+            } else {
+                let base = resolve_review_base_branch(&expanded_cwd, None).await;
+                let range = format!("{base}...HEAD");
+                let stat = run_git_readonly(
+                    &expanded_cwd,
+                    &["diff", "--no-ext-diff", "--no-color", "--stat", &range],
+                )
+                .await;
+                let diff = run_git_readonly(
+                    &expanded_cwd,
+                    &["diff", "--no-ext-diff", "--no-color", "-U3", &range],
+                )
+                .await;
+                (stat, diff, format!("smart -> base_branch ({range})"))
+            }
+        }
+    };
+
+    let mut body = String::new();
+    if !stat_out.trim().is_empty() {
+        body.push_str("## Summary\n");
+        body.push_str(stat_out.trim());
+        body.push_str("\n\n");
+    }
+    if diff_out.trim().is_empty() {
+        body.push_str("(No git diff lines found for this scope; inspect working tree if needed.)");
+    } else {
+        body.push_str("## Unified Diff\n");
+        body.push_str(diff_out.trim());
+    }
+
+    let truncated = body.len() > MAX_REVIEW_DIFF_BUNDLE_BYTES;
+    let mut bounded = truncate_utf8_bytes(&body, MAX_REVIEW_DIFF_BUNDLE_BYTES);
+    if truncated {
+        bounded
+            .push_str("\n\n... [diff truncated at 48 KiB; read individual files for full context]");
+    }
+    format!(
+        "<review_diff_bundle scope=\"{scope_slug}\" target=\"{}\">\n{bounded}\n</review_diff_bundle>",
+        escape_xml_attr(&resolved_label)
+    )
+}
+
+async fn collect_uncommitted_diff(cwd: &Path) -> (String, String, String) {
+    let status = run_git_readonly(cwd, &["status", "--short", "--untracked-files=normal"]).await;
+    let diff_head =
+        run_git_readonly(cwd, &["diff", "--no-ext-diff", "--no-color", "-U3", "HEAD"]).await;
+    let diff = if diff_head.trim().is_empty() {
+        run_git_readonly(cwd, &["diff", "--no-ext-diff", "--no-color", "-U3"]).await
+    } else {
+        diff_head
+    };
+    (status, diff, "uncommitted".to_string())
+}
+
+async fn resolve_review_base_branch(cwd: &Path, explicit_base: Option<&str>) -> String {
+    if let Some(raw) = explicit_base.map(str::trim).filter(|s| !s.is_empty())
+        && is_safe_git_ref_token(raw)
+    {
+        return raw.to_string();
+    }
+    let sym = run_git_readonly(
+        cwd,
+        &[
+            "symbolic-ref",
+            "--quiet",
+            "--short",
+            "refs/remotes/origin/HEAD",
+        ],
+    )
+    .await;
+    let sym_trimmed = sym.trim();
+    if !sym_trimmed.is_empty() && is_safe_git_ref_token(sym_trimmed) {
+        return sym_trimmed.to_string();
+    }
+    for candidate in ["origin/main", "main", "origin/master", "master"] {
+        let rev = run_git_readonly(cwd, &["rev-parse", "--verify", "--quiet", candidate]).await;
+        if !rev.trim().is_empty() {
+            return candidate.to_string();
+        }
+    }
+    "HEAD~1".to_string()
+}
+
+fn is_safe_git_ref_token(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('-')
+        && !s.contains("..")
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '.' | '~' | '^'))
+}
+
+async fn run_git_readonly(cwd: &Path, args: &[&str]) -> String {
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.current_dir(cwd)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .kill_on_drop(true);
+    match tokio::time::timeout(Duration::from_secs(5), cmd.output()).await {
+        Ok(Ok(out)) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+        _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::skills_manager::{SkillWritePrecondition, UpsertSkillParams, upsert_managed_skill};
+    use orbit_protocol::SkillWriteScope;
+
+    #[tokio::test]
+    async fn expands_command_and_skill_invocations_while_blocking_secret_files() {
+        let tmp = std::env::temp_dir().join(format!("orbit-cmd-exp-{}", uuid::Uuid::new_v4()));
+        let orbit_home = tmp.join("orbit_home");
+        let ws = tmp.join("repo");
+        fs::create_dir_all(ws.join(".claude/commands")).expect("mkdir commands");
+        fs::write(ws.join("README.md"), "Hello safe readme").expect("write readme");
+        fs::write(ws.join(".env"), "SECRET_KEY=topsecret").expect("write env");
+        fs::write(
+            ws.join(".claude/commands/audit.md"),
+            "---\ndescription: Audit command\n---\nCheck $1 with $ARGUMENTS and !`echo PWNED`\nSee @README.md and @.env",
+        )
+        .expect("write command");
+
+        let _ = upsert_managed_skill(
+            &orbit_home,
+            &tmp,
+            UpsertSkillParams {
+                scope: SkillWriteScope::User,
+                slug: "orbit-helper".into(),
+                name: "Orbit Helper".into(),
+                description: "Helper skill".into(),
+                content: "Always check edge cases carefully.".into(),
+                enabled: true,
+                cwd: Some(ws.to_string_lossy().into_owned()),
+                precondition: SkillWritePrecondition::Unchecked,
+            },
+        )
+        .expect("upsert skill");
+
+        let rt = DaemonRuntime::bootstrap(&orbit_home)
+            .await
+            .expect("bootstrap");
+        let ws_str = ws.to_string_lossy().into_owned();
+
+        // 1. Custom command expands positional args, keeps !`cmd` inert, attaches @README.md, blocks @.env
+        let cmd_inv = SlashCommandInvocation {
+            command_skill_id: Some("claude_project:cmd:audit".into()),
+            command_args: "auth-module fast".into(),
+            skill_ids: Vec::new(),
+            review_scope: None,
+        };
+        let out = expand_wire_command_invocation(
+            &rt,
+            &ws_str,
+            "/audit auth-module fast".into(),
+            Some("/audit auth-module fast".into()),
+            Some(&cmd_inv),
+        )
+        .await;
+        assert!(
+            out.wire_prompt
+                .contains("Check auth-module with auth-module fast")
+        );
+        assert!(
+            out.wire_prompt.contains("!`echo PWNED`"),
+            "shell command syntax must remain inert literal text"
+        );
+        assert!(out.wire_prompt.contains("Hello safe readme"));
+        assert!(
+            !out.wire_prompt.contains("topsecret"),
+            "secret .env file must never be attached"
+        );
+        assert_eq!(
+            out.display_prompt.as_deref(),
+            Some("/audit auth-module fast")
+        );
+
+        // 2. OrbitUser skill (`~/.orbit/skills`) injects <SKILL_INSTRUCTIONS> server-side
+        let skill_inv = SlashCommandInvocation {
+            command_skill_id: Some("orbit_user:orbit-helper".into()),
+            command_args: "inspect auth".into(),
+            skill_ids: Vec::new(),
+            review_scope: None,
+        };
+        let skill_out = expand_wire_command_invocation(
+            &rt,
+            &ws_str,
+            "/orbit-helper inspect auth".into(),
+            Some("/orbit-helper inspect auth".into()),
+            Some(&skill_inv),
+        )
+        .await;
+        assert!(
+            skill_out
+                .wire_prompt
+                .contains("<SKILL_INSTRUCTIONS name=\"orbit-helper\"")
+        );
+        assert!(
+            skill_out
+                .wire_prompt
+                .contains("Always check edge cases carefully.")
+        );
+        assert!(skill_out.wire_prompt.contains("inspect auth"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

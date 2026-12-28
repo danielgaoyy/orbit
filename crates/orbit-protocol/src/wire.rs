@@ -233,6 +233,9 @@ pub struct CreateAgentRequest {
     /// Optional wall-clock execution limit (seconds) for managed subagents before timeout `Error`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_duration_secs: Option<u64>,
+    /// Optional structured slash command / skill / review invocation expanded server-side.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_invocation: Option<crate::SlashCommandInvocation>,
 }
 
 /// Boxed wire payload for [`WireMessage::ForkAgent`] (identical flattened JSON representation).
@@ -276,6 +279,18 @@ pub struct SendPromptRequest {
     pub caller_title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify_on_finish: Option<bool>,
+    /// Optional structured slash command / skill / review invocation expanded server-side.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_invocation: Option<crate::SlashCommandInvocation>,
+}
+
+/// Returns `true` when `badges` contains a slash workflow directive (`/plan` or `/grill-me`)
+/// that must execute inside read-only [`SessionMode::Plan`] starting at the turn boundary.
+pub fn badges_require_plan_mode(badges: &[PromptBadge]) -> bool {
+    badges.iter().any(|b| {
+        b.kind == "slash"
+            && (b.label.eq_ignore_ascii_case("/plan") || b.label.eq_ignore_ascii_case("/grill-me"))
+    })
 }
 
 /// Boxed wire payload for [`WireMessage::UpdateAgent`] (identical flattened JSON representation).
@@ -2653,6 +2668,10 @@ pub enum WireMessage {
     CompactAgentContext {
         request_id: Uuid,
         agent_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        focus: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        follow_up_prompt: Option<String>,
     },
     InspectExternalIdeMigration {
         request_id: Uuid,

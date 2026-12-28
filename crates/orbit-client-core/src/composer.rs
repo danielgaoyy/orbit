@@ -9,9 +9,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::stage::basename_of_path;
 
+pub mod command_kernel;
 mod mentions;
 mod slash_commands;
 
+pub use command_kernel::{
+    CommandCatalogQuery, ResolveSlashInputRequest, ResolvedSlashPlanView, RuntimeMcpPromptInput,
+    RuntimeProviderCommandInput, SlashCommandDescriptorView, query_slash_commands,
+    resolve_slash_input,
+};
 pub use mentions::{
     MentionCandidateView, PathRuleMentionInput, WorkspacePeerMentionInput, rank_mention_candidates,
     rank_mention_candidates_with_peers, rank_mention_candidates_with_peers_and_rules,

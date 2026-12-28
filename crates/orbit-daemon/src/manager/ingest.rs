@@ -3928,6 +3928,14 @@ impl AgentOrchestrator {
                     .broadcast_tx
                     .send(DaemonBroadcast::AgentUpdated(refreshed));
             }
+            if orbit_protocol::badges_require_plan_mode(&next_item.badges) {
+                let _ = Box::pin(mgr.enter_slash_plan_mode(&agent_id)).await;
+            }
+            let drained_slash_goal = crate::server::session::extract_slash_goal_objective(
+                &next_item.badges,
+                Some(&next_item.display_prompt),
+                &checked_prompt,
+            );
             let dispatch_res = mgr
                 .dispatch_user_prompt_with_handoff(
                     &agent_id,
@@ -3942,6 +3950,11 @@ impl AgentOrchestrator {
                 )
                 .await;
             drop(switch_guard);
+            if dispatch_res.is_ok()
+                && let Some(goal_obj) = drained_slash_goal
+            {
+                mgr.activate_slash_goal_if_needed(&agent_id, goal_obj).await;
+            }
             if let Err(e) = dispatch_res {
                 tracing::warn!(
                     agent_id = %agent_id,

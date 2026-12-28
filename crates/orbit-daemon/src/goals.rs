@@ -1850,6 +1850,28 @@ impl GoalMonitorEngine {
         {
             return;
         }
+        // Periodic `/loop` (`ScheduleKind::Heartbeat`) wakeups do not advance or consume goal
+        // iterations (`goal_*` continuation/verify wakeups and `conditional_timer` wakeups still do).
+        if let Ok((recent, _)) = self
+            .store
+            .fetch_timeline_tail_budgeted(agent_id, 24, 65_536)
+        {
+            let latest_turn_origin_is_periodic_heartbeat = recent
+                .iter()
+                .rev()
+                .find_map(|ev| match &ev.payload {
+                    TimelinePayload::UserPrompt { .. } => Some(false),
+                    TimelinePayload::AgentMessage { kind, event, .. } => Some(
+                        *kind == AgentMessageKind::Heartbeat
+                            && event.as_deref() == Some("heartbeat"),
+                    ),
+                    _ => None,
+                })
+                .unwrap_or(false);
+            if latest_turn_origin_is_periodic_heartbeat {
+                return;
+            }
+        }
         self.spawn_goal_verification(goal.goal_id, false);
     }
 

@@ -45,6 +45,8 @@ pub struct FfiHostCard {
     pub supports_rich_side_sessions: bool,
     #[uniffi(default = false)]
     pub supports_cli_install: bool,
+    #[uniffi(default = false)]
+    pub supports_command_kernel_v2: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]

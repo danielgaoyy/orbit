@@ -22,6 +22,7 @@ impl OrbitAppCore {
             handle: req.handle,
             auto_cluster: req.auto_cluster,
             account_slot_id: req.account_slot_id,
+            command_invocation: req.command_invocation,
         })
     }
 
@@ -92,6 +93,39 @@ impl OrbitAppCore {
             Some(self.git_review(hid, cwd, None).raw_diff)
         });
         crate::composer::compose_prompt_with_diff(req, |_| fallback_diff.as_deref())
+    }
+
+    pub fn query_slash_commands(
+        &self,
+        mut req: crate::composer::CommandCatalogQuery,
+    ) -> Vec<crate::composer::SlashCommandDescriptorView> {
+        if let Some(hid) = req.host_id.as_deref().filter(|id| !id.is_empty())
+            && let Ok(guard) = self.hosts.read()
+            && let Some(h) = guard.get(hid)
+        {
+            req.supports_command_kernel_v2 |= h.supports_command_kernel_v2;
+        }
+        crate::composer::query_slash_commands(&req)
+    }
+
+    pub fn resolve_slash_input(
+        &self,
+        mut req: crate::composer::ResolveSlashInputRequest,
+    ) -> crate::composer::ResolvedSlashPlanView {
+        if let Some(hid) = req.host_id.as_deref().filter(|id| !id.is_empty())
+            && let Ok(guard) = self.hosts.read()
+            && let Some(h) = guard.get(hid)
+        {
+            req.supports_command_kernel_v2 |= h.supports_command_kernel_v2;
+        }
+        let fallback_diff = std::cell::LazyCell::new(|| {
+            let hid = req.host_id.as_deref().filter(|id| !id.is_empty())?;
+            let cwd = req.cwd.as_deref().filter(|cwd| !cwd.trim().is_empty())?;
+            Some(self.git_review(hid, cwd, None).raw_diff)
+        });
+        crate::composer::command_kernel::resolve_slash_input_with_diff(&req, |_| {
+            fallback_diff.as_deref()
+        })
     }
 
     pub fn rank_mention_candidates(
@@ -334,6 +368,7 @@ impl OrbitAppCore {
             handle: None,
             auto_cluster: None,
             account_slot_id: None,
+            command_invocation: None,
         });
     }
 
@@ -368,6 +403,7 @@ impl OrbitAppCore {
             handle: None,
             auto_cluster: None,
             account_slot_id: None,
+            command_invocation: None,
         })
     }
 
@@ -570,6 +606,7 @@ impl OrbitAppCore {
                 labels: initial_wire_labels,
                 mesh_scope,
                 max_duration_secs: None,
+                command_invocation: req.command_invocation,
             })),
         );
 

@@ -116,6 +116,8 @@ pub(crate) struct OhosSendPromptWithBehaviorPayload {
     pub(crate) behavior: String,
     #[serde(default)]
     pub(crate) message_id: Option<String>,
+    #[serde(default)]
+    pub(crate) command_invocation: Option<orbit_protocol::SlashCommandInvocation>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, Deserialize)]

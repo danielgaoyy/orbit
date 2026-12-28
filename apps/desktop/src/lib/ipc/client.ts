@@ -237,6 +237,56 @@ export const orbitIpc = {
     invokeOrFallback("resolve_model_selection", null, { req }),
   getSlashCommands: (platform: T.ClientPlatform = "desktop", query?: string | null): Promise<T.SlashCommandView[]> =>
     invokeArray("get_slash_commands", { platform, query: query ?? null }),
+  querySlashCommands: (req: T.CommandCatalogQuery): Promise<T.SlashCommandDescriptorView[]> =>
+    invokeArray("query_slash_commands", { req: { platform: "desktop", ...req } }),
+  resolveSlashInput: (req: T.ResolveSlashInputRequest): Promise<T.ResolvedSlashPlanView> =>
+    invokeOrFallback<T.ResolvedSlashPlanView>(
+      "resolve_slash_input",
+      () => ({
+        kind: req.raw_text.trim().startsWith("/") && !req.raw_text.trim().slice(1).includes("/") ? "send_prompt" : "not_slash",
+        leading_command: null,
+        subaction: null,
+        wire_prompt: req.raw_text.trim(),
+        display_prompt: req.raw_text.trim(),
+        badges: [],
+        command_invocation: null,
+        effective_mode_override: null,
+        force_queue_if_busy_non_plan: false,
+        target_mode: null,
+        target_model: null,
+        target_effort: null,
+        fast_mode_enabled: null,
+        argument_text: "",
+        focus: null,
+        follow_up_prompt: null,
+        fork_worktree: false,
+        fork_branch: null,
+        rewind_steps: null,
+        cron_expr: null,
+        loop_prompt: null,
+        max_runs: null,
+        interval_label: null,
+        duration_secs: null,
+        monitor_note: null,
+        panel: null,
+        terminal_command: null,
+        browser_url: null,
+        diff_staged: false,
+        error_message: null,
+      }),
+      { req: { platform: "desktop", is_from_human: true, ...req } },
+    ),
+  compactAgentContext: (
+    hostId: string,
+    agentId: string,
+    options?: { focus?: string | null; followUpPrompt?: string | null },
+  ): Promise<void> =>
+    invokeVoid("compact_agent_context", {
+      hostId,
+      agentId,
+      focus: options?.focus ?? null,
+      followUpPrompt: options?.followUpPrompt ?? null,
+    }),
   async composePrompt(req: T.ComposePromptRequest): Promise<T.ComposedPromptView> {
     if (transport()) return invoke("compose_prompt", { req });
     const text = req.raw_text.trim();
@@ -357,17 +407,33 @@ export const orbitIpc = {
     model?: string | null; effort?: T.ReasoningEffort | null; fastMode?: boolean | null; mode: T.SessionMode;
     initialPrompt: string; initialDisplayPrompt?: string | null; initialBadges?: T.PromptBadge[];
     worktreeBranch: string | null; profileId?: string | null; workspaceId?: string | null; handle?: string | null; autoCluster?: boolean | null;
-    accountSlotId?: string | null;
+    accountSlotId?: string | null; commandInvocation?: T.SlashCommandInvocation | null;
   }): Promise<string> =>
     invokeOrFallback("create_agent", "", withDefaults(params, {
       acpAgentId: null, model: null, effort: null, fastMode: null, initialDisplayPrompt: null,
-      initialBadges: [], profileId: null, workspaceId: null, handle: null, autoCluster: null, accountSlotId: null,
+      initialBadges: [], profileId: null, workspaceId: null, handle: null, autoCluster: null,
+      accountSlotId: null, commandInvocation: null,
     })),
   openAgentTimeline: agentVoid("open_agent_timeline"),
-  sendPrompt: (hostId: string, agentId: string, prompt: string, meta?: { displayPrompt?: string; badges?: T.PromptBadge[]; activeTurnBehavior?: T.ActiveTurnBehavior }): Promise<void> =>
+  sendPrompt: (
+    hostId: string,
+    agentId: string,
+    prompt: string,
+    meta?: {
+      displayPrompt?: string;
+      badges?: T.PromptBadge[];
+      activeTurnBehavior?: T.ActiveTurnBehavior;
+      commandInvocation?: T.SlashCommandInvocation | null;
+    },
+  ): Promise<void> =>
     invokeVoid("send_prompt", {
-      hostId, agentId, prompt,
-      displayPrompt: meta?.displayPrompt ?? null, badges: meta?.badges ?? [], activeTurnBehavior: meta?.activeTurnBehavior ?? null,
+      hostId,
+      agentId,
+      prompt,
+      displayPrompt: meta?.displayPrompt ?? null,
+      badges: meta?.badges ?? [],
+      activeTurnBehavior: meta?.activeTurnBehavior ?? null,
+      commandInvocation: meta?.commandInvocation ?? null,
     }),
   enqueuePrompt: (hostId: string, agentId: string, prompt: string, meta?: { displayPrompt?: string; badges?: T.PromptBadge[]; queueId?: string }): Promise<string> =>
     invokeOrFallback("enqueue_prompt", () => meta?.queueId ?? `q_${Date.now()}`, {

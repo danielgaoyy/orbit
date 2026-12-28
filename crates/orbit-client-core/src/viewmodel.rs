@@ -156,6 +156,8 @@ pub struct HostCardView {
     #[serde(default)]
     pub supports_cli_install: bool,
     #[serde(default)]
+    pub supports_command_kernel_v2: bool,
+    #[serde(default)]
     pub is_local: bool,
     #[serde(default = "default_true")]
     pub mesh_participate: bool,
@@ -193,6 +195,7 @@ impl Default for HostCardView {
             composer_draft_sync_supported: false,
             supports_rich_side_sessions: false,
             supports_cli_install: false,
+            supports_command_kernel_v2: false,
             is_local: false,
             mesh_participate: true,
         }

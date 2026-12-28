@@ -1021,6 +1021,7 @@ pub(super) struct HostMemoryState {
     pub(super) supports_rich_side_sessions: bool,
     pub(super) supports_media_preview: bool,
     pub(super) supports_cli_install: bool,
+    pub(super) supports_command_kernel_v2: bool,
     pub(super) synced_composer_drafts: HashMap<String, orbit_protocol::ComposerDraftState>,
     pub(super) composer_draft_client_seq: HashMap<String, u64>,
     pub(super) last_sent_composer_draft:
@@ -1416,6 +1417,7 @@ impl HostMemoryState {
             supports_rich_side_sessions: false,
             supports_media_preview: false,
             supports_cli_install: false,
+            supports_command_kernel_v2: false,
             synced_composer_drafts: HashMap::new(),
             composer_draft_client_seq: HashMap::new(),
             last_sent_composer_draft: HashMap::new(),
@@ -2663,6 +2665,7 @@ impl HostMemoryState {
             composer_draft_sync_supported: self.composer_draft_sync_supported,
             supports_rich_side_sessions: self.supports_rich_side_sessions,
             supports_cli_install: self.supports_cli_install,
+            supports_command_kernel_v2: self.supports_command_kernel_v2,
             is_local: self.is_local,
             mesh_participate: self.profile.mesh_participate,
         }

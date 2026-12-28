@@ -50,6 +50,7 @@
     "route_mode": "auto",
     "ssh_alias": null,
     "supports_cli_install": false,
+    "supports_command_kernel_v2": false,
     "supports_rich_side_sessions": false,
     "supports_safe_queue_flush": false,
     "supports_server_queue": false,

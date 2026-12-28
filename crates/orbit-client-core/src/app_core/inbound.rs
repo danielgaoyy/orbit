@@ -214,6 +214,7 @@ impl OrbitAppCore {
                     state.supports_rich_side_sessions = host.supports_rich_side_sessions;
                     state.supports_media_preview = host.supports_media_preview;
                     state.supports_cli_install = host.supports_cli_install;
+                    state.supports_command_kernel_v2 = host.supports_command_kernel_v2;
                     state.os_arch = Some(format!("{} / {}", host.os, host.arch));
                     state.available_providers = host.available_providers;
                     if state.is_local {

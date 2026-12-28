@@ -985,6 +985,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_push_registration_status(
     ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_query_slash_commands(
+    ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_rank_mention_candidates(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_rank_mention_candidates_with_workspace(
@@ -1052,6 +1054,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_resolve_model_selection(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_resolve_permission(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_resolve_slash_input(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_resolve_task_route_json(
     ): Int
@@ -1204,6 +1208,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_archive_workspace_v2(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_compact_agent_context(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_compact_agent_context_with_options(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_confirm_project_memory(
     ): Int
@@ -1651,6 +1657,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_push_registration_status(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_query_slash_commands(`ptr`: Long,`req`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_rank_mention_candidates(`ptr`: Long,`req`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_rank_mention_candidates_with_workspace(`ptr`: Long,`hostId`: RustBuffer.ByValue,`cwd`: RustBuffer.ByValue,`query`: RustBuffer.ByValue,`limit`: Int,`workspaceId`: RustBuffer.ByValue,`activeAgentId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1719,6 +1727,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_resolve_permission(`ptr`: Long,`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,`permissionRequestId`: RustBuffer.ByValue,`decision`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_resolve_slash_input(`ptr`: Long,`req`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_resolve_task_route_json(`ptr`: Long,`hostId`: RustBuffer.ByValue,`prompt`: RustBuffer.ByValue,`explicitRole`: RustBuffer.ByValue,`workspaceCwd`: RustBuffer.ByValue,`parentProvider`: RustBuffer.ByValue,`parentModel`: RustBuffer.ByValue,`parentAccountSlotId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_resolve_workspace_conflict(`ptr`: Long,`hostId`: RustBuffer.ByValue,`workspaceId`: RustBuffer.ByValue,`filePath`: RustBuffer.ByValue,`resolution`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1870,6 +1880,8 @@ internal object UniffiLib {
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_archive_workspace_v2(`ptr`: Long,`hostId`: RustBuffer.ByValue,`workspaceId`: RustBuffer.ByValue,`keepAgentsUnclassified`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_compact_agent_context(`ptr`: Long,`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_compact_agent_context_with_options(`ptr`: Long,`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,`focus`: RustBuffer.ByValue,`followUpPrompt`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_confirm_project_memory(`ptr`: Long,`hostId`: RustBuffer.ByValue,`cwd`: RustBuffer.ByValue,`memoryId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -2562,6 +2574,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_push_registration_status() and 0xFFFF) != 33794) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_query_slash_commands() and 0xFFFF) != 59178) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_rank_mention_candidates() and 0xFFFF) != 3280) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -2662,6 +2677,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_resolve_permission() and 0xFFFF) != 17662) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_resolve_slash_input() and 0xFFFF) != 45127) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_resolve_task_route_json() and 0xFFFF) != 60901) {
@@ -2890,6 +2908,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_compact_agent_context() and 0xFFFF) != 48791) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_compact_agent_context_with_options() and 0xFFFF) != 62205) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_confirm_project_memory() and 0xFFFF) != 42080) {
@@ -4264,6 +4285,8 @@ public interface OrbitMobileCoreInterface {
     
     fun `pushRegistrationStatus`(): FfiPushRegistrationStatus
     
+    fun `querySlashCommands`(`req`: FfiCommandCatalogQuery): List<FfiSlashCommandDescriptor>
+    
     fun `rankMentionCandidates`(`req`: FfiMentionRankRequest): List<FfiMentionCandidate>
     
     fun `rankMentionCandidatesWithWorkspace`(`hostId`: kotlin.String, `cwd`: kotlin.String, `query`: kotlin.String, `limit`: kotlin.UInt, `workspaceId`: kotlin.String?, `activeAgentId`: kotlin.String?): List<FfiMentionCandidate>
@@ -4331,6 +4354,8 @@ public interface OrbitMobileCoreInterface {
     fun `resolveModelSelection`(`req`: FfiModelSelectionRequest): FfiResolvedModelSelection
     
     fun `resolvePermission`(`hostId`: kotlin.String, `agentId`: kotlin.String, `permissionRequestId`: kotlin.String, `decision`: kotlin.String)
+    
+    fun `resolveSlashInput`(`req`: FfiResolveSlashInputRequest): FfiResolvedSlashPlan
     
     fun `resolveTaskRouteJson`(`hostId`: kotlin.String, `prompt`: kotlin.String, `explicitRole`: kotlin.String?, `workspaceCwd`: kotlin.String?, `parentProvider`: kotlin.String?, `parentModel`: kotlin.String?, `parentAccountSlotId`: kotlin.String?): kotlin.String
     
@@ -4483,6 +4508,8 @@ public interface OrbitMobileCoreInterface {
     fun `archiveWorkspaceV2`(`hostId`: kotlin.String, `workspaceId`: kotlin.String, `keepAgentsUnclassified`: kotlin.Boolean)
     
     fun `compactAgentContext`(`hostId`: kotlin.String, `agentId`: kotlin.String)
+    
+    fun `compactAgentContextWithOptions`(`hostId`: kotlin.String, `agentId`: kotlin.String, `focus`: kotlin.String?, `followUpPrompt`: kotlin.String?)
     
     fun `confirmProjectMemory`(`hostId`: kotlin.String, `cwd`: kotlin.String, `memoryId`: kotlin.String): FfiProjectMemoryItem
     
@@ -6585,6 +6612,20 @@ open class OrbitMobileCore: Disposable, AutoCloseable, OrbitMobileCoreInterface
     }
     
 
+    override fun `querySlashCommands`(`req`: FfiCommandCatalogQuery): List<FfiSlashCommandDescriptor> {
+            return FfiConverterSequenceTypeFfiSlashCommandDescriptor.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_query_slash_commands(
+        it,
+        
+        FfiConverterTypeFfiCommandCatalogQuery.lower(`req`),_status)
+}
+    }
+    )
+    }
+    
+
     override fun `rankMentionCandidates`(`req`: FfiMentionRankRequest): List<FfiMentionCandidate> {
             return FfiConverterSequenceTypeFfiMentionCandidate.lift(
     callWithHandle {
@@ -7104,6 +7145,20 @@ open class OrbitMobileCore: Disposable, AutoCloseable, OrbitMobileCoreInterface
 }
     }
     
+    
+
+    override fun `resolveSlashInput`(`req`: FfiResolveSlashInputRequest): FfiResolvedSlashPlan {
+            return FfiConverterTypeFfiResolvedSlashPlan.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_resolve_slash_input(
+        it,
+        
+        FfiConverterTypeFfiResolveSlashInputRequest.lower(`req`),_status)
+}
+    }
+    )
+    }
     
 
     
@@ -8294,6 +8349,23 @@ open class OrbitMobileCore: Disposable, AutoCloseable, OrbitMobileCoreInterface
         
         FfiConverterString.lower(`hostId`),
         FfiConverterString.lower(`agentId`),_status)
+}
+    }
+    
+    
+
+    
+    @Throws(FfiOrbitException::class)override fun `compactAgentContextWithOptions`(`hostId`: kotlin.String, `agentId`: kotlin.String, `focus`: kotlin.String?, `followUpPrompt`: kotlin.String?)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_compact_agent_context_with_options(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterString.lower(`agentId`),
+        FfiConverterOptionalString.lower(`focus`),
+        FfiConverterOptionalString.lower(`followUpPrompt`),_status)
 }
     }
     
@@ -13282,6 +13354,104 @@ public object FfiConverterTypeFfiCloudSyncStatus: FfiConverterRustBuffer<FfiClou
 
 
 
+data class FfiCommandCatalogQuery (
+    val `hostId`: kotlin.String? = null 
+    , 
+    val `query`: kotlin.String = "" 
+    , 
+    val `platform`: FfiClientPlatform
+    , 
+    val `isDraftSession`: kotlin.Boolean = false 
+    , 
+    val `provider`: FfiProviderKind? = null 
+    , 
+    val `model`: kotlin.String? = null 
+    , 
+    val `activeMode`: FfiSessionMode? = null 
+    , 
+    val `fastModeEnabled`: kotlin.Boolean = false 
+    , 
+    val `hasActiveGoal`: kotlin.Boolean = false 
+    , 
+    val `activeLoopCount`: kotlin.UInt = 0u 
+    , 
+    val `supportsCommandKernelV2`: kotlin.Boolean = false 
+    , 
+    val `managedSkills`: List<FfiManagedSkillRecord> = listOf() 
+    , 
+    val `mcpPrompts`: List<FfiRuntimeMcpPromptInput> = listOf() 
+    , 
+    val `providerCommands`: List<FfiRuntimeProviderCommandInput> = listOf() 
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiCommandCatalogQuery: FfiConverterRustBuffer<FfiCommandCatalogQuery> {
+    override fun read(buf: ByteBuffer): FfiCommandCatalogQuery {
+        return FfiCommandCatalogQuery(
+            FfiConverterOptionalString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterTypeFfiClientPlatform.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterOptionalTypeFfiProviderKind.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalTypeFfiSessionMode.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterSequenceTypeFfiManagedSkillRecord.read(buf),
+            FfiConverterSequenceTypeFfiRuntimeMcpPromptInput.read(buf),
+            FfiConverterSequenceTypeFfiRuntimeProviderCommandInput.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiCommandCatalogQuery) = (
+            FfiConverterOptionalString.allocationSize(value.`hostId`) +
+            FfiConverterString.allocationSize(value.`query`) +
+            FfiConverterTypeFfiClientPlatform.allocationSize(value.`platform`) +
+            FfiConverterBoolean.allocationSize(value.`isDraftSession`) +
+            FfiConverterOptionalTypeFfiProviderKind.allocationSize(value.`provider`) +
+            FfiConverterOptionalString.allocationSize(value.`model`) +
+            FfiConverterOptionalTypeFfiSessionMode.allocationSize(value.`activeMode`) +
+            FfiConverterBoolean.allocationSize(value.`fastModeEnabled`) +
+            FfiConverterBoolean.allocationSize(value.`hasActiveGoal`) +
+            FfiConverterUInt.allocationSize(value.`activeLoopCount`) +
+            FfiConverterBoolean.allocationSize(value.`supportsCommandKernelV2`) +
+            FfiConverterSequenceTypeFfiManagedSkillRecord.allocationSize(value.`managedSkills`) +
+            FfiConverterSequenceTypeFfiRuntimeMcpPromptInput.allocationSize(value.`mcpPrompts`) +
+            FfiConverterSequenceTypeFfiRuntimeProviderCommandInput.allocationSize(value.`providerCommands`)
+    )
+
+    override fun write(value: FfiCommandCatalogQuery, buf: ByteBuffer) {
+            FfiConverterOptionalString.write(value.`hostId`, buf)
+            FfiConverterString.write(value.`query`, buf)
+            FfiConverterTypeFfiClientPlatform.write(value.`platform`, buf)
+            FfiConverterBoolean.write(value.`isDraftSession`, buf)
+            FfiConverterOptionalTypeFfiProviderKind.write(value.`provider`, buf)
+            FfiConverterOptionalString.write(value.`model`, buf)
+            FfiConverterOptionalTypeFfiSessionMode.write(value.`activeMode`, buf)
+            FfiConverterBoolean.write(value.`fastModeEnabled`, buf)
+            FfiConverterBoolean.write(value.`hasActiveGoal`, buf)
+            FfiConverterUInt.write(value.`activeLoopCount`, buf)
+            FfiConverterBoolean.write(value.`supportsCommandKernelV2`, buf)
+            FfiConverterSequenceTypeFfiManagedSkillRecord.write(value.`managedSkills`, buf)
+            FfiConverterSequenceTypeFfiRuntimeMcpPromptInput.write(value.`mcpPrompts`, buf)
+            FfiConverterSequenceTypeFfiRuntimeProviderCommandInput.write(value.`providerCommands`, buf)
+    }
+}
+
+
+
 data class FfiComposePromptRequest (
     val `provider`: FfiProviderKind
     , 
@@ -14298,6 +14468,8 @@ data class FfiCreateSessionRequest (
     val `autoCluster`: kotlin.Boolean? = null 
     , 
     val `accountSlotId`: kotlin.String? = null 
+    , 
+    val `commandInvocation`: FfiSlashCommandInvocation? = null 
     
 ){
     
@@ -14331,6 +14503,7 @@ public object FfiConverterTypeFfiCreateSessionRequest: FfiConverterRustBuffer<Ff
             FfiConverterOptionalString.read(buf),
             FfiConverterOptionalBoolean.read(buf),
             FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalTypeFfiSlashCommandInvocation.read(buf),
         )
     }
 
@@ -14351,7 +14524,8 @@ public object FfiConverterTypeFfiCreateSessionRequest: FfiConverterRustBuffer<Ff
             FfiConverterOptionalString.allocationSize(value.`workspaceId`) +
             FfiConverterOptionalString.allocationSize(value.`handle`) +
             FfiConverterOptionalBoolean.allocationSize(value.`autoCluster`) +
-            FfiConverterOptionalString.allocationSize(value.`accountSlotId`)
+            FfiConverterOptionalString.allocationSize(value.`accountSlotId`) +
+            FfiConverterOptionalTypeFfiSlashCommandInvocation.allocationSize(value.`commandInvocation`)
     )
 
     override fun write(value: FfiCreateSessionRequest, buf: ByteBuffer) {
@@ -14372,6 +14546,7 @@ public object FfiConverterTypeFfiCreateSessionRequest: FfiConverterRustBuffer<Ff
             FfiConverterOptionalString.write(value.`handle`, buf)
             FfiConverterOptionalBoolean.write(value.`autoCluster`, buf)
             FfiConverterOptionalString.write(value.`accountSlotId`, buf)
+            FfiConverterOptionalTypeFfiSlashCommandInvocation.write(value.`commandInvocation`, buf)
     }
 }
 
@@ -16225,6 +16400,8 @@ data class FfiHostCard (
     val `supportsRichSideSessions`: kotlin.Boolean = false 
     , 
     val `supportsCliInstall`: kotlin.Boolean = false 
+    , 
+    val `supportsCommandKernelV2`: kotlin.Boolean = false 
     
 ){
     
@@ -16272,6 +16449,7 @@ public object FfiConverterTypeFfiHostCard: FfiConverterRustBuffer<FfiHostCard> {
             FfiConverterBoolean.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
         )
     }
 
@@ -16306,7 +16484,8 @@ public object FfiConverterTypeFfiHostCard: FfiConverterRustBuffer<FfiHostCard> {
             FfiConverterBoolean.allocationSize(value.`boardCasSupported`) +
             FfiConverterBoolean.allocationSize(value.`composerDraftSyncSupported`) +
             FfiConverterBoolean.allocationSize(value.`supportsRichSideSessions`) +
-            FfiConverterBoolean.allocationSize(value.`supportsCliInstall`)
+            FfiConverterBoolean.allocationSize(value.`supportsCliInstall`) +
+            FfiConverterBoolean.allocationSize(value.`supportsCommandKernelV2`)
     )
 
     override fun write(value: FfiHostCard, buf: ByteBuffer) {
@@ -16341,6 +16520,7 @@ public object FfiConverterTypeFfiHostCard: FfiConverterRustBuffer<FfiHostCard> {
             FfiConverterBoolean.write(value.`composerDraftSyncSupported`, buf)
             FfiConverterBoolean.write(value.`supportsRichSideSessions`, buf)
             FfiConverterBoolean.write(value.`supportsCliInstall`, buf)
+            FfiConverterBoolean.write(value.`supportsCommandKernelV2`, buf)
     }
 }
 
@@ -19499,6 +19679,104 @@ public object FfiConverterTypeFfiRenderDiagramView: FfiConverterRustBuffer<FfiRe
 
 
 
+data class FfiResolveSlashInputRequest (
+    val `hostId`: kotlin.String? = null 
+    , 
+    val `cwd`: kotlin.String? = null 
+    , 
+    val `rawText`: kotlin.String
+    , 
+    val `contexts`: List<FfiComposerContextInput> = listOf() 
+    , 
+    val `quotes`: List<FfiComposerQuoteInput> = listOf() 
+    , 
+    val `pastes`: List<FfiComposerPasteInput> = listOf() 
+    , 
+    val `platform`: FfiClientPlatform
+    , 
+    val `isDraftSession`: kotlin.Boolean = false 
+    , 
+    val `isFromHuman`: kotlin.Boolean = true 
+    , 
+    val `provider`: FfiProviderKind? = null 
+    , 
+    val `activeMode`: FfiSessionMode? = null 
+    , 
+    val `fastModeEnabled`: kotlin.Boolean = false 
+    , 
+    val `supportsCommandKernelV2`: kotlin.Boolean = false 
+    , 
+    val `managedSkills`: List<FfiManagedSkillRecord> = listOf() 
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiResolveSlashInputRequest: FfiConverterRustBuffer<FfiResolveSlashInputRequest> {
+    override fun read(buf: ByteBuffer): FfiResolveSlashInputRequest {
+        return FfiResolveSlashInputRequest(
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterSequenceTypeFfiComposerContextInput.read(buf),
+            FfiConverterSequenceTypeFfiComposerQuoteInput.read(buf),
+            FfiConverterSequenceTypeFfiComposerPasteInput.read(buf),
+            FfiConverterTypeFfiClientPlatform.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterOptionalTypeFfiProviderKind.read(buf),
+            FfiConverterOptionalTypeFfiSessionMode.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterSequenceTypeFfiManagedSkillRecord.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiResolveSlashInputRequest) = (
+            FfiConverterOptionalString.allocationSize(value.`hostId`) +
+            FfiConverterOptionalString.allocationSize(value.`cwd`) +
+            FfiConverterString.allocationSize(value.`rawText`) +
+            FfiConverterSequenceTypeFfiComposerContextInput.allocationSize(value.`contexts`) +
+            FfiConverterSequenceTypeFfiComposerQuoteInput.allocationSize(value.`quotes`) +
+            FfiConverterSequenceTypeFfiComposerPasteInput.allocationSize(value.`pastes`) +
+            FfiConverterTypeFfiClientPlatform.allocationSize(value.`platform`) +
+            FfiConverterBoolean.allocationSize(value.`isDraftSession`) +
+            FfiConverterBoolean.allocationSize(value.`isFromHuman`) +
+            FfiConverterOptionalTypeFfiProviderKind.allocationSize(value.`provider`) +
+            FfiConverterOptionalTypeFfiSessionMode.allocationSize(value.`activeMode`) +
+            FfiConverterBoolean.allocationSize(value.`fastModeEnabled`) +
+            FfiConverterBoolean.allocationSize(value.`supportsCommandKernelV2`) +
+            FfiConverterSequenceTypeFfiManagedSkillRecord.allocationSize(value.`managedSkills`)
+    )
+
+    override fun write(value: FfiResolveSlashInputRequest, buf: ByteBuffer) {
+            FfiConverterOptionalString.write(value.`hostId`, buf)
+            FfiConverterOptionalString.write(value.`cwd`, buf)
+            FfiConverterString.write(value.`rawText`, buf)
+            FfiConverterSequenceTypeFfiComposerContextInput.write(value.`contexts`, buf)
+            FfiConverterSequenceTypeFfiComposerQuoteInput.write(value.`quotes`, buf)
+            FfiConverterSequenceTypeFfiComposerPasteInput.write(value.`pastes`, buf)
+            FfiConverterTypeFfiClientPlatform.write(value.`platform`, buf)
+            FfiConverterBoolean.write(value.`isDraftSession`, buf)
+            FfiConverterBoolean.write(value.`isFromHuman`, buf)
+            FfiConverterOptionalTypeFfiProviderKind.write(value.`provider`, buf)
+            FfiConverterOptionalTypeFfiSessionMode.write(value.`activeMode`, buf)
+            FfiConverterBoolean.write(value.`fastModeEnabled`, buf)
+            FfiConverterBoolean.write(value.`supportsCommandKernelV2`, buf)
+            FfiConverterSequenceTypeFfiManagedSkillRecord.write(value.`managedSkills`, buf)
+    }
+}
+
+
+
 data class FfiResolvedModelSelection (
     val `provider`: FfiProviderKind
     , 
@@ -19562,6 +19840,184 @@ public object FfiConverterTypeFfiResolvedModelSelection: FfiConverterRustBuffer<
             FfiConverterOptionalString.write(value.`selectedEffortLabel`, buf)
             FfiConverterSequenceTypeFfiThinkingOptionSpec.write(value.`thinkingOptions`, buf)
             FfiConverterBoolean.write(value.`supportsFastMode`, buf)
+    }
+}
+
+
+
+data class FfiResolvedSlashPlan (
+    val `kind`: kotlin.String
+    , 
+    val `leadingCommand`: kotlin.String?
+    , 
+    val `subaction`: kotlin.String?
+    , 
+    val `wirePrompt`: kotlin.String
+    , 
+    val `displayPrompt`: kotlin.String
+    , 
+    val `badges`: List<FfiPromptBadge>
+    , 
+    val `commandInvocation`: FfiSlashCommandInvocation?
+    , 
+    val `effectiveModeOverride`: FfiSessionMode?
+    , 
+    val `forceQueueIfBusyNonPlan`: kotlin.Boolean
+    , 
+    val `targetMode`: FfiSessionMode?
+    , 
+    val `targetModel`: kotlin.String?
+    , 
+    val `targetEffort`: FfiReasoningEffort?
+    , 
+    val `fastModeEnabled`: kotlin.Boolean?
+    , 
+    val `argumentText`: kotlin.String
+    , 
+    val `focus`: kotlin.String?
+    , 
+    val `followUpPrompt`: kotlin.String?
+    , 
+    val `forkWorktree`: kotlin.Boolean
+    , 
+    val `forkBranch`: kotlin.String?
+    , 
+    val `rewindSteps`: kotlin.UInt?
+    , 
+    val `cronExpr`: kotlin.String?
+    , 
+    val `loopPrompt`: kotlin.String?
+    , 
+    val `maxRuns`: kotlin.UInt?
+    , 
+    val `intervalLabel`: kotlin.String?
+    , 
+    val `durationSecs`: kotlin.ULong?
+    , 
+    val `monitorNote`: kotlin.String?
+    , 
+    val `panel`: kotlin.String?
+    , 
+    val `terminalCommand`: kotlin.String?
+    , 
+    val `browserUrl`: kotlin.String?
+    , 
+    val `diffStaged`: kotlin.Boolean
+    , 
+    val `errorMessage`: kotlin.String?
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiResolvedSlashPlan: FfiConverterRustBuffer<FfiResolvedSlashPlan> {
+    override fun read(buf: ByteBuffer): FfiResolvedSlashPlan {
+        return FfiResolvedSlashPlan(
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterSequenceTypeFfiPromptBadge.read(buf),
+            FfiConverterOptionalTypeFfiSlashCommandInvocation.read(buf),
+            FfiConverterOptionalTypeFfiSessionMode.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterOptionalTypeFfiSessionMode.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalTypeFfiReasoningEffort.read(buf),
+            FfiConverterOptionalBoolean.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalUInt.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalUInt.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalULong.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterOptionalString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiResolvedSlashPlan) = (
+            FfiConverterString.allocationSize(value.`kind`) +
+            FfiConverterOptionalString.allocationSize(value.`leadingCommand`) +
+            FfiConverterOptionalString.allocationSize(value.`subaction`) +
+            FfiConverterString.allocationSize(value.`wirePrompt`) +
+            FfiConverterString.allocationSize(value.`displayPrompt`) +
+            FfiConverterSequenceTypeFfiPromptBadge.allocationSize(value.`badges`) +
+            FfiConverterOptionalTypeFfiSlashCommandInvocation.allocationSize(value.`commandInvocation`) +
+            FfiConverterOptionalTypeFfiSessionMode.allocationSize(value.`effectiveModeOverride`) +
+            FfiConverterBoolean.allocationSize(value.`forceQueueIfBusyNonPlan`) +
+            FfiConverterOptionalTypeFfiSessionMode.allocationSize(value.`targetMode`) +
+            FfiConverterOptionalString.allocationSize(value.`targetModel`) +
+            FfiConverterOptionalTypeFfiReasoningEffort.allocationSize(value.`targetEffort`) +
+            FfiConverterOptionalBoolean.allocationSize(value.`fastModeEnabled`) +
+            FfiConverterString.allocationSize(value.`argumentText`) +
+            FfiConverterOptionalString.allocationSize(value.`focus`) +
+            FfiConverterOptionalString.allocationSize(value.`followUpPrompt`) +
+            FfiConverterBoolean.allocationSize(value.`forkWorktree`) +
+            FfiConverterOptionalString.allocationSize(value.`forkBranch`) +
+            FfiConverterOptionalUInt.allocationSize(value.`rewindSteps`) +
+            FfiConverterOptionalString.allocationSize(value.`cronExpr`) +
+            FfiConverterOptionalString.allocationSize(value.`loopPrompt`) +
+            FfiConverterOptionalUInt.allocationSize(value.`maxRuns`) +
+            FfiConverterOptionalString.allocationSize(value.`intervalLabel`) +
+            FfiConverterOptionalULong.allocationSize(value.`durationSecs`) +
+            FfiConverterOptionalString.allocationSize(value.`monitorNote`) +
+            FfiConverterOptionalString.allocationSize(value.`panel`) +
+            FfiConverterOptionalString.allocationSize(value.`terminalCommand`) +
+            FfiConverterOptionalString.allocationSize(value.`browserUrl`) +
+            FfiConverterBoolean.allocationSize(value.`diffStaged`) +
+            FfiConverterOptionalString.allocationSize(value.`errorMessage`)
+    )
+
+    override fun write(value: FfiResolvedSlashPlan, buf: ByteBuffer) {
+            FfiConverterString.write(value.`kind`, buf)
+            FfiConverterOptionalString.write(value.`leadingCommand`, buf)
+            FfiConverterOptionalString.write(value.`subaction`, buf)
+            FfiConverterString.write(value.`wirePrompt`, buf)
+            FfiConverterString.write(value.`displayPrompt`, buf)
+            FfiConverterSequenceTypeFfiPromptBadge.write(value.`badges`, buf)
+            FfiConverterOptionalTypeFfiSlashCommandInvocation.write(value.`commandInvocation`, buf)
+            FfiConverterOptionalTypeFfiSessionMode.write(value.`effectiveModeOverride`, buf)
+            FfiConverterBoolean.write(value.`forceQueueIfBusyNonPlan`, buf)
+            FfiConverterOptionalTypeFfiSessionMode.write(value.`targetMode`, buf)
+            FfiConverterOptionalString.write(value.`targetModel`, buf)
+            FfiConverterOptionalTypeFfiReasoningEffort.write(value.`targetEffort`, buf)
+            FfiConverterOptionalBoolean.write(value.`fastModeEnabled`, buf)
+            FfiConverterString.write(value.`argumentText`, buf)
+            FfiConverterOptionalString.write(value.`focus`, buf)
+            FfiConverterOptionalString.write(value.`followUpPrompt`, buf)
+            FfiConverterBoolean.write(value.`forkWorktree`, buf)
+            FfiConverterOptionalString.write(value.`forkBranch`, buf)
+            FfiConverterOptionalUInt.write(value.`rewindSteps`, buf)
+            FfiConverterOptionalString.write(value.`cronExpr`, buf)
+            FfiConverterOptionalString.write(value.`loopPrompt`, buf)
+            FfiConverterOptionalUInt.write(value.`maxRuns`, buf)
+            FfiConverterOptionalString.write(value.`intervalLabel`, buf)
+            FfiConverterOptionalULong.write(value.`durationSecs`, buf)
+            FfiConverterOptionalString.write(value.`monitorNote`, buf)
+            FfiConverterOptionalString.write(value.`panel`, buf)
+            FfiConverterOptionalString.write(value.`terminalCommand`, buf)
+            FfiConverterOptionalString.write(value.`browserUrl`, buf)
+            FfiConverterBoolean.write(value.`diffStaged`, buf)
+            FfiConverterOptionalString.write(value.`errorMessage`, buf)
     }
 }
 
@@ -19885,6 +20341,97 @@ public object FfiConverterTypeFfiRouterRecommendation: FfiConverterRustBuffer<Ff
 
 
 
+data class FfiRuntimeMcpPromptInput (
+    val `serverName`: kotlin.String
+    , 
+    val `promptName`: kotlin.String
+    , 
+    val `description`: kotlin.String = "" 
+    , 
+    val `argumentHint`: kotlin.String? = null 
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiRuntimeMcpPromptInput: FfiConverterRustBuffer<FfiRuntimeMcpPromptInput> {
+    override fun read(buf: ByteBuffer): FfiRuntimeMcpPromptInput {
+        return FfiRuntimeMcpPromptInput(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiRuntimeMcpPromptInput) = (
+            FfiConverterString.allocationSize(value.`serverName`) +
+            FfiConverterString.allocationSize(value.`promptName`) +
+            FfiConverterString.allocationSize(value.`description`) +
+            FfiConverterOptionalString.allocationSize(value.`argumentHint`)
+    )
+
+    override fun write(value: FfiRuntimeMcpPromptInput, buf: ByteBuffer) {
+            FfiConverterString.write(value.`serverName`, buf)
+            FfiConverterString.write(value.`promptName`, buf)
+            FfiConverterString.write(value.`description`, buf)
+            FfiConverterOptionalString.write(value.`argumentHint`, buf)
+    }
+}
+
+
+
+data class FfiRuntimeProviderCommandInput (
+    val `name`: kotlin.String
+    , 
+    val `description`: kotlin.String = "" 
+    , 
+    val `argumentHint`: kotlin.String? = null 
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiRuntimeProviderCommandInput: FfiConverterRustBuffer<FfiRuntimeProviderCommandInput> {
+    override fun read(buf: ByteBuffer): FfiRuntimeProviderCommandInput {
+        return FfiRuntimeProviderCommandInput(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiRuntimeProviderCommandInput) = (
+            FfiConverterString.allocationSize(value.`name`) +
+            FfiConverterString.allocationSize(value.`description`) +
+            FfiConverterOptionalString.allocationSize(value.`argumentHint`)
+    )
+
+    override fun write(value: FfiRuntimeProviderCommandInput, buf: ByteBuffer) {
+            FfiConverterString.write(value.`name`, buf)
+            FfiConverterString.write(value.`description`, buf)
+            FfiConverterOptionalString.write(value.`argumentHint`, buf)
+    }
+}
+
+
+
 data class FfiSandboxPolicy (
     val `mode`: FfiSandboxMode
     , 
@@ -20144,6 +20691,8 @@ data class FfiSendPromptRequest (
     val `displayPrompt`: kotlin.String?
     , 
     val `badges`: List<FfiPromptBadge>
+    , 
+    val `commandInvocation`: FfiSlashCommandInvocation? = null 
     
 ){
     
@@ -20165,6 +20714,7 @@ public object FfiConverterTypeFfiSendPromptRequest: FfiConverterRustBuffer<FfiSe
             FfiConverterString.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterSequenceTypeFfiPromptBadge.read(buf),
+            FfiConverterOptionalTypeFfiSlashCommandInvocation.read(buf),
         )
     }
 
@@ -20173,7 +20723,8 @@ public object FfiConverterTypeFfiSendPromptRequest: FfiConverterRustBuffer<FfiSe
             FfiConverterString.allocationSize(value.`agentId`) +
             FfiConverterString.allocationSize(value.`prompt`) +
             FfiConverterOptionalString.allocationSize(value.`displayPrompt`) +
-            FfiConverterSequenceTypeFfiPromptBadge.allocationSize(value.`badges`)
+            FfiConverterSequenceTypeFfiPromptBadge.allocationSize(value.`badges`) +
+            FfiConverterOptionalTypeFfiSlashCommandInvocation.allocationSize(value.`commandInvocation`)
     )
 
     override fun write(value: FfiSendPromptRequest, buf: ByteBuffer) {
@@ -20182,6 +20733,7 @@ public object FfiConverterTypeFfiSendPromptRequest: FfiConverterRustBuffer<FfiSe
             FfiConverterString.write(value.`prompt`, buf)
             FfiConverterOptionalString.write(value.`displayPrompt`, buf)
             FfiConverterSequenceTypeFfiPromptBadge.write(value.`badges`, buf)
+            FfiConverterOptionalTypeFfiSlashCommandInvocation.write(value.`commandInvocation`, buf)
     }
 }
 
@@ -20201,6 +20753,8 @@ data class FfiSendPromptWithBehaviorRequest (
     val `behavior`: FfiActiveTurnBehavior
     , 
     val `messageId`: kotlin.String? = null 
+    , 
+    val `commandInvocation`: FfiSlashCommandInvocation? = null 
     
 ){
     
@@ -20224,6 +20778,7 @@ public object FfiConverterTypeFfiSendPromptWithBehaviorRequest: FfiConverterRust
             FfiConverterSequenceTypeFfiPromptBadge.read(buf),
             FfiConverterTypeFfiActiveTurnBehavior.read(buf),
             FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalTypeFfiSlashCommandInvocation.read(buf),
         )
     }
 
@@ -20234,7 +20789,8 @@ public object FfiConverterTypeFfiSendPromptWithBehaviorRequest: FfiConverterRust
             FfiConverterOptionalString.allocationSize(value.`displayPrompt`) +
             FfiConverterSequenceTypeFfiPromptBadge.allocationSize(value.`badges`) +
             FfiConverterTypeFfiActiveTurnBehavior.allocationSize(value.`behavior`) +
-            FfiConverterOptionalString.allocationSize(value.`messageId`)
+            FfiConverterOptionalString.allocationSize(value.`messageId`) +
+            FfiConverterOptionalTypeFfiSlashCommandInvocation.allocationSize(value.`commandInvocation`)
     )
 
     override fun write(value: FfiSendPromptWithBehaviorRequest, buf: ByteBuffer) {
@@ -20245,6 +20801,7 @@ public object FfiConverterTypeFfiSendPromptWithBehaviorRequest: FfiConverterRust
             FfiConverterSequenceTypeFfiPromptBadge.write(value.`badges`, buf)
             FfiConverterTypeFfiActiveTurnBehavior.write(value.`behavior`, buf)
             FfiConverterOptionalString.write(value.`messageId`, buf)
+            FfiConverterOptionalTypeFfiSlashCommandInvocation.write(value.`commandInvocation`, buf)
     }
 }
 
@@ -21234,6 +21791,182 @@ public object FfiConverterTypeFfiSlashCommand: FfiConverterRustBuffer<FfiSlashCo
             FfiConverterString.write(value.`iconKey`, buf)
             FfiConverterSequenceString.write(value.`keywords`, buf)
             FfiConverterBoolean.write(value.`desktopOnly`, buf)
+    }
+}
+
+
+
+data class FfiSlashCommandDescriptor (
+    val `id`: kotlin.String
+    , 
+    val `command`: kotlin.String
+    , 
+    val `insertText`: kotlin.String
+    , 
+    val `label`: kotlin.String
+    , 
+    val `description`: kotlin.String
+    , 
+    val `argumentHint`: kotlin.String?
+    , 
+    val `category`: kotlin.String
+    , 
+    val `tier`: kotlin.String
+    , 
+    val `source`: kotlin.String
+    , 
+    val `sourceBadge`: kotlin.String?
+    , 
+    val `actionKind`: kotlin.String
+    , 
+    val `iconKey`: kotlin.String
+    , 
+    val `shortcutKey`: kotlin.String?
+    , 
+    val `keywords`: List<kotlin.String>
+    , 
+    val `aliases`: List<kotlin.String>
+    , 
+    val `isActive`: kotlin.Boolean
+    , 
+    val `availableInDraft`: kotlin.Boolean
+    , 
+    val `disabledReason`: kotlin.String?
+    , 
+    val `skillId`: kotlin.String?
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiSlashCommandDescriptor: FfiConverterRustBuffer<FfiSlashCommandDescriptor> {
+    override fun read(buf: ByteBuffer): FfiSlashCommandDescriptor {
+        return FfiSlashCommandDescriptor(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterSequenceString.read(buf),
+            FfiConverterSequenceString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiSlashCommandDescriptor) = (
+            FfiConverterString.allocationSize(value.`id`) +
+            FfiConverterString.allocationSize(value.`command`) +
+            FfiConverterString.allocationSize(value.`insertText`) +
+            FfiConverterString.allocationSize(value.`label`) +
+            FfiConverterString.allocationSize(value.`description`) +
+            FfiConverterOptionalString.allocationSize(value.`argumentHint`) +
+            FfiConverterString.allocationSize(value.`category`) +
+            FfiConverterString.allocationSize(value.`tier`) +
+            FfiConverterString.allocationSize(value.`source`) +
+            FfiConverterOptionalString.allocationSize(value.`sourceBadge`) +
+            FfiConverterString.allocationSize(value.`actionKind`) +
+            FfiConverterString.allocationSize(value.`iconKey`) +
+            FfiConverterOptionalString.allocationSize(value.`shortcutKey`) +
+            FfiConverterSequenceString.allocationSize(value.`keywords`) +
+            FfiConverterSequenceString.allocationSize(value.`aliases`) +
+            FfiConverterBoolean.allocationSize(value.`isActive`) +
+            FfiConverterBoolean.allocationSize(value.`availableInDraft`) +
+            FfiConverterOptionalString.allocationSize(value.`disabledReason`) +
+            FfiConverterOptionalString.allocationSize(value.`skillId`)
+    )
+
+    override fun write(value: FfiSlashCommandDescriptor, buf: ByteBuffer) {
+            FfiConverterString.write(value.`id`, buf)
+            FfiConverterString.write(value.`command`, buf)
+            FfiConverterString.write(value.`insertText`, buf)
+            FfiConverterString.write(value.`label`, buf)
+            FfiConverterString.write(value.`description`, buf)
+            FfiConverterOptionalString.write(value.`argumentHint`, buf)
+            FfiConverterString.write(value.`category`, buf)
+            FfiConverterString.write(value.`tier`, buf)
+            FfiConverterString.write(value.`source`, buf)
+            FfiConverterOptionalString.write(value.`sourceBadge`, buf)
+            FfiConverterString.write(value.`actionKind`, buf)
+            FfiConverterString.write(value.`iconKey`, buf)
+            FfiConverterOptionalString.write(value.`shortcutKey`, buf)
+            FfiConverterSequenceString.write(value.`keywords`, buf)
+            FfiConverterSequenceString.write(value.`aliases`, buf)
+            FfiConverterBoolean.write(value.`isActive`, buf)
+            FfiConverterBoolean.write(value.`availableInDraft`, buf)
+            FfiConverterOptionalString.write(value.`disabledReason`, buf)
+            FfiConverterOptionalString.write(value.`skillId`, buf)
+    }
+}
+
+
+
+data class FfiSlashCommandInvocation (
+    val `commandSkillId`: kotlin.String? = null 
+    , 
+    val `commandArgs`: kotlin.String = "" 
+    , 
+    val `skillIds`: List<kotlin.String> = listOf() 
+    , 
+    val `reviewScopeKind`: kotlin.String? = null 
+    , 
+    val `reviewScopeTarget`: kotlin.String? = null 
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiSlashCommandInvocation: FfiConverterRustBuffer<FfiSlashCommandInvocation> {
+    override fun read(buf: ByteBuffer): FfiSlashCommandInvocation {
+        return FfiSlashCommandInvocation(
+            FfiConverterOptionalString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterSequenceString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiSlashCommandInvocation) = (
+            FfiConverterOptionalString.allocationSize(value.`commandSkillId`) +
+            FfiConverterString.allocationSize(value.`commandArgs`) +
+            FfiConverterSequenceString.allocationSize(value.`skillIds`) +
+            FfiConverterOptionalString.allocationSize(value.`reviewScopeKind`) +
+            FfiConverterOptionalString.allocationSize(value.`reviewScopeTarget`)
+    )
+
+    override fun write(value: FfiSlashCommandInvocation, buf: ByteBuffer) {
+            FfiConverterOptionalString.write(value.`commandSkillId`, buf)
+            FfiConverterString.write(value.`commandArgs`, buf)
+            FfiConverterSequenceString.write(value.`skillIds`, buf)
+            FfiConverterOptionalString.write(value.`reviewScopeKind`, buf)
+            FfiConverterOptionalString.write(value.`reviewScopeTarget`, buf)
     }
 }
 
@@ -35084,6 +35817,38 @@ public object FfiConverterOptionalTypeFfiSandboxPolicy: FfiConverterRustBuffer<F
 /**
  * @suppress
  */
+public object FfiConverterOptionalTypeFfiSlashCommandInvocation: FfiConverterRustBuffer<FfiSlashCommandInvocation?> {
+    override fun read(buf: ByteBuffer): FfiSlashCommandInvocation? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeFfiSlashCommandInvocation.read(buf)
+    }
+
+    override fun allocationSize(value: FfiSlashCommandInvocation?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeFfiSlashCommandInvocation.allocationSize(value)
+        }
+    }
+
+    override fun write(value: FfiSlashCommandInvocation?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeFfiSlashCommandInvocation.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterOptionalTypeFfiStageTailSegmentPatch: FfiConverterRustBuffer<FfiStageTailSegmentPatch?> {
     override fun read(buf: ByteBuffer): FfiStageTailSegmentPatch? {
         if (buf.get().toInt() == 0) {
@@ -38332,6 +39097,62 @@ public object FfiConverterSequenceTypeFfiRewindPreviewFile: FfiConverterRustBuff
 /**
  * @suppress
  */
+public object FfiConverterSequenceTypeFfiRuntimeMcpPromptInput: FfiConverterRustBuffer<List<FfiRuntimeMcpPromptInput>> {
+    override fun read(buf: ByteBuffer): List<FfiRuntimeMcpPromptInput> {
+        val len = buf.getInt()
+        return List<FfiRuntimeMcpPromptInput>(len) {
+            FfiConverterTypeFfiRuntimeMcpPromptInput.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiRuntimeMcpPromptInput>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiRuntimeMcpPromptInput.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiRuntimeMcpPromptInput>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiRuntimeMcpPromptInput.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiRuntimeProviderCommandInput: FfiConverterRustBuffer<List<FfiRuntimeProviderCommandInput>> {
+    override fun read(buf: ByteBuffer): List<FfiRuntimeProviderCommandInput> {
+        val len = buf.getInt()
+        return List<FfiRuntimeProviderCommandInput>(len) {
+            FfiConverterTypeFfiRuntimeProviderCommandInput.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiRuntimeProviderCommandInput>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiRuntimeProviderCommandInput.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiRuntimeProviderCommandInput>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiRuntimeProviderCommandInput.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterSequenceTypeFfiScheduleRunRecord: FfiConverterRustBuffer<List<FfiScheduleRunRecord>> {
     override fun read(buf: ByteBuffer): List<FfiScheduleRunRecord> {
         val len = buf.getInt()
@@ -38630,6 +39451,34 @@ public object FfiConverterSequenceTypeFfiSlashCommand: FfiConverterRustBuffer<Li
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeFfiSlashCommand.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiSlashCommandDescriptor: FfiConverterRustBuffer<List<FfiSlashCommandDescriptor>> {
+    override fun read(buf: ByteBuffer): List<FfiSlashCommandDescriptor> {
+        val len = buf.getInt()
+        return List<FfiSlashCommandDescriptor>(len) {
+            FfiConverterTypeFfiSlashCommandDescriptor.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiSlashCommandDescriptor>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiSlashCommandDescriptor.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiSlashCommandDescriptor>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiSlashCommandDescriptor.write(it, buf)
         }
     }
 }

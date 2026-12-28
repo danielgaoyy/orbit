@@ -237,17 +237,26 @@ impl AgentOrchestrator {
             .await
             .ok()
             .flatten();
+        let requires_plan_mode = orbit_protocol::badges_require_plan_mode(&badges);
         // Server-authoritative non-destructive queueing guard:
         // 1. Option A: Never interrupt or scramble timeline while a human permission/question gate is live.
         // 2. Personal Router: Follow-ups sent while a turn is active queue non-destructively so
         //    Claude Code / Hermes ACP turns are never killed or misattributed even across fast double-texts.
-        if matches!(behavior, ActiveTurnBehavior::Steer)
-            && let Some(ref ag) = existing_agent
-        {
+        // 3. Turn-scoped `/plan` / `/grill-me`: Never `Steer` mid-turn into an active non-Plan turn
+        //    where write tools remain unlocked; queue non-destructively until turn start.
+        if let Some(ref ag) = existing_agent {
             let awaiting_gate = matches!(ag.status, AgentStatus::AwaitingPermission { .. })
                 || self.has_pending_human_gates(agent_id).await;
-            let pa_busy = ag.is_personal_router() && ag.status.is_foreground_busy();
-            if awaiting_gate || pa_busy {
+            let is_busy = ag.status.is_foreground_busy() || awaiting_gate;
+            let plan_busy_non_plan = requires_plan_mode
+                && is_busy
+                && !matches!(ag.mode, SessionMode::Plan)
+                && !matches!(behavior, ActiveTurnBehavior::Interrupt);
+            if plan_busy_non_plan
+                || (matches!(behavior, ActiveTurnBehavior::Steer)
+                    && (awaiting_gate
+                        || (ag.is_personal_router() && ag.status.is_foreground_busy())))
+            {
                 return Box::pin(self.enqueue_user_prompt_with_human_flag(
                     agent_id,
                     prompt,
@@ -258,6 +267,15 @@ impl AgentOrchestrator {
                 ))
                 .await;
             }
+        }
+        if requires_plan_mode
+            && existing_agent.as_ref().is_some_and(|ag| {
+                !matches!(ag.mode, SessionMode::Plan)
+                    && (!ag.status.is_foreground_busy()
+                        || matches!(behavior, ActiveTurnBehavior::Interrupt))
+            })
+        {
+            let _ = Box::pin(self.enter_slash_plan_mode(agent_id)).await;
         }
         if existing_agent
             .as_ref()
@@ -1697,6 +1715,12 @@ impl AgentOrchestrator {
             }
             return Ok(());
         };
+        let peeked_requires_plan = orbit_protocol::badges_require_plan_mode(&peeked.badges);
+        let peeked_slash_goal = crate::server::session::extract_slash_goal_objective(
+            &peeked.badges,
+            Some(&peeked.display_prompt),
+            &peeked.wire_prompt,
+        );
         if steer_only_if_no_pending_gates {
             let awaiting_now = existing_agent
                 .as_ref()
@@ -1707,13 +1731,25 @@ impl AgentOrchestrator {
                     "Agent is awaiting human permission or question response; queued prompt preserved"
                 );
             }
+            if peeked_requires_plan
+                && existing_agent.as_ref().is_some_and(|ag| {
+                    ag.status.is_foreground_busy() && !matches!(ag.mode, SessionMode::Plan)
+                })
+            {
+                anyhow::bail!(
+                    "/plan requires a fresh turn to lock Plan mode; queued prompt preserved until active turn finishes"
+                );
+            }
         }
         let checked_prompt = self
             .run_pre_prompt_submit_hook(agent_id, existing_agent.as_ref(), peeked.wire_prompt)
             .await?;
 
         if steer_only_if_no_pending_gates {
-            return self
+            if peeked_requires_plan {
+                let _ = Box::pin(self.enter_slash_plan_mode(agent_id)).await;
+            }
+            let res = self
                 .flush_queued_user_prompt_protective_commit(
                     agent_id,
                     queue_id,
@@ -1723,6 +1759,12 @@ impl AgentOrchestrator {
                     existing_agent,
                 )
                 .await;
+            if res.is_ok()
+                && let Some(goal_obj) = peeked_slash_goal
+            {
+                self.activate_slash_goal_if_needed(agent_id, goal_obj).await;
+            }
+            return res;
         }
 
         // Legacy desktop explicit flush contract (`steer_only_if_no_pending_gates == false`):
@@ -1779,6 +1821,9 @@ impl AgentOrchestrator {
         } else {
             ActiveTurnBehavior::Steer
         };
+        if peeked_requires_plan {
+            let _ = Box::pin(self.enter_slash_plan_mode(agent_id)).await;
+        }
         // Do not re-advance `last_human_prompt_at` when flushing an already-enqueued prompt.
         let restore_item = item.clone();
         let res = Box::pin(self.send_prompt_with_options_after_hook(
@@ -1793,6 +1838,11 @@ impl AgentOrchestrator {
             true,
         ))
         .await;
+        if res.is_ok()
+            && let Some(goal_obj) = peeked_slash_goal
+        {
+            self.activate_slash_goal_if_needed(agent_id, goal_obj).await;
+        }
         if res.is_err() {
             if should_interrupt {
                 self.slots.with_existing_state_mut(agent_id, |st| {

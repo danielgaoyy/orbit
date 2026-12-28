@@ -226,6 +226,9 @@ export class OrbitHarmonyCore {
   static openInMemory(): OrbitHarmonyCore;
   subscribe(callback: (err: Error | null, payloadJson: string) => void): void;
   subscribeCoalesced(minIntervalMs: number, callback: (err: Error | null, payloadJson: string) => void): void;
+  querySlashCommandsJson(reqJson: string): string;
+  resolveSlashInputJson(reqJson: string): string;
+  compactAgentContextV2Json(reqJson: string): Promise<void>;
   setAccountDefaultMode(mode: string, updatedAtMs?: number | null): void;
   sendPromptWithBehaviorJson(reqJson: string): Promise<void>;
   getControlOperationStatusJson(hostId: string, opId: string): Promise<string>;

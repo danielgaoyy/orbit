@@ -927,6 +927,61 @@ impl OrbitStore {
         self.get_agent(agent_id)
     }
 
+    /// Persist or clear `orbit.pre_plan_mode` and `orbit.plan_from_slash` in `agents.labels_json`
+    /// without disturbing `updated_at`.
+    pub fn set_agent_pre_plan_state(
+        &self,
+        agent_id: &str,
+        pre_plan_mode: Option<&orbit_protocol::SessionMode>,
+        from_slash: Option<bool>,
+    ) -> Result<Option<AgentSummary>, StoreError> {
+        {
+            let mut conn = self.write_conn()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let raw_labels: Option<String> = tx
+                .query_row(
+                    "SELECT labels_json FROM agents WHERE agent_id = ?1",
+                    params![agent_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(raw_labels) = raw_labels else {
+                return Ok(None);
+            };
+            let mut labels: HashMap<String, String> =
+                serde_json::from_str(&raw_labels).unwrap_or_default();
+            match pre_plan_mode {
+                Some(mode) => {
+                    if let Ok(encoded) = serde_json::to_string(mode) {
+                        labels.insert(orbit_protocol::LABEL_PRE_PLAN_MODE.to_string(), encoded);
+                    }
+                }
+                None => {
+                    labels.remove(orbit_protocol::LABEL_PRE_PLAN_MODE);
+                }
+            }
+            match from_slash {
+                Some(true) => {
+                    labels.insert(
+                        orbit_protocol::LABEL_PLAN_FROM_SLASH.to_string(),
+                        "1".to_string(),
+                    );
+                }
+                Some(false) => {
+                    labels.remove(orbit_protocol::LABEL_PLAN_FROM_SLASH);
+                }
+                None => {}
+            }
+            let next_labels_json = serde_json::to_string(&labels)?;
+            tx.execute(
+                "UPDATE agents SET labels_json = ?1 WHERE agent_id = ?2",
+                params![next_labels_json, agent_id],
+            )?;
+            tx.commit()?;
+        }
+        self.get_agent(agent_id)
+    }
+
     pub fn get_persistence_ref(&self, agent_id: &str) -> Result<Option<String>, StoreError> {
         let conn = self.read_conn()?;
         let res: Option<Option<String>> = conn

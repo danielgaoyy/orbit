@@ -552,7 +552,20 @@ impl OrbitAppCore {
             [host_id, 30, "export_diagnostic_bundle"] => |request_id| WireMessage::ExportDiagnosticBundle { request_id }
             => DiagnosticBundleReady { bundle } => bundle;
         pub async fn compact_agent_context(&self, host_id: &str, agent_id: &str) -> ()
-            [host_id, 60, "compact_agent_context"] => |request_id| WireMessage::CompactAgentContext { request_id, agent_id: agent_id.to_string() }
+            [host_id, 60, "compact_agent_context"] => |request_id| WireMessage::CompactAgentContext {
+                request_id,
+                agent_id: agent_id.to_string(),
+                focus: None,
+                follow_up_prompt: None,
+            }
+            => Ack {} => ();
+        pub async fn compact_agent_context_with_options(&self, host_id: &str, agent_id: &str, focus: Option<String>, follow_up_prompt: Option<String>) -> ()
+            [host_id, 60, "compact_agent_context_with_options"] => |request_id| WireMessage::CompactAgentContext {
+                request_id,
+                agent_id: agent_id.to_string(),
+                focus,
+                follow_up_prompt,
+            }
             => Ack {} => ();
         pub async fn inspect_external_ide_migration(&self, host_id: &str, source: Option<String>, cwd: Option<String>, conflict: MigrationConflict) -> serde_json::Value
             [host_id, 30, "inspect_external_ide_migration"] => |request_id| WireMessage::InspectExternalIdeMigration { request_id, from: source, cwd, conflict }

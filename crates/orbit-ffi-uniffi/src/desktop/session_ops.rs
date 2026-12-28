@@ -150,6 +150,7 @@ impl OrbitDesktopCore {
                 handle: core_req.handle,
                 auto_cluster: core_req.auto_cluster,
                 account_slot_id: core_req.account_slot_id,
+                command_invocation: core_req.command_invocation,
             },
             clean_profile_id,
         )

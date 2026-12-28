@@ -200,6 +200,17 @@ impl OrbitMobileCore {
         ffi_vec(self.inner.slash_commands(platform.into(), query.as_deref()))
     }
 
+    pub fn query_slash_commands(
+        &self,
+        req: FfiCommandCatalogQuery,
+    ) -> Vec<FfiSlashCommandDescriptor> {
+        ffi_vec(self.inner.query_slash_commands(req.into()))
+    }
+
+    pub fn resolve_slash_input(&self, req: FfiResolveSlashInputRequest) -> FfiResolvedSlashPlan {
+        self.inner.resolve_slash_input(req.into()).into()
+    }
+
     pub fn compose_prompt(&self, req: FfiComposePromptRequest) -> FfiComposedPrompt {
         let core_req: ComposePromptRequest = req.into();
         self.inner.compose_prompt_for_host(&core_req).into()

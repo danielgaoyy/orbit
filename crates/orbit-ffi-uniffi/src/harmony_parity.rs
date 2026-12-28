@@ -186,6 +186,8 @@ pub struct FfiSendPromptWithBehaviorRequest {
     pub behavior: FfiActiveTurnBehavior,
     #[uniffi(default = None)]
     pub message_id: Option<String>,
+    #[uniffi(default = None)]
+    pub command_invocation: Option<crate::FfiSlashCommandInvocation>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -646,7 +648,7 @@ pub enum FfiSkillSource {
     Builtin,
 }
 
-ffi_from_enum!(SkillSource => FfiSkillSource {
+ffi_bi_enum!(SkillSource <=> FfiSkillSource {
     OrbitUser, OrbitProject, ClaudeUser, ClaudeProject, CodexUser, AntigravityUser, Builtin,
 });
 
@@ -670,7 +672,7 @@ pub struct FfiManagedSkillRecord {
     pub is_command: bool,
 }
 
-ffi_from_struct!(ManagedSkillRecord => FfiManagedSkillRecord {
+ffi_bi_struct!(ManagedSkillRecord <=> FfiManagedSkillRecord {
     id, slug, name, description, source, path, enabled, editable, triggers, allowed_tools,
     has_scripts, has_references, approx_tokens, updated_at_ms, argument_hint, is_command,
 });
@@ -930,21 +932,42 @@ impl OrbitMobileCore {
         self.rpc(self.inner.compact_agent_context(&host_id, &agent_id))
     }
 
+    pub fn compact_agent_context_with_options(
+        &self,
+        host_id: String,
+        agent_id: String,
+        focus: Option<String>,
+        follow_up_prompt: Option<String>,
+    ) -> Result<(), FfiOrbitError> {
+        let host_id = normalize_required_id(&host_id, "host_id")?;
+        let agent_id = normalize_required_id(&agent_id, "agent_id")?;
+        self.rpc(self.inner.compact_agent_context_with_options(
+            &host_id,
+            &agent_id,
+            focus,
+            follow_up_prompt,
+        ))
+    }
+
     pub fn send_prompt_with_behavior(
         &self,
         req: FfiSendPromptWithBehaviorRequest,
     ) -> Result<(), FfiOrbitError> {
         let host_id = normalize_required_id(&req.host_id, "host_id")?;
         let agent_id = normalize_required_id(&req.agent_id, "agent_id")?;
-        self.rpc(self.inner.send_prompt_with_behavior_and_id_async(
-            &host_id,
-            &agent_id,
-            &req.prompt,
-            req.display_prompt,
-            ffi_vec(req.badges),
-            req.behavior.into(),
-            req.message_id,
-        ))
+        self.rpc(
+            self.inner
+                .send_prompt_with_behavior_id_and_invocation_async(
+                    &host_id,
+                    &agent_id,
+                    &req.prompt,
+                    req.display_prompt,
+                    ffi_vec(req.badges),
+                    req.behavior.into(),
+                    req.message_id,
+                    req.command_invocation.map(Into::into),
+                ),
+        )
     }
 
     pub fn preview_rewind_agent(

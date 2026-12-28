@@ -3556,21 +3556,39 @@ impl AgentOrchestrator {
                 .await;
         }
         let aid_get = agent_id.to_string();
-        let updated_opt = self
+        let mut updated_opt = self
             .try_store(move |s| s.get_agent(&aid_get))
             .await
             .ok()
             .flatten();
-        let effective_mode = updated_opt.as_ref().map(|a| &a.mode).unwrap_or(&mode);
+        let effective_mode = updated_opt
+            .as_ref()
+            .map(|a| a.mode.clone())
+            .unwrap_or_else(|| mode.clone());
         if matches!(effective_mode, SessionMode::Plan) {
             if let Some(prev) = prev_mode
                 && !matches!(prev, SessionMode::Plan)
             {
+                let prev_db = prev.clone();
+                let aid_lbl = agent_id.to_string();
+                if let Ok(Some(with_lbl)) = self
+                    .try_store(move |s| s.set_agent_pre_plan_state(&aid_lbl, Some(&prev_db), None))
+                    .await
+                {
+                    updated_opt = Some(with_lbl);
+                }
                 self.slots.with_state_mut(agent_id, |st| {
                     st.pre_plan_mode = Some(prev);
                 });
             }
         } else {
+            let aid_lbl = agent_id.to_string();
+            if let Ok(Some(cleared)) = self
+                .try_store(move |s| s.set_agent_pre_plan_state(&aid_lbl, None, Some(false)))
+                .await
+            {
+                updated_opt = Some(cleared);
+            }
             self.slots.with_existing_state_mut(agent_id, |st| {
                 st.pre_plan_mode = None;
             });
@@ -3585,6 +3603,112 @@ impl AgentOrchestrator {
             Box::pin(self.reconcile_pending_permissions_on_full_access(agent_id)).await;
         }
         Ok(())
+    }
+
+    /// Enter turn-scoped `SessionMode::Plan` triggered by a `/plan` or `/grill-me` badge,
+    /// persisting `orbit.pre_plan_mode` and `orbit.plan_from_slash = "1"` so `ApproveAndBuild`,
+    /// `InterruptTurn`, or `rewind_agent` restores the prior mode across daemon restarts.
+    ///
+    /// Type-erased (`dyn Future + Send`) to break async auto-trait `Send` recursion through
+    /// `send_prompt_with_options_with_human_flag` <-> `set_session_mode`.
+    pub fn enter_slash_plan_mode<'a>(
+        self: &'a Arc<Self>,
+        agent_id: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            let aid = agent_id.to_string();
+            let existing = self.try_store(move |s| s.get_agent(&aid)).await?;
+            let Some(ag) = existing else {
+                return Ok(());
+            };
+            if !matches!(ag.mode, SessionMode::Plan) {
+                self.set_session_mode(agent_id, SessionMode::Plan).await?;
+                let aid_mark = agent_id.to_string();
+                let prev = ag.mode;
+                if let Ok(Some(updated)) = self
+                    .try_store(move |s| {
+                        s.set_agent_pre_plan_state(&aid_mark, Some(&prev), Some(true))
+                    })
+                    .await
+                {
+                    let _ = self
+                        .broadcast_tx
+                        .send(DaemonBroadcast::AgentUpdated(updated));
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Restore `orbit.pre_plan_mode` when a turn-scoped `/plan` (`orbit.plan_from_slash == "1"`)
+    /// turn is cancelled without a pending `PlanApproval` gate.
+    pub fn restore_slash_plan_mode_if_active<'a>(
+        self: &'a Arc<Self>,
+        agent_id: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            let aid = agent_id.to_string();
+            let Ok(Some(ag)) = self.try_store(move |s| s.get_agent(&aid)).await else {
+                return;
+            };
+            if !matches!(ag.mode, SessionMode::Plan)
+                || ag
+                    .labels
+                    .get(orbit_protocol::LABEL_PLAN_FROM_SLASH)
+                    .map(String::as_str)
+                    != Some("1")
+            {
+                return;
+            }
+            let target = self
+                .slots
+                .with_existing_state_mut(agent_id, |st| st.pre_plan_mode.take())
+                .flatten()
+                .or_else(|| {
+                    ag.labels
+                        .get(orbit_protocol::LABEL_PRE_PLAN_MODE)
+                        .and_then(|raw| serde_json::from_str::<SessionMode>(raw).ok())
+                })
+                .filter(|m| !matches!(m, SessionMode::Plan))
+                .unwrap_or(SessionMode::Default);
+            let _ = self.set_session_mode(agent_id, target).await;
+        })
+    }
+
+    /// Activate a `/goal` objective after a queued `/goal` prompt is drained or flushed into an
+    /// active turn (no-op if an active goal already exists on `agent_id`).
+    pub(crate) fn activate_slash_goal_if_needed<'a>(
+        &'a self,
+        agent_id: &'a str,
+        objective: String,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            let Some(goals) = self.goals().await else {
+                return;
+            };
+            let aid = agent_id.to_string();
+            let has_active = self
+                .try_store(move |s| s.get_active_goal_for_agent(&aid))
+                .await
+                .ok()
+                .flatten()
+                .is_some();
+            if !has_active {
+                let _ = goals
+                    .start_goal(crate::goals::StartGoalSpec {
+                        agent_id: agent_id.to_string(),
+                        objective,
+                        criteria: Vec::new(),
+                        verify_command: None,
+                        max_iterations: None,
+                        max_duration_secs: None,
+                        dispatch_initial_prompt: false,
+                        replace_existing: false,
+                        from_human: true,
+                    })
+                    .await;
+            }
+        })
     }
 
     pub(super) async fn model_supports_fast_mode(
@@ -6072,12 +6196,51 @@ impl AgentOrchestrator {
         }
 
         let aid_rw = agent_id.to_string();
-        let rewound = self
+        let mut rewound = self
             .try_store(move |s| -> anyhow::Result<_> {
-                s.rewind_agent_timeline(&aid_rw, to_before_seq)?
-                    .ok_or_else(|| anyhow::anyhow!("agent `{aid_rw}` not found"))
+                let mut res = s
+                    .rewind_agent_timeline(&aid_rw, to_before_seq)?
+                    .ok_or_else(|| anyhow::anyhow!("agent `{aid_rw}` not found"))?;
+                if matches!(res.agent.mode, SessionMode::Plan)
+                    && res
+                        .agent
+                        .labels
+                        .get(orbit_protocol::LABEL_PLAN_FROM_SLASH)
+                        .map(String::as_str)
+                        == Some("1")
+                {
+                    let still_has_plan_turn = res.events.iter().any(|ev| {
+                        matches!(
+                            &ev.payload,
+                            TimelinePayload::UserPrompt { badges, .. }
+                                if orbit_protocol::badges_require_plan_mode(badges)
+                        )
+                    });
+                    if !still_has_plan_turn {
+                        let restored_mode = res
+                            .agent
+                            .labels
+                            .get(orbit_protocol::LABEL_PRE_PLAN_MODE)
+                            .and_then(|raw| serde_json::from_str::<SessionMode>(raw).ok())
+                            .filter(|m| !matches!(m, SessionMode::Plan))
+                            .unwrap_or(SessionMode::Default);
+                        let _ = s.update_agent_mode(&aid_rw, &restored_mode);
+                        if let Ok(Some(updated_ag)) =
+                            s.set_agent_pre_plan_state(&aid_rw, None, Some(false))
+                        {
+                            res.agent = updated_ag;
+                        }
+                    }
+                }
+                Ok(res)
             })
             .await?;
+        if !matches!(rewound.agent.mode, SessionMode::Plan) {
+            self.slots.with_existing_state_mut(agent_id, |st| {
+                st.pre_plan_mode = None;
+            });
+        }
+        let _ = &mut rewound;
 
         let outcome = RewindAgentOutcome {
             agent: rewound.agent.clone(),

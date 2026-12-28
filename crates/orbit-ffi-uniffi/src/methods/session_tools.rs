@@ -53,6 +53,7 @@ impl OrbitMobileCore {
             handle: None,
             auto_cluster: None,
             account_slot_id: None,
+            command_invocation: None,
         })
     }
 

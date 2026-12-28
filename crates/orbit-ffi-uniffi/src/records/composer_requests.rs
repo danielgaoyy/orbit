@@ -252,6 +252,8 @@ pub struct FfiCreateSessionRequest {
     pub auto_cluster: Option<bool>,
     #[uniffi(default = None)]
     pub account_slot_id: Option<String>,
+    #[uniffi(default = None)]
+    pub command_invocation: Option<FfiSlashCommandInvocation>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -261,6 +263,159 @@ pub struct FfiSendPromptRequest {
     pub prompt: String,
     pub display_prompt: Option<String>,
     pub badges: Vec<FfiPromptBadge>,
+    #[uniffi(default = None)]
+    pub command_invocation: Option<FfiSlashCommandInvocation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiSlashCommandInvocation {
+    #[uniffi(default = None)]
+    pub command_skill_id: Option<String>,
+    #[uniffi(default = "")]
+    pub command_args: String,
+    #[uniffi(default = [])]
+    pub skill_ids: Vec<String>,
+    #[uniffi(default = None)]
+    pub review_scope_kind: Option<String>,
+    #[uniffi(default = None)]
+    pub review_scope_target: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiRuntimeMcpPromptInput {
+    pub server_name: String,
+    pub prompt_name: String,
+    #[uniffi(default = "")]
+    pub description: String,
+    #[uniffi(default = None)]
+    pub argument_hint: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiRuntimeProviderCommandInput {
+    pub name: String,
+    #[uniffi(default = "")]
+    pub description: String,
+    #[uniffi(default = None)]
+    pub argument_hint: Option<String>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiCommandCatalogQuery {
+    #[uniffi(default = None)]
+    pub host_id: Option<String>,
+    #[uniffi(default = "")]
+    pub query: String,
+    pub platform: FfiClientPlatform,
+    #[uniffi(default = false)]
+    pub is_draft_session: bool,
+    #[uniffi(default = None)]
+    pub provider: Option<FfiProviderKind>,
+    #[uniffi(default = None)]
+    pub model: Option<String>,
+    #[uniffi(default = None)]
+    pub active_mode: Option<FfiSessionMode>,
+    #[uniffi(default = false)]
+    pub fast_mode_enabled: bool,
+    #[uniffi(default = false)]
+    pub has_active_goal: bool,
+    #[uniffi(default = 0)]
+    pub active_loop_count: u32,
+    #[uniffi(default = false)]
+    pub supports_command_kernel_v2: bool,
+    #[uniffi(default = [])]
+    pub managed_skills: Vec<crate::harmony_parity::FfiManagedSkillRecord>,
+    #[uniffi(default = [])]
+    pub mcp_prompts: Vec<FfiRuntimeMcpPromptInput>,
+    #[uniffi(default = [])]
+    pub provider_commands: Vec<FfiRuntimeProviderCommandInput>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiSlashCommandDescriptor {
+    pub id: String,
+    pub command: String,
+    pub insert_text: String,
+    pub label: String,
+    pub description: String,
+    pub argument_hint: Option<String>,
+    pub category: String,
+    pub tier: String,
+    pub source: String,
+    pub source_badge: Option<String>,
+    pub action_kind: String,
+    pub icon_key: String,
+    pub shortcut_key: Option<String>,
+    pub keywords: Vec<String>,
+    pub aliases: Vec<String>,
+    pub is_active: bool,
+    pub available_in_draft: bool,
+    pub disabled_reason: Option<String>,
+    pub skill_id: Option<String>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiResolveSlashInputRequest {
+    #[uniffi(default = None)]
+    pub host_id: Option<String>,
+    #[uniffi(default = None)]
+    pub cwd: Option<String>,
+    pub raw_text: String,
+    #[uniffi(default = [])]
+    pub contexts: Vec<FfiComposerContextInput>,
+    #[uniffi(default = [])]
+    pub quotes: Vec<FfiComposerQuoteInput>,
+    #[uniffi(default = [])]
+    pub pastes: Vec<FfiComposerPasteInput>,
+    pub platform: FfiClientPlatform,
+    #[uniffi(default = false)]
+    pub is_draft_session: bool,
+    #[uniffi(default = true)]
+    pub is_from_human: bool,
+    #[uniffi(default = None)]
+    pub provider: Option<FfiProviderKind>,
+    #[uniffi(default = None)]
+    pub active_mode: Option<FfiSessionMode>,
+    #[uniffi(default = false)]
+    pub fast_mode_enabled: bool,
+    #[uniffi(default = false)]
+    pub supports_command_kernel_v2: bool,
+    #[uniffi(default = [])]
+    pub managed_skills: Vec<crate::harmony_parity::FfiManagedSkillRecord>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiResolvedSlashPlan {
+    pub kind: String,
+    pub leading_command: Option<String>,
+    pub subaction: Option<String>,
+    pub wire_prompt: String,
+    pub display_prompt: String,
+    pub badges: Vec<FfiPromptBadge>,
+    pub command_invocation: Option<FfiSlashCommandInvocation>,
+    pub effective_mode_override: Option<FfiSessionMode>,
+    pub force_queue_if_busy_non_plan: bool,
+    pub target_mode: Option<FfiSessionMode>,
+    pub target_model: Option<String>,
+    pub target_effort: Option<FfiReasoningEffort>,
+    pub fast_mode_enabled: Option<bool>,
+    pub argument_text: String,
+    pub focus: Option<String>,
+    pub follow_up_prompt: Option<String>,
+    pub fork_worktree: bool,
+    pub fork_branch: Option<String>,
+    pub rewind_steps: Option<u32>,
+    pub cron_expr: Option<String>,
+    pub loop_prompt: Option<String>,
+    pub max_runs: Option<u32>,
+    pub interval_label: Option<String>,
+    pub duration_secs: Option<u64>,
+    pub monitor_note: Option<String>,
+    pub panel: Option<String>,
+    pub terminal_command: Option<String>,
+    pub browser_url: Option<String>,
+    pub diff_staged: bool,
+    pub error_message: Option<String>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]

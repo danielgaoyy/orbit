@@ -464,6 +464,7 @@ fn create_session_with_profile_preserves_profile_id_on_optimistic_agent() {
         handle: None,
         auto_cluster: None,
         account_slot_id: None,
+        command_invocation: None,
     };
 
     let opt_id = bridge.create_session_with_profile(req.clone(), Some("  prof_reviewer  ".into()));

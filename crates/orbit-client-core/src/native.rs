@@ -3113,6 +3113,7 @@ mod direct_auth_tests {
                             supports_exact_create_mode: false,
                             supports_media_preview: false,
                             supports_cli_install: false,
+                            supports_command_kernel_v2: false,
                         }),
                     };
                     let json = serde_json::to_string(&welcome).expect("welcome json");
@@ -3197,6 +3198,7 @@ mod direct_auth_tests {
                                 supports_exact_create_mode: false,
                                 supports_media_preview: false,
                                 supports_cli_install: false,
+                                supports_command_kernel_v2: false,
                             }),
                         };
                         let json = serde_json::to_string(&welcome).expect("welcome json");

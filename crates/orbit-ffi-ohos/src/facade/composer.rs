@@ -201,6 +201,7 @@ impl OhosCoreFacade {
             handle: None,
             auto_cluster: None,
             account_slot_id: None,
+            command_invocation: None,
         }))
     }
 
@@ -240,16 +241,19 @@ impl OhosCoreFacade {
                 ));
             }
         };
-        self.inner
-            .run_mobile_rpc(self.inner.send_prompt_with_behavior_and_id_async(
-                &payload.host_id,
-                &payload.agent_id,
-                &payload.prompt,
-                payload.display_prompt,
-                badges,
-                behavior,
-                payload.message_id,
-            ))
+        self.inner.run_mobile_rpc(
+            self.inner
+                .send_prompt_with_behavior_id_and_invocation_async(
+                    &payload.host_id,
+                    &payload.agent_id,
+                    &payload.prompt,
+                    payload.display_prompt,
+                    badges,
+                    behavior,
+                    payload.message_id,
+                    payload.command_invocation,
+                ),
+        )
     }
 
     pub fn enqueue_prompt(

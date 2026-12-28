@@ -3903,6 +3903,7 @@ utun6: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
                     caller_host_id: None,
                     caller_title: None,
                     notify_on_finish: None,
+                    command_invocation: None,
                 })),
             ),
             (
@@ -3951,6 +3952,7 @@ utun6: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
                 caller_host_id: None,
                 caller_title: None,
                 notify_on_finish: None,
+                command_invocation: None,
             }));
         match enforce_wire_security_policy(&rt, &mesh_auth, Some(&scope), &cross_scope_msg).await {
             PolicyEnforcement::DenyWithReply(reply) => match *reply {

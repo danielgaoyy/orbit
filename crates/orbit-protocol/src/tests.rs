@@ -349,6 +349,7 @@ fn zstd_wire_roundtrip() {
         labels: HashMap::new(),
         mesh_scope: None,
         max_duration_secs: None,
+        command_invocation: None,
     }));
     let raw_json = serde_json::to_vec(&msg).expect("serialize");
     let compressed = msg.encode_zstd(3).expect("compress");
@@ -3459,6 +3460,7 @@ fn boxed_wire_variants_preserve_exact_flat_json_wire_format() {
                 labels: HashMap::new(),
                 mesh_scope: None,
                 max_duration_secs: None,
+                command_invocation: None,
             })),
         ),
         (
@@ -3475,6 +3477,7 @@ fn boxed_wire_variants_preserve_exact_flat_json_wire_format() {
                 caller_host_id: None,
                 caller_title: None,
                 notify_on_finish: None,
+                command_invocation: None,
             })),
         ),
         (

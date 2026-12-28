@@ -641,6 +641,22 @@ export class OrbitCoreBridge
     });
   }
 
+  public querySlashCommandsJson(reqJson: string): string {
+    return this.traceJsonSync('querySlashCommandsJson', (): string => {
+      return this.core.querySlashCommandsJson(reqJson);
+    });
+  }
+
+  public resolveSlashInputJson(reqJson: string): string {
+    return this.traceJsonSync('resolveSlashInputJson', (): string => {
+      return this.core.resolveSlashInputJson(reqJson);
+    });
+  }
+
+  public async compactAgentContextV2Json(reqJson: string): Promise<void> {
+    await this.core.compactAgentContextV2Json(reqJson);
+  }
+
   public rankMentionCandidatesJson(reqJson: string): string {
     return this.traceJsonSync('rankMentionCandidatesJson', (): string => {
       return this.core.rankMentionCandidatesJson(reqJson);

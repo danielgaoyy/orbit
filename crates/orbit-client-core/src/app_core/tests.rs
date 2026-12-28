@@ -1214,6 +1214,7 @@ fn host_detail_effective_catalogs_agent_stage_and_lifecycle_hooks() {
         handle: None,
         auto_cluster: None,
         account_slot_id: None,
+        command_invocation: None,
     });
 
     let stage = core.agent_stage("host_mobile", &opt_id);
@@ -4033,6 +4034,7 @@ fn board_cas_capability_blocks_guarded_writes_on_legacy_daemon_welcome_and_allow
                 supports_exact_create_mode: false,
                 supports_media_preview: false,
                 supports_cli_install: false,
+                supports_command_kernel_v2: false,
             }),
         },
     );
@@ -6729,6 +6731,7 @@ fn update_agent_full_guards_optimistic_id_and_uses_narrow_invalidation() {
         handle: None,
         auto_cluster: None,
         account_slot_id: None,
+        command_invocation: None,
     });
     assert!(opt_id.starts_with("opt_"));
 
@@ -7051,6 +7054,7 @@ fn qr_pairing_preserves_friendly_label_across_welcome_hostname_update() {
                 supports_exact_create_mode: true,
                 supports_media_preview: true,
                 supports_cli_install: false,
+                supports_command_kernel_v2: false,
                 supports_rich_side_sessions: true,
                 supports_safe_queue_flush: true,
                 board_cas_supported: true,
@@ -8191,6 +8195,7 @@ fn welcome_adopts_daemon_relay_and_apply_relay_to_fleet_updates_all_hosts() {
                 supports_exact_create_mode: false,
                 supports_media_preview: false,
                 supports_cli_install: false,
+                supports_command_kernel_v2: false,
             }),
         },
     );
@@ -8518,6 +8523,7 @@ fn agent_message_delivery_updates_fold_in_place_across_stage_and_stage_delta() {
                 supports_exact_create_mode: false,
                 supports_media_preview: false,
                 supports_cli_install: false,
+                supports_command_kernel_v2: false,
             }),
         },
     );
@@ -9195,6 +9201,7 @@ fn welcome_merges_shareable_direct_endpoints_and_filters_loopback() {
                 supports_exact_create_mode: false,
                 supports_media_preview: false,
                 supports_cli_install: false,
+                supports_command_kernel_v2: false,
             }),
         },
     );
@@ -9456,6 +9463,7 @@ fn welcome_upgrades_legacy_ssh_relay_to_modern_cloudflare_relay_and_promotes_fle
                 supports_exact_create_mode: false,
                 supports_media_preview: false,
                 supports_cli_install: false,
+                supports_command_kernel_v2: false,
             }),
         },
     );
@@ -9508,6 +9516,7 @@ fn welcome_upgrades_legacy_ssh_relay_to_modern_cloudflare_relay_and_promotes_fle
                 supports_exact_create_mode: false,
                 supports_media_preview: false,
                 supports_cli_install: false,
+                supports_command_kernel_v2: false,
             }),
         },
     );
@@ -9812,6 +9821,7 @@ fn interrupt_optimistic_agent_settles_locally_and_cancels_on_agent_created() {
         auto_cluster: None,
         acp_agent_id: None,
         account_slot_id: None,
+        command_invocation: None,
     });
     assert!(opt_id.starts_with("opt_"));
     assert!(
@@ -9970,6 +9980,7 @@ fn interrupt_optimistic_agent_settles_locally_and_cancels_on_agent_created() {
         auto_cluster: None,
         acp_agent_id: None,
         account_slot_id: None,
+        command_invocation: None,
     });
     let create_req_id2 = loop {
         match core
@@ -10689,6 +10700,7 @@ fn safe_queue_flush_capability_negotiation_and_reorder_rollback() {
                 supports_exact_create_mode: false,
                 supports_media_preview: false,
                 supports_cli_install: false,
+                supports_command_kernel_v2: false,
             }),
         },
     );
@@ -10870,6 +10882,7 @@ fn r3_01_safe_queue_flush_bound_to_session_gen_and_pre_welcome_window_sends_zero
         supports_exact_create_mode: false,
         supports_media_preview: false,
         supports_cli_install: false,
+        supports_command_kernel_v2: false,
     };
     core.handle_inbound_wire_for_gen(
         &hid,
@@ -18505,6 +18518,7 @@ fn welcome_reconcile_cleans_tun_and_stale_endpoints_and_respects_loopback_mode()
                 supports_exact_create_mode: false,
                 supports_media_preview: false,
                 supports_cli_install: false,
+                supports_command_kernel_v2: false,
             }),
         },
     );
@@ -24828,6 +24842,7 @@ fn welcome_empty_providers_clears_state_and_capabilities_update_live() {
                 supports_exact_create_mode: true,
                 supports_media_preview: true,
                 supports_cli_install: true,
+                supports_command_kernel_v2: true,
             }),
         },
     );

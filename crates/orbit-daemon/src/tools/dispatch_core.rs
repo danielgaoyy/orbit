@@ -226,7 +226,7 @@ pub(super) async fn execute_tool_inner(
                             branch: opt_str(args, "branch"), handle: opt_str(args, "handle"),
                             auto_cluster: effective_auto_cluster, acp_agent_id: cfg.acp_agent_id,
                             labels: remote_init_labels.clone(), mesh_scope: ctx.scope.cloned(),
-                            max_duration_secs,
+                            max_duration_secs, command_invocation: None,
                         }))
                     })
                     .await;
@@ -346,6 +346,7 @@ pub(super) async fn execute_tool_inner(
                             caller_agent_id: ctx.caller_id.map(ToOwned::to_owned),
                             caller_host_id: ctx.caller_id.map(|_| rt.host_info.host_id.clone()),
                             caller_title: ctx.caller.map(caller_display_title), notify_on_finish: Some(false),
+                            command_invocation: None,
                         }))
                     })
                     .await?

@@ -1066,6 +1066,7 @@ pub fn summarize_work_items(
                 kind: WorkSummaryClauseKind::Thought,
                 count: thought_count,
                 target: duration_target,
+                failed: false,
             });
             format_thought_summary_label(thought_duration_ms, thought_count)
         } else if question_count > 0 {
@@ -1073,6 +1074,7 @@ pub fn summarize_work_items(
                 kind: WorkSummaryClauseKind::AskedQuestion,
                 count: question_count,
                 target: None,
+                failed: false,
             });
             if question_count == 1 {
                 "Asked a question".to_string()
@@ -1084,6 +1086,7 @@ pub fn summarize_work_items(
                 kind: WorkSummaryClauseKind::CheckedPermissions,
                 count: permission_count,
                 target: None,
+                failed: false,
             });
             "Checked permissions".to_string()
         } else if narration_count > 0 {
@@ -1091,6 +1094,7 @@ pub fn summarize_work_items(
                 kind: WorkSummaryClauseKind::Notes,
                 count: narration_count,
                 target: None,
+                failed: false,
             });
             if narration_count == 1 {
                 "1 note".to_string()
@@ -1102,6 +1106,7 @@ pub fn summarize_work_items(
                 kind: WorkSummaryClauseKind::CompletedSteps,
                 count: total_steps.max(1),
                 target: None,
+                failed: false,
             });
             "Completed steps".to_string()
         }
@@ -1118,6 +1123,7 @@ pub fn summarize_work_items(
             kind: WorkSummaryClauseKind::Declined,
             count: denied_count,
             target: None,
+            failed: false,
         });
         "You declined".to_string()
     } else {
@@ -1151,6 +1157,7 @@ pub fn summarize_work_items(
                     kind: WorkSummaryClauseKind::EditedFiles,
                     count: edited_file_count,
                     target: (!sole_name.is_empty()).then_some(sole_name),
+                    failed: false,
                 },
                 tier: 1,
                 raw_call_count: edit_calls,
@@ -1177,6 +1184,7 @@ pub fn summarize_work_items(
                     kind: WorkSummaryClauseKind::CreatedFiles,
                     count: created_file_count,
                     target: (!sole_name.is_empty()).then_some(sole_name),
+                    failed: false,
                 },
                 tier: 1,
                 raw_call_count: create_calls,
@@ -1195,6 +1203,7 @@ pub fn summarize_work_items(
                     kind: WorkSummaryClauseKind::RanAgents,
                     count: subagent_count,
                     target: None,
+                    failed: false,
                 },
                 tier: 2,
                 raw_call_count: subagent_count,
@@ -1217,6 +1226,7 @@ pub fn summarize_work_items(
                     kind: WorkSummaryClauseKind::UsedIntegration,
                     count: mcp_server_count,
                     target: (mcp_server_count == 1).then(|| first_server.to_string()),
+                    failed: false,
                 },
                 tier: 2,
                 raw_call_count: mcp_call_count,
@@ -1247,6 +1257,7 @@ pub fn summarize_work_items(
                     kind: WorkSummaryClauseKind::ReadFiles,
                     count: read_file_count,
                     target: (!sole_name.is_empty()).then_some(sole_name),
+                    failed: false,
                 };
                 (lbl, clause)
             } else if grep_count > 0 {
@@ -1256,6 +1267,7 @@ pub fn summarize_work_items(
                         kind: WorkSummaryClauseKind::SearchedFiles,
                         count: grep_count,
                         target: None,
+                        failed: false,
                     },
                 )
             } else {
@@ -1265,6 +1277,7 @@ pub fn summarize_work_items(
                         kind: WorkSummaryClauseKind::LookedForFiles,
                         count: glob_count,
                         target: None,
+                        failed: false,
                     },
                 )
             };
@@ -1284,6 +1297,7 @@ pub fn summarize_work_items(
                     kind: WorkSummaryClauseKind::SearchedWeb,
                     count: web_search_count,
                     target: None,
+                    failed: false,
                 },
                 tier: 3,
                 raw_call_count: web_search_count,
@@ -1302,6 +1316,7 @@ pub fn summarize_work_items(
                     kind: WorkSummaryClauseKind::RanCommands,
                     count: command_count,
                     target: None,
+                    failed: false,
                 },
                 tier: 4,
                 raw_call_count: command_count,
@@ -1320,6 +1335,7 @@ pub fn summarize_work_items(
                     kind: WorkSummaryClauseKind::UsedTools,
                     count: other_tool_count,
                     target: None,
+                    failed: false,
                 },
                 tier: 4,
                 raw_call_count: other_tool_count,
@@ -1334,6 +1350,7 @@ pub fn summarize_work_items(
                     kind: WorkSummaryClauseKind::UpdatedPlan,
                     count: plan_call_count,
                     target: None,
+                    failed: false,
                 },
                 tier: 5,
                 raw_call_count: plan_call_count,
@@ -1370,6 +1387,7 @@ pub fn summarize_work_items(
                 kind: WorkSummaryClauseKind::UsedTools,
                 count: total_tc.max(1),
                 target: None,
+                failed: false,
             });
             "Used tools".to_string()
         }

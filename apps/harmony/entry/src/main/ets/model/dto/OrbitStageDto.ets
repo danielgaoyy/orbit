@@ -179,6 +179,7 @@ export interface WorkSummaryClauseDto {
   kind: string;
   count: number;
   target?: string | null;
+  failed?: boolean;
 }
 
 export interface WorkSummaryResultDto {

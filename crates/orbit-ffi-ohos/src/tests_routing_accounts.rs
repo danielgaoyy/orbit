@@ -161,7 +161,7 @@ fn wave2_ohos_stage_activity_wave_disambiguation_and_side_question_exports() {
 
     assert_eq!(
         facade.canonical_side_question_scope_key("h1", Some("ag1"), None, Some("t2")),
-        "h1::ag1::t2"
+        "h1::agent:ag1::sq:t2"
     );
 
     let overview_json = facade

@@ -24909,13 +24909,15 @@ public struct FfiWorkSummaryClause: Equatable, Hashable {
     public var kind: FfiWorkSummaryClauseKind
     public var count: UInt32
     public var target: String?
+    public var failed: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(kind: FfiWorkSummaryClauseKind, count: UInt32, target: String?) {
+    public init(kind: FfiWorkSummaryClauseKind, count: UInt32, target: String?, failed: Bool = false) {
         self.kind = kind
         self.count = count
         self.target = target
+        self.failed = failed
     }
 
     
@@ -24936,7 +24938,8 @@ public struct FfiConverterTypeFfiWorkSummaryClause: FfiConverterRustBuffer {
             try FfiWorkSummaryClause(
                 kind: FfiConverterTypeFfiWorkSummaryClauseKind.read(from: &buf), 
                 count: FfiConverterUInt32.read(from: &buf), 
-                target: FfiConverterOptionString.read(from: &buf)
+                target: FfiConverterOptionString.read(from: &buf), 
+                failed: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -24944,6 +24947,7 @@ public struct FfiConverterTypeFfiWorkSummaryClause: FfiConverterRustBuffer {
         FfiConverterTypeFfiWorkSummaryClauseKind.write(value.kind, into: &buf)
         FfiConverterUInt32.write(value.count, into: &buf)
         FfiConverterOptionString.write(value.target, into: &buf)
+        FfiConverterBool.write(value.failed, into: &buf)
     }
 }
 

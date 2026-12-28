@@ -168,6 +168,28 @@ fn parse_trailing_ascii_u32(s: &str) -> Option<u32> {
     digits.parse::<u32>().ok().filter(|&n| n > 0)
 }
 
+fn parse_trailing_ascii_u32_word_bounded(s: &str) -> Option<u32> {
+    let trimmed = s.trim_end();
+    let bytes = trimmed.as_bytes();
+    let mut digit_start = bytes.len();
+    while digit_start > 0 && bytes[digit_start - 1].is_ascii_digit() {
+        digit_start -= 1;
+    }
+    if digit_start == bytes.len() {
+        return None;
+    }
+    if digit_start > 0 {
+        let prev = bytes[digit_start - 1];
+        if prev.is_ascii_alphanumeric() || prev == b'_' {
+            return None;
+        }
+    }
+    trimmed[digit_start..]
+        .parse::<u32>()
+        .ok()
+        .filter(|&n| n > 0)
+}
+
 /// Extract positive timer count from synthetic wakeup titles such as `"Waiting for 3 timers"`,
 /// `"等待 2 个定时器"`, or `"タイマー 4 件を待機中"`. Defaults to `1`.
 pub fn parse_synthetic_timer_wakeup_count(title: Option<&str>) -> u32 {
@@ -175,7 +197,7 @@ pub fn parse_synthetic_timer_wakeup_count(title: Option<&str>) -> u32 {
     if text.is_empty() {
         return 1;
     }
-    // English: "<N> timer(s)"
+    // English: `\b(\d+)\s+timers?\b` (strict ASCII word boundary before digits and after timer(s)).
     let lower = text.to_ascii_lowercase();
     let mut start = 0;
     while let Some(rel) = lower[start..].find("timer") {
@@ -192,26 +214,32 @@ pub fn parse_synthetic_timer_wakeup_count(title: Option<&str>) -> u32 {
         let before_ws = pos > 0 && lower.as_bytes()[pos - 1].is_ascii_whitespace();
         if before_ws
             && after_ok
-            && let Some(n) = parse_trailing_ascii_u32(&text[..pos])
+            && let Some(n) = parse_trailing_ascii_u32_word_bounded(&text[..pos])
         {
             return n;
         }
         start = pos + 5;
     }
-    // Chinese: "<N> 个定时器" / "<N>定时器"
-    if let Some(idx) = text.find("定时器") {
+    // Chinese: scan every occurrence of `(\d+)\s*个?定时器`.
+    let mut zh_start = 0;
+    while let Some(rel) = text[zh_start..].find("定时器") {
+        let idx = zh_start + rel;
         let before = text[..idx].trim_end();
         let before_no_ge = before.strip_suffix('个').unwrap_or(before).trim_end();
         if let Some(n) = parse_trailing_ascii_u32(before_no_ge) {
             return n;
         }
+        zh_start = idx + "定时器".len();
     }
-    // Japanese: "タイマー <N>"
-    if let Some(idx) = text.find("タイマー") {
+    // Japanese: scan every occurrence of `タイマー\s*(\d+)`.
+    let mut ja_start = 0;
+    while let Some(rel) = text[ja_start..].find("タイマー") {
+        let idx = ja_start + rel;
         let after = text[idx + "タイマー".len()..].trim_start();
         if let Some(n) = parse_leading_ascii_u32(after) {
             return n;
         }
+        ja_start = idx + "タイマー".len();
     }
     1
 }
@@ -521,6 +549,16 @@ mod tests {
         assert_eq!(
             parse_synthetic_timer_wakeup_count(Some("等待 2 个定时器")),
             2
+        );
+        assert_eq!(parse_synthetic_timer_wakeup_count(Some("v2 timers")), 1);
+        assert_eq!(parse_synthetic_timer_wakeup_count(Some("job3 timer")), 1);
+        assert_eq!(
+            parse_synthetic_timer_wakeup_count(Some("定时器: 等待 2 个定时器")),
+            2
+        );
+        assert_eq!(
+            parse_synthetic_timer_wakeup_count(Some("タイマー待機: タイマー 3 件")),
+            3
         );
         assert_eq!(
             parse_synthetic_timer_wakeup_count(Some("タイマー 4 件を待機中")),

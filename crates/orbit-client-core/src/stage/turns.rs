@@ -1965,19 +1965,22 @@ pub(super) fn summarize_single_tool_call(
                 kind: WorkSummaryClauseKind::Declined,
                 count: 1,
                 target: None,
+                failed: false,
             },
         );
     }
 
     let failed = status == ToolCallStatus::Failed;
-    let with_failed =
-        |base: String, clause: WorkSummaryClauseView| -> (String, bool, WorkSummaryClauseView) {
-            if failed {
-                (format!("{base} (failed)"), true, clause)
-            } else {
-                (base, false, clause)
-            }
-        };
+    let with_failed = |base: String,
+                       mut clause: WorkSummaryClauseView|
+     -> (String, bool, WorkSummaryClauseView) {
+        if failed {
+            clause.failed = true;
+            (format!("{base} (failed)"), true, clause)
+        } else {
+            (base, false, clause)
+        }
+    };
 
     match detail {
         ToolCallDetail::FileRead { path, .. } => {
@@ -1986,6 +1989,7 @@ pub(super) fn summarize_single_tool_call(
                 kind: WorkSummaryClauseKind::ReadFiles,
                 count: 1,
                 target: (!name.is_empty()).then_some(name.clone()),
+                failed: false,
             };
             with_failed(
                 if !name.is_empty() {
@@ -2008,6 +2012,7 @@ pub(super) fn summarize_single_tool_call(
                 },
                 count: 1,
                 target: (!name.is_empty()).then_some(name.clone()),
+                failed: false,
             };
             with_failed(
                 if !name.is_empty() {
@@ -2024,6 +2029,7 @@ pub(super) fn summarize_single_tool_call(
                     kind: WorkSummaryClauseKind::SearchedWeb,
                     count: 1,
                     target: None,
+                    failed,
                 };
                 if failed {
                     ("Failed to search the web".to_string(), true, clause)
@@ -2037,6 +2043,7 @@ pub(super) fn summarize_single_tool_call(
                     kind: WorkSummaryClauseKind::LookedForFiles,
                     count: 1,
                     target: None,
+                    failed: false,
                 },
             ),
             SearchSubkind::Grep => with_failed(
@@ -2045,6 +2052,7 @@ pub(super) fn summarize_single_tool_call(
                     kind: WorkSummaryClauseKind::SearchedFiles,
                     count: 1,
                     target: None,
+                    failed: false,
                 },
             ),
         },
@@ -2053,6 +2061,7 @@ pub(super) fn summarize_single_tool_call(
                 kind: WorkSummaryClauseKind::RanCommands,
                 count: 1,
                 target: None,
+                failed,
             };
             if failed {
                 ("Command failed".to_string(), true, clause)
@@ -2066,6 +2075,7 @@ pub(super) fn summarize_single_tool_call(
                 kind: WorkSummaryClauseKind::RanAgents,
                 count: 1,
                 target: None,
+                failed: false,
             },
         ),
         ToolCallDetail::Generic { tool_name, .. } => {
@@ -2077,6 +2087,7 @@ pub(super) fn summarize_single_tool_call(
                         kind: WorkSummaryClauseKind::UpdatedPlan,
                         count: 1,
                         target: None,
+                        failed,
                     },
                 );
             }
@@ -2088,6 +2099,7 @@ pub(super) fn summarize_single_tool_call(
                         kind: WorkSummaryClauseKind::UsedIntegration,
                         count: 1,
                         target: Some(server),
+                        failed: false,
                     },
                 )
             } else if !parsed.display_label.is_empty() && parsed.display_label != "Tool" {
@@ -2097,6 +2109,7 @@ pub(super) fn summarize_single_tool_call(
                         kind: WorkSummaryClauseKind::UsedTools,
                         count: 1,
                         target: Some(parsed.display_label),
+                        failed: false,
                     },
                 )
             } else if failed {
@@ -2107,6 +2120,7 @@ pub(super) fn summarize_single_tool_call(
                         kind: WorkSummaryClauseKind::UsedTools,
                         count: 1,
                         target: None,
+                        failed: true,
                     },
                 )
             } else {
@@ -2117,6 +2131,7 @@ pub(super) fn summarize_single_tool_call(
                         kind: WorkSummaryClauseKind::UsedTools,
                         count: 1,
                         target: None,
+                        failed: false,
                     },
                 )
             }

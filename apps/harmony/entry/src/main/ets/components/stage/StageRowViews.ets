@@ -2,7 +2,10 @@ import { OrbitGlyph } from '../../theme/OrbitSymbolFont';
 import { LengthMetrics, UIUtils } from '@kit.ArkUI';
 import { InlineSpanDto, resolveScopedCwd } from '../../model/OrbitTypes';
 import { OrbitInlineSpanModel } from '../../model/viewmodels/OrbitStageModels';
-import { OrbitStageRow } from '../../model/viewmodels/OrbitStageRows';
+import {
+  EMPTY_WORK_SUMMARY_CLAUSES,
+  OrbitStageRow
+} from '../../model/viewmodels/OrbitStageRows';
 import { OrbitStageSession } from '../../model/stores/OrbitStageStore';
 import { OrbitShellStore } from '../../model/stores/OrbitShellStore';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
@@ -356,16 +359,20 @@ export struct StageStepGroupRow {
 
   @Computed
   get collapsedHeaderTitle(): ResourceStr {
+    const clauses = this.row.stepWorkSummaryClausesVersion >= 0
+      ? this.row.stepWorkSummaryClauses
+      : EMPTY_WORK_SUMMARY_CLAUSES;
     if (this.row.stepDisclosureMode === 'worked') {
       if (this.row.stepWorkDurationMs >= 1000) {
         const dur = formatElapsedDurationSec(Math.round(this.row.stepWorkDurationMs / 1000));
         return $r('app.string.stage_worked_for', dur);
       }
-      if (this.row.stepWorkSummaryLabel.trim().length > 0 || this.row.stepWorkSummaryClauses.length > 0) {
+      if (this.row.stepWorkSummaryLabel.trim().length > 0 || clauses.length > 0) {
         return localizeWorkSummary(
-          this.row.stepWorkSummaryClauses,
+          clauses,
           this.row.stepWorkSummaryLabel,
-          this.store.appLanguage
+          this.store.appLanguage,
+          this.row.stepWorkSummaryIncludesFailure
         );
       }
       return $r('app.string.stage_worked');
@@ -379,11 +386,12 @@ export struct StageStepGroupRow {
         ? $r('app.string.stage_thought_process')
         : $r('app.string.stage_thought_about_it');
     }
-    if (this.row.stepWorkSummaryLabel.trim().length > 0 || this.row.stepWorkSummaryClauses.length > 0) {
+    if (this.row.stepWorkSummaryLabel.trim().length > 0 || clauses.length > 0) {
       return localizeWorkSummary(
-        this.row.stepWorkSummaryClauses,
+        clauses,
         this.row.stepWorkSummaryLabel,
-        this.store.appLanguage
+        this.store.appLanguage,
+        this.row.stepWorkSummaryIncludesFailure
       );
     }
     return $r('app.string.stage_worked');
@@ -518,7 +526,9 @@ export struct StageStepGroupRow {
           isActive: this.row.stepIsActive,
           isTrailingLatest: this.row.stepIsTrailingLatest,
           workSummaryLabel: this.row.stepWorkSummaryLabel,
-          workSummaryClauses: this.row.stepWorkSummaryClauses,
+          workSummaryClauses: this.row.stepWorkSummaryClausesVersion >= 0
+            ? this.row.stepWorkSummaryClauses
+            : EMPTY_WORK_SUMMARY_CLAUSES,
           workSummaryLiveLabel: this.row.stepWorkSummaryLiveLabel,
           workSummaryIncludesFailure: this.row.stepWorkSummaryIncludesFailure,
           unrecoveredFailureCount: this.row.stepUnrecoveredFailureCount,

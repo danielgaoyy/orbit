@@ -24776,6 +24776,8 @@ data class FfiWorkSummaryClause (
     val `count`: kotlin.UInt
     , 
     val `target`: kotlin.String?
+    , 
+    val `failed`: kotlin.Boolean = false 
     
 ){
     
@@ -24795,19 +24797,22 @@ public object FfiConverterTypeFfiWorkSummaryClause: FfiConverterRustBuffer<FfiWo
             FfiConverterTypeFfiWorkSummaryClauseKind.read(buf),
             FfiConverterUInt.read(buf),
             FfiConverterOptionalString.read(buf),
+            FfiConverterBoolean.read(buf),
         )
     }
 
     override fun allocationSize(value: FfiWorkSummaryClause) = (
             FfiConverterTypeFfiWorkSummaryClauseKind.allocationSize(value.`kind`) +
             FfiConverterUInt.allocationSize(value.`count`) +
-            FfiConverterOptionalString.allocationSize(value.`target`)
+            FfiConverterOptionalString.allocationSize(value.`target`) +
+            FfiConverterBoolean.allocationSize(value.`failed`)
     )
 
     override fun write(value: FfiWorkSummaryClause, buf: ByteBuffer) {
             FfiConverterTypeFfiWorkSummaryClauseKind.write(value.`kind`, buf)
             FfiConverterUInt.write(value.`count`, buf)
             FfiConverterOptionalString.write(value.`target`, buf)
+            FfiConverterBoolean.write(value.`failed`, buf)
     }
 }
 

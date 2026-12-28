@@ -440,6 +440,7 @@
             "clauses": [
               {
                 "count": 1,
+                "failed": true,
                 "kind": "ran_commands"
               }
             ],

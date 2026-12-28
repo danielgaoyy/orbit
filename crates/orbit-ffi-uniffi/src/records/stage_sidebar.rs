@@ -54,6 +54,8 @@ pub struct FfiWorkSummaryClause {
     pub kind: FfiWorkSummaryClauseKind,
     pub count: u32,
     pub target: Option<String>,
+    #[uniffi(default = false)]
+    pub failed: bool,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]

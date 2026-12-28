@@ -124,84 +124,140 @@ function localizeWorkSummaryClauseStructured(
   const isZh = lang === 'zh_CN';
   const isJa = lang === 'ja_JP';
   if (isZh) {
+    const failed = clause.failed === true;
+    let base = '';
     switch (clause.kind) {
       case 'edited_files':
-        return target.length > 0 ? `编辑了 ${target}` : '编辑了文件';
+        base = target.length > 0 ? `编辑了 ${target}` : '编辑了文件';
+        break;
       case 'created_files':
-        return target.length > 0 ? `创建了 ${target}` : '创建了文件';
+        base = target.length > 0 ? `创建了 ${target}` : '创建了文件';
+        break;
       case 'read_files':
-        return target.length > 0 ? `读取了 ${target}` : '读取了文件';
+        base = target.length > 0 ? `读取了 ${target}` : '读取了文件';
+        break;
       case 'searched_files':
-        return '搜索了代码';
+        base = '搜索了代码';
+        break;
       case 'looked_for_files':
-        return '查找了文件';
+        base = '查找了文件';
+        break;
       case 'searched_web':
-        return '搜索了网页';
+        if (failed) {
+          return '搜索网页失败';
+        }
+        base = '搜索了网页';
+        break;
       case 'ran_commands':
-        return '执行了命令';
+        if (failed) {
+          return '命令执行失败';
+        }
+        base = '执行了命令';
+        break;
       case 'ran_agents':
-        return '运行了子代理';
+        base = '运行了子代理';
+        break;
       case 'used_integration':
-        return target.length > 0 ? `调用了 ${target} 集成` : '调用了集成';
+        base = target.length > 0 ? `调用了 ${target} 集成` : '调用了集成';
+        break;
       case 'used_tools':
-        return target.length > 0 ? `调用了 ${target}` : '调用了工具';
+        base = target.length > 0 ? `调用了 ${target}` : '调用了工具';
+        break;
       case 'updated_plan':
-        return '更新了计划';
+        if (failed) {
+          return '更新计划失败';
+        }
+        base = '更新了计划';
+        break;
       case 'thought':
-        return target.length > 0 ? `思考了 ${target}` : '进行了思考';
+        base = target.length > 0 ? `思考了 ${target}` : '进行了思考';
+        break;
       case 'asked_question':
-        return '提出了问题';
+        base = '提出了问题';
+        break;
       case 'checked_permissions':
-        return '检查了权限';
+        base = '检查了权限';
+        break;
       case 'notes':
-        return `${Math.max(1, clause.count)} 条说明`;
+        base = `${Math.max(1, clause.count)} 条说明`;
+        break;
       case 'declined':
         return '已拒绝';
       case 'completed_steps':
-        return '已完成步骤';
+        base = '已完成步骤';
+        break;
       default:
         return '';
     }
+    return failed ? `${base}（失败）` : base;
   }
   if (isJa) {
+    const failed = clause.failed === true;
+    let base = '';
     switch (clause.kind) {
       case 'edited_files':
-        return target.length > 0 ? `${target} を編集` : 'ファイルを編集';
+        base = target.length > 0 ? `${target} を編集` : 'ファイルを編集';
+        break;
       case 'created_files':
-        return target.length > 0 ? `${target} を作成` : 'ファイルを作成';
+        base = target.length > 0 ? `${target} を作成` : 'ファイルを作成';
+        break;
       case 'read_files':
-        return target.length > 0 ? `${target} を読み取り` : 'ファイルを読み取り';
+        base = target.length > 0 ? `${target} を読み取り` : 'ファイルを読み取り';
+        break;
       case 'searched_files':
-        return 'コードを検索';
+        base = 'コードを検索';
+        break;
       case 'looked_for_files':
-        return 'ファイルを検索';
+        base = 'ファイルを検索';
+        break;
       case 'searched_web':
-        return 'Webを検索';
+        if (failed) {
+          return 'Web検索に失敗';
+        }
+        base = 'Webを検索';
+        break;
       case 'ran_commands':
-        return 'コマンドを実行';
+        if (failed) {
+          return 'コマンド失敗';
+        }
+        base = 'コマンドを実行';
+        break;
       case 'ran_agents':
-        return 'サブエージェントを実行';
+        base = 'サブエージェントを実行';
+        break;
       case 'used_integration':
-        return target.length > 0 ? `${target} 連携を使用` : '連携を使用';
+        base = target.length > 0 ? `${target} 連携を使用` : '連携を使用';
+        break;
       case 'used_tools':
-        return target.length > 0 ? `${target} を使用` : 'ツールを使用';
+        base = target.length > 0 ? `${target} を使用` : 'ツールを使用';
+        break;
       case 'updated_plan':
-        return 'プランを更新';
+        if (failed) {
+          return 'プラン更新に失敗';
+        }
+        base = 'プランを更新';
+        break;
       case 'thought':
-        return target.length > 0 ? `${target} 思考` : '思考';
+        base = target.length > 0 ? `${target} 思考` : '思考';
+        break;
       case 'asked_question':
-        return '質問しました';
+        base = '質問しました';
+        break;
       case 'checked_permissions':
-        return '権限を確認';
+        base = '権限を確認';
+        break;
       case 'notes':
-        return `${Math.max(1, clause.count)} 件のメモ`;
+        base = `${Math.max(1, clause.count)} 件のメモ`;
+        break;
       case 'declined':
         return '拒否されました';
       case 'completed_steps':
-        return 'ステップ完了';
+        base = 'ステップ完了';
+        break;
       default:
         return '';
     }
+    return failed ? `${base}（失敗）` : base;
   }
   return '';
 }
@@ -214,13 +270,19 @@ function localizeWorkSummaryClauseStructured(
 export function localizeWorkSummary(
   clauses: WorkSummaryClauseDto[] | undefined | null,
   raw: string,
-  appLanguage: string
+  appLanguage: string,
+  includesFailure: boolean = false
 ): string {
   const lang = resolveEffectiveOrbitLanguage(appLanguage);
   if ((lang === 'zh_CN' || lang === 'ja_JP') && clauses !== undefined && clauses !== null && clauses.length > 0) {
     const rendered: string[] = [];
+    let clauseIndicatesFailure = false;
     for (let i = 0; i < clauses.length; i++) {
-      const part = localizeWorkSummaryClauseStructured(clauses[i], lang);
+      const c = clauses[i];
+      if (c.failed === true || c.kind === 'declined') {
+        clauseIndicatesFailure = true;
+      }
+      const part = localizeWorkSummaryClauseStructured(c, lang);
       if (part.length > 0) {
         rendered.push(part);
       }
@@ -229,9 +291,12 @@ export function localizeWorkSummary(
       const sep = '、';
       const clean = raw.trim();
       const failMatch = clean.match(STEP_FAILURE_SUFFIX_REGEX);
-      const failureSuffix = failMatch !== null
-        ? (lang === 'zh_CN' ? `（${failMatch[1]} 项失败）` : `（${failMatch[1]} 件失敗）`)
-        : '';
+      let failureSuffix = '';
+      if (failMatch !== null) {
+        failureSuffix = lang === 'zh_CN' ? `（${failMatch[1]} 项失败）` : `（${failMatch[1]} 件失敗）`;
+      } else if (includesFailure && !clauseIndicatesFailure) {
+        failureSuffix = lang === 'zh_CN' ? '（失败）' : '（失敗）';
+      }
       return `${rendered.join(sep)}${failureSuffix}`;
     }
   }
@@ -716,7 +781,12 @@ export struct StageStepGroup {
         return $r('app.string.stage_worked_for', dur);
       }
       if (this.workSummaryLabel.trim().length > 0 || this.workSummaryClauses.length > 0) {
-        return localizeWorkSummary(this.workSummaryClauses, this.workSummaryLabel, this.store.appLanguage);
+        return localizeWorkSummary(
+          this.workSummaryClauses,
+          this.workSummaryLabel,
+          this.store.appLanguage,
+          this.workSummaryIncludesFailure
+        );
       }
       return $r('app.string.stage_worked');
     }
@@ -730,7 +800,12 @@ export struct StageStepGroup {
         : $r('app.string.stage_thought_about_it');
     }
     if (this.workSummaryLabel.trim().length > 0 || this.workSummaryClauses.length > 0) {
-      return localizeWorkSummary(this.workSummaryClauses, this.workSummaryLabel, this.store.appLanguage);
+      return localizeWorkSummary(
+        this.workSummaryClauses,
+        this.workSummaryLabel,
+        this.store.appLanguage,
+        this.workSummaryIncludesFailure
+      );
     }
     return $r('app.string.stage_worked');
   }

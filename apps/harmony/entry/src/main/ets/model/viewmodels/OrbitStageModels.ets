@@ -2129,7 +2129,8 @@ function workSummaryClausesEqual(
     if (
       a[i].kind !== b[i].kind ||
       a[i].count !== b[i].count ||
-      (a[i].target ?? null) !== (b[i].target ?? null)
+      (a[i].target ?? null) !== (b[i].target ?? null) ||
+      (a[i].failed === true) !== (b[i].failed === true)
     ) {
       return false;
     }

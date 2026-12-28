@@ -1186,7 +1186,7 @@ fn wave2_uniffi_stage_activity_wave_clauses_predicates_and_side_question_exports
             None,
             Some("default".into())
         ),
-        "h1::ag1"
+        "h1::agent:ag1"
     );
     assert_eq!(
         canonical_side_question_scope_key(
@@ -1195,7 +1195,7 @@ fn wave2_uniffi_stage_activity_wave_clauses_predicates_and_side_question_exports
             Some("/repo".into()),
             Some("t2".into())
         ),
-        "h1::draft::/repo::t2"
+        "h1::draft:/repo::sq:t2"
     );
 
     let overview = collect_overview_side_question_entries(vec![

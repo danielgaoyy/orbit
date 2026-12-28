@@ -3275,6 +3275,7 @@ export interface WorkSummaryClauseView {
   kind: WorkSummaryClauseKind;
   count: number;
   target?: string | null;
+  failed?: boolean;
 }
 
 export interface WorkSummaryResultView {

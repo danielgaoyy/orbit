@@ -336,5 +336,15 @@ describe("agent-status & session settlement parity", () => {
     assert.equal(isAgentAsyncWorkRunning(projected), false);
     assert.equal(isAgentAsyncWorkRunning(projected, true), true);
     assert.equal(isAgentSessionInFlight(projected), true);
+
+    const archivedProjected = makeCard({
+      archived_at_rfc3339: "2026-12-28T00:00:00Z",
+      is_timer_waiting: true,
+      is_async_work_running: true,
+      is_session_in_flight: true,
+    });
+    assert.equal(isAgentTimerWaiting(archivedProjected), false);
+    assert.equal(isAgentAsyncWorkRunning(archivedProjected), false);
+    assert.equal(isAgentSessionInFlight(archivedProjected), false);
   });
 });

@@ -26,11 +26,10 @@ use orbit_client_core::export::{
 use orbit_client_core::render::parse_markdown_blocks;
 use orbit_client_core::side_question::{
     OverviewSideQuestionSummaryView, OverviewSideQuestionThreadInput,
-    collect_overview_side_question_entries,
 };
 use orbit_client_core::stage::{
     AgentStageDeltaView, AgentStagePrependDeltaView, StageActivityWaveInput, StageActivityWaveView,
-    StageTurnView, disambiguate_file_paths, summarize_stage_activity_wave,
+    StageTurnView,
 };
 use orbit_protocol::{
     ActiveTurnBehavior, ComposerDraftConfig, ComposerDraftState, ContextOccupancyBreakdown,
@@ -108,13 +107,13 @@ core_blocking! {
     build_side_question_context(host_id: String, agent_id: String, max_chars: Option<usize>) -> String
         => |c| c.build_side_question_context(&host_id, &agent_id, max_chars);
     summarize_stage_activity_wave(req: StageActivityWaveInput) -> Option<StageActivityWaveView>
-        => |_c| summarize_stage_activity_wave(&req);
+        => |_c| orbit_client_core::stage::summarize_stage_activity_wave(&req);
     disambiguate_file_paths(paths: Vec<String>) -> Vec<String>
-        => |_c| disambiguate_file_paths(&paths);
+        => |_c| orbit_client_core::stage::disambiguate_file_paths(&paths);
     collect_overview_side_question_entries(
         threads: Vec<OverviewSideQuestionThreadInput>
     ) -> OverviewSideQuestionSummaryView
-        => |_c| collect_overview_side_question_entries(&threads);
+        => |_c| orbit_client_core::side_question::collect_overview_side_question_entries(&threads);
     mark_agent_seen(host_id: String, agent_id: String, seq: u64) -> ()
         => |c| c.mark_agent_seen(&host_id, &agent_id, seq);
     mark_agent_unread(host_id: String, agent_id: String) -> ()

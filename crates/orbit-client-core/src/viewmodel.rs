@@ -466,7 +466,15 @@ impl AgentCardView {
     /// cross-host finish subscriptions, and the handoff coalescing grace window.
     #[must_use]
     pub fn is_session_in_flight(&self) -> bool {
-        self.is_foreground_running
+        if self.archived_at_rfc3339.is_some()
+            || matches!(self.status, AgentStatus::Closed | AgentStatus::Error { .. })
+        {
+            return false;
+        }
+        let act = self.effective_activity_state();
+        act.is_foreground_running()
+            || act.is_waiting()
+            || self.is_foreground_running
             || self.has_running_subagents
             || self.has_background_tasks
             || self.has_armed_timers

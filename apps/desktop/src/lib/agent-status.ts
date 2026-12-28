@@ -227,6 +227,7 @@ export function resolvePromptDispatchMode(
  */
 export function isAgentTimerWaiting(agent: AgentStatusLike | null | undefined): boolean {
   if (!agent) return false;
+  if (agent.archived_at_rfc3339) return false;
   if (typeof agent.is_timer_waiting === "boolean") {
     return agent.is_timer_waiting;
   }
@@ -260,6 +261,7 @@ export function isAgentAsyncWorkRunning(
   extraHasRunningSubagents = false,
 ): boolean {
   if (!agent) return false;
+  if (agent.archived_at_rfc3339) return false;
   if (extraHasRunningSubagents) {
     return true;
   }
@@ -305,6 +307,7 @@ export function isAgentSessionInFlight(
   extraHasRunningSubagents = false,
 ): boolean {
   if (!agent) return false;
+  if (agent.archived_at_rfc3339) return false;
   if (extraHasRunningSubagents) {
     return true;
   }

@@ -24,10 +24,13 @@ pub const DEFAULT_SIDE_QUESTION_THREAD_KEY: &str = "default";
 /// Sentinel agent identifier used when composing a draft (unsaved) session.
 pub const DRAFT_SESSION_AGENT_ID: &str = "__draft__";
 
-/// Build the canonical `/btw` storage scope key shared across Desktop, Apple, Android, and HarmonyOS:
-/// - `<host_id>::<agent_id>` when `thread_key` is unset or `"default"`
-/// - `<host_id>::<agent_id>::<thread_key>` for secondary side threads
-/// - Draft sessions (`agent_id` empty or `"__draft__"`) anchor to `draft::<cwd>`
+/// Build the canonical, collision-free `/btw` storage scope key matching `orbit-protocol`'s
+/// explicit `agent:` vs `draft:` namespace separation:
+/// - Saved agent: `<host_id>::agent:<agent_id>` (plus `::sq:<thread_key>` for non-default threads)
+/// - Draft session (`agent_id` empty or `"__draft__"`): `<host_id>::draft:<cwd>` (plus `::sq:<thread_key>`)
+///
+/// Explicit `agent:` / `draft:` / `sq:` prefixes guarantee zero collision even when an `agent_id`
+/// is literally `"draft"` or a `cwd` contains `"::"`.
 pub fn canonical_side_question_scope_key(
     host_id: &str,
     agent_id: Option<&str>,
@@ -43,14 +46,14 @@ pub fn canonical_side_question_scope_key(
         .filter(|s| !s.is_empty() && *s != DEFAULT_SIDE_QUESTION_THREAD_KEY);
 
     let base = match clean_agent {
-        Some(aid) => format!("{host}::{aid}"),
+        Some(aid) => format!("{host}::agent:{aid}"),
         None => {
             let clean_cwd = cwd.map(str::trim).unwrap_or("");
-            format!("{host}::draft::{clean_cwd}")
+            format!("{host}::draft:{clean_cwd}")
         }
     };
     match clean_thread {
-        Some(tk) => format!("{base}::{tk}"),
+        Some(tk) => format!("{base}::sq:{tk}"),
         None => base,
     }
 }
@@ -70,13 +73,27 @@ pub struct SideQuestionScopeMetaUpdate {
     pub effective_model: Option<String>,
 }
 
-/// Upsert a side-question tool step by `step_id` in place (preserving chronological insertion order).
+/// Merge a side-question tool step by `step_id` in place (preserving chronological insertion order
+/// and preserving existing `path`/`command`/`detail` when a partial `StepUpdated` omits them).
 pub fn upsert_side_question_step(
     steps: &mut Vec<SideQuestionStepRecord>,
     step: SideQuestionStepRecord,
 ) {
     if let Some(existing) = steps.iter_mut().find(|s| s.step_id == step.step_id) {
-        *existing = step;
+        existing.kind = step.kind;
+        existing.status = step.status;
+        if !step.label.trim().is_empty() {
+            existing.label = step.label;
+        }
+        if step.path.is_some() {
+            existing.path = step.path;
+        }
+        if step.command.is_some() {
+            existing.command = step.command;
+        }
+        if step.detail.is_some() {
+            existing.detail = step.detail;
+        }
     } else {
         steps.push(step);
     }
@@ -109,6 +126,17 @@ pub fn apply_side_question_stream_event(
             if effective_acp_agent_id.is_some() {
                 entry.acp_agent_id = effective_acp_agent_id.clone();
             }
+            entry.provider_label = if *effective_provider == ProviderKind::Acp {
+                entry
+                    .acp_agent_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| effective_provider.display_name().to_string())
+            } else {
+                effective_provider.display_name().to_string()
+            };
             if effective_model.is_some() {
                 entry.model = effective_model.clone();
             }
@@ -177,7 +205,7 @@ pub fn apply_side_question_stream_event(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
-            entry.error = clean_err.clone();
+            entry.error = if *cancelled { None } else { clean_err.clone() };
             entry.status = if *cancelled {
                 SideQuestionEntryStatus::Cancelled
             } else if clean_err.is_some() {
@@ -241,14 +269,19 @@ pub struct OverviewSideQuestionSummaryView {
 pub fn collect_overview_side_question_entries(
     threads: &[OverviewSideQuestionThreadInput],
 ) -> OverviewSideQuestionSummaryView {
-    struct Bucket<'a> {
-        storage_key: &'a str,
+    struct MergedItem {
+        id: String,
+        question: String,
+        is_streaming: bool,
+    }
+    struct Bucket {
+        storage_key: String,
         thread_key: String,
-        items: Vec<&'a OverviewSideQuestionItemInput>,
+        items: Vec<MergedItem>,
         is_streaming: bool,
     }
 
-    let mut by_key: HashMap<String, Bucket<'_>> = HashMap::new();
+    let mut by_key: HashMap<String, Bucket> = HashMap::new();
     for thread in threads {
         let trimmed_key = thread.thread_key.trim();
         let norm_key = if trimmed_key.is_empty() {
@@ -256,27 +289,39 @@ pub fn collect_overview_side_question_entries(
         } else {
             trimmed_key.to_string()
         };
-        let items: Vec<&OverviewSideQuestionItemInput> = thread
+        let non_empty_items: Vec<&OverviewSideQuestionItemInput> = thread
             .entries
             .iter()
             .filter(|e| !e.question.trim().is_empty())
             .collect();
-        let streaming = thread.is_streaming || items.iter().any(|e| e.is_streaming);
-        if items.is_empty() && !streaming {
+        let streaming = thread.is_streaming || non_empty_items.iter().any(|e| e.is_streaming);
+        if non_empty_items.is_empty() && !streaming {
             continue;
         }
-        by_key.insert(
-            norm_key.clone(),
-            Bucket {
-                storage_key: thread.storage_key.as_str(),
-                thread_key: norm_key,
-                items,
-                is_streaming: streaming,
-            },
-        );
+        let bucket = by_key.entry(norm_key.clone()).or_insert_with(|| Bucket {
+            storage_key: thread.storage_key.clone(),
+            thread_key: norm_key,
+            items: Vec::new(),
+            is_streaming: false,
+        });
+        if bucket.storage_key.trim().is_empty() && !thread.storage_key.trim().is_empty() {
+            bucket.storage_key = thread.storage_key.clone();
+        }
+        bucket.is_streaming |= streaming;
+        for item in non_empty_items {
+            if let Some(existing) = bucket.items.iter_mut().find(|m| m.id == item.id) {
+                existing.is_streaming |= item.is_streaming;
+            } else {
+                bucket.items.push(MergedItem {
+                    id: item.id.clone(),
+                    question: item.question.trim().to_string(),
+                    is_streaming: item.is_streaming,
+                });
+            }
+        }
     }
 
-    let mut ordered: Vec<Bucket<'_>> = by_key.into_values().collect();
+    let mut ordered: Vec<Bucket> = by_key.into_values().collect();
     ordered.sort_by(|a, b| {
         b.is_streaming
             .cmp(&a.is_streaming)
@@ -288,19 +333,19 @@ pub fn collect_overview_side_question_entries(
             .then_with(|| a.thread_key.cmp(&b.thread_key))
     });
 
-    let show_badges = ordered.len() > 1;
+    let any_streaming = ordered.iter().any(|b| b.is_streaming);
+    let visible_buckets: Vec<&Bucket> = ordered.iter().filter(|b| !b.items.is_empty()).collect();
+    let show_badges = visible_buckets.len() > 1;
     let mut out = Vec::new();
-    let mut any_streaming = false;
+    let mut non_default_badge_ordinal: usize = 0;
 
-    for (bucket_idx, bucket) in ordered.iter().enumerate() {
-        if bucket.is_streaming {
-            any_streaming = true;
-        }
+    for bucket in visible_buckets {
         let badge = if show_badges {
             if bucket.thread_key == DEFAULT_SIDE_QUESTION_THREAD_KEY {
                 Some("/btw".to_string())
             } else {
-                Some(format!("#{}", bucket_idx + 1))
+                non_default_badge_ordinal += 1;
+                Some(format!("#{non_default_badge_ordinal}"))
             }
         } else {
             None
@@ -309,10 +354,10 @@ pub fn collect_overview_side_question_entries(
             let item_streaming = item.is_streaming || (bucket.is_streaming && rev_idx == 0);
             out.push(OverviewSideQuestionEntryView {
                 id: format!("{}::{}", bucket.storage_key, item.id),
-                storage_key: bucket.storage_key.to_string(),
+                storage_key: bucket.storage_key.clone(),
                 thread_key: bucket.thread_key.clone(),
                 thread_label: badge.clone(),
-                text: item.question.trim().to_string(),
+                text: item.question.clone(),
                 is_streaming: item_streaming,
             });
         }
@@ -337,45 +382,53 @@ mod tests {
     fn scope_key_canonicalizes_default_secondary_and_draft_threads() {
         assert_eq!(
             canonical_side_question_scope_key("h1", Some("ag1"), Some("/repo"), None),
-            "h1::ag1"
+            "h1::agent:ag1"
         );
         assert_eq!(
             canonical_side_question_scope_key("h1", Some("ag1"), Some("/repo"), Some("default")),
-            "h1::ag1"
+            "h1::agent:ag1"
         );
         assert_eq!(
             canonical_side_question_scope_key("h1", Some("ag1"), Some("/repo"), Some("t2")),
-            "h1::ag1::t2"
+            "h1::agent:ag1::sq:t2"
         );
         assert_eq!(
             canonical_side_question_scope_key("h1", Some("__draft__"), Some("/repo"), Some("t2")),
-            "h1::draft::/repo::t2"
+            "h1::draft:/repo::sq:t2"
         );
         assert_eq!(
             canonical_side_question_scope_key("h1", None, Some("/repo"), None),
-            "h1::draft::/repo"
+            "h1::draft:/repo"
+        );
+        assert_ne!(
+            canonical_side_question_scope_key("h1", Some("draft"), None, Some("/repo")),
+            canonical_side_question_scope_key("h1", None, Some("/repo"), None)
         );
     }
 
     #[test]
-    fn overview_aggregation_orders_streaming_then_default_and_assigns_badges() {
+    fn overview_aggregation_merges_duplicates_ignores_empty_streaming_badges_and_numbers_sequentially()
+     {
         let summary = collect_overview_side_question_entries(&[
+            OverviewSideQuestionThreadInput {
+                storage_key: "h1::ag1::default".into(),
+                thread_key: "".into(),
+                is_streaming: false,
+                entries: vec![OverviewSideQuestionItemInput {
+                    id: "e1".into(),
+                    question: "First".into(),
+                    is_streaming: false,
+                }],
+            },
             OverviewSideQuestionThreadInput {
                 storage_key: "h1::ag1::default".into(),
                 thread_key: "default".into(),
                 is_streaming: false,
-                entries: vec![
-                    OverviewSideQuestionItemInput {
-                        id: "e1".into(),
-                        question: "First".into(),
-                        is_streaming: false,
-                    },
-                    OverviewSideQuestionItemInput {
-                        id: "e2".into(),
-                        question: "Second".into(),
-                        is_streaming: false,
-                    },
-                ],
+                entries: vec![OverviewSideQuestionItemInput {
+                    id: "e2".into(),
+                    question: "Second".into(),
+                    is_streaming: false,
+                }],
             },
             OverviewSideQuestionThreadInput {
                 storage_key: "h1::ag1::branch_a".into(),
@@ -387,10 +440,26 @@ mod tests {
                     is_streaming: true,
                 }],
             },
+            OverviewSideQuestionThreadInput {
+                storage_key: "h1::ag1::branch_b".into(),
+                thread_key: "branch_b".into(),
+                is_streaming: false,
+                entries: vec![OverviewSideQuestionItemInput {
+                    id: "b2".into(),
+                    question: "Settled side".into(),
+                    is_streaming: false,
+                }],
+            },
+            OverviewSideQuestionThreadInput {
+                storage_key: "h1::ag1::warming".into(),
+                thread_key: "warming".into(),
+                is_streaming: true,
+                entries: vec![],
+            },
         ]);
 
         assert!(summary.any_streaming);
-        assert_eq!(summary.entries.len(), 3);
+        assert_eq!(summary.entries.len(), 4);
         assert_eq!(summary.entries[0].thread_key, "branch_a");
         assert_eq!(summary.entries[0].thread_label.as_deref(), Some("#1"));
         assert!(summary.entries[0].is_streaming);
@@ -398,6 +467,30 @@ mod tests {
         assert_eq!(summary.entries[1].thread_label.as_deref(), Some("/btw"));
         assert_eq!(summary.entries[1].text, "Second");
         assert_eq!(summary.entries[2].text, "First");
+        assert_eq!(summary.entries[3].thread_key, "branch_b");
+        assert_eq!(summary.entries[3].thread_label.as_deref(), Some("#2"));
+
+        let single_visible = collect_overview_side_question_entries(&[
+            OverviewSideQuestionThreadInput {
+                storage_key: "h1::ag1::default".into(),
+                thread_key: "default".into(),
+                is_streaming: false,
+                entries: vec![OverviewSideQuestionItemInput {
+                    id: "e1".into(),
+                    question: "Only visible".into(),
+                    is_streaming: false,
+                }],
+            },
+            OverviewSideQuestionThreadInput {
+                storage_key: "h1::ag1::empty".into(),
+                thread_key: "empty".into(),
+                is_streaming: true,
+                entries: vec![],
+            },
+        ]);
+        assert!(single_visible.any_streaming);
+        assert_eq!(single_visible.entries.len(), 1);
+        assert_eq!(single_visible.entries[0].thread_label, None);
     }
 
     #[cfg(feature = "app-core")]
@@ -448,6 +541,7 @@ mod tests {
         .expect("session_meta should yield update");
         assert_eq!(meta.side_thread_id, "st1");
         assert_eq!(entry.provider, ProviderKind::Codex);
+        assert_eq!(entry.provider_label, "Codex");
         assert_eq!(entry.synced_parent_seq, 42);
 
         apply_side_question_stream_event(
@@ -459,9 +553,9 @@ mod tests {
                     kind: SideQuestionStepKind::Read,
                     label: "Reading".into(),
                     path: Some("foo.rs".into()),
-                    command: None,
+                    command: Some("cat foo.rs".into()),
                     status: SideQuestionStepStatus::Running,
-                    detail: None,
+                    detail: Some("lines 1-10".into()),
                 },
             },
             210,
@@ -474,7 +568,7 @@ mod tests {
                     step_id: "s1".into(),
                     kind: SideQuestionStepKind::Read,
                     label: "Read foo.rs".into(),
-                    path: Some("foo.rs".into()),
+                    path: None,
                     command: None,
                     status: SideQuestionStepStatus::Completed,
                     detail: None,
@@ -484,6 +578,9 @@ mod tests {
         );
         assert_eq!(entry.steps.len(), 1);
         assert_eq!(entry.steps[0].status, SideQuestionStepStatus::Completed);
+        assert_eq!(entry.steps[0].path.as_deref(), Some("foo.rs"));
+        assert_eq!(entry.steps[0].command.as_deref(), Some("cat foo.rs"));
+        assert_eq!(entry.steps[0].detail.as_deref(), Some("lines 1-10"));
 
         let notice = SideQuestionWriteBlockNotice {
             tool_name: "file_edit".into(),
@@ -536,5 +633,20 @@ mod tests {
         assert_eq!(entry.answer, "Because **reasons**.");
         assert!(!entry.blocks.is_empty());
         assert_eq!(entry.usage.as_ref().and_then(|u| u.output_tokens), Some(5));
+
+        apply_side_question_stream_event(
+            &mut entry,
+            &SideQuestionStreamEvent::Done {
+                request_id: "req1".into(),
+                full_text: String::new(),
+                blocks: vec![],
+                error: Some("aborted by user".into()),
+                cancelled: true,
+                usage: None,
+            },
+            260,
+        );
+        assert_eq!(entry.status, SideQuestionEntryStatus::Cancelled);
+        assert_eq!(entry.error, None);
     }
 }

@@ -29,7 +29,7 @@ ffi_from_enum!(WorkSummaryClauseKind => FfiWorkSummaryClauseKind {
     RanCommands, RanAgents, UsedIntegration, UsedTools, UpdatedPlan, Thought,
     AskedQuestion, CheckedPermissions, Notes, Declined, CompletedSteps
 });
-ffi_from_struct!(WorkSummaryClauseView => FfiWorkSummaryClause { kind, count, target });
+ffi_from_struct!(WorkSummaryClauseView => FfiWorkSummaryClause { kind, count, target, failed });
 ffi_from_struct!(WorkSummaryResultView => FfiWorkSummaryResult {
     counts, label, live_label, live_detail, label_includes_failure, vec clauses
 });

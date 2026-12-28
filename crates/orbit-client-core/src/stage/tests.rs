@@ -5254,3 +5254,49 @@ fn stage_turn_clone_modes_strip_redundant_projections_without_losing_metadata() 
         base.clone_tail_patched_with_mode(7, 1, None, true, StageTurnCloneMode::MobileSegmented);
     assert!(patched_mobile.terminal_reply.is_none());
 }
+
+#[test]
+fn single_tool_failure_marks_work_summary_clause_failed() {
+    let failed_shell = make_tool(
+        1,
+        ToolCallStatus::Failed,
+        "Run command",
+        ToolCallDetail::Shell {
+            command: "cargo test".into(),
+            cwd: Some("/repo".into()),
+            exit_code: Some(1),
+            output_preview: Some("failed".into()),
+        },
+        Vec::new(),
+        1_000,
+    );
+    let summary = summarize_work_items(&[failed_shell], None);
+    assert_eq!(summary.label, "Command failed");
+    assert!(summary.label_includes_failure);
+    assert_eq!(summary.clauses.len(), 1);
+    assert_eq!(summary.clauses[0].kind, WorkSummaryClauseKind::RanCommands);
+    assert!(summary.clauses[0].failed);
+
+    let failed_read = make_tool(
+        2,
+        ToolCallStatus::Failed,
+        "Read file",
+        ToolCallDetail::FileRead {
+            path: "/repo/src/lib.rs".into(),
+            start_line: None,
+            end_line: None,
+        },
+        Vec::new(),
+        2_000,
+    );
+    let read_summary = summarize_work_items(&[failed_read], None);
+    assert_eq!(read_summary.label, "Read lib.rs (failed)");
+    assert!(read_summary.label_includes_failure);
+    assert_eq!(read_summary.clauses.len(), 1);
+    assert_eq!(
+        read_summary.clauses[0].kind,
+        WorkSummaryClauseKind::ReadFiles
+    );
+    assert_eq!(read_summary.clauses[0].target.as_deref(), Some("lib.rs"));
+    assert!(read_summary.clauses[0].failed);
+}

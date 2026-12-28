@@ -409,6 +409,7 @@ mod tests {
                 } else {
                     AgentStatus::Idle
                 },
+                session_tier: orbit_protocol::SessionTier::Conversation,
                 activity_state: orbit_protocol::AgentActivityState::Idle,
                 foreground_phase: None,
                 status_label: if running {
@@ -419,6 +420,9 @@ mod tests {
                 is_running: running,
                 is_foreground_running: running,
                 is_background_waiting: false,
+                is_timer_waiting: false,
+                is_async_work_running: false,
+                is_session_in_flight: false,
                 supports_fast_mode: false,
                 has_background_tasks: false,
                 has_armed_timers: false,

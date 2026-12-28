@@ -2131,4 +2131,25 @@ export class OrbitCoreBridge
       return this.core.reorderPinnedAgentsJson(orderedKeysJson);
     });
   }
+
+  public summarizeStageActivityWaveJson(reqJson: string): string | null {
+    return this.core.summarizeStageActivityWaveJson(reqJson);
+  }
+
+  public disambiguateFilePathsJson(pathsJson: string): string {
+    return this.core.disambiguateFilePathsJson(pathsJson);
+  }
+
+  public canonicalSideQuestionScopeKey(
+    hostId: string,
+    agentId: string | null = null,
+    cwd: string | null = null,
+    threadKey: string | null = null
+  ): string {
+    return this.core.canonicalSideQuestionScopeKey(hostId, agentId, cwd, threadKey);
+  }
+
+  public collectOverviewSideQuestionEntriesJson(threadsJson: string): string {
+    return this.core.collectOverviewSideQuestionEntriesJson(threadsJson);
+  }
 }

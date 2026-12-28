@@ -8,8 +8,17 @@ export type SessionTier = "conversation" | "subagent" | "personal_router" | "aut
  * conversations remain visible across Sidebar, Overview, and Workspace panels.
  */
 export function resolveAgentSessionTier(
-  agent: Pick<AgentCardView, "background" | "parent_agent_id" | "labels">,
+  agent: Pick<AgentCardView, "background" | "parent_agent_id" | "labels"> &
+    Partial<Pick<AgentCardView, "session_tier">>,
 ): SessionTier {
+  if (
+    agent.session_tier === "conversation" ||
+    agent.session_tier === "subagent" ||
+    agent.session_tier === "personal_router" ||
+    agent.session_tier === "automation"
+  ) {
+    return agent.session_tier;
+  }
   if (agent.background) return "automation";
   const labels = agent.labels;
   if (labels?.["orbit.role"] === "personal_router") return "personal_router";
@@ -28,19 +37,22 @@ export function resolveAgentSessionTier(
 }
 
 export function isSubagentCard(
-  agent: Pick<AgentCardView, "background" | "parent_agent_id" | "labels">,
+  agent: Pick<AgentCardView, "background" | "parent_agent_id" | "labels"> &
+    Partial<Pick<AgentCardView, "session_tier">>,
 ): boolean {
   return resolveAgentSessionTier(agent) === "subagent";
 }
 
 export function isAutomationCard(
-  agent: Pick<AgentCardView, "background" | "parent_agent_id" | "labels">,
+  agent: Pick<AgentCardView, "background" | "parent_agent_id" | "labels"> &
+    Partial<Pick<AgentCardView, "session_tier">>,
 ): boolean {
   return resolveAgentSessionTier(agent) === "automation";
 }
 
 export function isHiddenFromSidebarCard(
-  agent: Pick<AgentCardView, "background" | "parent_agent_id" | "labels">,
+  agent: Pick<AgentCardView, "background" | "parent_agent_id" | "labels"> &
+    Partial<Pick<AgentCardView, "session_tier">>,
 ): boolean {
   const tier = resolveAgentSessionTier(agent);
   return tier === "subagent" || tier === "automation";

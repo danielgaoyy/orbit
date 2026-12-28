@@ -1,4 +1,4 @@
-import { TurnFoldHintDto } from '../OrbitTypes';
+import { TurnFoldHintDto, WorkSummaryClauseDto } from '../OrbitTypes';
 import { orbitLogWarn } from '../OrbitLogger';
 import { OrbitTokens } from '../../theme/OrbitTokens';
 import {
@@ -96,6 +96,7 @@ export class OrbitStageRow {
   @Trace stepAutoOpenForError: boolean = false;
   @Trace stepUnrecoveredFailureCount: number = 0;
   @Trace stepWorkSummaryLabel: string = '';
+  stepWorkSummaryClauses: WorkSummaryClauseDto[] = [];
   @Trace stepWorkSummaryLiveLabel: string = '';
   @Trace stepWorkSummaryIncludesFailure: boolean = false;
   @Trace stepWorkDurationMs: number = 0;
@@ -176,6 +177,9 @@ export class OrbitStageRow {
       }
       if (this.stepWorkSummaryLabel !== other.stepWorkSummaryLabel) {
         this.stepWorkSummaryLabel = other.stepWorkSummaryLabel;
+      }
+      if (this.stepWorkSummaryClauses !== other.stepWorkSummaryClauses) {
+        this.stepWorkSummaryClauses = other.stepWorkSummaryClauses;
       }
       if (this.stepWorkSummaryLiveLabel !== other.stepWorkSummaryLiveLabel) {
         this.stepWorkSummaryLiveLabel = other.stepWorkSummaryLiveLabel;
@@ -629,6 +633,7 @@ export function projectTurnToStageRows(
       stepRow.stepUnrecoveredFailureCount = failCount;
       stepRow.stepAutoOpenForError = turn.hasUnrecoveredError && failCount > 0;
       stepRow.stepWorkSummaryLabel = turn.workSummaryLabel;
+      stepRow.stepWorkSummaryClauses = turn.workSummaryClauses;
       stepRow.stepWorkSummaryLiveLabel = turn.workSummaryLiveLabel;
       stepRow.stepWorkSummaryIncludesFailure = turn.workSummaryIncludesFailure;
       stepRow.stepWorkDurationMs = effectiveWorkMs;
@@ -679,6 +684,8 @@ export function projectTurnToStageRows(
           stepRow.stepAutoOpenForError = !active && !seg.hasFollowingContent && failCount > 0;
           stepRow.stepWorkSummaryLabel =
             seg.summary.length > 0 ? seg.summary : turn.workSummaryLabel;
+          stepRow.stepWorkSummaryClauses =
+            seg.summaryClauses.length > 0 ? seg.summaryClauses : turn.workSummaryClauses;
           stepRow.stepWorkSummaryLiveLabel =
             seg.liveSummaryLabel.length > 0 ? seg.liveSummaryLabel : turn.workSummaryLiveLabel;
           stepRow.stepWorkSummaryIncludesFailure =
@@ -780,6 +787,7 @@ export function projectTurnToStageRows(
       stepRow.stepUnrecoveredFailureCount = failCount;
       stepRow.stepAutoOpenForError = turn.hasUnrecoveredError && failCount > 0;
       stepRow.stepWorkSummaryLabel = turn.workSummaryLabel;
+      stepRow.stepWorkSummaryClauses = turn.workSummaryClauses;
       stepRow.stepWorkSummaryLiveLabel = turn.workSummaryLiveLabel;
       stepRow.stepWorkSummaryIncludesFailure = turn.workSummaryIncludesFailure;
       stepRow.stepWorkDurationMs = effectiveWorkMs;

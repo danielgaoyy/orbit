@@ -257,6 +257,20 @@ export const orbitIpc = {
     invokeArray("query_slash_commands", { req: { platform: "desktop", ...req } }),
   suggestWorkspaceVerifyCommand: (hostId: string, cwd: string): Promise<string | null> =>
     invokeOrFallback("suggest_workspace_verify_command", null, { hostId, cwd }),
+  summarizeStageActivityWave: (
+    req: T.StageActivityWaveInput,
+  ): Promise<T.StageActivityWaveView | null> =>
+    invokeOrFallback("summarize_stage_activity_wave", null, { req }),
+  disambiguateFilePaths: (paths: string[]): Promise<string[]> =>
+    invokeOrFallback("disambiguate_file_paths", paths, { paths }),
+  collectOverviewSideQuestionEntries: (
+    threads: T.OverviewSideQuestionThreadInput[],
+  ): Promise<T.OverviewSideQuestionSummaryView> =>
+    invokeOrFallback(
+      "collect_overview_side_question_entries",
+      { entries: [], any_streaming: false },
+      { threads },
+    ),
   resolveSlashInput: (req: T.ResolveSlashInputRequest): Promise<T.ResolvedSlashPlanView> =>
     invokeOrFallback<T.ResolvedSlashPlanView>(
       "resolve_slash_input",

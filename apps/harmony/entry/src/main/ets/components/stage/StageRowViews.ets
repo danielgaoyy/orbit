@@ -61,7 +61,7 @@ import { StagePromptBubble } from './StagePromptBubble';
 import {
   STEP_ROW_PRESS_BG_MOD,
   StageStepGroup,
-  localizeWorkSummaryLabel
+  localizeWorkSummary
 } from './StageStepGroup';
 import {
   STAGE_ALERT_ICON_SPEC,
@@ -361,8 +361,12 @@ export struct StageStepGroupRow {
         const dur = formatElapsedDurationSec(Math.round(this.row.stepWorkDurationMs / 1000));
         return $r('app.string.stage_worked_for', dur);
       }
-      if (this.row.stepWorkSummaryLabel.trim().length > 0) {
-        return localizeWorkSummaryLabel(this.row.stepWorkSummaryLabel, this.store.appLanguage);
+      if (this.row.stepWorkSummaryLabel.trim().length > 0 || this.row.stepWorkSummaryClauses.length > 0) {
+        return localizeWorkSummary(
+          this.row.stepWorkSummaryClauses,
+          this.row.stepWorkSummaryLabel,
+          this.store.appLanguage
+        );
       }
       return $r('app.string.stage_worked');
     }
@@ -375,8 +379,12 @@ export struct StageStepGroupRow {
         ? $r('app.string.stage_thought_process')
         : $r('app.string.stage_thought_about_it');
     }
-    if (this.row.stepWorkSummaryLabel.trim().length > 0) {
-      return localizeWorkSummaryLabel(this.row.stepWorkSummaryLabel, this.store.appLanguage);
+    if (this.row.stepWorkSummaryLabel.trim().length > 0 || this.row.stepWorkSummaryClauses.length > 0) {
+      return localizeWorkSummary(
+        this.row.stepWorkSummaryClauses,
+        this.row.stepWorkSummaryLabel,
+        this.store.appLanguage
+      );
     }
     return $r('app.string.stage_worked');
   }
@@ -510,6 +518,7 @@ export struct StageStepGroupRow {
           isActive: this.row.stepIsActive,
           isTrailingLatest: this.row.stepIsTrailingLatest,
           workSummaryLabel: this.row.stepWorkSummaryLabel,
+          workSummaryClauses: this.row.stepWorkSummaryClauses,
           workSummaryLiveLabel: this.row.stepWorkSummaryLiveLabel,
           workSummaryIncludesFailure: this.row.stepWorkSummaryIncludesFailure,
           unrecoveredFailureCount: this.row.stepUnrecoveredFailureCount,

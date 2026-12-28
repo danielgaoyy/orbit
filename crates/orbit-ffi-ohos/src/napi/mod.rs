@@ -8,6 +8,7 @@ pub mod pr6_settings;
 pub mod routing_accounts;
 pub mod safety;
 pub mod settings_sync;
+pub mod stage_helpers;
 pub mod state;
 pub mod workspace_auto;
 

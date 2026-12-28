@@ -288,6 +288,9 @@ pub struct AgentCardView {
     pub fast_mode: bool,
     pub mode: SessionMode,
     pub status: AgentStatus,
+    /// Canonical session sovereignty tier (`Conversation`, `Subagent`, `PersonalRouter`, `Automation`).
+    #[serde(default)]
+    pub session_tier: SessionTier,
     /// Canonical single-source-of-truth activity state resolved from `(status, foreground_phase, waiting_on, archived)`.
     #[serde(default)]
     pub activity_state: orbit_protocol::AgentActivityState,
@@ -300,6 +303,12 @@ pub struct AgentCardView {
     pub is_foreground_running: bool,
     #[serde(default)]
     pub is_background_waiting: bool,
+    #[serde(default)]
+    pub is_timer_waiting: bool,
+    #[serde(default)]
+    pub is_async_work_running: bool,
+    #[serde(default)]
+    pub is_session_in_flight: bool,
     #[serde(default)]
     pub supports_fast_mode: bool,
     #[serde(default)]
@@ -3329,6 +3338,11 @@ pub fn reconcile_agent_card_activity(
             || combined_waiting.is_some()
             || activity_state.is_waiting());
 
+    card.session_tier = resolve_session_tier(
+        card.background,
+        card.parent_agent_id.as_deref(),
+        &card.labels,
+    );
     card.activity_state = activity_state;
     card.foreground_phase = raw_phase;
     card.status_label =
@@ -3342,6 +3356,9 @@ pub fn reconcile_agent_card_activity(
     card.has_running_subagents = effective_has_running_subagents;
     card.has_pending_async_work = has_pending_async_work;
     card.is_awaiting_permission = is_awaiting_permission;
+    card.is_timer_waiting = card.is_timer_waiting();
+    card.is_async_work_running = card.is_async_work_running();
+    card.is_session_in_flight = card.is_session_in_flight();
     if !is_foreground_running {
         card.foreground_started_at_ms = None;
     }
@@ -3380,12 +3397,16 @@ pub fn project_agent_card(
         fast_mode: a.fast_mode,
         mode: a.mode.clone(),
         status: a.status.clone(),
+        session_tier: resolve_session_tier(a.background, a.parent_agent_id.as_deref(), &a.labels),
         activity_state: orbit_protocol::AgentActivityState::Idle,
         foreground_phase: a.foreground_phase,
         status_label: String::new(),
         is_running: false,
         is_foreground_running: false,
         is_background_waiting: false,
+        is_timer_waiting: false,
+        is_async_work_running: false,
+        is_session_in_flight: false,
         supports_fast_mode,
         has_background_tasks: false,
         has_armed_timers: false,

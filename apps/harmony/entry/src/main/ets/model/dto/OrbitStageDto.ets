@@ -48,6 +48,7 @@ export interface ToolCallDetailDto {
 export interface ToolStepDescriptorDto {
   kind: string;
   icon_kind?: string;
+  verb_key?: string;
   verb: string;
   target: string;
   secondary_meta: string | null;
@@ -174,8 +175,15 @@ export interface TurnWorkCountsDto {
   deletions: number;
 }
 
+export interface WorkSummaryClauseDto {
+  kind: string;
+  count: number;
+  target?: string | null;
+}
+
 export interface WorkSummaryResultDto {
   counts: TurnWorkCountsDto;
+  clauses?: WorkSummaryClauseDto[];
   label: string;
   live_label: string;
   live_detail?: string | null;
@@ -222,6 +230,7 @@ export interface StageTurnDto {
   is_compaction_command: boolean;
   folded_steps: TimelineItemDto[];
   work_counts: TurnWorkCountsDto;
+  work_summary_clauses?: WorkSummaryClauseDto[];
   work_summary_label: string;
   work_summary_live_label: string;
   work_summary_live_detail?: string | null;

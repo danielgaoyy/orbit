@@ -138,3 +138,45 @@ fn wave1_ohos_safety_status_shelf_and_accounts_projection_exports() {
         .expect("some hermes");
     assert!(hermes_json.contains(r#""pool":"anthropic""#));
 }
+
+#[test]
+fn wave2_ohos_stage_activity_wave_disambiguation_and_side_question_exports() {
+    let facade = OhosCoreFacade::open_in_memory().expect("open facade");
+
+    let wave_json = facade
+        .summarize_stage_activity_wave_json(
+            r#"{"running_subagents_count":1,"awaiting_subagents_count":1,"running_background_tasks":[],"armed_timers_count":0,"has_active_goal":false,"is_foreground_running":true}"#,
+        )
+        .expect("summarize_stage_activity_wave_json")
+        .expect("awaiting subagent surfaces during foreground");
+    let wave: serde_json::Value = serde_json::from_str(&wave_json).expect("valid json");
+    assert_eq!(wave["tone"], serde_json::Value::String("warning".into()));
+    assert_eq!(wave["awaiting_subagent_count"], serde_json::json!(1));
+    assert_eq!(wave["running_subagent_count"], serde_json::json!(0));
+
+    let labels_json = facade
+        .disambiguate_file_paths_json(r#"["a/mod.rs","b/mod.rs","c/lib.rs"]"#)
+        .expect("disambiguate_file_paths_json");
+    assert_eq!(labels_json, r#"["a/mod.rs","b/mod.rs","lib.rs"]"#);
+
+    assert_eq!(
+        facade.canonical_side_question_scope_key("h1", Some("ag1"), None, Some("t2")),
+        "h1::ag1::t2"
+    );
+
+    let overview_json = facade
+        .collect_overview_side_question_entries_json(
+            r#"[{"storage_key":"h1::ag1::default","thread_key":"default","is_streaming":false,"entries":[{"id":"1","question":"Q1","is_streaming":false}]},{"storage_key":"h1::ag1::s2","thread_key":"s2","is_streaming":true,"entries":[{"id":"2","question":"Q2","is_streaming":true}]}]"#,
+        )
+        .expect("collect_overview_side_question_entries_json");
+    let overview: serde_json::Value = serde_json::from_str(&overview_json).expect("valid json");
+    assert_eq!(overview["any_streaming"], serde_json::json!(true));
+    assert_eq!(
+        overview["entries"][0]["thread_key"],
+        serde_json::json!("s2")
+    );
+    assert_eq!(
+        overview["entries"][1]["thread_label"],
+        serde_json::json!("/btw")
+    );
+}

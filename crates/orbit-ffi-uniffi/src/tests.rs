@@ -444,12 +444,16 @@ fn ffi_agent_card_is_personal_router_matches_core_canonical_classifier() {
             fast_mode: false,
             mode: SessionMode::Default,
             status: orbit_protocol::AgentStatus::Idle,
+            session_tier: orbit_protocol::SessionTier::Conversation,
             activity_state: orbit_protocol::AgentActivityState::Idle,
             foreground_phase: None,
             status_label: "Idle".into(),
             is_running: false,
             is_foreground_running: false,
             is_background_waiting: false,
+            is_timer_waiting: false,
+            is_async_work_running: false,
+            is_session_in_flight: false,
             supports_fast_mode: false,
             has_background_tasks: false,
             has_armed_timers: false,
@@ -845,6 +849,7 @@ fn stage_turn_ffi_compaction_and_on_memory_pressure_contract() {
         is_compaction_command: false,
         folded_steps: vec![step.clone()],
         work_counts: TurnWorkCountsView::default(),
+        work_summary_clauses: Vec::new(),
         work_summary_label: "Thought for 1s".into(),
         work_summary_live_label: String::new(),
         work_summary_live_detail: None,
@@ -863,6 +868,7 @@ fn stage_turn_ffi_compaction_and_on_memory_pressure_contract() {
                 items: vec![step],
                 summary: WorkSummaryResultView {
                     counts: TurnWorkCountsView::default(),
+                    clauses: Vec::new(),
                     label: "Thought for 1s".into(),
                     live_label: String::new(),
                     live_detail: None,
@@ -1138,4 +1144,145 @@ fn wave1_safety_status_shelf_and_accounts_projection_bridge_exports() {
     let hermes = parse_hermes_slot_id("hermes:openai:cred_1".into()).expect("hermes slot");
     assert_eq!(hermes.pool, "openai");
     assert_eq!(hermes.credential_id, "cred_1");
+}
+
+#[test]
+fn wave2_uniffi_stage_activity_wave_clauses_predicates_and_side_question_exports() {
+    let wave = summarize_stage_activity_wave(FfiStageActivityWaveInput {
+        running_subagents_count: 2,
+        awaiting_subagents_count: 1,
+        running_background_tasks: vec![FfiStageActivityBackgroundTaskInput {
+            id: "bg1".into(),
+            kind: FfiSessionBackgroundTaskKind::Shell,
+            title: Some("cargo test".into()),
+            command: None,
+        }],
+        armed_timers_count: 1,
+        has_active_goal: false,
+        is_foreground_running: true,
+    })
+    .expect("awaiting subagent must surface during foreground");
+    assert_eq!(wave.tone, FfiStageActivityWaveTone::Warning);
+    assert_eq!(
+        wave.primary_section,
+        FfiStageActivityWavePrimarySection::Subagents
+    );
+    assert_eq!(wave.awaiting_subagent_count, 1);
+    assert_eq!(wave.running_subagent_count, 0);
+
+    assert_eq!(
+        disambiguate_file_paths(vec![
+            "crates/a/mod.rs".into(),
+            "crates/b/mod.rs".into(),
+            "crates/a/lib.rs".into()
+        ]),
+        vec!["a/mod.rs", "b/mod.rs", "lib.rs"]
+    );
+
+    assert_eq!(
+        canonical_side_question_scope_key(
+            "h1".into(),
+            Some("ag1".into()),
+            None,
+            Some("default".into())
+        ),
+        "h1::ag1"
+    );
+    assert_eq!(
+        canonical_side_question_scope_key(
+            "h1".into(),
+            Some("__draft__".into()),
+            Some("/repo".into()),
+            Some("t2".into())
+        ),
+        "h1::draft::/repo::t2"
+    );
+
+    let overview = collect_overview_side_question_entries(vec![
+        FfiOverviewSideQuestionThreadInput {
+            storage_key: "h1::ag1::default".into(),
+            thread_key: "default".into(),
+            is_streaming: false,
+            entries: vec![FfiOverviewSideQuestionItemInput {
+                id: "1".into(),
+                question: "First".into(),
+                is_streaming: false,
+            }],
+        },
+        FfiOverviewSideQuestionThreadInput {
+            storage_key: "h1::ag1::t2".into(),
+            thread_key: "t2".into(),
+            is_streaming: true,
+            entries: vec![FfiOverviewSideQuestionItemInput {
+                id: "2".into(),
+                question: "Active".into(),
+                is_streaming: true,
+            }],
+        },
+    ]);
+    assert!(overview.any_streaming);
+    assert_eq!(overview.entries.len(), 2);
+    assert_eq!(overview.entries[0].thread_key, "t2");
+    assert_eq!(overview.entries[1].thread_label.as_deref(), Some("/btw"));
+
+    // Verify FfiAgentCard projects session_tier and predicate booleans from Rust core.
+    use orbit_protocol::{AgentStatus, AgentSummary, AgentWaitingSummary, SessionTier};
+    let mut sub_labels = HashMap::new();
+    sub_labels.insert("orbit.role".into(), "personal_router".into());
+    let summary = AgentSummary {
+        agent_id: "router_1".into(),
+        workspace_id: "ws_1".into(),
+        cwd: "/repo".into(),
+        title: "Personal Agent".into(),
+        provider: ProviderKind::ClaudeCode,
+        acp_agent_id: None,
+        model: None,
+        effort: None,
+        fast_mode: false,
+        mode: SessionMode::Auto,
+        status: AgentStatus::Idle,
+        foreground_phase: None,
+        waiting_on: Some(AgentWaitingSummary {
+            timers: 1,
+            subagents: 0,
+            background_tasks: 0,
+            goals: 0,
+        }),
+        foreground_started_at_ms: None,
+        parent_agent_id: None,
+        parent_host_id: None,
+        profile_id: None,
+        background: false,
+        auto_archive: false,
+        attention: AttentionState::None,
+        archived_at: None,
+        labels: sub_labels,
+        latest_seq: 1,
+        timeline_epoch: 0,
+        read_seq: 1,
+        is_pinned: false,
+        pinned_order: 0,
+        has_pending_async_work: true,
+        queued_prompts: vec![],
+        handle: None,
+        cluster_suggestion: None,
+        task_summary: None,
+        forked_from_agent_id: None,
+        forked_at_seq: None,
+        created_at: chrono::Utc::now(),
+        last_human_prompt_at: None,
+        last_activity_at: None,
+        updated_at: chrono::Utc::now(),
+    };
+    let card =
+        orbit_client_core::viewmodel::project_agent_card(&summary, 0, false, false, false, false);
+    assert_eq!(card.session_tier, SessionTier::PersonalRouter);
+    assert!(card.is_timer_waiting);
+    assert!(!card.is_async_work_running);
+    assert!(card.is_session_in_flight);
+    let ffi_card: FfiAgentCard = card.into();
+    assert_eq!(ffi_card.session_tier, Some(FfiSessionTier::PersonalRouter));
+    assert!(ffi_card.is_timer_waiting);
+    assert!(!ffi_card.is_async_work_running);
+    assert!(ffi_card.is_session_in_flight);
 }

@@ -229,9 +229,17 @@ impl From<orbit_protocol::AgentActivityState> for FfiAgentActivityState {
     }
 }
 
+ffi_from_enum!(orbit_protocol::SessionTier => FfiSessionTier {
+    Conversation, Subagent, PersonalRouter, Automation
+});
+
 impl From<AgentCardView> for FfiAgentCard {
     fn from(v: AgentCardView) -> Self {
         let activity_state = v.effective_activity_state();
+        let session_tier = v.session_tier();
+        let is_timer_waiting = v.is_timer_waiting();
+        let is_async_work_running = v.is_async_work_running();
+        let is_session_in_flight = v.is_session_in_flight();
         let attention_label = match v.attention {
             AttentionState::None => None,
             AttentionState::Finished => Some("finished".into()),
@@ -286,6 +294,10 @@ impl From<AgentCardView> for FfiAgentCard {
             foreground_started_at_ms: v.foreground_started_at_ms,
             activity_state: Some(activity_state.into()),
             foreground_phase: v.foreground_phase.map(Into::into),
+            session_tier: Some(session_tier.into()),
+            is_timer_waiting,
+            is_async_work_running,
+            is_session_in_flight,
         }
     }
 }

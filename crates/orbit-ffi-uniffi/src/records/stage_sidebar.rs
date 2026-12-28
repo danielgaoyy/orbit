@@ -28,6 +28,34 @@ pub struct FfiTurnWorkCounts {
     pub deletions: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiWorkSummaryClauseKind {
+    EditedFiles,
+    CreatedFiles,
+    ReadFiles,
+    SearchedFiles,
+    LookedForFiles,
+    SearchedWeb,
+    RanCommands,
+    RanAgents,
+    UsedIntegration,
+    UsedTools,
+    UpdatedPlan,
+    Thought,
+    AskedQuestion,
+    CheckedPermissions,
+    Notes,
+    Declined,
+    CompletedSteps,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiWorkSummaryClause {
+    pub kind: FfiWorkSummaryClauseKind,
+    pub count: u32,
+    pub target: Option<String>,
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiWorkSummaryResult {
     pub counts: FfiTurnWorkCounts,
@@ -35,6 +63,8 @@ pub struct FfiWorkSummaryResult {
     pub live_label: String,
     pub live_detail: Option<String>,
     pub label_includes_failure: bool,
+    #[uniffi(default = [])]
+    pub clauses: Vec<FfiWorkSummaryClause>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -136,6 +166,8 @@ pub struct FfiStageTurn {
     pub trailing_activity_started_at_ms: Option<i64>,
     #[uniffi(default = 0)]
     pub turn_revision: u64,
+    #[uniffi(default = [])]
+    pub work_summary_clauses: Vec<FfiWorkSummaryClause>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -153,6 +185,8 @@ pub struct FfiSessionTouchedFile {
     pub additions: u32,
     pub deletions: u32,
     pub last_seq: u64,
+    #[uniffi(default = "")]
+    pub short_label: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -547,4 +581,106 @@ pub struct FfiThreadPrefSeed {
     pub is_pinned: bool,
     pub pinned_order: i64,
     pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiStageActivityWavePartKind {
+    AwaitingSubagents,
+    RunningSubagents,
+    BackgroundTasks,
+    Timers,
+    Goal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiStageActivityWaveTone {
+    Normal,
+    Warning,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiStageActivityWavePrimarySection {
+    Subagents,
+    Tasks,
+    Goals,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiStageActivityBackgroundTaskInput {
+    pub id: String,
+    pub kind: FfiSessionBackgroundTaskKind,
+    #[uniffi(default = None)]
+    pub title: Option<String>,
+    #[uniffi(default = None)]
+    pub command: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, uniffi::Record)]
+pub struct FfiStageActivityWaveInput {
+    #[uniffi(default = 0)]
+    pub running_subagents_count: u32,
+    #[uniffi(default = 0)]
+    pub awaiting_subagents_count: u32,
+    #[uniffi(default = [])]
+    pub running_background_tasks: Vec<FfiStageActivityBackgroundTaskInput>,
+    #[uniffi(default = 0)]
+    pub armed_timers_count: u32,
+    #[uniffi(default = false)]
+    pub has_active_goal: bool,
+    #[uniffi(default = false)]
+    pub is_foreground_running: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiStageActivityWavePart {
+    pub kind: FfiStageActivityWavePartKind,
+    pub count: u32,
+    pub tone: FfiStageActivityWaveTone,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiStageActivityWave {
+    pub parts: Vec<FfiStageActivityWavePart>,
+    pub secondary_hint: Option<String>,
+    pub tone: FfiStageActivityWaveTone,
+    pub primary_section: FfiStageActivityWavePrimarySection,
+    pub awaiting_subagent_count: u32,
+    pub running_subagent_count: u32,
+    pub background_task_count: u32,
+    pub armed_timer_count: u32,
+    pub has_goal: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiOverviewSideQuestionItemInput {
+    pub id: String,
+    pub question: String,
+    #[uniffi(default = false)]
+    pub is_streaming: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiOverviewSideQuestionThreadInput {
+    pub storage_key: String,
+    pub thread_key: String,
+    #[uniffi(default = false)]
+    pub is_streaming: bool,
+    #[uniffi(default = [])]
+    pub entries: Vec<FfiOverviewSideQuestionItemInput>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiOverviewSideQuestionEntry {
+    pub id: String,
+    pub storage_key: String,
+    pub thread_key: String,
+    pub thread_label: Option<String>,
+    pub text: String,
+    pub is_streaming: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiOverviewSideQuestionSummary {
+    pub entries: Vec<FfiOverviewSideQuestionEntry>,
+    pub any_streaming: bool,
 }

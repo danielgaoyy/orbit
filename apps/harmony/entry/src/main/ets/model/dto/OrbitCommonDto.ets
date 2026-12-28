@@ -51,12 +51,16 @@ export interface AgentCardDto {
   fast_mode?: boolean;
   mode: string | CustomSessionModeDto;
   status: AgentStatusDto;
+  session_tier?: string;
   activity_state?: string;
   foreground_phase?: string | null;
   status_label: string;
   is_running: boolean;
   is_foreground_running?: boolean;
   is_background_waiting?: boolean;
+  is_timer_waiting?: boolean;
+  is_async_work_running?: boolean;
+  is_session_in_flight?: boolean;
   supports_fast_mode?: boolean;
   has_background_tasks?: boolean;
   has_armed_timers?: boolean;

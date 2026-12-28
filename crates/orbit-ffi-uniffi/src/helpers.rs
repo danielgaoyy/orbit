@@ -253,3 +253,76 @@ pub fn parse_hermes_slot_id(slot_id: String) -> Option<FfiParsedHermesSlot> {
         }
     })
 }
+
+#[uniffi::export]
+pub fn summarize_stage_activity_wave(
+    input: FfiStageActivityWaveInput,
+) -> Option<FfiStageActivityWave> {
+    let core_in: orbit_client_core::stage::StageActivityWaveInput = input.into();
+    orbit_client_core::stage::summarize_stage_activity_wave(&core_in).map(Into::into)
+}
+
+#[uniffi::export]
+pub fn disambiguate_file_paths(paths: Vec<String>) -> Vec<String> {
+    orbit_client_core::stage::disambiguate_file_paths(&paths)
+}
+
+#[uniffi::export]
+pub fn canonical_side_question_scope_key(
+    host_id: String,
+    agent_id: Option<String>,
+    cwd: Option<String>,
+    thread_key: Option<String>,
+) -> String {
+    orbit_client_core::side_question::canonical_side_question_scope_key(
+        &host_id,
+        agent_id.as_deref(),
+        cwd.as_deref(),
+        thread_key.as_deref(),
+    )
+}
+
+#[uniffi::export]
+pub fn collect_overview_side_question_entries(
+    threads: Vec<FfiOverviewSideQuestionThreadInput>,
+) -> FfiOverviewSideQuestionSummary {
+    let core_threads: Vec<orbit_client_core::side_question::OverviewSideQuestionThreadInput> =
+        threads
+            .into_iter()
+            .map(|t| {
+                orbit_client_core::side_question::OverviewSideQuestionThreadInput {
+                    storage_key: t.storage_key,
+                    thread_key: t.thread_key,
+                    is_streaming: t.is_streaming,
+                    entries: t
+                        .entries
+                        .into_iter()
+                        .map(|e| {
+                            orbit_client_core::side_question::OverviewSideQuestionItemInput {
+                                id: e.id,
+                                question: e.question,
+                                is_streaming: e.is_streaming,
+                            }
+                        })
+                        .collect(),
+                }
+            })
+            .collect();
+    let summary =
+        orbit_client_core::side_question::collect_overview_side_question_entries(&core_threads);
+    FfiOverviewSideQuestionSummary {
+        entries: summary
+            .entries
+            .into_iter()
+            .map(|e| FfiOverviewSideQuestionEntry {
+                id: e.id,
+                storage_key: e.storage_key,
+                thread_key: e.thread_key,
+                thread_label: e.thread_label,
+                text: e.text,
+                is_streaming: e.is_streaming,
+            })
+            .collect(),
+        any_streaming: summary.any_streaming,
+    }
+}

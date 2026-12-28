@@ -7,8 +7,11 @@ use orbit_client_core::stage::{
     AgentStageDeltaView, AgentStageView, PendingPlanApprovalView, SessionBackgroundTaskKind,
     SessionBackgroundTaskStatus, SessionBackgroundTaskView, SessionInsightsView, SessionLinkView,
     SessionPullRequestView, SessionSubagentEntryView, SessionTouchedFileAction,
-    SessionTouchedFileView, StageTurnView, TurnCompactionItemView, TurnFileDiffSummaryView,
-    TurnFoldHintView, TurnLiveSegmentView, TurnWorkCountsView, WorkSummaryResultView,
+    SessionTouchedFileView, StageActivityBackgroundTaskInput, StageActivityWaveInput,
+    StageActivityWavePartKind, StageActivityWavePartView, StageActivityWavePrimarySection,
+    StageActivityWaveTone, StageActivityWaveView, StageTurnView, TurnCompactionItemView,
+    TurnFileDiffSummaryView, TurnFoldHintView, TurnLiveSegmentView, TurnWorkCountsView,
+    WorkSummaryClauseKind, WorkSummaryClauseView, WorkSummaryResultView,
 };
 use orbit_client_core::subagents::SubagentLineageStepView;
 
@@ -21,8 +24,14 @@ ffi_from_struct!(TurnWorkCountsView => FfiTurnWorkCounts {
     action_steps, total_steps, failed_count, denied_count, unrecovered_failure_count,
     additions, deletions
 });
+ffi_from_enum!(WorkSummaryClauseKind => FfiWorkSummaryClauseKind {
+    EditedFiles, CreatedFiles, ReadFiles, SearchedFiles, LookedForFiles, SearchedWeb,
+    RanCommands, RanAgents, UsedIntegration, UsedTools, UpdatedPlan, Thought,
+    AskedQuestion, CheckedPermissions, Notes, Declined, CompletedSteps
+});
+ffi_from_struct!(WorkSummaryClauseView => FfiWorkSummaryClause { kind, count, target });
 ffi_from_struct!(WorkSummaryResultView => FfiWorkSummaryResult {
-    counts, label, live_label, live_detail, label_includes_failure
+    counts, label, live_label, live_detail, label_includes_failure, vec clauses
 });
 ffi_from_struct!(TurnCompactionItemView => FfiTurnCompactionItem { seq, label });
 ffi_from_data_enum!(TurnLiveSegmentView => FfiTurnLiveSegment {
@@ -97,12 +106,13 @@ impl From<StageTurnView> for FfiStageTurn {
             effective_work_duration_ms: v.effective_work_duration_ms,
             trailing_activity_started_at_ms: v.trailing_activity_started_at_ms,
             turn_revision: v.turn_revision,
+            work_summary_clauses: ffi_vec(v.work_summary_clauses),
         }
     }
 }
 ffi_from_enum!(SessionTouchedFileAction => FfiSessionTouchedFileAction { Created, Edited, Read });
 ffi_from_struct!(SessionTouchedFileView => FfiSessionTouchedFile {
-    path, display_path, action, additions, deletions, last_seq
+    path, display_path, action, additions, deletions, last_seq, short_label
 });
 
 impl From<SessionBackgroundTaskKind> for FfiSessionBackgroundTaskKind {
@@ -112,6 +122,58 @@ impl From<SessionBackgroundTaskKind> for FfiSessionBackgroundTaskKind {
             SessionBackgroundTaskKind::Wakeup => Self::Wakeup,
             SessionBackgroundTaskKind::Timer => Self::Timer,
             SessionBackgroundTaskKind::Queued => Self::Queued,
+        }
+    }
+}
+
+impl From<FfiSessionBackgroundTaskKind> for SessionBackgroundTaskKind {
+    fn from(v: FfiSessionBackgroundTaskKind) -> Self {
+        match v {
+            FfiSessionBackgroundTaskKind::Shell => Self::Shell,
+            FfiSessionBackgroundTaskKind::Wakeup => Self::Wakeup,
+            FfiSessionBackgroundTaskKind::Timer => Self::Timer,
+            FfiSessionBackgroundTaskKind::Queued => Self::Queued,
+        }
+    }
+}
+
+ffi_from_enum!(StageActivityWavePartKind => FfiStageActivityWavePartKind {
+    AwaitingSubagents, RunningSubagents, BackgroundTasks, Timers, Goal
+});
+ffi_from_enum!(StageActivityWaveTone => FfiStageActivityWaveTone { Normal, Warning });
+ffi_from_enum!(StageActivityWavePrimarySection => FfiStageActivityWavePrimarySection {
+    Subagents, Tasks, Goals
+});
+ffi_from_struct!(StageActivityWavePartView => FfiStageActivityWavePart { kind, count, tone });
+ffi_from_struct!(StageActivityWaveView => FfiStageActivityWave {
+    vec parts, secondary_hint, tone, primary_section, awaiting_subagent_count,
+    running_subagent_count, background_task_count, armed_timer_count, has_goal
+});
+
+impl From<FfiStageActivityBackgroundTaskInput> for StageActivityBackgroundTaskInput {
+    fn from(v: FfiStageActivityBackgroundTaskInput) -> Self {
+        Self {
+            id: v.id,
+            kind: v.kind.into(),
+            title: v.title,
+            command: v.command,
+        }
+    }
+}
+
+impl From<FfiStageActivityWaveInput> for StageActivityWaveInput {
+    fn from(v: FfiStageActivityWaveInput) -> Self {
+        Self {
+            running_subagents_count: v.running_subagents_count,
+            awaiting_subagents_count: v.awaiting_subagents_count,
+            running_background_tasks: v
+                .running_background_tasks
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+            armed_timers_count: v.armed_timers_count,
+            has_active_goal: v.has_active_goal,
+            is_foreground_running: v.is_foreground_running,
         }
     }
 }

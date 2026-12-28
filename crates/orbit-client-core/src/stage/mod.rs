@@ -45,9 +45,44 @@ pub struct TurnWorkCountsView {
     pub deletions: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkSummaryClauseKind {
+    EditedFiles,
+    CreatedFiles,
+    ReadFiles,
+    SearchedFiles,
+    LookedForFiles,
+    SearchedWeb,
+    RanCommands,
+    RanAgents,
+    UsedIntegration,
+    UsedTools,
+    UpdatedPlan,
+    Thought,
+    AskedQuestion,
+    CheckedPermissions,
+    Notes,
+    Declined,
+    CompletedSteps,
+}
+
+/// Structured work summary clause enabling native client localization without regex-parsing English labels.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkSummaryClauseView {
+    pub kind: WorkSummaryClauseKind,
+    #[serde(default)]
+    pub count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkSummaryResultView {
     pub counts: TurnWorkCountsView,
+    /// Structured summary clauses for lossless non-English localization.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clauses: Vec<WorkSummaryClauseView>,
     /// Settled collapsed summary label (e.g. `Edited 2 files, ran a command`, `Read omni-composer.tsx`, `Thought for 6s`).
     pub label: String,
     /// Active streaming summary label while steps are still in flight (e.g. `Reading omni-composer.tsx…`, `Thinking`).
@@ -101,6 +136,9 @@ pub struct ToolStepDescriptorView {
     pub kind: ToolStepKind,
     #[serde(default)]
     pub icon_kind: ToolIconKind,
+    /// Canonical snake_case verb/action key for native i18n (`file_read`, `file_edit`, `shell`, etc.).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub verb_key: String,
     pub verb: String,
     pub target: String,
     pub secondary_meta: Option<String>,
@@ -266,6 +304,9 @@ pub struct StageTurnView {
     pub folded_steps: Vec<TimelineItemView>,
     /// Aggregated counts of work performed inside `folded_steps`.
     pub work_counts: TurnWorkCountsView,
+    /// Structured summary clauses matching `work_summary_label` for native i18n rendering.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub work_summary_clauses: Vec<WorkSummaryClauseView>,
     /// Settled summary sentence for `folded_steps` (`Edited 2 files, ran a command`).
     pub work_summary_label: String,
     /// Streaming summary label while steps in `folded_steps` are in flight.
@@ -428,6 +469,7 @@ impl StageTurnView {
             is_compaction_command: self.is_compaction_command,
             folded_steps,
             work_counts: self.work_counts.clone(),
+            work_summary_clauses: self.work_summary_clauses.clone(),
             work_summary_label: self.work_summary_label.clone(),
             work_summary_live_label: self.work_summary_live_label.clone(),
             work_summary_live_detail: self.work_summary_live_detail.clone(),
@@ -505,6 +547,7 @@ impl StageTurnView {
             is_compaction_command: self.is_compaction_command,
             folded_steps: Vec::new(),
             work_counts: self.work_counts.clone(),
+            work_summary_clauses: self.work_summary_clauses.clone(),
             work_summary_label: self.work_summary_label.clone(),
             work_summary_live_label: self.work_summary_live_label.clone(),
             work_summary_live_detail: self.work_summary_live_detail.clone(),
@@ -561,6 +604,9 @@ pub enum SessionTouchedFileAction {
 pub struct SessionTouchedFileView {
     pub path: String,
     pub display_path: String,
+    /// Minimal unique trailing path label disambiguating colliding basenames (e.g. `a/mod.rs` vs `b/mod.rs`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub short_label: String,
     pub action: SessionTouchedFileAction,
     pub additions: u32,
     pub deletions: u32,
@@ -1150,12 +1196,21 @@ pub struct AgentStagePrependDeltaView {
     pub active_turn_key: Option<String>,
 }
 
+mod activity_wave;
 mod envelopes;
 mod insights;
 #[cfg(test)]
 mod tests;
 mod tool_describe;
 mod turns;
+
+pub use activity_wave::{
+    MAX_STAGE_ACTIVITY_HINT_CHARS, StageActivityBackgroundTaskInput, StageActivityWaveInput,
+    StageActivityWavePartKind, StageActivityWavePartView, StageActivityWavePrimarySection,
+    StageActivityWaveTone, StageActivityWaveView, disambiguate_file_paths,
+    disambiguate_touched_file_labels, format_concise_task_hint, is_synthetic_timer_wakeup_task,
+    parse_synthetic_timer_wakeup_count, summarize_stage_activity_wave,
+};
 
 pub use envelopes::{
     AgentMessageRenderContext, OrbitSystemEnvelopeMeta, classify_agent_message,

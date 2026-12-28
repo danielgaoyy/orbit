@@ -940,6 +940,7 @@ fn finalize_turn(
         is_compaction_command,
         folded_steps,
         work_counts: summary.counts,
+        work_summary_clauses: summary.clauses,
         work_summary_label: summary.label,
         work_summary_live_label: summary.live_label,
         work_summary_live_detail: summary.live_detail,
@@ -1948,76 +1949,176 @@ pub(super) fn summarize_single_tool_call(
     status: ToolCallStatus,
     summary_title: &str,
     detail: &ToolCallDetail,
-) -> (String, bool) {
+) -> (String, bool, super::WorkSummaryClauseView) {
+    use super::{WorkSummaryClauseKind, WorkSummaryClauseView};
+
     if status == ToolCallStatus::Denied {
         let lbl = if matches!(detail, ToolCallDetail::Shell { .. }) {
             "Stopped running the command"
         } else {
             "You declined"
         };
-        return (lbl.to_string(), true);
+        return (
+            lbl.to_string(),
+            true,
+            WorkSummaryClauseView {
+                kind: WorkSummaryClauseKind::Declined,
+                count: 1,
+                target: None,
+            },
+        );
     }
 
     let failed = status == ToolCallStatus::Failed;
-    let with_failed = |base: String| -> (String, bool) {
-        if failed {
-            (format!("{base} (failed)"), true)
-        } else {
-            (base, false)
-        }
-    };
+    let with_failed =
+        |base: String, clause: WorkSummaryClauseView| -> (String, bool, WorkSummaryClauseView) {
+            if failed {
+                (format!("{base} (failed)"), true, clause)
+            } else {
+                (base, false, clause)
+            }
+        };
 
     match detail {
         ToolCallDetail::FileRead { path, .. } => {
             let name = basename_of_path(path);
-            with_failed(if !name.is_empty() {
-                format!("Read {name}")
-            } else {
-                "Read a file".to_string()
-            })
+            let clause = WorkSummaryClauseView {
+                kind: WorkSummaryClauseKind::ReadFiles,
+                count: 1,
+                target: (!name.is_empty()).then_some(name.clone()),
+            };
+            with_failed(
+                if !name.is_empty() {
+                    format!("Read {name}")
+                } else {
+                    "Read a file".to_string()
+                },
+                clause,
+            )
         }
         ToolCallDetail::FileEdit { path, .. } => {
             let is_create = is_file_create_detail(summary_title, detail);
             let name = basename_of_path(path);
             let prefix = if is_create { "Created" } else { "Edited" };
-            with_failed(if !name.is_empty() {
-                format!("{prefix} {name}")
-            } else {
-                format!("{prefix} a file")
-            })
+            let clause = WorkSummaryClauseView {
+                kind: if is_create {
+                    WorkSummaryClauseKind::CreatedFiles
+                } else {
+                    WorkSummaryClauseKind::EditedFiles
+                },
+                count: 1,
+                target: (!name.is_empty()).then_some(name.clone()),
+            };
+            with_failed(
+                if !name.is_empty() {
+                    format!("{prefix} {name}")
+                } else {
+                    format!("{prefix} a file")
+                },
+                clause,
+            )
         }
         ToolCallDetail::Search { query, .. } => match classify_search_tool(query, summary_title) {
             SearchSubkind::Web => {
+                let clause = WorkSummaryClauseView {
+                    kind: WorkSummaryClauseKind::SearchedWeb,
+                    count: 1,
+                    target: None,
+                };
                 if failed {
-                    ("Failed to search the web".to_string(), true)
+                    ("Failed to search the web".to_string(), true, clause)
                 } else {
-                    ("Searched the web".to_string(), false)
+                    ("Searched the web".to_string(), false, clause)
                 }
             }
-            SearchSubkind::Glob => with_failed("Looked for files".to_string()),
-            SearchSubkind::Grep => with_failed("Searched files".to_string()),
+            SearchSubkind::Glob => with_failed(
+                "Looked for files".to_string(),
+                WorkSummaryClauseView {
+                    kind: WorkSummaryClauseKind::LookedForFiles,
+                    count: 1,
+                    target: None,
+                },
+            ),
+            SearchSubkind::Grep => with_failed(
+                "Searched files".to_string(),
+                WorkSummaryClauseView {
+                    kind: WorkSummaryClauseKind::SearchedFiles,
+                    count: 1,
+                    target: None,
+                },
+            ),
         },
         ToolCallDetail::Shell { .. } => {
+            let clause = WorkSummaryClauseView {
+                kind: WorkSummaryClauseKind::RanCommands,
+                count: 1,
+                target: None,
+            };
             if failed {
-                ("Command failed".to_string(), true)
+                ("Command failed".to_string(), true, clause)
             } else {
-                ("Ran a command".to_string(), false)
+                ("Ran a command".to_string(), false, clause)
             }
         }
-        ToolCallDetail::Subagent { .. } => with_failed("Ran an agent".to_string()),
+        ToolCallDetail::Subagent { .. } => with_failed(
+            "Ran an agent".to_string(),
+            WorkSummaryClauseView {
+                kind: WorkSummaryClauseKind::RanAgents,
+                count: 1,
+                target: None,
+            },
+        ),
         ToolCallDetail::Generic { tool_name, .. } => {
             if PlanTool::named(tool_name).is_some() {
-                return (plan_action_label(status).to_owned(), failed);
+                return (
+                    plan_action_label(status).to_owned(),
+                    failed,
+                    WorkSummaryClauseView {
+                        kind: WorkSummaryClauseKind::UpdatedPlan,
+                        count: 1,
+                        target: None,
+                    },
+                );
             }
             let parsed = parse_generic_tool_name(tool_name);
             if let Some(server) = parsed.server_name {
-                with_failed(format!("Used {server} integration"))
+                with_failed(
+                    format!("Used {server} integration"),
+                    WorkSummaryClauseView {
+                        kind: WorkSummaryClauseKind::UsedIntegration,
+                        count: 1,
+                        target: Some(server),
+                    },
+                )
             } else if !parsed.display_label.is_empty() && parsed.display_label != "Tool" {
-                with_failed(format!("Used {}", parsed.display_label))
+                with_failed(
+                    format!("Used {}", parsed.display_label),
+                    WorkSummaryClauseView {
+                        kind: WorkSummaryClauseKind::UsedTools,
+                        count: 1,
+                        target: Some(parsed.display_label),
+                    },
+                )
             } else if failed {
-                ("Failed".to_string(), true)
+                (
+                    "Failed".to_string(),
+                    true,
+                    WorkSummaryClauseView {
+                        kind: WorkSummaryClauseKind::UsedTools,
+                        count: 1,
+                        target: None,
+                    },
+                )
             } else {
-                ("Used a tool".to_string(), false)
+                (
+                    "Used a tool".to_string(),
+                    false,
+                    WorkSummaryClauseView {
+                        kind: WorkSummaryClauseKind::UsedTools,
+                        count: 1,
+                        target: None,
+                    },
+                )
             }
         }
     }

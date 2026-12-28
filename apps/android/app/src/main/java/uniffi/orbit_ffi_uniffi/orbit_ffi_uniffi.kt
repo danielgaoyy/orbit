@@ -725,9 +725,15 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_func_assess_shell_command_risk(
     ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_func_canonical_side_question_scope_key(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_func_collect_overview_side_question_entries(
+    ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_func_default_effort_description(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_func_detect_diagram_kind(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_func_disambiguate_file_paths(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_func_extract_goal_criteria_from_plan_markdown(
     ): Int
@@ -766,6 +772,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_orbit_ffi_uniffi_checksum_func_sanitize_notification_text(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_func_suggest_verify_command_from_workspace_files(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_func_summarize_stage_activity_wave(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_mobilecorelistener_on_core_event(
     ): Int
@@ -2081,9 +2089,15 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_func_assess_shell_command_risk(`command`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_func_canonical_side_question_scope_key(`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,`cwd`: RustBuffer.ByValue,`threadKey`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_func_collect_overview_side_question_entries(`threads`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_func_default_effort_description(`effort`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_func_detect_diagram_kind(`language`: RustBuffer.ByValue,`source`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_func_disambiguate_file_paths(`paths`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_func_extract_goal_criteria_from_plan_markdown(`markdown`: RustBuffer.ByValue,`maxItems`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -2122,6 +2136,8 @@ internal object UniffiLib {
     external fun uniffi_orbit_ffi_uniffi_fn_func_sanitize_notification_text(`raw`: RustBuffer.ByValue,`maxChars`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_func_suggest_verify_command_from_workspace_files(`files`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_func_summarize_stage_activity_wave(`input`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun ffi_orbit_ffi_uniffi_rustbuffer_alloc(`size`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -2248,10 +2264,19 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_assess_shell_command_risk() and 0xFFFF) != 45432) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_canonical_side_question_scope_key() and 0xFFFF) != 57090) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_collect_overview_side_question_entries() and 0xFFFF) != 58409) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_default_effort_description() and 0xFFFF) != 26237) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_detect_diagram_kind() and 0xFFFF) != 5809) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_disambiguate_file_paths() and 0xFFFF) != 51031) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_extract_goal_criteria_from_plan_markdown() and 0xFFFF) != 9661) {
@@ -2309,6 +2334,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_suggest_verify_command_from_workspace_files() and 0xFFFF) != 39227) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_func_summarize_stage_activity_wave() and 0xFFFF) != 27879) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_mobilecorelistener_on_core_event() and 0xFFFF) != 51737) {
@@ -11144,6 +11172,14 @@ data class FfiAgentCard (
     val `activityState`: FfiAgentActivityState? = null 
     , 
     val `foregroundPhase`: FfiForegroundTurnPhase? = null 
+    , 
+    val `sessionTier`: FfiSessionTier? = null 
+    , 
+    val `isTimerWaiting`: kotlin.Boolean = false 
+    , 
+    val `isAsyncWorkRunning`: kotlin.Boolean = false 
+    , 
+    val `isSessionInFlight`: kotlin.Boolean = false 
     
 ){
     
@@ -11205,6 +11241,10 @@ public object FfiConverterTypeFfiAgentCard: FfiConverterRustBuffer<FfiAgentCard>
             FfiConverterOptionalLong.read(buf),
             FfiConverterOptionalTypeFfiAgentActivityState.read(buf),
             FfiConverterOptionalTypeFfiForegroundTurnPhase.read(buf),
+            FfiConverterOptionalTypeFfiSessionTier.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
         )
     }
 
@@ -11253,7 +11293,11 @@ public object FfiConverterTypeFfiAgentCard: FfiConverterRustBuffer<FfiAgentCard>
             FfiConverterOptionalTypeFfiAgentWaitingSummary.allocationSize(value.`waitingOn`) +
             FfiConverterOptionalLong.allocationSize(value.`foregroundStartedAtMs`) +
             FfiConverterOptionalTypeFfiAgentActivityState.allocationSize(value.`activityState`) +
-            FfiConverterOptionalTypeFfiForegroundTurnPhase.allocationSize(value.`foregroundPhase`)
+            FfiConverterOptionalTypeFfiForegroundTurnPhase.allocationSize(value.`foregroundPhase`) +
+            FfiConverterOptionalTypeFfiSessionTier.allocationSize(value.`sessionTier`) +
+            FfiConverterBoolean.allocationSize(value.`isTimerWaiting`) +
+            FfiConverterBoolean.allocationSize(value.`isAsyncWorkRunning`) +
+            FfiConverterBoolean.allocationSize(value.`isSessionInFlight`)
     )
 
     override fun write(value: FfiAgentCard, buf: ByteBuffer) {
@@ -11302,6 +11346,10 @@ public object FfiConverterTypeFfiAgentCard: FfiConverterRustBuffer<FfiAgentCard>
             FfiConverterOptionalLong.write(value.`foregroundStartedAtMs`, buf)
             FfiConverterOptionalTypeFfiAgentActivityState.write(value.`activityState`, buf)
             FfiConverterOptionalTypeFfiForegroundTurnPhase.write(value.`foregroundPhase`, buf)
+            FfiConverterOptionalTypeFfiSessionTier.write(value.`sessionTier`, buf)
+            FfiConverterBoolean.write(value.`isTimerWaiting`, buf)
+            FfiConverterBoolean.write(value.`isAsyncWorkRunning`, buf)
+            FfiConverterBoolean.write(value.`isSessionInFlight`, buf)
     }
 }
 
@@ -17903,6 +17951,193 @@ public object FfiConverterTypeFfiOrbitPluginUiSlotDecl: FfiConverterRustBuffer<F
 
 
 
+data class FfiOverviewSideQuestionEntry (
+    val `id`: kotlin.String
+    , 
+    val `storageKey`: kotlin.String
+    , 
+    val `threadKey`: kotlin.String
+    , 
+    val `threadLabel`: kotlin.String?
+    , 
+    val `text`: kotlin.String
+    , 
+    val `isStreaming`: kotlin.Boolean
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiOverviewSideQuestionEntry: FfiConverterRustBuffer<FfiOverviewSideQuestionEntry> {
+    override fun read(buf: ByteBuffer): FfiOverviewSideQuestionEntry {
+        return FfiOverviewSideQuestionEntry(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiOverviewSideQuestionEntry) = (
+            FfiConverterString.allocationSize(value.`id`) +
+            FfiConverterString.allocationSize(value.`storageKey`) +
+            FfiConverterString.allocationSize(value.`threadKey`) +
+            FfiConverterOptionalString.allocationSize(value.`threadLabel`) +
+            FfiConverterString.allocationSize(value.`text`) +
+            FfiConverterBoolean.allocationSize(value.`isStreaming`)
+    )
+
+    override fun write(value: FfiOverviewSideQuestionEntry, buf: ByteBuffer) {
+            FfiConverterString.write(value.`id`, buf)
+            FfiConverterString.write(value.`storageKey`, buf)
+            FfiConverterString.write(value.`threadKey`, buf)
+            FfiConverterOptionalString.write(value.`threadLabel`, buf)
+            FfiConverterString.write(value.`text`, buf)
+            FfiConverterBoolean.write(value.`isStreaming`, buf)
+    }
+}
+
+
+
+data class FfiOverviewSideQuestionItemInput (
+    val `id`: kotlin.String
+    , 
+    val `question`: kotlin.String
+    , 
+    val `isStreaming`: kotlin.Boolean = false 
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiOverviewSideQuestionItemInput: FfiConverterRustBuffer<FfiOverviewSideQuestionItemInput> {
+    override fun read(buf: ByteBuffer): FfiOverviewSideQuestionItemInput {
+        return FfiOverviewSideQuestionItemInput(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiOverviewSideQuestionItemInput) = (
+            FfiConverterString.allocationSize(value.`id`) +
+            FfiConverterString.allocationSize(value.`question`) +
+            FfiConverterBoolean.allocationSize(value.`isStreaming`)
+    )
+
+    override fun write(value: FfiOverviewSideQuestionItemInput, buf: ByteBuffer) {
+            FfiConverterString.write(value.`id`, buf)
+            FfiConverterString.write(value.`question`, buf)
+            FfiConverterBoolean.write(value.`isStreaming`, buf)
+    }
+}
+
+
+
+data class FfiOverviewSideQuestionSummary (
+    val `entries`: List<FfiOverviewSideQuestionEntry>
+    , 
+    val `anyStreaming`: kotlin.Boolean
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiOverviewSideQuestionSummary: FfiConverterRustBuffer<FfiOverviewSideQuestionSummary> {
+    override fun read(buf: ByteBuffer): FfiOverviewSideQuestionSummary {
+        return FfiOverviewSideQuestionSummary(
+            FfiConverterSequenceTypeFfiOverviewSideQuestionEntry.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiOverviewSideQuestionSummary) = (
+            FfiConverterSequenceTypeFfiOverviewSideQuestionEntry.allocationSize(value.`entries`) +
+            FfiConverterBoolean.allocationSize(value.`anyStreaming`)
+    )
+
+    override fun write(value: FfiOverviewSideQuestionSummary, buf: ByteBuffer) {
+            FfiConverterSequenceTypeFfiOverviewSideQuestionEntry.write(value.`entries`, buf)
+            FfiConverterBoolean.write(value.`anyStreaming`, buf)
+    }
+}
+
+
+
+data class FfiOverviewSideQuestionThreadInput (
+    val `storageKey`: kotlin.String
+    , 
+    val `threadKey`: kotlin.String
+    , 
+    val `isStreaming`: kotlin.Boolean = false 
+    , 
+    val `entries`: List<FfiOverviewSideQuestionItemInput> = listOf() 
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiOverviewSideQuestionThreadInput: FfiConverterRustBuffer<FfiOverviewSideQuestionThreadInput> {
+    override fun read(buf: ByteBuffer): FfiOverviewSideQuestionThreadInput {
+        return FfiOverviewSideQuestionThreadInput(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterSequenceTypeFfiOverviewSideQuestionItemInput.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiOverviewSideQuestionThreadInput) = (
+            FfiConverterString.allocationSize(value.`storageKey`) +
+            FfiConverterString.allocationSize(value.`threadKey`) +
+            FfiConverterBoolean.allocationSize(value.`isStreaming`) +
+            FfiConverterSequenceTypeFfiOverviewSideQuestionItemInput.allocationSize(value.`entries`)
+    )
+
+    override fun write(value: FfiOverviewSideQuestionThreadInput, buf: ByteBuffer) {
+            FfiConverterString.write(value.`storageKey`, buf)
+            FfiConverterString.write(value.`threadKey`, buf)
+            FfiConverterBoolean.write(value.`isStreaming`, buf)
+            FfiConverterSequenceTypeFfiOverviewSideQuestionItemInput.write(value.`entries`, buf)
+    }
+}
+
+
+
 data class FfiParsedHermesSlot (
     val `pool`: kotlin.String
     , 
@@ -21669,6 +21904,8 @@ data class FfiSessionTouchedFile (
     val `deletions`: kotlin.UInt
     , 
     val `lastSeq`: kotlin.ULong
+    , 
+    val `shortLabel`: kotlin.String = "" 
     
 ){
     
@@ -21691,6 +21928,7 @@ public object FfiConverterTypeFfiSessionTouchedFile: FfiConverterRustBuffer<FfiS
             FfiConverterUInt.read(buf),
             FfiConverterUInt.read(buf),
             FfiConverterULong.read(buf),
+            FfiConverterString.read(buf),
         )
     }
 
@@ -21700,7 +21938,8 @@ public object FfiConverterTypeFfiSessionTouchedFile: FfiConverterRustBuffer<FfiS
             FfiConverterTypeFfiSessionTouchedFileAction.allocationSize(value.`action`) +
             FfiConverterUInt.allocationSize(value.`additions`) +
             FfiConverterUInt.allocationSize(value.`deletions`) +
-            FfiConverterULong.allocationSize(value.`lastSeq`)
+            FfiConverterULong.allocationSize(value.`lastSeq`) +
+            FfiConverterString.allocationSize(value.`shortLabel`)
     )
 
     override fun write(value: FfiSessionTouchedFile, buf: ByteBuffer) {
@@ -21710,6 +21949,7 @@ public object FfiConverterTypeFfiSessionTouchedFile: FfiConverterRustBuffer<FfiS
             FfiConverterUInt.write(value.`additions`, buf)
             FfiConverterUInt.write(value.`deletions`, buf)
             FfiConverterULong.write(value.`lastSeq`, buf)
+            FfiConverterString.write(value.`shortLabel`, buf)
     }
 }
 
@@ -22414,6 +22654,228 @@ public object FfiConverterTypeFfiSpawnWorkspacePeerRequest: FfiConverterRustBuff
 
 
 
+data class FfiStageActivityBackgroundTaskInput (
+    val `id`: kotlin.String
+    , 
+    val `kind`: FfiSessionBackgroundTaskKind
+    , 
+    val `title`: kotlin.String? = null 
+    , 
+    val `command`: kotlin.String? = null 
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiStageActivityBackgroundTaskInput: FfiConverterRustBuffer<FfiStageActivityBackgroundTaskInput> {
+    override fun read(buf: ByteBuffer): FfiStageActivityBackgroundTaskInput {
+        return FfiStageActivityBackgroundTaskInput(
+            FfiConverterString.read(buf),
+            FfiConverterTypeFfiSessionBackgroundTaskKind.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiStageActivityBackgroundTaskInput) = (
+            FfiConverterString.allocationSize(value.`id`) +
+            FfiConverterTypeFfiSessionBackgroundTaskKind.allocationSize(value.`kind`) +
+            FfiConverterOptionalString.allocationSize(value.`title`) +
+            FfiConverterOptionalString.allocationSize(value.`command`)
+    )
+
+    override fun write(value: FfiStageActivityBackgroundTaskInput, buf: ByteBuffer) {
+            FfiConverterString.write(value.`id`, buf)
+            FfiConverterTypeFfiSessionBackgroundTaskKind.write(value.`kind`, buf)
+            FfiConverterOptionalString.write(value.`title`, buf)
+            FfiConverterOptionalString.write(value.`command`, buf)
+    }
+}
+
+
+
+data class FfiStageActivityWave (
+    val `parts`: List<FfiStageActivityWavePart>
+    , 
+    val `secondaryHint`: kotlin.String?
+    , 
+    val `tone`: FfiStageActivityWaveTone
+    , 
+    val `primarySection`: FfiStageActivityWavePrimarySection
+    , 
+    val `awaitingSubagentCount`: kotlin.UInt
+    , 
+    val `runningSubagentCount`: kotlin.UInt
+    , 
+    val `backgroundTaskCount`: kotlin.UInt
+    , 
+    val `armedTimerCount`: kotlin.UInt
+    , 
+    val `hasGoal`: kotlin.Boolean
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiStageActivityWave: FfiConverterRustBuffer<FfiStageActivityWave> {
+    override fun read(buf: ByteBuffer): FfiStageActivityWave {
+        return FfiStageActivityWave(
+            FfiConverterSequenceTypeFfiStageActivityWavePart.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterTypeFfiStageActivityWaveTone.read(buf),
+            FfiConverterTypeFfiStageActivityWavePrimarySection.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiStageActivityWave) = (
+            FfiConverterSequenceTypeFfiStageActivityWavePart.allocationSize(value.`parts`) +
+            FfiConverterOptionalString.allocationSize(value.`secondaryHint`) +
+            FfiConverterTypeFfiStageActivityWaveTone.allocationSize(value.`tone`) +
+            FfiConverterTypeFfiStageActivityWavePrimarySection.allocationSize(value.`primarySection`) +
+            FfiConverterUInt.allocationSize(value.`awaitingSubagentCount`) +
+            FfiConverterUInt.allocationSize(value.`runningSubagentCount`) +
+            FfiConverterUInt.allocationSize(value.`backgroundTaskCount`) +
+            FfiConverterUInt.allocationSize(value.`armedTimerCount`) +
+            FfiConverterBoolean.allocationSize(value.`hasGoal`)
+    )
+
+    override fun write(value: FfiStageActivityWave, buf: ByteBuffer) {
+            FfiConverterSequenceTypeFfiStageActivityWavePart.write(value.`parts`, buf)
+            FfiConverterOptionalString.write(value.`secondaryHint`, buf)
+            FfiConverterTypeFfiStageActivityWaveTone.write(value.`tone`, buf)
+            FfiConverterTypeFfiStageActivityWavePrimarySection.write(value.`primarySection`, buf)
+            FfiConverterUInt.write(value.`awaitingSubagentCount`, buf)
+            FfiConverterUInt.write(value.`runningSubagentCount`, buf)
+            FfiConverterUInt.write(value.`backgroundTaskCount`, buf)
+            FfiConverterUInt.write(value.`armedTimerCount`, buf)
+            FfiConverterBoolean.write(value.`hasGoal`, buf)
+    }
+}
+
+
+
+data class FfiStageActivityWaveInput (
+    val `runningSubagentsCount`: kotlin.UInt = 0u 
+    , 
+    val `awaitingSubagentsCount`: kotlin.UInt = 0u 
+    , 
+    val `runningBackgroundTasks`: List<FfiStageActivityBackgroundTaskInput> = listOf() 
+    , 
+    val `armedTimersCount`: kotlin.UInt = 0u 
+    , 
+    val `hasActiveGoal`: kotlin.Boolean = false 
+    , 
+    val `isForegroundRunning`: kotlin.Boolean = false 
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiStageActivityWaveInput: FfiConverterRustBuffer<FfiStageActivityWaveInput> {
+    override fun read(buf: ByteBuffer): FfiStageActivityWaveInput {
+        return FfiStageActivityWaveInput(
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterSequenceTypeFfiStageActivityBackgroundTaskInput.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiStageActivityWaveInput) = (
+            FfiConverterUInt.allocationSize(value.`runningSubagentsCount`) +
+            FfiConverterUInt.allocationSize(value.`awaitingSubagentsCount`) +
+            FfiConverterSequenceTypeFfiStageActivityBackgroundTaskInput.allocationSize(value.`runningBackgroundTasks`) +
+            FfiConverterUInt.allocationSize(value.`armedTimersCount`) +
+            FfiConverterBoolean.allocationSize(value.`hasActiveGoal`) +
+            FfiConverterBoolean.allocationSize(value.`isForegroundRunning`)
+    )
+
+    override fun write(value: FfiStageActivityWaveInput, buf: ByteBuffer) {
+            FfiConverterUInt.write(value.`runningSubagentsCount`, buf)
+            FfiConverterUInt.write(value.`awaitingSubagentsCount`, buf)
+            FfiConverterSequenceTypeFfiStageActivityBackgroundTaskInput.write(value.`runningBackgroundTasks`, buf)
+            FfiConverterUInt.write(value.`armedTimersCount`, buf)
+            FfiConverterBoolean.write(value.`hasActiveGoal`, buf)
+            FfiConverterBoolean.write(value.`isForegroundRunning`, buf)
+    }
+}
+
+
+
+data class FfiStageActivityWavePart (
+    val `kind`: FfiStageActivityWavePartKind
+    , 
+    val `count`: kotlin.UInt
+    , 
+    val `tone`: FfiStageActivityWaveTone
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiStageActivityWavePart: FfiConverterRustBuffer<FfiStageActivityWavePart> {
+    override fun read(buf: ByteBuffer): FfiStageActivityWavePart {
+        return FfiStageActivityWavePart(
+            FfiConverterTypeFfiStageActivityWavePartKind.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterTypeFfiStageActivityWaveTone.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiStageActivityWavePart) = (
+            FfiConverterTypeFfiStageActivityWavePartKind.allocationSize(value.`kind`) +
+            FfiConverterUInt.allocationSize(value.`count`) +
+            FfiConverterTypeFfiStageActivityWaveTone.allocationSize(value.`tone`)
+    )
+
+    override fun write(value: FfiStageActivityWavePart, buf: ByteBuffer) {
+            FfiConverterTypeFfiStageActivityWavePartKind.write(value.`kind`, buf)
+            FfiConverterUInt.write(value.`count`, buf)
+            FfiConverterTypeFfiStageActivityWaveTone.write(value.`tone`, buf)
+    }
+}
+
+
+
 data class FfiStageTailSegmentPatch (
     val `turnKey`: kotlin.String
     , 
@@ -22534,6 +22996,8 @@ data class FfiStageTurn (
     val `trailingActivityStartedAtMs`: kotlin.Long? = null 
     , 
     val `turnRevision`: kotlin.ULong = 0uL 
+    , 
+    val `workSummaryClauses`: List<FfiWorkSummaryClause> = listOf() 
     
 ){
     
@@ -22586,6 +23050,7 @@ public object FfiConverterTypeFfiStageTurn: FfiConverterRustBuffer<FfiStageTurn>
             FfiConverterOptionalLong.read(buf),
             FfiConverterOptionalLong.read(buf),
             FfiConverterULong.read(buf),
+            FfiConverterSequenceTypeFfiWorkSummaryClause.read(buf),
         )
     }
 
@@ -22625,7 +23090,8 @@ public object FfiConverterTypeFfiStageTurn: FfiConverterRustBuffer<FfiStageTurn>
             FfiConverterOptionalString.allocationSize(value.`footerReplyText`) +
             FfiConverterOptionalLong.allocationSize(value.`effectiveWorkDurationMs`) +
             FfiConverterOptionalLong.allocationSize(value.`trailingActivityStartedAtMs`) +
-            FfiConverterULong.allocationSize(value.`turnRevision`)
+            FfiConverterULong.allocationSize(value.`turnRevision`) +
+            FfiConverterSequenceTypeFfiWorkSummaryClause.allocationSize(value.`workSummaryClauses`)
     )
 
     override fun write(value: FfiStageTurn, buf: ByteBuffer) {
@@ -22665,6 +23131,7 @@ public object FfiConverterTypeFfiStageTurn: FfiConverterRustBuffer<FfiStageTurn>
             FfiConverterOptionalLong.write(value.`effectiveWorkDurationMs`, buf)
             FfiConverterOptionalLong.write(value.`trailingActivityStartedAtMs`, buf)
             FfiConverterULong.write(value.`turnRevision`, buf)
+            FfiConverterSequenceTypeFfiWorkSummaryClause.write(value.`workSummaryClauses`, buf)
     }
 }
 
@@ -23239,6 +23706,8 @@ data class FfiToolStepDescriptor (
     val `hasExpandableDetail`: kotlin.Boolean
     , 
     val `iconKind`: FfiToolIconKind
+    , 
+    val `verbKey`: kotlin.String = "" 
     
 ){
     
@@ -23268,6 +23737,7 @@ public object FfiConverterTypeFfiToolStepDescriptor: FfiConverterRustBuffer<FfiT
             FfiConverterBoolean.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterTypeFfiToolIconKind.read(buf),
+            FfiConverterString.read(buf),
         )
     }
 
@@ -23284,7 +23754,8 @@ public object FfiConverterTypeFfiToolStepDescriptor: FfiConverterRustBuffer<FfiT
             FfiConverterBoolean.allocationSize(value.`isFailed`) +
             FfiConverterBoolean.allocationSize(value.`isDenied`) +
             FfiConverterBoolean.allocationSize(value.`hasExpandableDetail`) +
-            FfiConverterTypeFfiToolIconKind.allocationSize(value.`iconKind`)
+            FfiConverterTypeFfiToolIconKind.allocationSize(value.`iconKind`) +
+            FfiConverterString.allocationSize(value.`verbKey`)
     )
 
     override fun write(value: FfiToolStepDescriptor, buf: ByteBuffer) {
@@ -23301,6 +23772,7 @@ public object FfiConverterTypeFfiToolStepDescriptor: FfiConverterRustBuffer<FfiT
             FfiConverterBoolean.write(value.`isDenied`, buf)
             FfiConverterBoolean.write(value.`hasExpandableDetail`, buf)
             FfiConverterTypeFfiToolIconKind.write(value.`iconKind`, buf)
+            FfiConverterString.write(value.`verbKey`, buf)
     }
 }
 
@@ -24298,6 +24770,49 @@ public object FfiConverterTypeFfiUsageProjectBreakdown: FfiConverterRustBuffer<F
 
 
 
+data class FfiWorkSummaryClause (
+    val `kind`: FfiWorkSummaryClauseKind
+    , 
+    val `count`: kotlin.UInt
+    , 
+    val `target`: kotlin.String?
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiWorkSummaryClause: FfiConverterRustBuffer<FfiWorkSummaryClause> {
+    override fun read(buf: ByteBuffer): FfiWorkSummaryClause {
+        return FfiWorkSummaryClause(
+            FfiConverterTypeFfiWorkSummaryClauseKind.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterOptionalString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiWorkSummaryClause) = (
+            FfiConverterTypeFfiWorkSummaryClauseKind.allocationSize(value.`kind`) +
+            FfiConverterUInt.allocationSize(value.`count`) +
+            FfiConverterOptionalString.allocationSize(value.`target`)
+    )
+
+    override fun write(value: FfiWorkSummaryClause, buf: ByteBuffer) {
+            FfiConverterTypeFfiWorkSummaryClauseKind.write(value.`kind`, buf)
+            FfiConverterUInt.write(value.`count`, buf)
+            FfiConverterOptionalString.write(value.`target`, buf)
+    }
+}
+
+
+
 data class FfiWorkSummaryResult (
     val `counts`: FfiTurnWorkCounts
     , 
@@ -24308,6 +24823,8 @@ data class FfiWorkSummaryResult (
     val `liveDetail`: kotlin.String?
     , 
     val `labelIncludesFailure`: kotlin.Boolean
+    , 
+    val `clauses`: List<FfiWorkSummaryClause> = listOf() 
     
 ){
     
@@ -24329,6 +24846,7 @@ public object FfiConverterTypeFfiWorkSummaryResult: FfiConverterRustBuffer<FfiWo
             FfiConverterString.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterBoolean.read(buf),
+            FfiConverterSequenceTypeFfiWorkSummaryClause.read(buf),
         )
     }
 
@@ -24337,7 +24855,8 @@ public object FfiConverterTypeFfiWorkSummaryResult: FfiConverterRustBuffer<FfiWo
             FfiConverterString.allocationSize(value.`label`) +
             FfiConverterString.allocationSize(value.`liveLabel`) +
             FfiConverterOptionalString.allocationSize(value.`liveDetail`) +
-            FfiConverterBoolean.allocationSize(value.`labelIncludesFailure`)
+            FfiConverterBoolean.allocationSize(value.`labelIncludesFailure`) +
+            FfiConverterSequenceTypeFfiWorkSummaryClause.allocationSize(value.`clauses`)
     )
 
     override fun write(value: FfiWorkSummaryResult, buf: ByteBuffer) {
@@ -24346,6 +24865,7 @@ public object FfiConverterTypeFfiWorkSummaryResult: FfiConverterRustBuffer<FfiWo
             FfiConverterString.write(value.`liveLabel`, buf)
             FfiConverterOptionalString.write(value.`liveDetail`, buf)
             FfiConverterBoolean.write(value.`labelIncludesFailure`, buf)
+            FfiConverterSequenceTypeFfiWorkSummaryClause.write(value.`clauses`, buf)
     }
 }
 
@@ -31756,6 +32276,42 @@ public object FfiConverterTypeFfiSessionMode : FfiConverterRustBuffer<FfiSession
 
 
 
+enum class FfiSessionTier {
+    
+    CONVERSATION,
+    SUBAGENT,
+    PERSONAL_ROUTER,
+    AUTOMATION;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiSessionTier: FfiConverterRustBuffer<FfiSessionTier> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiSessionTier.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiSessionTier) = 4UL
+
+    override fun write(value: FfiSessionTier, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
 enum class FfiSessionTouchedFileAction {
     
     CREATED,
@@ -32093,6 +32649,112 @@ public object FfiConverterTypeFfiSlashDirective: FfiConverterRustBuffer<FfiSlash
     override fun allocationSize(value: FfiSlashDirective) = 4UL
 
     override fun write(value: FfiSlashDirective, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
+enum class FfiStageActivityWavePartKind {
+    
+    AWAITING_SUBAGENTS,
+    RUNNING_SUBAGENTS,
+    BACKGROUND_TASKS,
+    TIMERS,
+    GOAL;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiStageActivityWavePartKind: FfiConverterRustBuffer<FfiStageActivityWavePartKind> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiStageActivityWavePartKind.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiStageActivityWavePartKind) = 4UL
+
+    override fun write(value: FfiStageActivityWavePartKind, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
+enum class FfiStageActivityWavePrimarySection {
+    
+    SUBAGENTS,
+    TASKS,
+    GOALS;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiStageActivityWavePrimarySection: FfiConverterRustBuffer<FfiStageActivityWavePrimarySection> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiStageActivityWavePrimarySection.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiStageActivityWavePrimarySection) = 4UL
+
+    override fun write(value: FfiStageActivityWavePrimarySection, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
+enum class FfiStageActivityWaveTone {
+    
+    NORMAL,
+    WARNING;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiStageActivityWaveTone: FfiConverterRustBuffer<FfiStageActivityWaveTone> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiStageActivityWaveTone.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiStageActivityWaveTone) = 4UL
+
+    override fun write(value: FfiStageActivityWaveTone, buf: ByteBuffer) {
         buf.putInt(value.ordinal + 1)
     }
 }
@@ -33373,6 +34035,55 @@ public object FfiConverterTypeFfiTurnLiveSegment : FfiConverterRustBuffer<FfiTur
                 Unit
             }
         }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
+    }
+}
+
+
+
+
+
+
+enum class FfiWorkSummaryClauseKind {
+    
+    EDITED_FILES,
+    CREATED_FILES,
+    READ_FILES,
+    SEARCHED_FILES,
+    LOOKED_FOR_FILES,
+    SEARCHED_WEB,
+    RAN_COMMANDS,
+    RAN_AGENTS,
+    USED_INTEGRATION,
+    USED_TOOLS,
+    UPDATED_PLAN,
+    THOUGHT,
+    ASKED_QUESTION,
+    CHECKED_PERMISSIONS,
+    NOTES,
+    DECLINED,
+    COMPLETED_STEPS;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiWorkSummaryClauseKind: FfiConverterRustBuffer<FfiWorkSummaryClauseKind> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiWorkSummaryClauseKind.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiWorkSummaryClauseKind) = 4UL
+
+    override fun write(value: FfiWorkSummaryClauseKind, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
     }
 }
 
@@ -36332,6 +37043,38 @@ public object FfiConverterOptionalTypeFfiSlashCommandInvocation: FfiConverterRus
 /**
  * @suppress
  */
+public object FfiConverterOptionalTypeFfiStageActivityWave: FfiConverterRustBuffer<FfiStageActivityWave?> {
+    override fun read(buf: ByteBuffer): FfiStageActivityWave? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeFfiStageActivityWave.read(buf)
+    }
+
+    override fun allocationSize(value: FfiStageActivityWave?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeFfiStageActivityWave.allocationSize(value)
+        }
+    }
+
+    override fun write(value: FfiStageActivityWave?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeFfiStageActivityWave.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterOptionalTypeFfiStageTailSegmentPatch: FfiConverterRustBuffer<FfiStageTailSegmentPatch?> {
     override fun read(buf: ByteBuffer): FfiStageTailSegmentPatch? {
         if (buf.get().toInt() == 0) {
@@ -37090,6 +37833,38 @@ public object FfiConverterOptionalTypeFfiSessionMode: FfiConverterRustBuffer<Ffi
         } else {
             buf.put(1)
             FfiConverterTypeFfiSessionMode.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeFfiSessionTier: FfiConverterRustBuffer<FfiSessionTier?> {
+    override fun read(buf: ByteBuffer): FfiSessionTier? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeFfiSessionTier.read(buf)
+    }
+
+    override fun allocationSize(value: FfiSessionTier?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeFfiSessionTier.allocationSize(value)
+        }
+    }
+
+    override fun write(value: FfiSessionTier?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeFfiSessionTier.write(value, buf)
         }
     }
 }
@@ -39076,6 +39851,90 @@ public object FfiConverterSequenceTypeFfiOrbitPluginUiSlotDecl: FfiConverterRust
 /**
  * @suppress
  */
+public object FfiConverterSequenceTypeFfiOverviewSideQuestionEntry: FfiConverterRustBuffer<List<FfiOverviewSideQuestionEntry>> {
+    override fun read(buf: ByteBuffer): List<FfiOverviewSideQuestionEntry> {
+        val len = buf.getInt()
+        return List<FfiOverviewSideQuestionEntry>(len) {
+            FfiConverterTypeFfiOverviewSideQuestionEntry.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiOverviewSideQuestionEntry>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiOverviewSideQuestionEntry.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiOverviewSideQuestionEntry>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiOverviewSideQuestionEntry.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiOverviewSideQuestionItemInput: FfiConverterRustBuffer<List<FfiOverviewSideQuestionItemInput>> {
+    override fun read(buf: ByteBuffer): List<FfiOverviewSideQuestionItemInput> {
+        val len = buf.getInt()
+        return List<FfiOverviewSideQuestionItemInput>(len) {
+            FfiConverterTypeFfiOverviewSideQuestionItemInput.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiOverviewSideQuestionItemInput>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiOverviewSideQuestionItemInput.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiOverviewSideQuestionItemInput>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiOverviewSideQuestionItemInput.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiOverviewSideQuestionThreadInput: FfiConverterRustBuffer<List<FfiOverviewSideQuestionThreadInput>> {
+    override fun read(buf: ByteBuffer): List<FfiOverviewSideQuestionThreadInput> {
+        val len = buf.getInt()
+        return List<FfiOverviewSideQuestionThreadInput>(len) {
+            FfiConverterTypeFfiOverviewSideQuestionThreadInput.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiOverviewSideQuestionThreadInput>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiOverviewSideQuestionThreadInput.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiOverviewSideQuestionThreadInput>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiOverviewSideQuestionThreadInput.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterSequenceTypeFfiPermissionRequestId: FfiConverterRustBuffer<List<FfiPermissionRequestId>> {
     override fun read(buf: ByteBuffer): List<FfiPermissionRequestId> {
         val len = buf.getInt()
@@ -39972,6 +40831,62 @@ public object FfiConverterSequenceTypeFfiSlashCommandDescriptor: FfiConverterRus
 /**
  * @suppress
  */
+public object FfiConverterSequenceTypeFfiStageActivityBackgroundTaskInput: FfiConverterRustBuffer<List<FfiStageActivityBackgroundTaskInput>> {
+    override fun read(buf: ByteBuffer): List<FfiStageActivityBackgroundTaskInput> {
+        val len = buf.getInt()
+        return List<FfiStageActivityBackgroundTaskInput>(len) {
+            FfiConverterTypeFfiStageActivityBackgroundTaskInput.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiStageActivityBackgroundTaskInput>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiStageActivityBackgroundTaskInput.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiStageActivityBackgroundTaskInput>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiStageActivityBackgroundTaskInput.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiStageActivityWavePart: FfiConverterRustBuffer<List<FfiStageActivityWavePart>> {
+    override fun read(buf: ByteBuffer): List<FfiStageActivityWavePart> {
+        val len = buf.getInt()
+        return List<FfiStageActivityWavePart>(len) {
+            FfiConverterTypeFfiStageActivityWavePart.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiStageActivityWavePart>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiStageActivityWavePart.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiStageActivityWavePart>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiStageActivityWavePart.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterSequenceTypeFfiStageTurn: FfiConverterRustBuffer<List<FfiStageTurn>> {
     override fun read(buf: ByteBuffer): List<FfiStageTurn> {
         val len = buf.getInt()
@@ -40354,6 +41269,34 @@ public object FfiConverterSequenceTypeFfiUsageProjectBreakdown: FfiConverterRust
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeFfiUsageProjectBreakdown.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiWorkSummaryClause: FfiConverterRustBuffer<List<FfiWorkSummaryClause>> {
+    override fun read(buf: ByteBuffer): List<FfiWorkSummaryClause> {
+        val len = buf.getInt()
+        return List<FfiWorkSummaryClause>(len) {
+            FfiConverterTypeFfiWorkSummaryClause.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiWorkSummaryClause>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiWorkSummaryClause.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiWorkSummaryClause>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiWorkSummaryClause.write(it, buf)
         }
     }
 }
@@ -41632,6 +42575,31 @@ public typealias FfiConverterTypeRfc3339Timestamp = FfiConverterString fun `asse
     )
     }
     
+ fun `canonicalSideQuestionScopeKey`(`hostId`: kotlin.String, `agentId`: kotlin.String?, `cwd`: kotlin.String?, `threadKey`: kotlin.String?): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_func_canonical_side_question_scope_key(
+    
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterOptionalString.lower(`agentId`),
+        FfiConverterOptionalString.lower(`cwd`),
+        FfiConverterOptionalString.lower(`threadKey`),_status)
+}
+    )
+    }
+    
+ fun `collectOverviewSideQuestionEntries`(`threads`: List<FfiOverviewSideQuestionThreadInput>): FfiOverviewSideQuestionSummary {
+            return FfiConverterTypeFfiOverviewSideQuestionSummary.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_func_collect_overview_side_question_entries(
+    
+        
+        FfiConverterSequenceTypeFfiOverviewSideQuestionThreadInput.lower(`threads`),_status)
+}
+    )
+    }
+    
  fun `defaultEffortDescription`(`effort`: FfiReasoningEffort): kotlin.String {
             return FfiConverterString.lift(
     uniffiRustCall() { _status ->
@@ -41651,6 +42619,17 @@ public typealias FfiConverterTypeRfc3339Timestamp = FfiConverterString fun `asse
         
         FfiConverterString.lower(`language`),
         FfiConverterString.lower(`source`),_status)
+}
+    )
+    }
+    
+ fun `disambiguateFilePaths`(`paths`: List<kotlin.String>): List<kotlin.String> {
+            return FfiConverterSequenceString.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_func_disambiguate_file_paths(
+    
+        
+        FfiConverterSequenceString.lower(`paths`),_status)
 }
     )
     }
@@ -41876,6 +42855,17 @@ public typealias FfiConverterTypeRfc3339Timestamp = FfiConverterString fun `asse
     
         
         FfiConverterSequenceString.lower(`files`),_status)
+}
+    )
+    }
+    
+ fun `summarizeStageActivityWave`(`input`: FfiStageActivityWaveInput): FfiStageActivityWave? {
+            return FfiConverterOptionalTypeFfiStageActivityWave.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_func_summarize_stage_activity_wave(
+    
+        
+        FfiConverterTypeFfiStageActivityWaveInput.lower(`input`),_status)
 }
     )
     }

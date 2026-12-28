@@ -318,6 +318,10 @@ export class OrbitHarmonyCore {
   resolveQuotaErrorKey(rawError?: string | null): string;
   parseHermesSlotIdJson(slotId: string): string | null;
   setHostMeshParticipateJson(hostId: string, participate: boolean): string;
+  summarizeStageActivityWaveJson(reqJson: string): string | null;
+  disambiguateFilePathsJson(pathsJson: string): string;
+  canonicalSideQuestionScopeKey(hostId: string, agentId?: string | null, cwd?: string | null, threadKey?: string | null): string;
+  collectOverviewSideQuestionEntriesJson(threadsJson: string): string;
   personalAgentBriefingJson(primaryRouterHostId?: string | null): string;
   personalAgentBriefingJsonAsync(primaryRouterHostId?: string | null): Promise<string>;
   searchMessagesJsonAsync(query: string, limit?: number | null): Promise<string>;

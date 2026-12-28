@@ -1420,12 +1420,16 @@ export interface AgentCardView {
   fast_mode?: boolean;
   mode: SessionMode;
   status?: AgentStatus;
+  session_tier?: "conversation" | "subagent" | "personal_router" | "automation";
   activity_state?: AgentActivityState;
   foreground_phase?: ForegroundTurnPhase | null;
   status_label: string;
   is_running: boolean;
   is_foreground_running?: boolean;
   is_background_waiting?: boolean;
+  is_timer_waiting?: boolean;
+  is_async_work_running?: boolean;
+  is_session_in_flight?: boolean;
   supports_fast_mode?: boolean;
   has_background_tasks?: boolean;
   has_armed_timers?: boolean;
@@ -3208,6 +3212,7 @@ export type ToolStepKind =
 export interface ToolStepDescriptorView {
   kind: ToolStepKind;
   icon_kind?: ToolIconKindView;
+  verb_key?: string;
   verb: string;
   target: string;
   secondary_meta: string | null;
@@ -3247,8 +3252,34 @@ export interface TurnWorkCountsView {
   deletions: number;
 }
 
+export type WorkSummaryClauseKind =
+  | "edited_files"
+  | "created_files"
+  | "read_files"
+  | "searched_files"
+  | "looked_for_files"
+  | "searched_web"
+  | "ran_commands"
+  | "ran_agents"
+  | "used_integration"
+  | "used_tools"
+  | "updated_plan"
+  | "thought"
+  | "asked_question"
+  | "checked_permissions"
+  | "notes"
+  | "declined"
+  | "completed_steps";
+
+export interface WorkSummaryClauseView {
+  kind: WorkSummaryClauseKind;
+  count: number;
+  target?: string | null;
+}
+
 export interface WorkSummaryResultView {
   counts: TurnWorkCountsView;
+  clauses?: WorkSummaryClauseView[];
   label: string;
   live_label: string;
   live_detail?: string | null;
@@ -3311,6 +3342,7 @@ export interface StageTurnView {
   is_compaction_command: boolean;
   folded_steps: TimelineItemView[];
   work_counts: TurnWorkCountsView;
+  work_summary_clauses?: WorkSummaryClauseView[];
   work_summary_label: string;
   work_summary_live_label: string;
   work_summary_live_detail?: string | null;
@@ -3345,10 +3377,83 @@ export type SessionTouchedFileAction = "created" | "edited" | "read";
 export interface SessionTouchedFileView {
   path: string;
   display_path: string;
+  short_label?: string;
   action: SessionTouchedFileAction;
   additions: number;
   deletions: number;
   last_seq: number;
+}
+
+export type StageActivityWavePartKind =
+  | "awaiting_subagents"
+  | "running_subagents"
+  | "background_tasks"
+  | "timers"
+  | "goal";
+
+export type StageActivityWaveTone = "normal" | "warning";
+
+export type StageActivityWavePrimarySection = "subagents" | "tasks" | "goals";
+
+export interface StageActivityBackgroundTaskInput {
+  id: string;
+  kind: SessionBackgroundTaskKind;
+  title?: string | null;
+  command?: string | null;
+}
+
+export interface StageActivityWaveInput {
+  running_subagents_count: number;
+  awaiting_subagents_count: number;
+  running_background_tasks: StageActivityBackgroundTaskInput[];
+  armed_timers_count: number;
+  has_active_goal: boolean;
+  is_foreground_running: boolean;
+}
+
+export interface StageActivityWavePartView {
+  kind: StageActivityWavePartKind;
+  count: number;
+  tone: StageActivityWaveTone;
+}
+
+export interface StageActivityWaveView {
+  parts: StageActivityWavePartView[];
+  secondary_hint?: string | null;
+  tone: StageActivityWaveTone;
+  primary_section: StageActivityWavePrimarySection;
+  awaiting_subagent_count: number;
+  running_subagent_count: number;
+  background_task_count: number;
+  armed_timer_count: number;
+  has_goal: boolean;
+}
+
+export interface OverviewSideQuestionItemInput {
+  id: string;
+  question: string;
+  is_streaming?: boolean;
+}
+
+export interface OverviewSideQuestionThreadInput {
+  storage_key: string;
+  thread_key: string;
+  is_streaming?: boolean;
+  entries: OverviewSideQuestionItemInput[];
+}
+
+export interface OverviewSideQuestionEntryView {
+  id: string;
+  storage_key: string;
+  thread_key: string;
+  thread_label?: string | null;
+  text: string;
+  is_streaming: boolean;
+}
+
+export interface OverviewSideQuestionSummaryView {
+  entries: OverviewSideQuestionEntryView[];
+  any_streaming: boolean;
 }
 
 export type SessionBackgroundTaskKind = "shell" | "wakeup" | "queued" | "timer";

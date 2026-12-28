@@ -132,6 +132,7 @@ pub mod personal_agent;
 #[cfg(feature = "native")]
 pub mod relay_discovery;
 pub mod render;
+pub mod side_question;
 pub mod sidebar;
 pub mod stage;
 pub mod subagents;

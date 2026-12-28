@@ -3,6 +3,7 @@ import { UIContext, UIUtils } from '@kit.ArkUI';
 import {
   StepDisplayMode,
   TurnFoldHintDto,
+  WorkSummaryClauseDto,
   resolveScopedCwd,
   stripWorkspacePrefix
 } from '../../model/OrbitTypes';
@@ -115,6 +116,128 @@ function applyStepSyncSafely(mutate: () => void): void {
  *   failure); thought-only disclosures show static thinking icon; active groups show the
  *   running tool/thinking icon + smooth shimmer + live elapsed timer.
  */
+function localizeWorkSummaryClauseStructured(
+  clause: WorkSummaryClauseDto,
+  lang: string
+): string {
+  const target = clause.target !== undefined && clause.target !== null ? clause.target.trim() : '';
+  const isZh = lang === 'zh_CN';
+  const isJa = lang === 'ja_JP';
+  if (isZh) {
+    switch (clause.kind) {
+      case 'edited_files':
+        return target.length > 0 ? `编辑了 ${target}` : '编辑了文件';
+      case 'created_files':
+        return target.length > 0 ? `创建了 ${target}` : '创建了文件';
+      case 'read_files':
+        return target.length > 0 ? `读取了 ${target}` : '读取了文件';
+      case 'searched_files':
+        return '搜索了代码';
+      case 'looked_for_files':
+        return '查找了文件';
+      case 'searched_web':
+        return '搜索了网页';
+      case 'ran_commands':
+        return '执行了命令';
+      case 'ran_agents':
+        return '运行了子代理';
+      case 'used_integration':
+        return target.length > 0 ? `调用了 ${target} 集成` : '调用了集成';
+      case 'used_tools':
+        return target.length > 0 ? `调用了 ${target}` : '调用了工具';
+      case 'updated_plan':
+        return '更新了计划';
+      case 'thought':
+        return target.length > 0 ? `思考了 ${target}` : '进行了思考';
+      case 'asked_question':
+        return '提出了问题';
+      case 'checked_permissions':
+        return '检查了权限';
+      case 'notes':
+        return `${Math.max(1, clause.count)} 条说明`;
+      case 'declined':
+        return '已拒绝';
+      case 'completed_steps':
+        return '已完成步骤';
+      default:
+        return '';
+    }
+  }
+  if (isJa) {
+    switch (clause.kind) {
+      case 'edited_files':
+        return target.length > 0 ? `${target} を編集` : 'ファイルを編集';
+      case 'created_files':
+        return target.length > 0 ? `${target} を作成` : 'ファイルを作成';
+      case 'read_files':
+        return target.length > 0 ? `${target} を読み取り` : 'ファイルを読み取り';
+      case 'searched_files':
+        return 'コードを検索';
+      case 'looked_for_files':
+        return 'ファイルを検索';
+      case 'searched_web':
+        return 'Webを検索';
+      case 'ran_commands':
+        return 'コマンドを実行';
+      case 'ran_agents':
+        return 'サブエージェントを実行';
+      case 'used_integration':
+        return target.length > 0 ? `${target} 連携を使用` : '連携を使用';
+      case 'used_tools':
+        return target.length > 0 ? `${target} を使用` : 'ツールを使用';
+      case 'updated_plan':
+        return 'プランを更新';
+      case 'thought':
+        return target.length > 0 ? `${target} 思考` : '思考';
+      case 'asked_question':
+        return '質問しました';
+      case 'checked_permissions':
+        return '権限を確認';
+      case 'notes':
+        return `${Math.max(1, clause.count)} 件のメモ`;
+      case 'declined':
+        return '拒否されました';
+      case 'completed_steps':
+        return 'ステップ完了';
+      default:
+        return '';
+    }
+  }
+  return '';
+}
+
+/**
+ * Localizes settled step-group summaries using Rust-projected structured `WorkSummaryClauseDto[]`
+ * when available (eliminating brittle English-sentence regex parsing for zh-CN / ja-JP), with a
+ * clean fallback to `localizeWorkSummaryLabel` for live streaming strings or legacy caches.
+ */
+export function localizeWorkSummary(
+  clauses: WorkSummaryClauseDto[] | undefined | null,
+  raw: string,
+  appLanguage: string
+): string {
+  const lang = resolveEffectiveOrbitLanguage(appLanguage);
+  if ((lang === 'zh_CN' || lang === 'ja_JP') && clauses !== undefined && clauses !== null && clauses.length > 0) {
+    const rendered: string[] = [];
+    for (let i = 0; i < clauses.length; i++) {
+      const part = localizeWorkSummaryClauseStructured(clauses[i], lang);
+      if (part.length > 0) {
+        rendered.push(part);
+      }
+    }
+    if (rendered.length > 0) {
+      const sep = '、';
+      const clean = raw.trim();
+      const failMatch = clean.match(STEP_FAILURE_SUFFIX_REGEX);
+      const failureSuffix = failMatch !== null
+        ? (lang === 'zh_CN' ? `（${failMatch[1]} 项失败）` : `（${failMatch[1]} 件失敗）`)
+        : '';
+      return `${rendered.join(sep)}${failureSuffix}`;
+    }
+  }
+  return localizeWorkSummaryLabel(raw, appLanguage);
+}
+
 function localizeWorkSummaryClauseZh(clause: string): string {
   const c = clause.trim();
   const lower = c.toLowerCase();
@@ -210,6 +333,7 @@ export struct StageStepGroup {
   @Param isActive: boolean = false;
   @Param isTrailingLatest: boolean = false;
   @Param workSummaryLabel: string = '';
+  @Param workSummaryClauses: WorkSummaryClauseDto[] = [];
   @Param workSummaryLiveLabel: string = '';
   @Param workSummaryIncludesFailure: boolean = false;
   @Param unrecoveredFailureCount: number = 0;
@@ -591,8 +715,8 @@ export struct StageStepGroup {
         const dur = formatElapsedDurationSec(Math.round(this.workDurationMs / 1000));
         return $r('app.string.stage_worked_for', dur);
       }
-      if (this.workSummaryLabel.trim().length > 0) {
-        return localizeWorkSummaryLabel(this.workSummaryLabel, this.store.appLanguage);
+      if (this.workSummaryLabel.trim().length > 0 || this.workSummaryClauses.length > 0) {
+        return localizeWorkSummary(this.workSummaryClauses, this.workSummaryLabel, this.store.appLanguage);
       }
       return $r('app.string.stage_worked');
     }
@@ -605,8 +729,8 @@ export struct StageStepGroup {
         ? $r('app.string.stage_thought_process')
         : $r('app.string.stage_thought_about_it');
     }
-    if (this.workSummaryLabel.trim().length > 0) {
-      return localizeWorkSummaryLabel(this.workSummaryLabel, this.store.appLanguage);
+    if (this.workSummaryLabel.trim().length > 0 || this.workSummaryClauses.length > 0) {
+      return localizeWorkSummary(this.workSummaryClauses, this.workSummaryLabel, this.store.appLanguage);
     }
     return $r('app.string.stage_worked');
   }

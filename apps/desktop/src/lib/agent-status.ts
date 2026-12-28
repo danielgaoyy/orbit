@@ -9,12 +9,16 @@ type AgentStatusLike = Partial<
   Pick<
     AgentCardView,
     | "status"
+    | "session_tier"
     | "activity_state"
     | "foreground_phase"
     | "status_label"
     | "is_running"
     | "is_foreground_running"
     | "is_background_waiting"
+    | "is_timer_waiting"
+    | "is_async_work_running"
+    | "is_session_in_flight"
     | "has_background_tasks"
     | "has_armed_timers"
     | "has_running_subagents"
@@ -223,6 +227,9 @@ export function resolvePromptDispatchMode(
  */
 export function isAgentTimerWaiting(agent: AgentStatusLike | null | undefined): boolean {
   if (!agent) return false;
+  if (typeof agent.is_timer_waiting === "boolean") {
+    return agent.is_timer_waiting;
+  }
   if (isAgentForegroundRunning(agent)) return false;
   const act = getAgentActivityState(agent);
   if (act === "waiting_for_timer") return true;
@@ -255,6 +262,9 @@ export function isAgentAsyncWorkRunning(
   if (!agent) return false;
   if (extraHasRunningSubagents) {
     return true;
+  }
+  if (typeof agent.is_async_work_running === "boolean") {
+    return agent.is_async_work_running;
   }
   const act = getAgentActivityState(agent);
   if (
@@ -295,6 +305,12 @@ export function isAgentSessionInFlight(
   extraHasRunningSubagents = false,
 ): boolean {
   if (!agent) return false;
+  if (extraHasRunningSubagents) {
+    return true;
+  }
+  if (typeof agent.is_session_in_flight === "boolean") {
+    return agent.is_session_in_flight;
+  }
   const act = getAgentActivityState(agent);
   return (
     act === "initializing" ||

@@ -13,6 +13,7 @@ import {
   resolvePromptDispatchMode,
 } from "./agent-status.ts";
 import { isSidebarConversationUnread } from "../components/sidebar/sidebar-model.ts";
+import { resolveAgentSessionTier } from "./session-tier.ts";
 import type { AgentCardView, SidebarConversationView } from "./orbit-ipc.ts";
 
 function makeCard(overrides: Partial<AgentCardView> = {}): AgentCardView {
@@ -317,5 +318,23 @@ describe("agent-status & session settlement parity", () => {
     assert.equal(isAgentForegroundRunning(waitingTimer), false);
     assert.equal(isAgentTurnBusy(waitingTimer), false);
     assert.equal(resolvePromptDispatchMode(waitingTimer, true, false), "send_idle");
+  });
+
+  it("prefers Rust-projected session_tier and activity predicate booleans when present", () => {
+    const projected = makeCard({
+      session_tier: "personal_router",
+      is_timer_waiting: true,
+      is_async_work_running: false,
+      is_session_in_flight: true,
+      // Deliberately omit labels/waiting_on to prove Rust fields are authoritative:
+      labels: {},
+      has_armed_timers: false,
+      has_pending_async_work: false,
+    });
+    assert.equal(resolveAgentSessionTier(projected), "personal_router");
+    assert.equal(isAgentTimerWaiting(projected), true);
+    assert.equal(isAgentAsyncWorkRunning(projected), false);
+    assert.equal(isAgentAsyncWorkRunning(projected, true), true);
+    assert.equal(isAgentSessionInFlight(projected), true);
   });
 });

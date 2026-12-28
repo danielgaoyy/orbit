@@ -347,6 +347,14 @@ pub struct FfiAgentWaitingSummary {
     pub goals: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiSessionTier {
+    Conversation,
+    Subagent,
+    PersonalRouter,
+    Automation,
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiAgentCard {
     pub agent_id: String,
@@ -401,6 +409,14 @@ pub struct FfiAgentCard {
     pub activity_state: Option<FfiAgentActivityState>,
     #[uniffi(default = None)]
     pub foreground_phase: Option<FfiForegroundTurnPhase>,
+    #[uniffi(default = None)]
+    pub session_tier: Option<FfiSessionTier>,
+    #[uniffi(default = false)]
+    pub is_timer_waiting: bool,
+    #[uniffi(default = false)]
+    pub is_async_work_running: bool,
+    #[uniffi(default = false)]
+    pub is_session_in_flight: bool,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]

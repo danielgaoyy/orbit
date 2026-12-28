@@ -5178,4 +5178,21 @@ fn stage_turn_clone_modes_strip_redundant_projections_without_losing_metadata() 
     assert!(mobile.folded_steps.is_empty());
     assert!(mobile.terminal_reply.is_none());
     assert_eq!(mobile.live_segments.len(), 2);
+
+    // Tail-patched deltas must respect mode-specific terminal_reply preservation too.
+    let patched_desktop =
+        base.clone_tail_patched_with_mode(7, 1, None, true, StageTurnCloneMode::DesktopSegmented);
+    assert!(matches!(
+        patched_desktop.terminal_reply.as_ref(),
+        Some(TimelineItemView::AssistantMessage { seq: 3, blocks, .. }) if blocks.is_empty()
+    ));
+    let patched_full =
+        base.clone_tail_patched_with_mode(7, 1, None, true, StageTurnCloneMode::Full);
+    assert!(matches!(
+        patched_full.terminal_reply.as_ref(),
+        Some(TimelineItemView::AssistantMessage { blocks, .. }) if !blocks.is_empty()
+    ));
+    let patched_mobile =
+        base.clone_tail_patched_with_mode(7, 1, None, true, StageTurnCloneMode::MobileSegmented);
+    assert!(patched_mobile.terminal_reply.is_none());
 }

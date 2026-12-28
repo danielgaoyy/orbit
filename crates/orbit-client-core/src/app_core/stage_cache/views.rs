@@ -593,6 +593,7 @@ impl OrbitAppCore {
                     patch.keep_live_prefix as usize,
                     patch.keep_display_prefix.map(|k| k as usize),
                     patch.preserve_opening_items,
+                    mode,
                 )]
             } else {
                 c.indexed_turns_with_mode(changed_from..total, mode)

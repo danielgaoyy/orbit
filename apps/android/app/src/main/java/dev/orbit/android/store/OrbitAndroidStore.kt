@@ -86,6 +86,7 @@ import uniffi.orbit_ffi_uniffi.FfiConnectionState
 import uniffi.orbit_ffi_uniffi.FfiContextOccupancyBreakdown
 import uniffi.orbit_ffi_uniffi.FfiCoreEvent
 import uniffi.orbit_ffi_uniffi.FfiCreateScheduleRequest
+import uniffi.orbit_ffi_uniffi.FfiScheduleKind
 import uniffi.orbit_ffi_uniffi.FfiScheduleStatus
 import uniffi.orbit_ffi_uniffi.FfiCreateSessionRequest
 import uniffi.orbit_ffi_uniffi.FfiDiagramKind
@@ -4211,7 +4212,9 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         }
         val activeLoopCount = if (activeAgentId != null) {
             detail?.schedules.orEmpty().count {
-                it.targetAgentId == activeAgentId && it.status == FfiScheduleStatus.ACTIVE
+                it.kind == FfiScheduleKind.HEARTBEAT &&
+                    it.targetAgentId == activeAgentId &&
+                    (it.status == FfiScheduleStatus.ACTIVE || it.status == FfiScheduleStatus.PAUSED)
             }.toUInt()
         } else {
             0u

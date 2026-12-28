@@ -528,6 +528,10 @@ function ArenaLaunchDialog({
 
   const [suggestedVerify, setSuggestedVerify] = useState<string | null>(null);
   useEffect(() => {
+    if (!hostId || !cwd) {
+      setSuggestedVerify(null);
+      return;
+    }
     let cancelled = false;
     const loadSuggestion = async () => {
       if (workspaceFiles.length === 0) {
@@ -542,7 +546,7 @@ function ArenaLaunchDialog({
     return () => {
       cancelled = true;
     };
-  }, [cwd, hostId, workspaceFiles.length]);
+  }, [cwd, hostId, workspaceFiles]);
 
   const chosenCandidates = useMemo(
     () => candidateOptions.filter((_, idx) => selectedIndices.has(idx)),

@@ -468,6 +468,7 @@ impl StageTurnView {
         keep_live_prefix: usize,
         keep_display_prefix: Option<usize>,
         preserve_opening_items: bool,
+        mode: StageTurnCloneMode,
     ) -> Self {
         let live_slice = self
             .live_segments
@@ -478,6 +479,14 @@ impl StageTurnView {
             (Some(ds), Some(k)) => Some(ds.get(k..).unwrap_or(&[]).to_vec()),
             (Some(ds), None) => Some(ds.clone()),
             (None, _) => None,
+        };
+        let terminal_reply = match mode {
+            StageTurnCloneMode::Full => self.terminal_reply.clone(),
+            StageTurnCloneMode::DesktopSegmented => self
+                .terminal_reply
+                .as_ref()
+                .map(Self::clone_terminal_reply_metadata_only),
+            StageTurnCloneMode::MobileSegmented => None,
         };
         Self {
             key: self.key.clone(),
@@ -503,7 +512,7 @@ impl StageTurnView {
             thought_duration_ms: self.thought_duration_ms,
             work_duration_ms: self.work_duration_ms,
             turn_duration_ms: self.turn_duration_ms,
-            terminal_reply: None,
+            terminal_reply,
             last_assistant_reply: self.last_assistant_reply.clone(),
             notices: self.notices.clone(),
             compactions: self.compactions.clone(),

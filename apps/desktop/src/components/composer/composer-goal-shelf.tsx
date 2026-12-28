@@ -305,9 +305,11 @@ function VisibleStatusShelf({
   const workspaceFiles = useOrbitSelector((s) =>
     agentCwd ? (s.workspaceFilesCache[`${hostId}::${agentCwd}`] ?? EMPTY_WORKSPACE_FILES) : EMPTY_WORKSPACE_FILES,
   );
+  const hasGoal = Boolean(goal);
+  const hasVerifyCommand = Boolean(goal?.verify_command);
   const [suggestedVerifyCmd, setSuggestedVerifyCmd] = useState<string | null>(null);
   useEffect(() => {
-    if (!open || !goal || Boolean(goal.verify_command) || !isGoalControllable || !agentCwd) {
+    if (!open || !hasGoal || hasVerifyCommand || !isGoalControllable || !agentCwd) {
       setSuggestedVerifyCmd(null);
       return;
     }
@@ -325,7 +327,7 @@ function VisibleStatusShelf({
     return () => {
       cancelled = true;
     };
-  }, [agentCwd, goal, hostId, isGoalControllable, open, workspaceFiles.length]);
+  }, [agentCwd, hasGoal, hasVerifyCommand, hostId, isGoalControllable, open, workspaceFiles]);
   const primaryLoop = loops[0] ?? null;
   const primaryTimer = timers[0] ?? null;
   const showAutoModePill =

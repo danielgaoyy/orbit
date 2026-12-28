@@ -7429,7 +7429,7 @@ export class OrbitHarmonyStore {
         const isDraftSession = this.isNewSessionDraft || this.selectedAgentId.length === 0;
         const activeAgentId = isDraftSession ? null : this.selectedAgentId;
         const activeAgent = activeAgentId !== null && detail !== null
-          ? detail.agents.find((ag) => ag.agent_id === activeAgentId) ?? null
+          ? detail.agents.find((ag: AgentCardDto): boolean => ag.agent_id === activeAgentId) ?? null
           : null;
         const activeGoal = activeAgentId !== null
           ? selectSessionGoalRun(this.goalRuns, activeAgentId)
@@ -7440,7 +7440,12 @@ export class OrbitHarmonyStore {
         if (activeAgentId !== null) {
           for (let i = 0; i < this.schedules.length; i++) {
             const sc = this.schedules[i];
-            if (sc.status === 'active' && sc.target.type === 'existing_agent' && sc.target.agent_id === activeAgentId) {
+            if (
+              sc.kind === 'heartbeat' &&
+              (sc.status === 'active' || sc.status === 'paused') &&
+              sc.target.type === 'existing_agent' &&
+              sc.target.agent_id === activeAgentId
+            ) {
               activeLoopCount += 1;
             }
           }
@@ -9849,7 +9854,7 @@ export class OrbitHarmonyStore {
       const isDraftSession = this.isNewSessionDraft || this.selectedAgentId.length === 0;
       const activeAgentId = isDraftSession ? null : this.selectedAgentId;
       const activeAgent = activeAgentId !== null && detail !== null
-        ? detail.agents.find((ag) => ag.agent_id === activeAgentId) ?? null
+        ? detail.agents.find((ag: AgentCardDto): boolean => ag.agent_id === activeAgentId) ?? null
         : null;
       const resolveReq: Record<string, Object | null> = {
         'host_id': this.selectedHostId,

@@ -12,14 +12,14 @@ use orbit_client_core::catalog::ResolvedModelSelectionView;
 use orbit_client_core::composer::{
     ClientPlatform, CommandCatalogQuery, ComposePromptRequest, ComposedPromptView,
     MentionCandidateView, ResolveSlashInputRequest, ResolvedSlashPlanView,
-    SlashCommandDescriptorView, SlashCommandView,
+    SlashCommandDescriptorView, SlashCommandView, suggest_verify_command_from_workspace_files,
 };
 use orbit_client_core::contract::{
     AgentStagePrependRequest, ConversationSearchHit, ForkAgentRequest, ForkAgentResultView,
     MentionRankRequest, ModelSelectionRequest, RewindPreviewView, SearchMessagesRequest,
     SearchMessagesResponse,
 };
-use orbit_client_core::desktop_ops::resolve_user_home;
+use orbit_client_core::desktop_ops::{list_local_workspace_files, resolve_user_home};
 use orbit_client_core::export::{
     ExportOptions, ExportedTranscript, ExtractedCodeBlock, write_file_atomically,
 };
@@ -84,8 +84,16 @@ core_blocking! {
         => |c| c.query_slash_commands(req);
     resolve_slash_input(req: ResolveSlashInputRequest) -> ResolvedSlashPlanView
         => |c| c.resolve_slash_input(req);
-    suggest_workspace_verify_command(host_id: String, cwd: String) -> Option<String>
-        => |c| c.suggest_workspace_verify_command(&host_id, &cwd);
+    suggest_workspace_verify_command(host_id: String, cwd: String) -> Option<String> => |c| {
+        if let Some(cmd) = c.suggest_workspace_verify_command(&host_id, &cwd) {
+            return Some(cmd);
+        }
+        if c.workspace_files(&host_id, &cwd).is_empty() && c.is_local_host(&host_id) {
+            let files = list_local_workspace_files(&cwd, 10_000).unwrap_or_default();
+            return suggest_verify_command_from_workspace_files(&files);
+        }
+        None
+    };
     compose_prompt(req: ComposePromptRequest) -> ComposedPromptView
         => |c| c.compose_prompt_for_host(&req);
     rank_mention_candidates(req: MentionRankRequest) -> Vec<MentionCandidateView>

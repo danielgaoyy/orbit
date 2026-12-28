@@ -3971,12 +3971,17 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
       if (!hostId || !agentId) return;
       const detail = getState().hostDetails[hostId];
       if (detail?.host.supports_server_queue && queueId) {
-        localQueuedDraftExtras.delete(queueId);
-        setState((s) => ({ ...s, sessionScrollNonce: s.sessionScrollNonce + 1 }));
+        const opKey = `${hostId}::${agentId}::${queueId}`;
+        if (inflightQueueOps.has(opKey)) return;
+        inflightQueueOps.add(opKey);
         try {
           await orbitIpc.flushQueuedPromptNow(hostId, agentId, queueId);
+          localQueuedDraftExtras.delete(queueId);
+          setState((s) => ({ ...s, sessionScrollNonce: s.sessionScrollNonce + 1 }));
         } catch (err) {
           notifyToast(formatSubmitErrorToast(err));
+        } finally {
+          inflightQueueOps.delete(opKey);
         }
         return;
       }
@@ -4014,38 +4019,53 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
         const activeAgent = detail.agents.find((a) => a.agent_id === agentId);
         const current = activeAgent?.queued_prompts ?? [];
         if (fromIndex >= current.length || toIndex >= current.length) return;
+        const previousQueued = current.slice();
         const nextQueued = current.slice();
         const [moved] = nextQueued.splice(fromIndex, 1);
         if (!moved) return;
         nextQueued.splice(toIndex, 0, moved);
         const nextIds = nextQueued.map((q) => q.queue_id);
         const tlKey = `${hostId}::${agentId}`;
-        setState((s) => {
-          const curDetail = s.hostDetails[hostId];
-          if (!curDetail) return s;
-          const nextAgents = curDetail.agents.map((ag) =>
-            ag.agent_id === agentId ? { ...ag, queued_prompts: nextQueued } : ag,
-          );
-          const curStage = s.stages[tlKey];
-          const nextStages = curStage?.agent
-            ? applyStageCacheUpdate(s, tlKey, {
-                ...curStage,
-                agent: { ...curStage.agent, queued_prompts: nextQueued },
-              })
-            : s.stages;
-          return {
-            ...s,
-            hostDetails: {
-              ...s.hostDetails,
-              [hostId]: {
-                ...curDetail,
-                agents: nextAgents,
+        const applyQueueOrder = (targetQueue: typeof nextQueued, onlyIfMatchingIds?: string[]) => {
+          setState((s) => {
+            const curDetail = s.hostDetails[hostId];
+            if (!curDetail) return s;
+            const curAg = curDetail.agents.find((ag) => ag.agent_id === agentId);
+            if (onlyIfMatchingIds) {
+              const curIds = (curAg?.queued_prompts ?? []).map((q) => q.queue_id);
+              if (
+                curIds.length !== onlyIfMatchingIds.length ||
+                curIds.some((id, idx) => id !== onlyIfMatchingIds[idx])
+              ) {
+                return s;
+              }
+            }
+            const nextAgents = curDetail.agents.map((ag) =>
+              ag.agent_id === agentId ? { ...ag, queued_prompts: targetQueue } : ag,
+            );
+            const curStage = s.stages[tlKey];
+            const nextStages = curStage?.agent
+              ? applyStageCacheUpdate(s, tlKey, {
+                  ...curStage,
+                  agent: { ...curStage.agent, queued_prompts: targetQueue },
+                })
+              : s.stages;
+            return {
+              ...s,
+              hostDetails: {
+                ...s.hostDetails,
+                [hostId]: {
+                  ...curDetail,
+                  agents: nextAgents,
+                },
               },
-            },
-            stages: nextStages,
-          };
-        });
+              stages: nextStages,
+            };
+          });
+        };
+        applyQueueOrder(nextQueued);
         void orbitIpc.reorderQueuedPrompts(hostId, agentId, nextIds).catch((err) => {
+          applyQueueOrder(previousQueued, nextIds);
           notifyToast(formatSubmitErrorToast(err));
         });
         return;

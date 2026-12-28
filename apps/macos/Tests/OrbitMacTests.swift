@@ -5687,12 +5687,16 @@ final class OrbitMacTests: XCTestCase {
         )
         XCTAssertTrue(OrbitMacStageOverviewLogic.isTimerBackgroundTask(timerTask))
         XCTAssertEqual(
-            OrbitMacDiagramLanguage.resolve(rustDiagramKind: "svg", language: "xml", source: ""),
+            OrbitMacDiagramLanguage.resolve(rustDiagramKind: "svg", language: "xml"),
             .svg
         )
         XCTAssertEqual(
-            OrbitMacDiagramLanguage.resolve(rustDiagramKind: "mermaid", language: "text", source: ""),
+            OrbitMacDiagramLanguage.resolve(rustDiagramKind: "mermaid", language: "text"),
             .mermaid
+        )
+        XCTAssertNil(
+            OrbitMacDiagramLanguage.resolve(rustDiagramKind: nil, language: "html"),
+            "Non-SVG html blocks must resolve to nil without crossing UniFFI on MainActor"
         )
 
         let approvalSubagent = OrbitOverviewSubagentItem(

@@ -14,13 +14,13 @@ public enum OrbitMacDiagramLanguage: String, Equatable, Hashable, Sendable {
     case plantuml
     case svg
 
-    /// Prefer Rust's precomputed `FfiRichBlock.codeBlock.diagramKind` (zero FFI calls during
-    /// hot scroll), falling back to macOS-only tags (`d2`, `plantuml`) or Rust `detectDiagramKind`
-    /// for standalone `xml`/`html` SVG blocks when `rustDiagramKind` was not pre-populated.
+    /// Pure-Swift zero-FFI resolver for `@MainActor` layout/scroll/pacing paths.
+    /// Trusts Rust's precomputed `FfiRichBlock.codeBlock.diagramKind` for all Rust-detected
+    /// diagrams (including standalone `xml`/`html` SVGs), and falls back only to explicit
+    /// language tags (including macOS-only `d2` / `plantuml`) without crossing UniFFI on `@MainActor`.
     public static func resolve(
         rustDiagramKind: String?,
-        language: String,
-        source: String
+        language: String
     ) -> OrbitMacDiagramLanguage? {
         if let rustKind = rustDiagramKind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
            !rustKind.isEmpty {
@@ -31,10 +31,10 @@ public enum OrbitMacDiagramLanguage: String, Equatable, Hashable, Sendable {
             default: break
             }
         }
-        return detect(language: language, source: source)
+        return detectByExplicitLanguageTag(language)
     }
 
-    public static func detect(language: String, source: String) -> OrbitMacDiagramLanguage? {
+    public static func detectByExplicitLanguageTag(_ language: String) -> OrbitMacDiagramLanguage? {
         let lang = language.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         switch lang {
         case "mermaid", "mmd":
@@ -47,11 +47,20 @@ public enum OrbitMacDiagramLanguage: String, Equatable, Hashable, Sendable {
             return .plantuml
         case "svg":
             return .svg
-        case "xml", "html":
-            return detectDiagramKind(language: lang, source: source) == .svg ? .svg : nil
         default:
             return nil
         }
+    }
+
+    public static func detect(language: String, source: String) -> OrbitMacDiagramLanguage? {
+        if let direct = detectByExplicitLanguageTag(language) {
+            return direct
+        }
+        let lang = language.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lang == "xml" || lang == "html" {
+            return detectDiagramKind(language: lang, source: source) == .svg ? .svg : nil
+        }
+        return nil
     }
 
     public var ffiKind: FfiDiagramKind? {

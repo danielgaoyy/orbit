@@ -42,10 +42,11 @@ pub fn compute_goal_elapsed_secs(
             let delta_ms = now_ms.saturating_sub(updated_at_ms);
             return active_duration_secs.saturating_add(delta_ms / 1_000);
         }
-        let anchor = if updated_at_ms > started_at_ms {
-            started_at_ms
-        } else {
-            updated_at_ms
+        let anchor = match (started_at_ms, updated_at_ms) {
+            (0, 0) => return 0,
+            (0, u) => u,
+            (s, 0) => s,
+            (s, u) => s.min(u),
         };
         return now_ms.saturating_sub(anchor) / 1_000;
     }
@@ -300,11 +301,15 @@ pub fn reconcile_goal_shelf(
     let was_settled_live = same_goal && previous.is_some_and(|p| p.settled_live);
     let has_settled_state = was_settled_live
         || (same_goal && previous.and_then(|p| p.settled_turn_anchor_seq).is_some());
-    let finished_at = goal.finished_at_ms.unwrap_or(goal.updated_at_ms) as i64;
+    let finished_at = goal
+        .finished_at_ms
+        .filter(|&v| v > 0)
+        .unwrap_or(goal.updated_at_ms) as i64;
+    // Allow modest forward clock skew (<= 60s) when a remote daemon's clock runs ahead of client.
     let is_fresh_handoff = !same_goal
         && finished_at > 0
-        && now_ms >= finished_at
-        && (now_ms - finished_at) <= GOAL_SUCCEEDED_FRESH_HANDOFF_MS;
+        && now_ms.saturating_sub(finished_at) <= GOAL_SUCCEEDED_FRESH_HANDOFF_MS
+        && finished_at.saturating_sub(now_ms) <= 60_000;
 
     if is_succeeded && !was_observed_active && !was_settled_live && !is_fresh_handoff {
         return Some(GoalShelfPreferenceView {
@@ -414,6 +419,15 @@ mod tests {
         assert_eq!(
             compute_goal_elapsed_secs(GoalStatus::Paused, 42, 1_000, 5_000, None, 99_000),
             42
+        );
+        // Zero timestamp fallback must not produce ~56 years.
+        assert_eq!(
+            compute_goal_elapsed_secs(GoalStatus::Running, 0, 0, 5_000, None, 8_500),
+            3
+        );
+        assert_eq!(
+            compute_goal_elapsed_secs(GoalStatus::Running, 0, 0, 0, None, 8_500),
+            0
         );
         assert_eq!(format_goal_duration_en(45), "45s");
         assert_eq!(format_goal_duration_en(185), "3m 5s");

@@ -1796,6 +1796,8 @@ export const DecisionDock = memo(
         np !== undefined &&
         p.request_id === np.request_id &&
         p.allowed_decisions.length === np.allowed_decisions.length &&
+        p.human_only === np.human_only &&
+        p.batch_eligible === np.batch_eligible &&
         sameGuardian(p.guardian_assessment, np.guardian_assessment)
       );
     }) &&

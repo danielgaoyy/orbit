@@ -228,15 +228,27 @@ pub fn parse_hermes_slot_id(slot_id: &str) -> Option<ParsedHermesSlotView> {
 }
 
 fn normalize_path_for_prefix(path: &str) -> String {
-    let replaced = path.trim().replace('\\', "/");
-    if replaced.len() > 1 {
-        replaced.trim_end_matches('/').to_string()
-    } else {
-        replaced
+    let mut replaced = path.trim().replace('\\', "/");
+    if replaced.is_empty() {
+        return String::new();
     }
+    if replaced.bytes().all(|b| b == b'/') {
+        return "/".to_string();
+    }
+    let bytes = replaced.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let lower_drive = (bytes[0] as char).to_ascii_lowercase();
+        replaced.replace_range(0..1, &lower_drive.to_string());
+        if replaced.len() > 2 && replaced[2..].bytes().all(|b| b == b'/') {
+            return format!("{lower_drive}:/");
+        }
+        return replaced.trim_end_matches('/').to_string();
+    }
+    replaced.trim_end_matches('/').to_string()
 }
 
-/// Resolve the longest ancestor directory prefix match in `project_account_pins`.
+/// Resolve the longest ancestor directory prefix match in `project_account_pins`
+/// with deterministic tie-breaking across equal-length normalized paths.
 pub fn resolve_project_account_slot_id(
     project_pins: &HashMap<String, String>,
     cwd: &str,
@@ -245,7 +257,7 @@ pub fn resolve_project_account_slot_id(
     if target.is_empty() {
         return None;
     }
-    let mut best: Option<(usize, &str)> = None;
+    let mut best: Option<(usize, String, &str)> = None;
     for (pin_path, slot_id) in project_pins {
         let norm_pin = normalize_path_for_prefix(pin_path);
         let trimmed_slot = slot_id.trim();
@@ -254,13 +266,23 @@ pub fn resolve_project_account_slot_id(
         }
         let matches = target == norm_pin
             || (norm_pin == "/" && target.starts_with('/'))
+            || (norm_pin.len() == 3 && norm_pin.ends_with(":/") && target.starts_with(&norm_pin))
             || (target.starts_with(&norm_pin)
                 && target.as_bytes().get(norm_pin.len()) == Some(&b'/'));
-        if matches && best.is_none_or(|(best_len, _)| norm_pin.len() > best_len) {
-            best = Some((norm_pin.len(), trimmed_slot));
+        if matches {
+            let better = match &best {
+                None => true,
+                Some((best_len, best_raw, _)) => {
+                    norm_pin.len() > *best_len
+                        || (norm_pin.len() == *best_len && pin_path.as_str() < best_raw.as_str())
+                }
+            };
+            if better {
+                best = Some((norm_pin.len(), pin_path.clone(), trimmed_slot));
+            }
         }
     }
-    best.map(|(_, slot)| slot.to_string())
+    best.map(|(_, _, slot)| slot.to_string())
 }
 
 /// Predict the effective account slot selected for a provider/model/project using
@@ -291,19 +313,32 @@ pub fn predict_auto_selected_slot(
             .copied()
             .unwrap_or(AccountSlotSchedulingRole::Auto);
         let norm_slot = normalize_account_slot_id(Some(&slot.slot_id));
-        let matching_quota = quotas.iter().find(|q| {
-            q.provider == provider
-                && (normalize_account_slot_id(q.account_slot_id.as_deref()) == norm_slot
-                    || (slot.is_system_default && q.account_slot_id.is_none()))
-        });
+        let matching_quota = quotas
+            .iter()
+            .find(|q| {
+                q.provider == provider
+                    && (normalize_account_slot_id(q.account_slot_id.as_deref()) == norm_slot
+                        || (slot.is_system_default && q.account_slot_id.is_none()))
+            })
+            .filter(|q| q.error.is_none());
         let metrics = matching_quota
             .map(|q| quota_snapshot_pool_metrics(q, model))
             .unwrap_or_default();
+        // Mirrors daemon `account_slots.rs`: allow Ready & unprobed Unknown slots (and expired
+        // cooldowns); only block AuthRequired / Unauthenticated / Exhausted or active cooldown.
+        let auth_blocked = matches!(
+            slot.auth_state,
+            AccountSlotAuthState::AuthRequired
+                | AccountSlotAuthState::Unauthenticated
+                | AccountSlotAuthState::Exhausted
+        );
         let in_cooldown = slot.cooldown_until.is_some_and(|until| until > now);
-        let is_available = matches!(slot.auth_state, AccountSlotAuthState::Ready) && !in_cooldown;
-        let is_default = slot.is_default
-            || default_slot_id.is_some_and(|d| d == slot.slot_id)
-            || (default_slot_id.is_none() && slot.is_system_default);
+        let is_available = !auth_blocked && !in_cooldown && !metrics.is_exhausted;
+        let is_default = if let Some(explicit_default) = default_slot_id {
+            slot.slot_id == explicit_default
+        } else {
+            slot.is_default || slot.is_system_default
+        };
         AccountSlotSelectionCandidate {
             slot_id: slot.slot_id.clone(),
             is_default,
@@ -415,5 +450,48 @@ mod tests {
             resolve_project_account_slot_id(&pins, "/Users/jess/Code/orbit-other").as_deref(),
             Some("slot_general")
         );
+
+        // Root slash preservation and Windows drive-letter case insensitivity.
+        let mut win_pins = HashMap::new();
+        win_pins.insert("///".into(), "slot_root".into());
+        win_pins.insert(r"C:\Users\Orbit".into(), "slot_win".into());
+        assert_eq!(
+            resolve_project_account_slot_id(&win_pins, "/var/data").as_deref(),
+            Some("slot_root")
+        );
+        assert_eq!(
+            resolve_project_account_slot_id(&win_pins, r"c:\Users\Orbit\repo").as_deref(),
+            Some("slot_win")
+        );
+
+        // Unprobed Unknown slots remain eligible (matching daemon account_slots.rs).
+        let now = Utc::now();
+        let unknown_slot = ProviderAccountSlot {
+            slot_id: "slot_1".into(),
+            provider: ProviderKind::Codex,
+            label: "Primary".into(),
+            isolation_kind: Default::default(),
+            account_email: None,
+            is_system_default: true,
+            principal_hash: None,
+            is_default: true,
+            auth_state: AccountSlotAuthState::Unknown,
+            cooldown_until: None,
+            created_at: now,
+            last_used_at: None,
+        };
+        let pred = predict_auto_selected_slot(
+            &[unknown_slot],
+            &[],
+            &AccountFailoverPolicy::default(),
+            &HashMap::new(),
+            &HashMap::new(),
+            ProviderKind::Codex,
+            None,
+            None,
+            None,
+            now,
+        );
+        assert_eq!(pred.map(|p| p.slot_id).as_deref(), Some("slot_1"));
     }
 }

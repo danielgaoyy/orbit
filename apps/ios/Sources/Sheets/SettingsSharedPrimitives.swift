@@ -203,7 +203,7 @@ struct OrbitSettingsNavRow: View {
     let icon: String
     let title: String
     let subtitle: String
-    let destination: OrbitSettingsDestination
+    let destination: OrbitIosSettingsDestination
 
     @Environment(\.orbitPalette) private var palette
 

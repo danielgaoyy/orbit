@@ -404,9 +404,12 @@ while True:
     let detach_daemon_keep_shim = |o: Arc<AgentOrchestrator>, aid: &str| {
         let aid = aid.to_string();
         async move {
+            let _ = o.bump_generation(&aid).await;
             if let Some(entry) = o.live_agents.write().await.remove(&aid) {
                 entry.ingest_abort.abort();
+                drop(entry);
             }
+            tokio::time::sleep(Duration::from_millis(50)).await;
             drop(o);
         }
     };

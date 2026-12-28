@@ -5717,7 +5717,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         sourceAgentId: String?,
         isNewSession: Boolean,
         draft: ComposerDraftState,
-        cur: OrbitAndroidUiState,
+        cur: OrbitUiState,
         resolvedPlan: FfiResolvedSlashPlan,
     ): Boolean {
         if (resolvedPlan.kind == "send_prompt" || resolvedPlan.kind == "not_slash") {

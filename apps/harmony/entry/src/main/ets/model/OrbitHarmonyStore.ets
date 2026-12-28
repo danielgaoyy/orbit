@@ -7421,7 +7421,7 @@ export class OrbitHarmonyStore {
     const scopeKey = `${this.selectedHostId}::${this.selectedAgentId}::${this.isNewSessionDraft ? 'draft' : 'active'}`;
     if (this.bridge !== null) {
       try {
-        const detail = this.selectedHostId.length > 0 ? this.fleetStore.getHostDetail(this.selectedHostId) : null;
+        const detail = this.selectedHostId.length > 0 ? this.hostDetailFor(this.selectedHostId) : null;
         const supportsV2 = detail !== null && detail.host.supports_command_kernel_v2 === true;
         const managedSkills: Object[] = detail !== null && detail.managed_skills !== undefined
           ? (detail.managed_skills as Object[])
@@ -9614,7 +9614,7 @@ export class OrbitHarmonyStore {
       void this.compactActiveAgentContext(this.selectedHostId, this.selectedAgentId);
       return;
     }
-    const detailForCompact = this.fleetStore.getHostDetail(this.selectedHostId);
+    const detailForCompact = this.hostDetailFor(this.selectedHostId);
     if (detailForCompact !== null && detailForCompact.host.supports_command_kernel_v2 === true) {
       const compactReq: Record<string, Object | null> = {
         'host_id': this.selectedHostId,
@@ -9791,7 +9791,7 @@ export class OrbitHarmonyStore {
     if (!hasSlashPrefix) {
       return null;
     }
-    const detail = this.fleetStore.getHostDetail(this.selectedHostId);
+    const detail = this.hostDetailFor(this.selectedHostId);
     const supportsV2 = detail !== null && detail.host.supports_command_kernel_v2 === true;
     const managedSkills: Object[] = detail !== null && detail.managed_skills !== undefined
       ? (detail.managed_skills as Object[])
@@ -9991,11 +9991,15 @@ export class OrbitHarmonyStore {
         this.enqueueComposedPromptItem(queuePayload, rawCompact, true, true, null);
         if (followOpt !== null && followOpt.trim().length > 0) {
           const followText = followOpt.trim();
+          const emptyBadges: PromptBadgeDto[] = [];
           const followPayload: ComposedPromptDto = {
             wire_prompt: followText,
             display_prompt: followText,
-            badges: [],
+            badges: emptyBadges,
             effective_directive: null,
+            is_compact: false,
+            is_btw: false,
+            btw_question: null,
             is_empty: false
           };
           this.enqueueComposedPromptItem(followPayload, followText, false, false, null);
@@ -10155,7 +10159,7 @@ export class OrbitHarmonyStore {
     if (!this.hasComposerDraftContent()) {
       return;
     }
-    const detail = this.fleetStore.getHostDetail(this.selectedHostId);
+    const detail = this.hostDetailFor(this.selectedHostId);
     const supportsV2 = detail !== null && detail.host.supports_command_kernel_v2 === true;
     const plan = this.resolveSlashInputPlanForCurrentDraft(rawInput);
     if (plan !== null && this.handleLocalSlashPlanFromKernel(plan, supportsV2, true, rawInput)) {
@@ -10526,7 +10530,7 @@ export class OrbitHarmonyStore {
     if (this.bridge === null || this.selectedHostId.length === 0) {
       return;
     }
-    const detailForIdle = this.fleetStore.getHostDetail(this.selectedHostId);
+    const detailForIdle = this.hostDetailFor(this.selectedHostId);
     const supportsV2 = detailForIdle !== null && detailForIdle.host.supports_command_kernel_v2 === true;
     let resolvedCommandInvocation: Object | null = null;
     let resolvedModeOverride: string | null = null;
@@ -16855,7 +16859,7 @@ export class OrbitHarmonyStore {
     }
 
     // Active-turn steer or interrupt dispatch via core `send_prompt_with_behavior_json`
-    const detailForSteer = this.fleetStore.getHostDetail(this.selectedHostId);
+    const detailForSteer = this.hostDetailFor(this.selectedHostId);
     const supportsV2 = detailForSteer !== null && detailForSteer.host.supports_command_kernel_v2 === true;
     let resolvedCommandInvocation: Object | null = null;
     let composedFromPlan: ComposedPromptWithActionsDto | null = null;

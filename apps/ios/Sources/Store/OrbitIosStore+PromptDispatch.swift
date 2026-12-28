@@ -140,8 +140,13 @@ extension OrbitIosStore {
             quotes: quotes,
             scopedGitRawDiff: scopedReviewSnap?.rawDiff
         )
-        let needsGitDiff = explicitDirective == .review
-            || OrbitComposerLogic.matchesLeadingSlashCommand(rawInput, command: "/review")
+        let hostDetailSnap = detail(forHostId: hid)
+        let supportsV2Snap = hostDetailSnap?.host.supportsCommandKernelV2 ?? false
+        let managedSkillsSnap = hostDetailSnap?.managedSkills ?? []
+        let trimmedRaw = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isSlashCandidate = explicitDirective != nil || trimmedRaw.hasPrefix("/")
+        let needsGitDiff = (!supportsV2Snap && (explicitDirective == .review
+            || OrbitComposerLogic.matchesLeadingSlashCommand(rawInput, command: "/review")))
             || contexts.contains {
                 if case .gitDiff = $0 { return true }
                 return false
@@ -165,18 +170,75 @@ extension OrbitIosStore {
                 refreshedGitReview = core.gitReview(hostId: hid, cwd: cwdSnap, path: nil)
             }
 
-            let composed = core.composePrompt(
-                req: FfiComposePromptRequest(
-                    provider: providerSnap,
-                    rawText: rawInput,
-                    explicitDirective: explicitDirective?.ffiValue,
-                    hostId: hid,
-                    cwd: cwdSnap,
-                    contexts: inputs.contexts,
-                    quotes: inputs.quotes,
-                    pastes: inputs.pastes
+            let resolvedPlan: FfiResolvedSlashPlan? = isSlashCandidate ? {
+                let slashRaw: String = {
+                    if let dir = explicitDirective {
+                        return trimmedRaw.isEmpty ? "/\(dir.rawValue)" : "/\(dir.rawValue) \(rawInput)"
+                    }
+                    return rawInput
+                }()
+                return core.resolveSlashInput(
+                    req: FfiResolveSlashInputRequest(
+                        hostId: hid,
+                        cwd: cwdSnap,
+                        rawText: slashRaw,
+                        contexts: inputs.contexts,
+                        quotes: inputs.quotes,
+                        pastes: inputs.pastes,
+                        platform: .ios,
+                        isDraftSession: agentId == nil,
+                        isFromHuman: true,
+                        provider: providerSnap,
+                        activeMode: targetCard?.mode ?? modeSnap,
+                        fastModeEnabled: targetCard?.fastMode ?? fastModeSnap,
+                        supportsCommandKernelV2: supportsV2Snap,
+                        managedSkills: managedSkillsSnap
+                    )
                 )
-            )
+            }() : nil
+
+            let composed: FfiComposedPrompt = {
+                if let plan = resolvedPlan, plan.kind == "send_prompt" {
+                    let inferredDir: FfiSlashDirective? = explicitDirective?.ffiValue ?? {
+                        switch plan.leadingCommand {
+                        case "/goal": return .goal
+                        case "/plan": return .plan
+                        case "/review": return .review
+                        default: return nil
+                        }
+                    }()
+                    return FfiComposedPrompt(
+                        wirePrompt: plan.wirePrompt,
+                        displayPrompt: plan.displayPrompt,
+                        badges: plan.badges,
+                        effectiveDirective: inferredDir,
+                        isCompact: false,
+                        isBtw: false,
+                        btwQuestion: nil,
+                        isFork: false,
+                        forkWorktree: false,
+                        forkBranch: nil,
+                        forkPrompt: nil,
+                        fastModeAction: nil,
+                        isEmpty: plan.wirePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            && plan.displayPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            && plan.badges.isEmpty
+                            && plan.commandInvocation == nil
+                    )
+                }
+                return core.composePrompt(
+                    req: FfiComposePromptRequest(
+                        provider: providerSnap,
+                        rawText: rawInput,
+                        explicitDirective: explicitDirective?.ffiValue,
+                        hostId: hid,
+                        cwd: cwdSnap,
+                        contexts: inputs.contexts,
+                        quotes: inputs.quotes,
+                        pastes: inputs.pastes
+                    )
+                )
+            }()
 
             Task { @MainActor [weak self] in
                 guard let self, self.core === core else { return }
@@ -189,6 +251,199 @@ extension OrbitIosStore {
                    OrbitPathLogic.areCanonicalPathsEqual(self.activeCwd, cwdSnap) {
                     self.gitReview = refreshedGitReview
                 }
+
+                if let plan = resolvedPlan, plan.kind != "send_prompt" && plan.kind != "not_slash" {
+                    switch plan.kind {
+                    case "error":
+                        if isSameActiveSession {
+                            self.hapticWarning()
+                            self.showToast(plan.errorMessage ?? OrbitL10n.tr("Invalid slash command"), isWarning: true)
+                        }
+                    case "set_mode":
+                        if let m = plan.targetMode {
+                            self.applySessionMode(m)
+                        }
+                    case "set_fast_mode":
+                        if let en = plan.fastModeEnabled {
+                            self.setFastMode(en)
+                        } else {
+                            self.setFastMode(!self.fastModeEnabled)
+                        }
+                    case "ask_btw":
+                        guard isSameActiveSession else { return }
+                        let q = plan.argumentText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        self.openSideQuestion(prefillAndSubmit: q.isEmpty ? nil : q)
+                    case "compact":
+                        guard let aid = agentId else {
+                            if isSameActiveSession {
+                                self.hapticWarning()
+                                self.showToast(OrbitL10n.tr("Start a session first to compact context"), isWarning: true)
+                            }
+                            return
+                        }
+                        self.coreWriteQueue.async { [weak self] in
+                            if plan.focus != nil || plan.followUpPrompt != nil {
+                                try? core.compactAgentContextWithOptions(
+                                    hostId: hid,
+                                    agentId: aid,
+                                    focus: plan.focus,
+                                    followUpPrompt: plan.followUpPrompt
+                                )
+                            } else {
+                                try? core.compactAgentContext(hostId: hid, agentId: aid)
+                            }
+                            Task { @MainActor [weak self] in
+                                guard let self, self.core === core else { return }
+                                if self.selectedHostId == hid && aid == self.selectedAgentId {
+                                    self.reloadAgentStage(hostId: hid, agentId: aid)
+                                }
+                            }
+                        }
+                    case "fork":
+                        guard let aid = agentId else {
+                            if isSameActiveSession {
+                                self.showToast(OrbitL10n.tr("Start an active session first to fork"), isWarning: true)
+                            }
+                            return
+                        }
+                        self.coreWriteQueue.async { [weak self] in
+                            let forked = try? core.forkAgentRequest(
+                                req: FfiForkAgentRequest(
+                                    hostId: hid,
+                                    sourceAgentId: aid,
+                                    upToSeq: nil,
+                                    worktree: plan.forkWorktree,
+                                    branch: plan.forkBranch,
+                                    baseRef: nil,
+                                    title: nil,
+                                    initialPrompt: plan.followUpPrompt
+                                )
+                            )
+                            Task { @MainActor [weak self] in
+                                guard let self, self.core === core else { return }
+                                self.reloadHostDetail(hid)
+                                self.refreshSidebar()
+                                if let newId = forked?.agent.agentId, isSameActiveSession {
+                                    self.selectedAgentId = newId
+                                    self.reloadAgentStage(hostId: hid, agentId: newId)
+                                }
+                            }
+                        }
+                    case "rewind":
+                        guard let aid = agentId else { return }
+                        let steps = Int(max(1, plan.rewindSteps ?? 1))
+                        self.coreWriteQueue.async { [weak self] in
+                            let turns = core.agentStage(hostId: hid, agentId: aid).turns
+                            guard !turns.isEmpty else { return }
+                            let anchor = turns[max(0, turns.count - steps)].anchorSeq
+                            _ = try? core.rewindAgentRequest(
+                                req: FfiRewindAgentRequest(
+                                    hostId: hid,
+                                    agentId: aid,
+                                    toBeforeSeq: anchor,
+                                    restoreFiles: true,
+                                    restorePaths: nil
+                                )
+                            )
+                            Task { @MainActor [weak self] in
+                                guard let self, self.core === core else { return }
+                                self.reloadHostDetail(hid)
+                                self.reloadAgentStage(hostId: hid, agentId: aid)
+                            }
+                        }
+                    case "new_session":
+                        if isSameActiveSession {
+                            self.startNewSessionDraft()
+                        }
+                    case "loop_action":
+                        guard let aid = agentId else { return }
+                        let sub = plan.subaction ?? "create"
+                        self.coreWriteQueue.async { [weak self] in
+                            if sub == "create", let cron = plan.cronExpr, let lp = plan.loopPrompt {
+                                let label = plan.intervalLabel ?? cron
+                                core.createAgentHeartbeatSchedule(
+                                    hostId: hid,
+                                    agentId: aid,
+                                    name: "Loop (\(label))",
+                                    cronExpr: cron,
+                                    prompt: lp,
+                                    maxRuns: plan.maxRuns
+                                )
+                            } else {
+                                let loops = (self?.detail(forHostId: hid)?.schedules ?? []).filter {
+                                    $0.targetAgentId == aid
+                                }
+                                for sc in loops {
+                                    if sub == "pause" {
+                                        core.pauseSchedule(hostId: hid, scheduleId: sc.scheduleId)
+                                    } else if sub == "resume" {
+                                        core.resumeSchedule(hostId: hid, scheduleId: sc.scheduleId)
+                                    } else if sub == "stop" {
+                                        core.deleteSchedule(hostId: hid, scheduleId: sc.scheduleId)
+                                    }
+                                }
+                            }
+                            Task { @MainActor [weak self] in
+                                self?.reloadHostDetail(hid)
+                            }
+                        }
+                    case "monitor_action":
+                        guard let aid = agentId else { return }
+                        let sub = plan.subaction ?? "create"
+                        self.coreWriteQueue.async { [weak self] in
+                            if sub == "create", let dur = plan.durationSecs, let note = plan.monitorNote {
+                                _ = try? core.createTimer(
+                                    hostId: hid,
+                                    agentId: aid,
+                                    durationSeconds: dur,
+                                    prompt: note,
+                                    condition: .never
+                                )
+                            } else if let timers = try? core.listConditionalTimers(
+                                hostId: hid,
+                                agentId: aid,
+                                includeResolved: false
+                            ) {
+                                for tm in timers {
+                                    _ = try? core.cancelConditionalTimer(hostId: hid, timerId: tm.timerId)
+                                }
+                            }
+                            Task { @MainActor [weak self] in
+                                self?.reloadHostDetail(hid)
+                            }
+                        }
+                    case "open_goal_panel":
+                        let sub = plan.subaction ?? "open"
+                        if sub == "stop", let active = self.activeGoalRunForSelectedAgent {
+                            self.controlGoal(goalId: active.goalId, action: .cancel)
+                        } else if sub == "pause", let active = self.activeGoalRunForSelectedAgent {
+                            self.controlGoal(goalId: active.goalId, action: .pause)
+                        } else if sub == "resume", let active = self.activeGoalRunForSelectedAgent {
+                            self.controlGoal(goalId: active.goalId, action: .resume)
+                        } else if isSameActiveSession {
+                            self.requestEditActiveGoal()
+                        }
+                    case "open_panel":
+                        guard isSameActiveSession else { return }
+                        switch plan.panel ?? "settings" {
+                        case "diff": self.openGitDiff()
+                        case "files": self.openWorkspaceFiles()
+                        case "terminal": self.openTerminal()
+                        case "schedule", "arena": self.presentSheetSafely(.automations)
+                        case "context": self.presentSheetSafely(.sessionOverview)
+                        case "export":
+                            if let aid = agentId {
+                                self.presentSheetSafely(.transcriptExport(hostId: hid, agentId: aid))
+                            }
+                        default:
+                            self.presentSheetSafely(.settings)
+                        }
+                    default:
+                        break
+                    }
+                    return
+                }
+
                 guard !composed.isEmpty else { return }
 
                 if composed.isBtw {
@@ -196,16 +451,6 @@ extension OrbitIosStore {
                     let q = (composed.btwQuestion ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                     self.openSideQuestion(prefillAndSubmit: q.isEmpty ? nil : q)
                     return
-                }
-
-                if composed.effectiveDirective == .plan {
-                    if isSameActiveSession, self.selectedMode != .plan {
-                        self.applySessionMode(.plan)
-                    } else if let aid = agentId, !isSameActiveSession {
-                        self.coreWriteQueue.async {
-                            core.setSessionMode(hostId: hid, agentId: aid, mode: .plan)
-                        }
-                    }
                 }
 
                 if composed.isCompact {
@@ -217,13 +462,7 @@ extension OrbitIosStore {
                         return
                     }
                     self.coreWriteQueue.async { [weak self] in
-                        core.sendPromptWithMeta(
-                            hostId: hid,
-                            agentId: aid,
-                            prompt: composed.wirePrompt,
-                            displayPrompt: composed.displayPrompt,
-                            badges: composed.badges
-                        )
+                        try? core.compactAgentContext(hostId: hid, agentId: aid)
                         Task { @MainActor [weak self] in
                             guard let self, self.core === core else { return }
                             if self.selectedHostId == hid && aid == self.selectedAgentId {
@@ -234,6 +473,9 @@ extension OrbitIosStore {
                     return
                 }
 
+                let commandInvocation = resolvedPlan?.commandInvocation
+                let modeOverride = resolvedPlan?.effectiveModeOverride
+
                 if let aid = agentId {
                     self.lastKnownRunningByAgentKey["\(hid)::\(aid)"] = true
                     self.appendOptimisticUserPromptIfNeeded(
@@ -242,7 +484,9 @@ extension OrbitIosStore {
                         text: composed.displayPrompt,
                         badges: composed.badges
                     )
-                    let goalObjectiveToStart: String? = (composed.effectiveDirective == .goal)
+                    let shouldStartGoalOnClient = composed.effectiveDirective == .goal
+                        && (replaceExistingGoal || !supportsV2Snap || resolvedPlan?.leadingCommand != "/goal")
+                    let goalObjectiveToStart: String? = shouldStartGoalOnClient
                         ? composed.displayPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
                         : nil
                     self.coreWriteQueue.async { [weak self] in
@@ -262,12 +506,15 @@ extension OrbitIosStore {
                                 )
                             )
                         }
-                        core.sendPromptWithMeta(
-                            hostId: hid,
-                            agentId: aid,
-                            prompt: composed.wirePrompt,
-                            displayPrompt: composed.displayPrompt,
-                            badges: composed.badges
+                        core.sendPromptRequest(
+                            req: FfiSendPromptRequest(
+                                hostId: hid,
+                                agentId: aid,
+                                prompt: composed.wirePrompt,
+                                displayPrompt: composed.displayPrompt,
+                                badges: composed.badges,
+                                commandInvocation: commandInvocation
+                            )
                         )
                         Task { @MainActor [weak self] in
                             guard let self, self.core === core else { return }
@@ -305,11 +552,12 @@ extension OrbitIosStore {
                         model: modelSnap,
                         effort: effortSnap,
                         fastMode: fastModeSnap ? true : nil,
-                        mode: modeSnap,
+                        mode: modeOverride ?? modeSnap,
                         initialPrompt: composed.wirePrompt,
                         initialDisplayPrompt: composed.displayPrompt,
                         initialBadges: composed.badges,
-                        worktreeBranch: (canWorktree && useWorktreeSnap) ? "auto" : nil
+                        worktreeBranch: (canWorktree && useWorktreeSnap) ? "auto" : nil,
+                        commandInvocation: commandInvocation
                     )
                     if isSameActiveSession {
                         self.isStageHydrating = true

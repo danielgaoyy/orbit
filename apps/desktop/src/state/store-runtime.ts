@@ -189,6 +189,7 @@ export interface OrbitCrossSliceActions {
   setSidePanelSplitRatio(ratio: number): void;
   setSidePanelSecondaryTab(tabId: string): void;
   openGlobalOverview(): void;
+  openAutomations(): void;
   setPrimaryRouterHostId(hostId: string | null): void;
   refreshPrimaryRouterSelection(): Promise<string | null>;
   setCustomKeybinding(actionId: ShortcutActionId, chord: string | null): void;

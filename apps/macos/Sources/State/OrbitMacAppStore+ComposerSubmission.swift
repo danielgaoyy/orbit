@@ -256,7 +256,7 @@ extension OrbitMacAppStore {
             return .done
 
         case let .prompt(resolvedDirective):
-            if resolvedDirective == .compact {
+            if resolvedDirective == .compact && trimmed.isEmpty && currentAttachments.isEmpty {
                 return prepareCompactCommand(target: capturedTarget, core: core)
             }
             if resolvedDirective == .goal || (resolvedDirective == nil && trimmed.lowercased().hasPrefix("/goal ")) {
@@ -266,12 +266,25 @@ extension OrbitMacAppStore {
                     }
                     return String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines)
                 }()
-                return prepareStartGoalFromComposer(objective: objectiveText, target: capturedTarget, core: core)
+                if objectiveText.isEmpty && currentAttachments.isEmpty {
+                    showToast(OrbitL10n.tr("Enter an objective after /goal"), style: .warning)
+                    return .done
+                }
+                if let scope = capturedTarget.existingScope.map(resolvedCanonicalScope(for:)),
+                   let existingGoal = activeGoalForSession(hostId: scope.hostId, agentId: scope.agentId) {
+                    composerParity.pendingReplaceGoalRequest = OrbitMacReplaceGoalRequest(
+                        hostId: scope.hostId,
+                        agentId: scope.agentId,
+                        currentGoal: existingGoal,
+                        newObjective: objectiveText
+                    )
+                    return .done
+                }
             }
 
-            // 3. Full Rust `core.composePrompt` pipeline routed strictly to `capturedTarget`.
+            // 3. Full Rust `CommandKernel.resolveSlashInput` / `core.composePrompt` pipeline routed strictly to `capturedTarget`.
             let effectiveDirective = resolvedDirective
-            let canSendEmpty = effectiveDirective?.allowsEmptySubmission == true
+            let canSendEmpty = effectiveDirective?.allowsEmptySubmission == true || trimmed.hasPrefix("/")
             guard !trimmed.isEmpty || !currentAttachments.isEmpty || canSendEmpty else {
                 return .done
             }
@@ -405,26 +418,426 @@ extension OrbitMacAppStore {
                 terminalOutputs: resolvedTerminals
             )
 
-            let composeReq = FfiComposePromptRequest(
-                provider: targetProvider,
-                rawText: rawText,
-                explicitDirective: effectiveDirective?.ffiDirective,
-                hostId: targetHostId,
-                cwd: targetCwd.isEmpty ? nil : targetCwd,
-                contexts: mapped.contexts,
-                quotes: mapped.quotes,
-                pastes: mapped.pastes
-            )
-
-            // `core.composePrompt` is pure in-memory Rust (zero network/disk); run on `.userInteractive`
-            // so prompt dispatch never queues behind slow `.userInitiated` git/file RPCs.
-            let composed: FfiComposedPrompt = await OrbitCoreExecutor.shared.run(lane: .userInteractive) {
-                core.composePrompt(req: composeReq)
+            let hostDetail = targetHostId.flatMap { fleet.hostDetailsById[$0] }
+            let supportsV2 = hostDetail?.host.supportsCommandKernelV2 ?? false
+            let managedSkills = hostDetail?.managedSkills ?? []
+            let existingScope = capturedTarget.existingScope.map(resolvedCanonicalScope(for:))
+            let existingAgentCard = existingScope.flatMap { sc in
+                hostDetail?.agents.first(where: { $0.agentId == sc.agentId })
+                    ?? stagePool.existingStoreUntracked(for: sc)?.agentCard
             }
-            guard session != nil else { return }
+            let currentMode: FfiSessionMode = existingAgentCard?.mode ?? draftMode
+            let currentFastMode: Bool = existingAgentCard?.fastMode ?? effectiveComposerFastMode
+            let isSlashCandidate = effectiveDirective != nil || trimmed.hasPrefix("/")
+
+            var resolvedCommandInvocation: FfiSlashCommandInvocation? = nil
+            var effectiveModeOverride: FfiSessionMode? = nil
+            var forceQueueIfBusyNonPlan = false
+            var resolvedLeadingCommand: String? = nil
+
+            let composed: FfiComposedPrompt
+            if isSlashCandidate {
+                let slashRawText: String = {
+                    if let dir = effectiveDirective {
+                        return trimmed.isEmpty ? "/\(dir.rawValue)" : "/\(dir.rawValue) \(rawText)"
+                    }
+                    return rawText
+                }()
+                let resolveReq = FfiResolveSlashInputRequest(
+                    hostId: targetHostId,
+                    cwd: targetCwd.isEmpty ? nil : targetCwd,
+                    rawText: slashRawText,
+                    contexts: mapped.contexts,
+                    quotes: mapped.quotes,
+                    pastes: mapped.pastes,
+                    platform: .desktop,
+                    isDraftSession: existingScope == nil,
+                    isFromHuman: true,
+                    provider: targetProvider,
+                    activeMode: currentMode,
+                    fastModeEnabled: currentFastMode,
+                    supportsCommandKernelV2: supportsV2,
+                    managedSkills: managedSkills
+                )
+                let plan: FfiResolvedSlashPlan = await OrbitCoreExecutor.shared.run(lane: .userInteractive) {
+                    core.resolveSlashInput(req: resolveReq)
+                }
+                guard session != nil else { return }
+
+                switch plan.kind {
+                case "error":
+                    rollbackDraftIfNeeded()
+                    showToast(plan.errorMessage ?? OrbitL10n.tr("Invalid slash command"), style: .warning)
+                    return
+
+                case "open_goal_panel":
+                    let sub = plan.subaction ?? "open"
+                    if let scope = existingScope,
+                       let existingGoal = activeGoalForSession(hostId: scope.hostId, agentId: scope.agentId) {
+                        switch sub {
+                        case "stop":
+                            await cancelGoal(hostId: scope.hostId, goalId: existingGoal.goalId)
+                        case "pause":
+                            await controlGoalRun(hostId: scope.hostId, goalId: existingGoal.goalId, action: .pause)
+                        case "resume":
+                            await controlGoalRun(hostId: scope.hostId, goalId: existingGoal.goalId, action: .resume)
+                        case "edit":
+                            ui.editGoalRequest = OrbitMacEditGoalRequest(hostId: scope.hostId, goal: existingGoal)
+                        default:
+                            ui.openOverviewSectionRequest = .goals
+                            if let prefs = windowPreferences {
+                                toggleOverviewPanel(preferences: prefs, openOverride: true)
+                            }
+                        }
+                    } else {
+                        rollbackDraftIfNeeded()
+                        showToast(OrbitL10n.tr("No active autonomous goal — type /goal <objective> to start one"), style: .info)
+                    }
+                    return
+
+                case "set_mode":
+                    if let nextMode = plan.targetMode {
+                        selectComposerMode(nextMode)
+                        showToast(
+                            OrbitL10n.fmt("Switched mode to %@", OrbitMacComposerLogic.permissionModeLabel(nextMode)),
+                            style: .info
+                        )
+                    }
+                    return
+
+                case "set_model":
+                    let desired = (plan.targetModel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if desired.isEmpty {
+                        requestedSettingsSection = .providers
+                        onOpenSettingsRequested?(.providers)
+                    } else {
+                        selectComposerModel(desired)
+                        showToast(OrbitL10n.fmt("Switched model to %@", desired), style: .info)
+                    }
+                    return
+
+                case "set_effort":
+                    if let targetEffort = plan.targetEffort {
+                        selectComposerEffort(targetEffort)
+                        showToast(OrbitL10n.tr("Updated reasoning effort"), style: .info)
+                    } else {
+                        requestedSettingsSection = .providers
+                        onOpenSettingsRequested?(.providers)
+                    }
+                    return
+
+                case "set_fast_mode":
+                    let act: FfiFastModeSlashAction = {
+                        guard let enabled = plan.fastModeEnabled else { return .toggle }
+                        return enabled ? .enable : .disable
+                    }()
+                    applyFastModeSlashAction(act, targetScope: capturedTarget)
+                    return
+
+                case "ask_btw":
+                    let q = plan.argumentText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let threadKey = q.isEmpty ? "default" : "btw-\(UUID().uuidString.prefix(8).lowercased())"
+                    if let panelScope = capturedInspectorScope ?? activeInspectorScope {
+                        openInspectorTab(
+                            .sideQuestion,
+                            title: OrbitL10n.tr("Side Question"),
+                            threadKey: threadKey,
+                            explicitHostId: targetHostId,
+                            explicitCwd: targetCwd,
+                            in: panelScope
+                        )
+                    }
+                    if !q.isEmpty {
+                        composer.recordSubmittedPrompt("/btw \(q)")
+                        if let hid = targetHostId, !hid.isEmpty {
+                            let aid = existingScope?.agentId ?? ""
+                            Task { @MainActor [weak self] in
+                                await self?.askSideQuestionScoped(
+                                    hostId: hid,
+                                    agentId: aid,
+                                    threadKey: threadKey,
+                                    question: q
+                                )
+                            }
+                        }
+                    }
+                    return
+
+                case "compact":
+                    guard let scope = existingScope else {
+                        rollbackDraftIfNeeded()
+                        showToast(OrbitL10n.tr("Select a conversation to compact"), style: .warning)
+                        return
+                    }
+                    await runCompactCommand(
+                        scope: scope,
+                        focus: plan.focus,
+                        followUpPrompt: plan.followUpPrompt,
+                        core: core
+                    )
+                    return
+
+                case "fork":
+                    guard let scope = existingScope else {
+                        rollbackDraftIfNeeded()
+                        showToast(OrbitL10n.tr("Select a conversation to fork"), style: .warning)
+                        return
+                    }
+                    forkScopedSession(
+                        scope: scope,
+                        upToSeq: nil,
+                        worktree: plan.forkWorktree,
+                        branch: plan.forkBranch,
+                        initialPrompt: plan.followUpPrompt,
+                        core: core
+                    )
+                    return
+
+                case "rewind":
+                    guard let scope = existingScope else {
+                        rollbackDraftIfNeeded()
+                        showToast(OrbitL10n.tr("Select a conversation to rewind"), style: .warning)
+                        return
+                    }
+                    let steps = Int(max(1, plan.rewindSteps ?? 1))
+                    do {
+                        let anchorSeq: UInt64 = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
+                            let turns = core.agentStage(hostId: scope.hostId, agentId: scope.agentId).turns
+                            guard !turns.isEmpty else {
+                                throw NSError(
+                                    domain: "Orbit",
+                                    code: 404,
+                                    userInfo: [NSLocalizedDescriptionKey: "No completed turns available to rewind"]
+                                )
+                            }
+                            let idx = max(0, turns.count - steps)
+                            return turns[idx].anchorSeq
+                        }
+                        _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
+                            try core.rewindAgentRequest(
+                                req: FfiRewindAgentRequest(
+                                    hostId: scope.hostId,
+                                    agentId: scope.agentId,
+                                    toBeforeSeq: anchorSeq,
+                                    restoreFiles: true,
+                                    restorePaths: nil
+                                )
+                            )
+                        }
+                        await refreshAndReconcileHostDetail(hostId: scope.hostId, core: core)
+                        showToast(OrbitL10n.tr("Rewound conversation"), style: .success)
+                    } catch {
+                        rollbackDraftIfNeeded()
+                        showToast(error.localizedDescription, style: .error)
+                    }
+                    return
+
+                case "new_session":
+                    startNewSessionDraft()
+                    return
+
+                case "copy_last_reply":
+                    if let scope = existingScope {
+                        openCopyCodeBlocksSheet(hostId: scope.hostId, agentId: scope.agentId)
+                    } else {
+                        openCopyCodeBlocksSheet()
+                    }
+                    return
+
+                case "loop_action":
+                    guard let scope = existingScope else {
+                        rollbackDraftIfNeeded()
+                        showToast(OrbitL10n.tr("Start a conversation before scheduling /loop"), style: .warning)
+                        return
+                    }
+                    let sub = plan.subaction ?? "create"
+                    if sub == "create", let cron = plan.cronExpr, let loopPrompt = plan.loopPrompt {
+                        let label = plan.intervalLabel ?? cron
+                        await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
+                            core.createAgentHeartbeatSchedule(
+                                hostId: scope.hostId,
+                                agentId: scope.agentId,
+                                name: "Loop (\(label))",
+                                cronExpr: cron,
+                                prompt: loopPrompt,
+                                maxRuns: plan.maxRuns
+                            )
+                        }
+                        await refreshAndReconcileHostDetail(hostId: scope.hostId, core: core)
+                        showToast(OrbitL10n.fmt("Started loop (%@)", label), style: .success)
+                    } else if sub == "list" {
+                        openAutomations()
+                    } else {
+                        let loops = (hostDetail?.schedules ?? []).filter { sc in
+                            sc.targetAgentId == scope.agentId
+                        }
+                        await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
+                            for sc in loops {
+                                if sub == "pause" {
+                                    core.pauseSchedule(hostId: scope.hostId, scheduleId: sc.scheduleId)
+                                } else if sub == "resume" {
+                                    core.resumeSchedule(hostId: scope.hostId, scheduleId: sc.scheduleId)
+                                } else if sub == "stop" {
+                                    core.deleteSchedule(hostId: scope.hostId, scheduleId: sc.scheduleId)
+                                }
+                            }
+                        }
+                        await refreshAndReconcileHostDetail(hostId: scope.hostId, core: core)
+                        showToast(OrbitL10n.tr("Updated session loop"), style: .info)
+                    }
+                    return
+
+                case "monitor_action":
+                    guard let scope = existingScope else {
+                        rollbackDraftIfNeeded()
+                        showToast(OrbitL10n.tr("Start a conversation before arming /monitor"), style: .warning)
+                        return
+                    }
+                    let sub = plan.subaction ?? "create"
+                    do {
+                        if sub == "create", let dur = plan.durationSecs, let note = plan.monitorNote {
+                            _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
+                                try core.createTimer(
+                                    hostId: scope.hostId,
+                                    agentId: scope.agentId,
+                                    durationSeconds: dur,
+                                    prompt: note,
+                                    condition: .never
+                                )
+                            }
+                            await refreshAndReconcileHostDetail(hostId: scope.hostId, core: core)
+                            showToast(OrbitL10n.tr("Armed session monitor"), style: .success)
+                        } else {
+                            let timers = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
+                                try core.listConditionalTimers(
+                                    hostId: scope.hostId,
+                                    agentId: scope.agentId,
+                                    includeResolved: false
+                                )
+                            }
+                            for tm in timers {
+                                _ = try? await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
+                                    try core.cancelConditionalTimer(hostId: scope.hostId, timerId: tm.timerId)
+                                }
+                            }
+                            await refreshAndReconcileHostDetail(hostId: scope.hostId, core: core)
+                            showToast(OrbitL10n.tr("Canceled session monitor"), style: .info)
+                        }
+                    } catch {
+                        rollbackDraftIfNeeded()
+                        showToast(error.localizedDescription, style: .error)
+                    }
+                    return
+
+                case "open_panel":
+                    let hasInspector = (capturedInspectorScope ?? activeInspectorScope) != nil
+                    switch plan.panel ?? "settings" {
+                    case "diff":
+                        if hasInspector { toggleOrOpenInspectorTab(.review) }
+                    case "files":
+                        if hasInspector { openInspectorTab(.files) }
+                    case "browser":
+                        if hasInspector { openInspectorTab(.browser) }
+                    case "terminal":
+                        if hasInspector {
+                            openInspectorTab(.terminal)
+                            startTerminalInActiveWorkspace()
+                        }
+                    case "export":
+                        if let scope = existingScope {
+                            openExportTranscriptSheet(hostId: scope.hostId, agentId: scope.agentId)
+                        } else {
+                            openExportTranscriptSheet()
+                        }
+                    case "skills", "learn":
+                        requestedSettingsSection = .skills
+                        onOpenSettingsRequested?(.skills)
+                    case "mcp":
+                        requestedSettingsSection = .plugins
+                        onOpenSettingsRequested?(.plugins)
+                    case "doctor":
+                        requestedSettingsSection = .hosts
+                        onOpenSettingsRequested?(.hosts)
+                    case "context":
+                        requestedSettingsSection = .quotas
+                        onOpenSettingsRequested?(.quotas)
+                    case "schedule", "arena":
+                        openAutomations()
+                    default:
+                        requestedSettingsSection = .general
+                        onOpenSettingsRequested?(.general)
+                    }
+                    return
+
+                case "send_prompt":
+                    resolvedCommandInvocation = plan.commandInvocation
+                    effectiveModeOverride = plan.effectiveModeOverride
+                    forceQueueIfBusyNonPlan = plan.forceQueueIfBusyNonPlan
+                    resolvedLeadingCommand = plan.leadingCommand
+                    let inferredDir: FfiSlashDirective? = effectiveDirective?.ffiDirective ?? {
+                        switch plan.leadingCommand {
+                        case "/goal": return .goal
+                        case "/plan": return .plan
+                        case "/review": return .review
+                        default: return nil
+                        }
+                    }()
+                    composed = FfiComposedPrompt(
+                        wirePrompt: plan.wirePrompt,
+                        displayPrompt: plan.displayPrompt,
+                        badges: plan.badges,
+                        effectiveDirective: inferredDir,
+                        isCompact: false,
+                        isBtw: false,
+                        btwQuestion: nil,
+                        isFork: false,
+                        forkWorktree: false,
+                        forkBranch: nil,
+                        forkPrompt: nil,
+                        fastModeAction: nil,
+                        isEmpty: plan.wirePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            && plan.displayPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            && plan.badges.isEmpty
+                            && plan.commandInvocation == nil
+                    )
+
+                default:
+                    let composeReq = FfiComposePromptRequest(
+                        provider: targetProvider,
+                        rawText: rawText,
+                        explicitDirective: effectiveDirective?.ffiDirective,
+                        hostId: targetHostId,
+                        cwd: targetCwd.isEmpty ? nil : targetCwd,
+                        contexts: mapped.contexts,
+                        quotes: mapped.quotes,
+                        pastes: mapped.pastes
+                    )
+                    composed = await OrbitCoreExecutor.shared.run(lane: .userInteractive) {
+                        core.composePrompt(req: composeReq)
+                    }
+                    guard session != nil else { return }
+                }
+            } else {
+                let composeReq = FfiComposePromptRequest(
+                    provider: targetProvider,
+                    rawText: rawText,
+                    explicitDirective: effectiveDirective?.ffiDirective,
+                    hostId: targetHostId,
+                    cwd: targetCwd.isEmpty ? nil : targetCwd,
+                    contexts: mapped.contexts,
+                    quotes: mapped.quotes,
+                    pastes: mapped.pastes
+                )
+                // `core.composePrompt` is pure in-memory Rust (zero network/disk); run on `.userInteractive`
+                // so prompt dispatch never queues behind slow `.userInitiated` git/file RPCs.
+                composed = await OrbitCoreExecutor.shared.run(lane: .userInteractive) {
+                    core.composePrompt(req: composeReq)
+                }
+                guard session != nil else { return }
+            }
 
             if composed.isCompact {
-                guard let scope = capturedTarget.existingScope.map(resolvedCanonicalScope(for:)) else {
+                guard let scope = existingScope else {
                     rollbackDraftIfNeeded()
                     showToast(OrbitL10n.tr("Select a conversation to compact"), style: .warning)
                     return
@@ -448,7 +861,7 @@ extension OrbitMacAppStore {
                 if !q.isEmpty {
                     composer.recordSubmittedPrompt("/btw \(q)")
                     if let hid = targetHostId, !hid.isEmpty {
-                        let aid = capturedTarget.existingScope.map { resolvedCanonicalScope(for: $0).agentId } ?? ""
+                        let aid = existingScope?.agentId ?? ""
                         Task { @MainActor [weak self] in
                             await self?.askSideQuestionScoped(
                                 hostId: hid,
@@ -462,54 +875,73 @@ extension OrbitMacAppStore {
                 return
             }
             if composed.isFork {
-                guard let scope = capturedTarget.existingScope.map(resolvedCanonicalScope(for:)) else {
+                guard let scope = existingScope else {
                     rollbackDraftIfNeeded()
                     showToast(OrbitL10n.tr("Select a conversation to fork"), style: .warning)
                     return
                 }
-                forkScopedSession(scope: scope, upToSeq: nil, worktree: composed.forkWorktree, core: core)
+                forkScopedSession(
+                    scope: scope,
+                    upToSeq: nil,
+                    worktree: composed.forkWorktree,
+                    branch: composed.forkBranch,
+                    initialPrompt: composed.forkPrompt,
+                    core: core
+                )
                 return
             }
             if let fastAction = composed.fastModeAction {
                 applyFastModeSlashAction(fastAction, targetScope: capturedTarget)
                 return
             }
-            if composed.effectiveDirective == .goal {
-                let obj = composed.displayPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-                let goalPrepared = prepareStartGoalFromComposer(
-                    objective: obj,
-                    target: capturedTarget,
-                    core: core,
-                    draftAlreadyCleared: true
-                )
-                if case let .startGoal(scope, objective) = goalPrepared {
-                    await startAutonomousGoal(
-                        hostId: scope.hostId,
-                        agentId: scope.agentId,
-                        objective: objective,
-                        verifyCommand: nil,
-                        maxIterations: 25,
-                        maxDurationSecs: 3_600,
-                        criteria: [],
-                        replaceExisting: false
-                    )
+
+            var attachedServerSkillIds: [String] = []
+            var unmappedSkillSlugs: [String] = []
+            for slug in mapped.skillSlugs {
+                if supportsV2,
+                   let matched = managedSkills.first(where: {
+                       $0.enabled && !$0.isCommand && $0.slug.caseInsensitiveCompare(slug) == .orderedSame
+                   }) {
+                    if !attachedServerSkillIds.contains(matched.id) {
+                        attachedServerSkillIds.append(matched.id)
+                    }
                 } else {
-                    rollbackDraftIfNeeded()
+                    unmappedSkillSlugs.append(slug)
                 }
-                return
+            }
+            if !attachedServerSkillIds.isEmpty {
+                if var inv = resolvedCommandInvocation {
+                    for sid in attachedServerSkillIds where !inv.skillIds.contains(sid) {
+                        inv.skillIds.append(sid)
+                    }
+                    resolvedCommandInvocation = inv
+                } else {
+                    resolvedCommandInvocation = FfiSlashCommandInvocation(
+                        commandSkillId: nil,
+                        commandArgs: "",
+                        skillIds: attachedServerSkillIds,
+                        reviewScopeKind: nil,
+                        reviewScopeTarget: nil
+                    )
+                }
             }
 
-            let skillPrefix = mapped.skillSlugs.isEmpty
+            let skillPrefix = unmappedSkillSlugs.isEmpty
                 ? ""
-                : mapped.skillSlugs.map { "Use skill /\($0)." }.joined(separator: "\n")
+                : unmappedSkillSlugs.map { "Use skill /\($0)." }.joined(separator: "\n")
             let wirePrompt: String = {
                 if skillPrefix.isEmpty { return composed.wirePrompt }
                 return composed.wirePrompt.isEmpty ? skillPrefix : "\(skillPrefix)\n\n\(composed.wirePrompt)"
             }()
-            let finalBadges = composed.badges + mapped.skillBadges
+            var finalBadges = composed.badges
+            for sb in mapped.skillBadges {
+                if !finalBadges.contains(where: { $0.kind == sb.kind && $0.label.caseInsensitiveCompare(sb.label) == .orderedSame }) {
+                    finalBadges.append(sb)
+                }
+            }
             let displayPrompt = composed.displayPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
 
-            guard !composed.isEmpty || !skillPrefix.isEmpty || !finalBadges.isEmpty else {
+            guard !composed.isEmpty || !skillPrefix.isEmpty || !finalBadges.isEmpty || resolvedCommandInvocation != nil else {
                 rollbackDraftIfNeeded()
                 return
             }
@@ -528,7 +960,9 @@ extension OrbitMacAppStore {
                     wirePrompt: wirePrompt,
                     displayPrompt: displayPrompt.isEmpty ? nil : displayPrompt,
                     badges: finalBadges,
-                    effectiveDirective: effectiveDirective
+                    effectiveDirective: effectiveDirective,
+                    modeOverride: effectiveModeOverride,
+                    commandInvocation: resolvedCommandInvocation
                 )
                 if !created, session != nil {
                     rollbackDraftIfNeeded()
@@ -536,18 +970,42 @@ extension OrbitMacAppStore {
 
             case let .existingSession(scope, _, _, _, isBusy, isAwaitingDecision, isPersonalRouter, supportsServerQueue, deliveryBehavior):
                 let canonicalScope = resolvedCanonicalScope(for: scope)
+                if composed.effectiveDirective == .goal && (!supportsV2 || resolvedLeadingCommand != "/goal") {
+                    let goalObj = displayPrompt.isEmpty ? trimmed : displayPrompt
+                    if !goalObj.isEmpty {
+                        _ = await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
+                            try? core.startGoal(
+                                req: StartGoalRunRequest(
+                                    hostId: canonicalScope.hostId,
+                                    agentId: canonicalScope.agentId,
+                                    objective: goalObj,
+                                    criteria: [],
+                                    verifyCommand: nil,
+                                    maxIterations: nil,
+                                    maxDurationSecs: nil,
+                                    replaceExisting: false,
+                                    dispatchInitialPrompt: false
+                                )
+                            )
+                        }
+                    }
+                }
+                let effectiveSteerOverride: Bool? = (forceQueueIfBusyNonPlan && existingAgentCard?.mode != .plan)
+                    ? false
+                    : steerOverride
                 do {
                     _ = try await dispatchPromptToCapturedSession(
                         scope: canonicalScope,
                         prompt: wirePrompt,
                         displayPrompt: displayPrompt.isEmpty ? nil : displayPrompt,
                         badges: finalBadges,
+                        commandInvocation: resolvedCommandInvocation,
                         isBusy: isBusy,
                         isAwaitingDecision: isAwaitingDecision,
                         isPersonalRouter: isPersonalRouter,
                         supportsServerQueue: supportsServerQueue,
                         deliveryBehavior: deliveryBehavior,
-                        steerOverride: steerOverride,
+                        steerOverride: effectiveSteerOverride,
                         core: core
                     )
                 } catch {
@@ -598,6 +1056,7 @@ extension OrbitMacAppStore {
         prompt: String,
         displayPrompt: String?,
         badges: [FfiPromptBadge] = [],
+        commandInvocation: FfiSlashCommandInvocation? = nil,
         isBusy: Bool,
         isAwaitingDecision: Bool,
         isPersonalRouter: Bool,
@@ -631,6 +1090,7 @@ extension OrbitMacAppStore {
             prompt: prompt,
             displayPrompt: displayPrompt,
             badges: badges,
+            commandInvocation: commandInvocation,
             core: core
         )
     }
@@ -641,6 +1101,7 @@ extension OrbitMacAppStore {
         prompt: String,
         displayPrompt: String?,
         badges: [FfiPromptBadge] = [],
+        commandInvocation: FfiSlashCommandInvocation? = nil,
         steerOverride: Bool? = nil,
         core: OrbitMobileCore
     ) async throws -> OrbitMacComposerLogic.OrbitPromptDispatchMode {
@@ -652,6 +1113,7 @@ extension OrbitMacAppStore {
             prompt: prompt,
             displayPrompt: displayPrompt,
             badges: badges,
+            commandInvocation: commandInvocation,
             core: core
         )
     }
@@ -662,6 +1124,7 @@ extension OrbitMacAppStore {
         prompt: String,
         displayPrompt: String?,
         badges: [FfiPromptBadge],
+        commandInvocation: FfiSlashCommandInvocation? = nil,
         core: OrbitMobileCore
     ) async throws -> OrbitMacComposerLogic.OrbitPromptDispatchMode {
         switch mode {
@@ -692,7 +1155,8 @@ extension OrbitMacAppStore {
                         displayPrompt: displayPrompt,
                         badges: badges,
                         behavior: .steer,
-                        messageId: UUID().uuidString
+                        messageId: UUID().uuidString,
+                        commandInvocation: commandInvocation
                     )
                 )
             }
@@ -708,7 +1172,8 @@ extension OrbitMacAppStore {
                         displayPrompt: displayPrompt,
                         badges: badges,
                         behavior: .queue,
-                        messageId: UUID().uuidString
+                        messageId: UUID().uuidString,
+                        commandInvocation: commandInvocation
                     )
                 )
             }
@@ -790,7 +1255,7 @@ extension OrbitMacAppStore {
             }
             return .done
 
-        case "new":
+        case "new", "clear":
             clearSubmittedDraft(draftKey: draftKey, core: core)
             startNewSessionDraft()
             return .done
@@ -834,24 +1299,28 @@ extension OrbitMacAppStore {
             return .done
 
         case "fork":
+            if !arguments.isEmpty {
+                return nil
+            }
             guard let scope = target.existingScope.map(resolvedCanonicalScope(for:)) else {
                 showToast(OrbitL10n.tr("Select a conversation to fork"), style: .warning)
                 return .done
             }
             clearSubmittedDraft(draftKey: draftKey, core: core)
-            let wantsWorktree = arguments.lowercased().contains("worktree")
-            forkScopedSession(scope: scope, upToSeq: nil, worktree: wantsWorktree, core: core)
+            forkScopedSession(scope: scope, upToSeq: nil, worktree: false, core: core)
             return .done
 
         case "compact":
+            if !arguments.isEmpty {
+                return nil
+            }
             return prepareCompactCommand(target: target, core: core)
 
         case "plan":
             if arguments.isEmpty && richAttachments(forDraftKey: draftKey).isEmpty {
-                if composer.activeDraftKey == draftKey {
-                    composer.text = ""
-                    setComposerSlashDirective(.plan)
-                }
+                clearSubmittedDraft(draftKey: draftKey, core: core)
+                selectComposerMode(.plan)
+                showToast(OrbitL10n.fmt("Switched mode to %@", OrbitMacComposerLogic.permissionModeLabel(.plan)), style: .info)
                 return .done
             }
             return nil
@@ -865,6 +1334,8 @@ extension OrbitMacAppStore {
         scope: OrbitSessionScopeKey,
         upToSeq: UInt64?,
         worktree: Bool,
+        branch: String? = nil,
+        initialPrompt: String? = nil,
         core: OrbitMobileCore
     ) {
         let shouldSwitch = composer.activeDraftKey == OrbitComposerDomainStore.draftKey(
@@ -880,10 +1351,10 @@ extension OrbitMacAppStore {
                             sourceAgentId: scope.agentId,
                             upToSeq: upToSeq,
                             worktree: worktree,
-                            branch: nil,
+                            branch: branch,
                             baseRef: nil,
                             title: nil,
-                            initialPrompt: nil
+                            initialPrompt: initialPrompt
                         )
                     )
                 }
@@ -910,10 +1381,24 @@ extension OrbitMacAppStore {
         return .compact(scope: scope, core: core)
     }
 
-    private func runCompactCommand(scope: OrbitSessionScopeKey, core: OrbitMobileCore) async {
+    private func runCompactCommand(
+        scope: OrbitSessionScopeKey,
+        focus: String? = nil,
+        followUpPrompt: String? = nil,
+        core: OrbitMobileCore
+    ) async {
         do {
             try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try core.compactAgentContext(hostId: scope.hostId, agentId: scope.agentId)
+                if focus != nil || followUpPrompt != nil {
+                    try core.compactAgentContextWithOptions(
+                        hostId: scope.hostId,
+                        agentId: scope.agentId,
+                        focus: focus,
+                        followUpPrompt: followUpPrompt
+                    )
+                } else {
+                    try core.compactAgentContext(hostId: scope.hostId, agentId: scope.agentId)
+                }
             }
             showToast(OrbitL10n.tr("Compacting conversation context…"), style: .success)
         } catch {
@@ -960,7 +1445,9 @@ extension OrbitMacAppStore {
         wirePrompt: String,
         displayPrompt: String?,
         badges: [FfiPromptBadge],
-        effectiveDirective: OrbitSlashDirectiveKind?
+        effectiveDirective: OrbitSlashDirectiveKind?,
+        modeOverride: FfiSessionMode? = nil,
+        commandInvocation: FfiSlashCommandInvocation? = nil
     ) async -> Bool {
         guard let hostId = snapshot.hostId, !hostId.isEmpty else {
             showToast(OrbitL10n.tr("Connect or pair a host first"), style: .warning)
@@ -1005,7 +1492,7 @@ extension OrbitMacAppStore {
             model: snapshot.model,
             effort: snapshot.effort,
             fastMode: snapshot.fastMode,
-            mode: snapshot.mode,
+            mode: modeOverride ?? snapshot.mode,
             initialPrompt: wirePrompt,
             initialDisplayPrompt: displayPrompt,
             initialBadges: badges,
@@ -1013,7 +1500,8 @@ extension OrbitMacAppStore {
             workspaceId: snapshot.workspaceId,
             handle: nil,
             autoCluster: nil,
-            accountSlotId: snapshot.accountSlotId
+            accountSlotId: snapshot.accountSlotId,
+            commandInvocation: commandInvocation
         )
 
         let createdAgentId: String = await OrbitCoreExecutor.shared.run(lane: .userInitiated) {

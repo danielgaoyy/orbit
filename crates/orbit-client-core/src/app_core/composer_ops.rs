@@ -104,6 +104,9 @@ impl OrbitAppCore {
             && let Some(h) = guard.get(hid)
         {
             req.supports_command_kernel_v2 |= h.supports_command_kernel_v2;
+            if req.managed_skills.is_empty() && !h.managed_skills.is_empty() {
+                req.managed_skills = h.managed_skills.clone();
+            }
         }
         crate::composer::query_slash_commands(&req)
     }
@@ -117,6 +120,9 @@ impl OrbitAppCore {
             && let Some(h) = guard.get(hid)
         {
             req.supports_command_kernel_v2 |= h.supports_command_kernel_v2;
+            if req.managed_skills.is_empty() && !h.managed_skills.is_empty() {
+                req.managed_skills = h.managed_skills.clone();
+            }
         }
         let fallback_diff = std::cell::LazyCell::new(|| {
             let hid = req.host_id.as_deref().filter(|id| !id.is_empty())?;

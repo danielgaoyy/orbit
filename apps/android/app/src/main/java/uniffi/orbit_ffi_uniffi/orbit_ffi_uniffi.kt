@@ -821,6 +821,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_create_agent_full(
     ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_create_agent_heartbeat_schedule(
+    ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_create_mission_workspace(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_create_schedule(
@@ -1493,6 +1495,8 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_create_agent_full(`ptr`: Long,`hostId`: RustBuffer.ByValue,`cwd`: RustBuffer.ByValue,`extraDirs`: RustBuffer.ByValue,`provider`: RustBuffer.ByValue,`acpAgentId`: RustBuffer.ByValue,`model`: RustBuffer.ByValue,`effort`: RustBuffer.ByValue,`mode`: RustBuffer.ByValue,`initialPrompt`: RustBuffer.ByValue,`initialDisplayPrompt`: RustBuffer.ByValue,`initialBadges`: RustBuffer.ByValue,`worktreeBranch`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_create_agent_heartbeat_schedule(`ptr`: Long,`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,`name`: RustBuffer.ByValue,`cronExpr`: RustBuffer.ByValue,`prompt`: RustBuffer.ByValue,`maxRuns`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_create_mission_workspace(`ptr`: Long,`hostId`: RustBuffer.ByValue,`sourceCwd`: RustBuffer.ByValue,`title`: RustBuffer.ByValue,`missionGoal`: RustBuffer.ByValue,`useWorktree`: Byte,`worktreeBranch`: RustBuffer.ByValue,`baseRef`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_create_schedule(`ptr`: Long,`req`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -2326,6 +2330,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_create_agent_full() and 0xFFFF) != 51070) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_create_agent_heartbeat_schedule() and 0xFFFF) != 45232) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_create_mission_workspace() and 0xFFFF) != 39628) {
@@ -4121,6 +4128,8 @@ public interface OrbitMobileCoreInterface {
     
     fun `createAgentFull`(`hostId`: kotlin.String, `cwd`: kotlin.String, `extraDirs`: List<kotlin.String>, `provider`: FfiProviderKind, `acpAgentId`: kotlin.String?, `model`: kotlin.String?, `effort`: FfiReasoningEffort?, `mode`: FfiSessionMode, `initialPrompt`: kotlin.String, `initialDisplayPrompt`: kotlin.String?, `initialBadges`: List<FfiPromptBadge>, `worktreeBranch`: kotlin.String?): kotlin.String
     
+    fun `createAgentHeartbeatSchedule`(`hostId`: kotlin.String, `agentId`: kotlin.String, `name`: kotlin.String, `cronExpr`: kotlin.String, `prompt`: kotlin.String, `maxRuns`: kotlin.UInt?)
+    
     fun `createMissionWorkspace`(`hostId`: kotlin.String, `sourceCwd`: kotlin.String, `title`: kotlin.String, `missionGoal`: kotlin.String?, `useWorktree`: kotlin.Boolean, `worktreeBranch`: kotlin.String?, `baseRef`: kotlin.String?)
     
     fun `createSchedule`(`req`: FfiCreateScheduleRequest)
@@ -5374,6 +5383,24 @@ open class OrbitMobileCore: Disposable, AutoCloseable, OrbitMobileCoreInterface
     }
     )
     }
+    
+
+    override fun `createAgentHeartbeatSchedule`(`hostId`: kotlin.String, `agentId`: kotlin.String, `name`: kotlin.String, `cronExpr`: kotlin.String, `prompt`: kotlin.String, `maxRuns`: kotlin.UInt?)
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_create_agent_heartbeat_schedule(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterString.lower(`agentId`),
+        FfiConverterString.lower(`name`),
+        FfiConverterString.lower(`cronExpr`),
+        FfiConverterString.lower(`prompt`),
+        FfiConverterOptionalUInt.lower(`maxRuns`),_status)
+}
+    }
+    
     
 
     override fun `createMissionWorkspace`(`hostId`: kotlin.String, `sourceCwd`: kotlin.String, `title`: kotlin.String, `missionGoal`: kotlin.String?, `useWorktree`: kotlin.Boolean, `worktreeBranch`: kotlin.String?, `baseRef`: kotlin.String?)
@@ -16590,6 +16617,8 @@ data class FfiHostDetail (
     val `providerReadinessJson`: kotlin.String? = null 
     , 
     val `cliInstallJobsJson`: kotlin.String? = null 
+    , 
+    val `managedSkills`: List<FfiManagedSkillRecord> = listOf() 
     
 ){
     
@@ -16638,6 +16667,7 @@ public object FfiConverterTypeFfiHostDetail: FfiConverterRustBuffer<FfiHostDetai
             FfiConverterOptionalTypeFfiAccountSlotsSnapshot.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterOptionalString.read(buf),
+            FfiConverterSequenceTypeFfiManagedSkillRecord.read(buf),
         )
     }
 
@@ -16673,7 +16703,8 @@ public object FfiConverterTypeFfiHostDetail: FfiConverterRustBuffer<FfiHostDetai
             FfiConverterOptionalString.allocationSize(value.`accountSlotsSnapshotJson`) +
             FfiConverterOptionalTypeFfiAccountSlotsSnapshot.allocationSize(value.`accountSlotsSnapshot`) +
             FfiConverterOptionalString.allocationSize(value.`providerReadinessJson`) +
-            FfiConverterOptionalString.allocationSize(value.`cliInstallJobsJson`)
+            FfiConverterOptionalString.allocationSize(value.`cliInstallJobsJson`) +
+            FfiConverterSequenceTypeFfiManagedSkillRecord.allocationSize(value.`managedSkills`)
     )
 
     override fun write(value: FfiHostDetail, buf: ByteBuffer) {
@@ -16709,6 +16740,7 @@ public object FfiConverterTypeFfiHostDetail: FfiConverterRustBuffer<FfiHostDetai
             FfiConverterOptionalTypeFfiAccountSlotsSnapshot.write(value.`accountSlotsSnapshot`, buf)
             FfiConverterOptionalString.write(value.`providerReadinessJson`, buf)
             FfiConverterOptionalString.write(value.`cliInstallJobsJson`, buf)
+            FfiConverterSequenceTypeFfiManagedSkillRecord.write(value.`managedSkills`, buf)
     }
 }
 

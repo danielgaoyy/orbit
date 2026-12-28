@@ -28,7 +28,9 @@ import {
 } from "@/components/composer/composer-constants";
 import { ComposerDirectiveToken } from "@/components/composer/composer-directive-token";
 import {
+  type AnySlashCommandItem,
   isComposerInlineDirective,
+  isSlashCommandDescriptor,
   resolveComposerSubmission,
   filterSlashCommands,
   isSlashCommandSessionRequired,
@@ -618,6 +620,8 @@ export const OmniComposer = memo(function OmniComposer({
   }), [hasDraftText, indent]);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [menuHighlightIdx, setMenuHighlightIdx] = useState<number>(0);
+  const [slashMoreExpanded, setSlashMoreExpanded] = useState<boolean>(false);
+  const [kernelSlashCommands, setKernelSlashCommands] = useState<AnySlashCommandItem[]>([]);
   const [dismissedToken, setDismissedToken] = useState<string | null>(null);
   const [historyCursor, setHistoryCursor] = useState<number | null>(null);
   const [rankedMentions, setRankedMentions] = useState<MentionCandidateView[]>(EMPTY_MENTIONS);
@@ -651,6 +655,74 @@ export const OmniComposer = memo(function OmniComposer({
 
   const rawActiveMode: SessionMode = !isDraft && activeAgentMode ? activeAgentMode : draftMode;
   const activeMode: SessionMode = normalizePermissionMode(rawActiveMode);
+  const supportsCommandKernelV2 = useOrbitSelector((s) =>
+    s.selectedHostId ? Boolean(s.hostDetails[s.selectedHostId]?.host.supports_command_kernel_v2) : true,
+  );
+  const hasActiveGoalOnSession = useOrbitSelector((s) => {
+    if (s.isDraftNewSession || !s.selectedHostId || !s.selectedAgentId) return false;
+    const goals = s.hostDetails[s.selectedHostId]?.goal_runs ?? [];
+    return goals.some(
+      (g) =>
+        g.agent_id === s.selectedAgentId &&
+        (g.status === "running" || g.status === "verifying" || g.status === "paused"),
+    );
+  });
+  const activeLoopCountOnSession = useOrbitSelector((s) => {
+    if (s.isDraftNewSession || !s.selectedHostId || !s.selectedAgentId) return 0;
+    const schedules = s.hostDetails[s.selectedHostId]?.schedules ?? [];
+    let count = 0;
+    for (const sc of schedules) {
+      if (
+        sc.kind === "heartbeat" &&
+        sc.target.type === "existing_agent" &&
+        sc.target.agent_id === s.selectedAgentId &&
+        (sc.status === "active" || sc.status === "paused")
+      ) {
+        count += 1;
+      }
+    }
+    return count;
+  });
+
+  useEffect(() => {
+    let cancelled = false;
+    void orbitIpc
+      .querySlashCommands({
+        host_id: selectedHostId ?? null,
+        query: "",
+        platform: "desktop",
+        is_draft_session: isDraft || !hasCurrentAgent,
+        provider: effectiveProvider,
+        model: effectiveModelId,
+        active_mode: rawActiveMode,
+        fast_mode_enabled: fastModeActive,
+        has_active_goal: hasActiveGoalOnSession,
+        active_loop_count: activeLoopCountOnSession,
+        supports_command_kernel_v2: supportsCommandKernelV2,
+        managed_skills: [...managedSkills],
+      })
+      .then((items) => {
+        if (!cancelled && items.length > 0) {
+          setKernelSlashCommands(items);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    selectedHostId,
+    isDraft,
+    hasCurrentAgent,
+    effectiveProvider,
+    effectiveModelId,
+    rawActiveMode,
+    fastModeActive,
+    hasActiveGoalOnSession,
+    activeLoopCountOnSession,
+    supportsCommandKernelV2,
+    managedSkills,
+  ]);
 
   // Warm path-scoped rules lazily after cold boot settles.
   useEffect(() => {
@@ -749,14 +821,23 @@ export const OmniComposer = memo(function OmniComposer({
     });
   }, []);
 
-  const availableSlashCommands = useMemo(() => {
+  const availableSlashCommands = useMemo<AnySlashCommandItem[]>(() => {
     const hasSession = !isDraft && hasCurrentAgent;
-    return effectiveSlashCommands.filter((cmd) => {
+    const source: readonly AnySlashCommandItem[] =
+      kernelSlashCommands.length > 0 ? kernelSlashCommands : effectiveSlashCommands;
+    return source.filter((cmd) => {
       if (!hasSession && isSlashCommandSessionRequired(cmd)) return false;
       if (cmd.id === "fast" && !fastModeSupported && !fastModeActive) return false;
       return true;
     });
-  }, [effectiveSlashCommands, isDraft, hasCurrentAgent, fastModeSupported, fastModeActive]);
+  }, [
+    kernelSlashCommands,
+    effectiveSlashCommands,
+    isDraft,
+    hasCurrentAgent,
+    fastModeSupported,
+    fastModeActive,
+  ]);
 
   const cursorOffset = cursor.text === draftText ? cursor.offset : 0;
   const triggerKind = useMemo(() => detectActiveTriggerKind(draftText, cursorOffset), [draftText, cursorOffset]);
@@ -766,12 +847,46 @@ export const OmniComposer = memo(function OmniComposer({
     const query = draftText.slice(slashIndex + 1, cursorOffset);
     const tokenKey = `slash:${slashIndex}:${query}`;
     if (dismissedToken === tokenKey) return null;
-    // An explicitly typed /goal still gives the session-required feedback in draft mode.
-    const commands = query.toLowerCase() === "goal" ? effectiveSlashCommands : availableSlashCommands;
-    const items = filterSlashCommands(commands, query, t);
-    if (items.length === 0) return null;
-    return { slashIndex, endIndex: cursorOffset, query, tokenKey, items };
-  }, [slashDirective, triggerKind, draftText, cursorOffset, dismissedToken, availableSlashCommands, effectiveSlashCommands, t]);
+    const allRanked = filterSlashCommands(availableSlashCommands, query, t);
+    if (allRanked.length === 0) return null;
+    const isUnfiltered = query.trim().length === 0;
+    const hasTiers = isUnfiltered && allRanked.some((c) => isSlashCommandDescriptor(c));
+    if (hasTiers) {
+      const primaryItems = allRanked.filter(
+        (c) => !isSlashCommandDescriptor(c) || c.tier === "primary",
+      );
+      const moreCount = Math.max(0, allRanked.length - primaryItems.length);
+      const items = slashMoreExpanded || moreCount === 0 ? allRanked : primaryItems;
+      const navCount = !slashMoreExpanded && moreCount > 0 ? items.length + 1 : items.length;
+      return {
+        slashIndex,
+        endIndex: cursorOffset,
+        query,
+        tokenKey,
+        items,
+        moreCount,
+        navCount,
+      };
+    }
+    return {
+      slashIndex,
+      endIndex: cursorOffset,
+      query,
+      tokenKey,
+      items: allRanked,
+      moreCount: 0,
+      navCount: allRanked.length,
+    };
+  }, [
+    slashDirective,
+    triggerKind,
+    draftText,
+    cursorOffset,
+    dismissedToken,
+    availableSlashCommands,
+    slashMoreExpanded,
+    t,
+  ]);
 
   const mentionTrigger = useMemo(() => {
     if (triggerKind !== "mention") return null;
@@ -791,7 +906,10 @@ export const OmniComposer = memo(function OmniComposer({
 
   const hasSlashTrigger = triggerKind === "slash";
   useEffect(() => {
-    if (!hasSlashTrigger) return;
+    if (!hasSlashTrigger) {
+      setSlashMoreExpanded(false);
+      return;
+    }
     if (slashCommands.length === 0) {
       void orbitActions.ensureSlashCommandsLoaded();
     }
@@ -1006,7 +1124,7 @@ export const OmniComposer = memo(function OmniComposer({
   );
 
   const executeSlashCommand = (
-    cmd: SlashCommandView,
+    cmd: AnySlashCommandItem,
     commitSource: "enter" | "tab" | "space" | "click" = "click",
   ) => {
     const joined = slashTrigger
@@ -1068,6 +1186,31 @@ export const OmniComposer = memo(function OmniComposer({
       return;
     }
 
+    const insertTextIntoDraft = (prefix: string) => {
+      const cleanPrefix = prefix.trim();
+      const nextText = stripped ? `${cleanPrefix} ${stripped}` : `${cleanPrefix} `;
+      orbitActions.setComposerDraft(nextText);
+      setCursorOffset(nextText.length, nextText);
+      setDismissedToken(null);
+      setMenuHighlightIdx(0);
+      requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(nextText.length, nextText.length);
+        }
+      });
+    };
+
+    const submitLiteralSlashNow = (slashExpr: string) => {
+      setDismissedToken(null);
+      setMenuHighlightIdx(0);
+      orbitActions.setSlashDirective(null);
+      orbitActions.setComposerDraft(slashExpr);
+      setCursorOffset(slashExpr.length, slashExpr);
+      void orbitActions.submitComposer();
+    };
+
     orbitActions.setComposerDraft(stripped);
     setCursorOffset(joined.cursor, joined.text);
     setDismissedToken(null);
@@ -1088,14 +1231,59 @@ export const OmniComposer = memo(function OmniComposer({
       else orbitActions.showToast(t("composer.toastSessionRequiredCompact"));
     } else if (isComposerInlineDirective(cmd.id)) {
       orbitActions.setSlashDirective(cmd.id);
-    } else if (cmd.id === "fork") {
+    } else if (
+      cmd.id === "fork" ||
+      cmd.id === "loop" ||
+      cmd.id === "monitor" ||
+      cmd.id === "compact-and"
+    ) {
       if (!hasSession) {
-        orbitActions.showToast(t("composer.toastSessionRequiredFork"));
+        const toastKey =
+          cmd.id === "fork"
+            ? "composer.toastSessionRequiredFork"
+            : cmd.id === "loop"
+              ? "composer.toastSessionRequiredLoop"
+              : cmd.id === "monitor"
+                ? "composer.toastSessionRequiredMonitor"
+                : "composer.toastSessionRequiredCompact";
+        orbitActions.showToast(t(toastKey));
         return;
       }
-      const nextText = stripped ? `/fork ${stripped}` : "/fork ";
-      orbitActions.setComposerDraft(nextText);
-      setCursorOffset(nextText.length, nextText);
+      insertTextIntoDraft(cmd.command);
+      return;
+    } else if (
+      cmd.id === "grill-me" ||
+      cmd.id === "init" ||
+      cmd.id === "mode" ||
+      cmd.id === "model" ||
+      cmd.id === "effort" ||
+      cmd.id === "arena" ||
+      cmd.id.startsWith("cmd:") ||
+      cmd.id.startsWith("mcp:") ||
+      cmd.id.startsWith("provider:")
+    ) {
+      if ((cmd.id === "init" || cmd.id === "grill-me") && (commitSource === "enter" || commitSource === "click") && !trimmedRest) {
+        submitLiteralSlashNow(cmd.command);
+        return;
+      }
+      insertTextIntoDraft(cmd.command);
+      return;
+    } else if (cmd.id === "rewind") {
+      if (!hasSession) {
+        orbitActions.showToast(t("composer.toastSessionRequiredRewind"));
+        return;
+      }
+      if (commitSource === "tab" || commitSource === "space") {
+        insertTextIntoDraft("/rewind");
+      } else {
+        submitLiteralSlashNow(trimmedRest ? `/rewind ${trimmedRest}` : "/rewind");
+      }
+      return;
+    } else if (cmd.id === "clear") {
+      orbitActions.setSlashDirective(null);
+      orbitActions.setComposerDraft("");
+      orbitActions.startNewThreadDraft();
+      return;
     } else if (cmd.id === "export" || cmd.id === "copy") {
       if (hasSession && selectedHostId && selectedAgentId) {
         if (cmd.id === "export") orbitActions.openExportDialog(selectedHostId, selectedAgentId);
@@ -1107,10 +1295,29 @@ export const OmniComposer = memo(function OmniComposer({
       }
       return;
     } else if (cmd.id === "files" || cmd.id === "browser" || cmd.id === "terminal" || cmd.id === "settings") {
+      if ((cmd.id === "browser" || cmd.id === "terminal") && (commitSource === "tab" || commitSource === "space")) {
+        insertTextIntoDraft(cmd.command);
+        return;
+      }
       if (cmd.id === "files") orbitActions.openFilesExplorerTab();
       else if (cmd.id === "browser") orbitActions.openBrowserTab();
       else if (cmd.id === "terminal") orbitActions.toggleTerminalTab();
       else orbitActions.openSettings();
+      return;
+    } else if (cmd.id === "skills" || cmd.id === "learn") {
+      orbitActions.openSettings("skills");
+      return;
+    } else if (cmd.id === "mcp") {
+      orbitActions.openSettings("mcp");
+      return;
+    } else if (cmd.id === "doctor") {
+      orbitActions.openSettings("data_diagnostics");
+      return;
+    } else if (cmd.id === "schedule") {
+      orbitActions.openAutomations();
+      return;
+    } else if (cmd.id === "context") {
+      orbitActions.openSettings("usage");
       return;
     } else if (cmd.id === "diff") {
       orbitActions.toggleReviewTab();
@@ -1118,18 +1325,6 @@ export const OmniComposer = memo(function OmniComposer({
       orbitActions.toggleActiveFastMode();
     } else if (cmd.id === "new") {
       orbitActions.startNewThreadDraft();
-    } else if (cmd.id.startsWith("cmd:")) {
-      const nextText = stripped ? `${cmd.command} ${stripped}` : `${cmd.command} `;
-      orbitActions.setComposerDraft(nextText);
-      setCursorOffset(nextText.length, nextText);
-      requestAnimationFrame(() => {
-        const el = textareaRef.current;
-        if (el) {
-          el.focus();
-          el.setSelectionRange(nextText.length, nextText.length);
-        }
-      });
-      return;
     } else if (cmd.id.startsWith("skill:")) {
       const slug = cmd.id.slice("skill:".length);
       orbitActions.addContextMention({
@@ -1545,9 +1740,14 @@ export const OmniComposer = memo(function OmniComposer({
         }
       }
       if (
-        handlePopupMenuNav(slashTrigger.items.length, slashTrigger.tokenKey, (idx, key) =>
-          executeSlashCommand(slashTrigger.items[idx], key === "Enter" ? "enter" : "tab"),
-        )
+        handlePopupMenuNav(slashTrigger.navCount, slashTrigger.tokenKey, (idx, key) => {
+          if (idx >= slashTrigger.items.length) {
+            setSlashMoreExpanded(true);
+            setMenuHighlightIdx(slashTrigger.items.length);
+            return;
+          }
+          executeSlashCommand(slashTrigger.items[idx], key === "Enter" ? "enter" : "tab");
+        })
       ) {
         return;
       }
@@ -2120,7 +2320,7 @@ export const OmniComposer = memo(function OmniComposer({
       ? MENTION_MENU_LISTBOX_ID
       : undefined;
   const activeDescendantId = slashTrigger
-    ? slashOptionId(Math.min(menuHighlightIdx, slashTrigger.items.length - 1))
+    ? slashOptionId(Math.min(menuHighlightIdx, slashTrigger.navCount - 1))
     : showMentionMenu && combinedMentions.length > 0
       ? mentionOptionId(Math.min(menuHighlightIdx, combinedMentions.length - 1))
       : undefined;
@@ -2196,9 +2396,18 @@ export const OmniComposer = memo(function OmniComposer({
               <LazySlashCommandMenu
                 items={slashTrigger.items}
                 query={slashTrigger.query}
-                activeIndex={Math.min(menuHighlightIdx, slashTrigger.items.length - 1)}
+                activeIndex={Math.min(menuHighlightIdx, slashTrigger.navCount - 1)}
                 activeMode={rawActiveMode}
                 fastModeActive={fastModeActive}
+                moreCount={slashTrigger.moreCount}
+                moreExpanded={slashMoreExpanded}
+                onToggleMore={() => {
+                  setSlashMoreExpanded((prev) => {
+                    const next = !prev;
+                    if (!next) setMenuHighlightIdx(0);
+                    return next;
+                  });
+                }}
                 onHoverIndex={setMenuHighlightIdx}
                 onSelect={(cmd) => executeSlashCommand(cmd, "click")}
               />

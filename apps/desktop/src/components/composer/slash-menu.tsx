@@ -1,16 +1,18 @@
 import { useEffect, useMemo, useRef } from "react";
-import { Check } from "lucide-react";
+import { Check, ChevronDown, ChevronUp } from "lucide-react";
 import { useI18n } from "@/lib/i18n";
 import { modSymbol } from "@/lib/keybindings";
-import type { SessionMode, SlashCommandView } from "@/lib/orbit-ipc";
+import type { SessionMode } from "@/lib/orbit-ipc";
 import { resolveSlashCommandIcon } from "@/lib/slash-command-icon";
 import {
   SLASH_GROUP_LABEL_KEY,
   filterSlashCommands,
+  isSlashCommandDescriptor,
   isSlashCommandSessionRequired,
   isSlashPermissionModeSelected,
   resolveSlashCommandGroup,
   resolveSlashDescription,
+  type AnySlashCommandItem,
   type SlashCommandGroupId,
 } from "@/lib/slash-commands";
 import { ShortcutKbd } from "@/components/ui/overlays";
@@ -23,6 +25,7 @@ export {
   resolveSlashCommandGroup,
   resolveSlashCommandIcon,
   resolveSlashDescription,
+  type AnySlashCommandItem,
   type SlashCommandGroupId,
 };
 
@@ -33,13 +36,16 @@ export function slashOptionId(index: number): string {
 }
 
 interface SlashCommandMenuProps {
-  items: SlashCommandView[];
+  items: AnySlashCommandItem[];
   query: string;
   activeIndex: number;
   activeMode?: SessionMode;
   fastModeActive?: boolean;
+  moreCount?: number;
+  moreExpanded?: boolean;
+  onToggleMore?: () => void;
   onHoverIndex: (index: number) => void;
-  onSelect: (item: SlashCommandView) => void;
+  onSelect: (item: AnySlashCommandItem) => void;
 }
 
 export function SlashCommandMenu({
@@ -48,6 +54,9 @@ export function SlashCommandMenu({
   activeIndex,
   activeMode,
   fastModeActive = false,
+  moreCount = 0,
+  moreExpanded = false,
+  onToggleMore,
   onHoverIndex,
   onSelect,
 }: SlashCommandMenuProps) {
@@ -55,6 +64,9 @@ export function SlashCommandMenu({
   const listRef = useRef<HTMLDivElement | null>(null);
   const mod = modSymbol();
   const isUnfiltered = query.trim().length === 0;
+  const showMoreRow = isUnfiltered && Boolean(onToggleMore) && moreCount > 0 && !moreExpanded;
+  const showCollapseRow = isUnfiltered && Boolean(onToggleMore) && moreCount > 0 && moreExpanded;
+  const moreRowIdx = items.length;
 
   useEffect(() => {
     const container = listRef.current;
@@ -64,20 +76,40 @@ export function SlashCommandMenu({
   }, [activeIndex]);
 
   const groupStartIndices = useMemo(() => {
-    const map = new Map<number, SlashCommandGroupId>();
+    const map = new Map<number, SlashCommandGroupId | "primary">();
     if (!isUnfiltered) return map;
-    let prev: SlashCommandGroupId | null = null;
+    const hasTiers = items.some((c) => isSlashCommandDescriptor(c));
+    let prev: SlashCommandGroupId | "primary" | null = null;
     for (let i = 0; i < items.length; i += 1) {
-      const g = resolveSlashCommandGroup(items[i]);
+      const item = items[i];
+      const g: SlashCommandGroupId | "primary" =
+        hasTiers && isSlashCommandDescriptor(item) && item.tier === "primary"
+          ? "primary"
+          : resolveSlashCommandGroup(item);
       if (g !== prev) {
-        map.set(i, g);
+        // Omit header on Top-10 primary tier when secondary commands are collapsed for cleaner scan
+        if (!(g === "primary" && !moreExpanded && hasTiers)) {
+          map.set(i, g);
+        }
         prev = g;
       }
     }
     return map;
-  }, [items, isUnfiltered]);
+  }, [items, isUnfiltered, moreExpanded]);
 
   if (items.length === 0) return null;
+
+  const resolveBadgeLabel = (cmd: AnySlashCommandItem): string | null => {
+    if (isSlashCommandDescriptor(cmd)) {
+      if (cmd.source === "custom_command") return t("composer.slashBadgeCommand");
+      if (cmd.source === "skill") return t("composer.slashBadgeSkill");
+      if (cmd.source === "mcp_prompt") return cmd.source_badge || t("composer.slashBadgeMcp");
+      if (cmd.source === "provider") return cmd.source_badge || t("composer.slashBadgeProvider");
+    }
+    if (cmd.icon_key === "command") return t("composer.slashBadgeCommand");
+    if (cmd.icon_key === "skill") return t("composer.slashBadgeSkill");
+    return null;
+  };
 
   return (
     <div
@@ -95,6 +127,8 @@ export function SlashCommandMenu({
           const localizedDesc = resolveSlashDescription(cmd, t);
           const modeActive = isSlashPermissionModeSelected(cmd.id, activeMode);
           const isFastCmd = cmd.id === "fast";
+          const argHint = "argument_hint" in cmd ? cmd.argument_hint : null;
+          const badgeLabel = shortcut ? null : resolveBadgeLabel(cmd);
 
           return (
             <div key={cmd.id}>
@@ -105,7 +139,9 @@ export function SlashCommandMenu({
                     idx > 0 && "border-border-subtle mt-1 border-t pt-2",
                   )}
                 >
-                  {t(SLASH_GROUP_LABEL_KEY[groupHeader])}
+                  {groupHeader === "primary"
+                    ? t("composer.slashGroupPrimary")
+                    : t(SLASH_GROUP_LABEL_KEY[groupHeader])}
                 </div>
               )}
               <button
@@ -114,7 +150,7 @@ export function SlashCommandMenu({
                 aria-selected={active}
                 type="button"
                 data-slash-idx={idx}
-                title={[cmd.command, cmd.argument_hint, localizedDesc].filter(Boolean).join(" — ")}
+                title={[cmd.command, argHint, localizedDesc].filter(Boolean).join(" — ")}
                 onMouseEnter={() => onHoverIndex(idx)}
                 onMouseDown={(e) => {
                   // Keep focus inside composer textarea
@@ -139,14 +175,14 @@ export function SlashCommandMenu({
                     <span
                       className={cn(
                         "text-ink-primary min-w-0 truncate font-mono text-[13px] font-medium",
-                        cmd.argument_hint || localizedDesc ? "max-w-[55%] shrink-0" : "flex-1",
+                        argHint || localizedDesc ? "max-w-[55%] shrink-0" : "flex-1",
                       )}
                     >
                       {cmd.command}
                     </span>
-                    {cmd.argument_hint && (
+                    {argHint && (
                       <span className="text-ink-faint min-w-0 max-w-[30%] shrink-0 truncate font-mono text-[11px]">
-                        {cmd.argument_hint}
+                        {argHint}
                       </span>
                     )}
                     {localizedDesc && (
@@ -169,13 +205,9 @@ export function SlashCommandMenu({
                   )}
                   {shortcut ? (
                     <ShortcutKbd keys={shortcut} className="shrink-0" />
-                  ) : cmd.icon_key === "command" ? (
+                  ) : badgeLabel ? (
                     <span className="bg-surface-recessed text-ink-muted shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium">
-                      {t("composer.slashBadgeCommand")}
-                    </span>
-                  ) : cmd.icon_key === "skill" ? (
-                    <span className="bg-surface-recessed text-ink-muted shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium">
-                      {t("composer.slashBadgeSkill")}
+                      {badgeLabel}
                     </span>
                   ) : null}
                 </div>
@@ -183,6 +215,48 @@ export function SlashCommandMenu({
             </div>
           );
         })}
+
+        {showMoreRow && (
+          <div className="border-border-subtle mt-1 border-t pt-1">
+            <button
+              id={slashOptionId(moreRowIdx)}
+              role="option"
+              aria-selected={activeIndex === moreRowIdx}
+              type="button"
+              data-slash-idx={moreRowIdx}
+              onMouseEnter={() => onHoverIndex(moreRowIdx)}
+              onMouseDown={(e) => {
+                e.preventDefault();
+                onToggleMore?.();
+              }}
+              className={cn(
+                "flex w-full cursor-pointer items-center justify-between gap-2 rounded-[9px] px-2.5 py-1.5 text-left text-[12px] font-medium transition-colors duration-110",
+                activeIndex === moreRowIdx
+                  ? "bg-accent text-ink-primary"
+                  : "text-ink-muted hover:bg-accent/60 hover:text-ink-primary",
+              )}
+            >
+              <span>{t("composer.slashMoreCommands", { count: moreCount })}</span>
+              <ChevronDown className="size-3.5 shrink-0" />
+            </button>
+          </div>
+        )}
+
+        {showCollapseRow && (
+          <div className="border-border-subtle mt-1 border-t pt-1">
+            <button
+              type="button"
+              onMouseDown={(e) => {
+                e.preventDefault();
+                onToggleMore?.();
+              }}
+              className="text-ink-muted hover:bg-accent/60 hover:text-ink-primary flex w-full cursor-pointer items-center justify-between gap-2 rounded-[9px] px-2.5 py-1.5 text-left text-[12px] font-medium transition-colors duration-110"
+            >
+              <span>{t("composer.slashFewerCommands")}</span>
+              <ChevronUp className="size-3.5 shrink-0" />
+            </button>
+          </div>
+        )}
       </ScrollArea>
     </div>
   );

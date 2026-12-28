@@ -551,31 +551,25 @@ fn ohos_facade_mark_agent_read_clears_only_target_conversation() {
         None
     };
 
-    let before = facade
-        .fleet_sidebar_json(
-            Some("recent"),
-            Some("all"),
-            None,
-            Some("host_ohos_read"),
-            None,
-            Some("/repo/orbit"),
-        )
-        .expect("sidebar before");
+    let sidebar = || {
+        facade
+            .fleet_sidebar_json(
+                Some("recent"),
+                Some("all"),
+                None,
+                Some("host_ohos_read"),
+                None,
+                Some("/repo/orbit"),
+            )
+            .expect("sidebar")
+    };
+    let before = sidebar();
     assert_eq!(find_unread(&before, "ag_read_target"), Some(true));
     assert_eq!(find_unread(&before, "ag_unread_peer"), Some(true));
 
     facade.mark_agent_read("host_ohos_read", "ag_read_target");
 
-    let after = facade
-        .fleet_sidebar_json(
-            Some("recent"),
-            Some("all"),
-            None,
-            Some("host_ohos_read"),
-            None,
-            Some("/repo/orbit"),
-        )
-        .expect("sidebar after");
+    let after = sidebar();
     assert_eq!(find_unread(&after, "ag_read_target"), Some(false));
     assert_eq!(find_unread(&after, "ag_unread_peer"), Some(true));
 

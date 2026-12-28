@@ -122,7 +122,9 @@ public enum OrbitSlashCommandLogic {
         .skills,
     ]
 
-    public static let sessionRequiredIds: Set<String> = ["fork", "compact", "export", "copy"]
+    public static let sessionRequiredIds: Set<String> = [
+        "fork", "compact", "compact-and", "rewind", "loop", "monitor", "export", "copy",
+    ]
 
     private static let goalClearArgs: Set<String> = ["clear", "stop", "off", "cancel", "reset", "none"]
     private static let rawPrefixRegex = try? NSRegularExpression(
@@ -142,13 +144,14 @@ public enum OrbitSlashCommandLogic {
         if cmd.iconKey == "command" || cmd.id.hasPrefix("cmd:") { return .commands }
         if cmd.iconKey == "skill" || cmd.id.hasPrefix("skill:") { return .skills }
         switch cmd.id {
-        case "plan", "review", "compact", "goal", "btw", "fork":
+        case "plan", "review", "compact", "compact-and", "goal", "btw", "fork", "grill-me", "init", "learn":
             return .workflows
-        case "supervised", "auto", "edits", "full", "fast", "new":
+        case "supervised", "auto", "edits", "full", "mode", "model", "effort", "fast", "new", "clear", "rewind":
             return .session
-        case "orbit", "orbit-handoff", "orbit-committee", "orbit-advisor":
+        case "orbit", "orbit-handoff", "orbit-committee", "orbit-advisor", "arena":
             return .orchestration
-        case "diff", "files", "terminal", "browser", "export", "copy", "settings":
+        case "diff", "files", "terminal", "browser", "export", "copy", "settings",
+             "loop", "monitor", "schedule", "skills", "mcp", "context", "doctor":
             return .tools
         default:
             return .tools
@@ -159,13 +162,19 @@ public enum OrbitSlashCommandLogic {
         sessionRequiredIds.contains(cmd.id)
     }
 
-    /// Semantic Apple SF Symbol mapping aligned 1:1 with `slash-command-icon.ts` (23+ built-ins + cmd/skill).
+    /// Semantic Apple SF Symbol mapping aligned 1:1 with `slash-command-icon.ts`.
     public static func sfSymbolName(id: String, iconKey: String = "") -> String {
         if iconKey == "command" || id.hasPrefix("cmd:") {
             return "terminal"
         }
         if iconKey == "skill" || id.hasPrefix("skill:") {
             return "sparkles"
+        }
+        if iconKey == "mcp" || id.hasPrefix("mcp:") {
+            return "puzzlepiece.extension"
+        }
+        if iconKey == "provider" || id.hasPrefix("provider:") {
+            return "apple.terminal"
         }
         let key = id.isEmpty ? iconKey : id
         switch key {
@@ -177,18 +186,33 @@ public enum OrbitSlashCommandLogic {
         case "diff": return "arrow.left.arrow.right.square"
         case "files": return "folder"
         case "browser": return "globe"
-        case "compact": return "arrow.down.and.line.horizontal.and.arrow.up"
+        case "compact", "compact-and": return "arrow.down.and.line.horizontal.and.arrow.up"
         case "export": return "square.and.arrow.down"
         case "copy": return "doc.on.doc"
         case "fast", "zap": return "bolt"
         case "orbit": return "square.3.layers.3d"
-        case "orbit-handoff": return "paperplane"
-        case "orbit-committee": return "person.3"
-        case "orbit-advisor": return "sparkles"
-        case "supervised": return "shield"
+        case "orbit-handoff", "handoff": return "paperplane"
+        case "orbit-committee", "committee": return "person.3"
+        case "orbit-advisor", "advisor": return "sparkles"
+        case "supervised", "mode": return "shield"
         case "auto": return "checkmark.shield"
         case "edits", "file_pen": return "pencil.line"
         case "full": return "shield.slash"
+        case "model", "cpu": return "cpu"
+        case "effort", "brain": return "brain"
+        case "clear", "eraser": return "eraser"
+        case "rewind", "undo", "rotate_ccw": return "arrow.uturn.backward"
+        case "loop", "repeat": return "repeat"
+        case "monitor", "timer": return "timer"
+        case "grill-me", "flame": return "flame"
+        case "init", "file_plus": return "doc.badge.plus"
+        case "skills", "blocks": return "square.grid.2x2"
+        case "mcp", "plug": return "puzzlepiece.extension"
+        case "schedule", "calendar_clock": return "calendar.badge.clock"
+        case "context", "pie_chart": return "chart.pie"
+        case "doctor", "activity": return "stethoscope"
+        case "arena", "swords": return "arrow.triangle.branch"
+        case "learn", "book_open": return "book"
         case "terminal": return "apple.terminal"
         case "new": return "square.and.pencil"
         case "settings": return "gearshape"

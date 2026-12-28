@@ -263,6 +263,8 @@ pub struct FfiHostDetail {
     pub provider_readiness_json: Option<String>,
     #[uniffi(default = None)]
     pub cli_install_jobs_json: Option<String>,
+    #[uniffi(default = [])]
+    pub managed_skills: Vec<crate::harmony_parity::FfiManagedSkillRecord>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]

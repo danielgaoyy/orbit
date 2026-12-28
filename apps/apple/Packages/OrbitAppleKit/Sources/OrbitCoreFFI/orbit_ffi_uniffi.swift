@@ -3301,6 +3301,8 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     
     func createAgentFull(hostId: String, cwd: String, extraDirs: [String], provider: FfiProviderKind, acpAgentId: String?, model: String?, effort: FfiReasoningEffort?, mode: FfiSessionMode, initialPrompt: String, initialDisplayPrompt: String?, initialBadges: [FfiPromptBadge], worktreeBranch: String?)  -> String
     
+    func createAgentHeartbeatSchedule(hostId: String, agentId: String, name: String, cronExpr: String, prompt: String, maxRuns: UInt32?) 
+    
     func createMissionWorkspace(hostId: String, sourceCwd: String, title: String, missionGoal: String?, useWorktree: Bool, worktreeBranch: String?, baseRef: String?) 
     
     func createSchedule(req: FfiCreateScheduleRequest) 
@@ -4380,6 +4382,20 @@ open func createAgentFull(hostId: String, cwd: String, extraDirs: [String], prov
         FfiConverterOptionString.lower(worktreeBranch),uniffiCallStatus
     )
 })
+}
+    
+open func createAgentHeartbeatSchedule(hostId: String, agentId: String, name: String, cronExpr: String, prompt: String, maxRuns: UInt32?)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_create_agent_heartbeat_schedule(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(agentId),
+        FfiConverterString.lower(name),
+        FfiConverterString.lower(cronExpr),
+        FfiConverterString.lower(prompt),
+        FfiConverterOptionUInt32.lower(maxRuns),uniffiCallStatus
+    )
+}
 }
     
 open func createMissionWorkspace(hostId: String, sourceCwd: String, title: String, missionGoal: String?, useWorktree: Bool, worktreeBranch: String?, baseRef: String?)  {try! rustCall() {
@@ -15126,10 +15142,11 @@ public struct FfiHostDetail: Equatable, Hashable {
     public var accountSlotsSnapshot: FfiAccountSlotsSnapshot?
     public var providerReadinessJson: String?
     public var cliInstallJobsJson: String?
+    public var managedSkills: [FfiManagedSkillRecord]
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(revision: UInt64, host: FfiHostCard, discoveredProjects: [FfiDiscoveredProject], directoryListing: FfiDirectoryListing?, providerCatalogs: [FfiProviderModelCatalog], workspaces: [FfiWorkspaceSummary], agents: [FfiAgentCard], archivedAgents: [FfiAgentCard], lastCreatedAgentId: String?, replacedOptimisticAgents: [String: String], quotas: [FfiProviderQuota], terminals: [FfiTerminalSummary], activeTerminalId: String?, activeTerminalSlot: UInt8, schedules: [FfiScheduleSpec], providerSubagents: [String: [FfiProviderSubagentDescriptor]], gitReposByCwd: [String: FfiGitReposInspection], workspaceBoards: [String: FfiWorkspaceBoardSnapshot], workspaceEvents: [String: [FfiWorkspaceEvent]], workspaceOrganizeStatus: [String: FfiWorkspaceOrganizeStatus], acpAgents: [FfiAcpAgentAvailability], artifacts: [FfiArtifactSummary], conditionalTimers: [FfiConditionalTimerRecord], goalRuns: [FfiGoalRunRecord], monitorWatches: [FfiMonitorWatchRecord], workflowRuns: [FfiWorkflowRunRecord], archivedWorkspaces: [FfiWorkspaceSummary] = [], workspaceScripts: [String: [FfiWorkspaceScriptInfo]]? = nil, accountSlotsSnapshotJson: String? = nil, accountSlotsSnapshot: FfiAccountSlotsSnapshot? = nil, providerReadinessJson: String? = nil, cliInstallJobsJson: String? = nil) {
+    public init(revision: UInt64, host: FfiHostCard, discoveredProjects: [FfiDiscoveredProject], directoryListing: FfiDirectoryListing?, providerCatalogs: [FfiProviderModelCatalog], workspaces: [FfiWorkspaceSummary], agents: [FfiAgentCard], archivedAgents: [FfiAgentCard], lastCreatedAgentId: String?, replacedOptimisticAgents: [String: String], quotas: [FfiProviderQuota], terminals: [FfiTerminalSummary], activeTerminalId: String?, activeTerminalSlot: UInt8, schedules: [FfiScheduleSpec], providerSubagents: [String: [FfiProviderSubagentDescriptor]], gitReposByCwd: [String: FfiGitReposInspection], workspaceBoards: [String: FfiWorkspaceBoardSnapshot], workspaceEvents: [String: [FfiWorkspaceEvent]], workspaceOrganizeStatus: [String: FfiWorkspaceOrganizeStatus], acpAgents: [FfiAcpAgentAvailability], artifacts: [FfiArtifactSummary], conditionalTimers: [FfiConditionalTimerRecord], goalRuns: [FfiGoalRunRecord], monitorWatches: [FfiMonitorWatchRecord], workflowRuns: [FfiWorkflowRunRecord], archivedWorkspaces: [FfiWorkspaceSummary] = [], workspaceScripts: [String: [FfiWorkspaceScriptInfo]]? = nil, accountSlotsSnapshotJson: String? = nil, accountSlotsSnapshot: FfiAccountSlotsSnapshot? = nil, providerReadinessJson: String? = nil, cliInstallJobsJson: String? = nil, managedSkills: [FfiManagedSkillRecord] = []) {
         self.revision = revision
         self.host = host
         self.discoveredProjects = discoveredProjects
@@ -15162,6 +15179,7 @@ public struct FfiHostDetail: Equatable, Hashable {
         self.accountSlotsSnapshot = accountSlotsSnapshot
         self.providerReadinessJson = providerReadinessJson
         self.cliInstallJobsJson = cliInstallJobsJson
+        self.managedSkills = managedSkills
     }
 
     
@@ -15211,7 +15229,8 @@ public struct FfiConverterTypeFfiHostDetail: FfiConverterRustBuffer {
                 accountSlotsSnapshotJson: FfiConverterOptionString.read(from: &buf), 
                 accountSlotsSnapshot: FfiConverterOptionTypeFfiAccountSlotsSnapshot.read(from: &buf), 
                 providerReadinessJson: FfiConverterOptionString.read(from: &buf), 
-                cliInstallJobsJson: FfiConverterOptionString.read(from: &buf)
+                cliInstallJobsJson: FfiConverterOptionString.read(from: &buf), 
+                managedSkills: FfiConverterSequenceTypeFfiManagedSkillRecord.read(from: &buf)
         )
     }
 
@@ -15248,6 +15267,7 @@ public struct FfiConverterTypeFfiHostDetail: FfiConverterRustBuffer {
         FfiConverterOptionTypeFfiAccountSlotsSnapshot.write(value.accountSlotsSnapshot, into: &buf)
         FfiConverterOptionString.write(value.providerReadinessJson, into: &buf)
         FfiConverterOptionString.write(value.cliInstallJobsJson, into: &buf)
+        FfiConverterSequenceTypeFfiManagedSkillRecord.write(value.managedSkills, into: &buf)
     }
 }
 
@@ -44048,6 +44068,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_create_agent_full() != 51070) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_create_agent_heartbeat_schedule() != 45232) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_create_mission_workspace() != 39628) {

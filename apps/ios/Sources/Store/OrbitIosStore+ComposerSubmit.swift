@@ -681,12 +681,55 @@ extension OrbitIosStore {
     }
 
     public func filterSlashCommands(query: String) -> [FfiSlashCommand] {
+        let isDraft = isDraftNewSession || selectedAgentId == nil
+        let allowFast = currentComposerSupportsFastMode || fastModeEnabled
+        let hostSkills = selectedHostId.flatMap { detail(forHostId: $0)?.managedSkills } ?? []
+        var source: [FfiSlashCommand] = []
+        var seenCommands = Set<String>()
+        for cmd in slashCommands {
+            if isDraft && OrbitSlashCommandLogic.sessionRequiredIds.contains(cmd.id) {
+                continue
+            }
+            if cmd.id == "fast" && !allowFast {
+                continue
+            }
+            seenCommands.insert(cmd.command.lowercased())
+            source.append(cmd)
+        }
+        for skill in hostSkills where skill.enabled {
+            let slug = skill.slug.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !slug.isEmpty else { continue }
+            let cmdStr = "/\(slug)"
+            let effectiveCmd: String
+            let idStr: String
+            if seenCommands.contains(cmdStr.lowercased()) {
+                effectiveCmd = skill.isCommand ? "/cmd:\(slug)" : "/skill:\(slug)"
+                idStr = skill.isCommand ? "cmd:\(slug)" : "skill:\(slug)"
+            } else {
+                effectiveCmd = cmdStr
+                idStr = skill.isCommand ? "cmd:\(slug)" : "skill:\(slug)"
+            }
+            guard seenCommands.insert(effectiveCmd.lowercased()).inserted else { continue }
+            source.append(
+                FfiSlashCommand(
+                    id: idStr,
+                    command: effectiveCmd,
+                    label: skill.name,
+                    description: skill.description.isEmpty ? skill.name : skill.description,
+                    shortcutKey: nil,
+                    iconKey: skill.isCommand ? "command" : "skill",
+                    keywords: skill.triggers + [skill.name, slug],
+                    desktopOnly: false
+                )
+            )
+        }
+
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !trimmed.isEmpty else { return slashCommands }
+        guard !trimmed.isEmpty else { return source }
         let normalized = trimmed.hasPrefix("/") ? String(trimmed.dropFirst()) : trimmed
         var prefixMatches: [FfiSlashCommand] = []
         var substringMatches: [FfiSlashCommand] = []
-        for cmd in slashCommands {
+        for cmd in source {
             let cmdName = cmd.command.lowercased()
             let cmdBare = cmdName.hasPrefix("/") ? String(cmdName.dropFirst()) : cmdName
             let idLower = cmd.id.lowercased()
@@ -694,6 +737,7 @@ extension OrbitIosStore {
                 prefixMatches.append(cmd)
             } else if cmdBare.contains(normalized)
                 || idLower.contains(normalized)
+                || cmd.keywords.contains(where: { $0.lowercased().contains(normalized) })
                 || cmd.description.lowercased().contains(normalized) {
                 substringMatches.append(cmd)
             }

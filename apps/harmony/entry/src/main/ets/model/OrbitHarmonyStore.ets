@@ -7399,7 +7399,63 @@ export class OrbitHarmonyStore {
   }
 
   public preloadSlashCommandsForCurrentScope(): void {
-    const scopeKey = `${this.selectedHostId}::${this.selectedAgentId}`;
+    const scopeKey = `${this.selectedHostId}::${this.selectedAgentId}::${this.isNewSessionDraft ? 'draft' : 'active'}`;
+    if (this.bridge !== null) {
+      try {
+        const detail = this.selectedHostId.length > 0 ? this.fleetStore.getHostDetail(this.selectedHostId) : null;
+        const supportsV2 = detail !== null && detail.host.supports_command_kernel_v2 === true;
+        const managedSkills: Object[] = detail !== null && detail.managed_skills !== undefined
+          ? (detail.managed_skills as Object[])
+          : [];
+        const queryReq: Record<string, Object | null> = {
+          'host_id': this.selectedHostId.length > 0 ? this.selectedHostId : null,
+          'query': '',
+          'platform': 'harmony',
+          'is_draft_session': this.isNewSessionDraft || this.selectedAgentId.length === 0,
+          'provider': this.composerProvider,
+          'model': this.composerModel.trim().length > 0 ? this.composerModel.trim() : null,
+          'active_mode': normalizeModeSlug(this.composerMode),
+          'fast_mode_enabled': this.composerFastMode,
+          'supports_command_kernel_v2': supportsV2,
+          'managed_skills': managedSkills
+        };
+        const descriptors = JSON.parse(
+          this.bridge.querySlashCommandsJson(JSON.stringify(queryReq))
+        ) as Array<Record<string, Object | null>>;
+        if (descriptors.length > 0) {
+          const isDraft = this.isNewSessionDraft || this.selectedAgentId.length === 0;
+          const mapped: SlashCommandDto[] = [];
+          for (let i = 0; i < descriptors.length; i++) {
+            const d = descriptors[i];
+            const avail = d['available_in_draft'] as boolean;
+            if (isDraft && avail === false) {
+              continue;
+            }
+            const kw = (d['keywords'] as string[] | null) ?? [];
+            const al = (d['aliases'] as string[] | null) ?? [];
+            const mergedKw: string[] = [];
+            for (let k = 0; k < kw.length; k++) mergedKw.push(kw[k]);
+            for (let a = 0; a < al.length; a++) mergedKw.push(al[a]);
+            mapped.push({
+              id: (d['id'] as string) ?? '',
+              command: (d['command'] as string) ?? '',
+              label: (d['label'] as string) ?? '',
+              description: (d['description'] as string) ?? '',
+              shortcut_key: (d['shortcut_key'] as string | null) ?? null,
+              icon_key: (d['icon_key'] as string) ?? 'terminal',
+              keywords: mergedKw,
+              desktop_only: false
+            });
+          }
+          this.baseSlashCommands = mapped;
+          this.slashCommandsByScope.set(scopeKey, mapped);
+          this.slashCommands = mapped;
+          return;
+        }
+      } catch (err) {
+        orbitLogWarn('OrbitStore', 'querySlashCommandsJson fallback', err as Object);
+      }
+    }
     const cached = this.slashCommandsByScope.get(scopeKey);
     if (cached !== undefined) {
       this.slashCommands = cached;
@@ -7738,11 +7794,13 @@ export class OrbitHarmonyStore {
       }
       return;
     }
-    if (cmd.id === 'new') {
+    if (cmd.id === 'new' || cmd.id === 'clear') {
+      this.composerText = '';
+      this.activeSlashDirective = '';
       this.startNewSessionDraft();
       return;
     }
-    if (cmd.id === 'settings') {
+    if (cmd.id === 'settings' || cmd.id === 'skills' || cmd.id === 'mcp' || cmd.id === 'doctor' || cmd.id === 'learn') {
       if (onOpenSettings !== undefined) {
         onOpenSettings();
       } else {
@@ -7752,7 +7810,9 @@ export class OrbitHarmonyStore {
     }
     const rawCmd = cmd.command.trim();
     const displayCmd = rawCmd.startsWith('/') ? rawCmd : `/${cmd.id}`;
-    this.showToastResource($r('app.string.slash_unsupported_toast', displayCmd), false);
+    const existing = this.composerText.trim();
+    this.composerText = existing.length > 0 ? `${displayCmd} ${existing}` : `${displayCmd} `;
+    this.triggerHapticPreset('selection');
   }
 
   public async attachPhotoUri(uri: string, originScope?: FrozenAttachmentScope): Promise<void> {
@@ -9313,27 +9373,23 @@ export class OrbitHarmonyStore {
     return Number.isFinite(num) && num > 0 ? num : null;
   }
 
-  private composePromptViaCore(
+  private buildComposeContextsAndQuotes(
     rawInput: string,
     explicitDirectiveRaw: string,
     sourceBadges: PromptBadgeDto[],
     sourceQuotes: QuotedDiffSnippet[],
     sourceAttachments: ComposerAttachmentItem[],
-    sourceInlineMentions: InlineMentionRegistration[]
-  ): ComposedPromptWithActionsDto | null {
-    if (this.bridge === null) {
-      return null;
-    }
-    const contexts: ComposerContextInputDto[] = [];
-    const quotes: ComposerQuoteInputDto[] = [];
+    sourceInlineMentions: InlineMentionRegistration[],
+    outContexts: ComposerContextInputDto[],
+    outQuotes: ComposerQuoteInputDto[]
+  ): string | null {
     let effectiveExplicit = this.parseSlashDirectiveEnum(explicitDirectiveRaw);
-
     for (let i = 0; i < sourceAttachments.length; i++) {
       const att = sourceAttachments[i];
       if (att.isImage) {
-        contexts.push({ kind: 'image', path: att.path, filename: att.filename });
+        outContexts.push({ kind: 'image', path: att.path, filename: att.filename });
       } else {
-        contexts.push({ kind: 'staged_file', path: att.path, filename: att.filename });
+        outContexts.push({ kind: 'staged_file', path: att.path, filename: att.filename });
       }
     }
 
@@ -9343,24 +9399,24 @@ export class OrbitHarmonyStore {
       if (b.kind === 'file') {
         const cleanPath = b.label.startsWith('@') ? b.label.substring(1) : b.label;
         if (cleanPath.length > 0) {
-          contexts.push({ kind: 'workspace_file', path: cleanPath });
+          outContexts.push({ kind: 'workspace_file', path: cleanPath });
         }
       } else if (b.kind === 'diff') {
-        contexts.push({
+        outContexts.push({
           kind: 'git_diff',
           staged: false,
           label: 'Working Tree Diff',
           diff_text: null
         });
       } else if (b.kind === 'staged') {
-        contexts.push({
+        outContexts.push({
           kind: 'git_diff',
           staged: true,
           label: 'Staged Diff',
           diff_text: null
         });
       } else if (b.kind === 'terminal') {
-        contexts.push({
+        outContexts.push({
           kind: 'terminal_output',
           label: 'Terminal',
           content: termSnap
@@ -9376,16 +9432,16 @@ export class OrbitHarmonyStore {
         continue;
       }
       if (m.kind === 'file' && m.path.length > 0) {
-        contexts.push({ kind: 'workspace_file', path: m.path });
+        outContexts.push({ kind: 'workspace_file', path: m.path });
       } else if (m.kind === 'git_diff') {
-        contexts.push({
+        outContexts.push({
           kind: 'git_diff',
           staged: m.staged,
           label: m.staged ? 'Staged Diff' : 'Working Tree Diff',
           diff_text: null
         });
       } else if (m.kind === 'terminal') {
-        contexts.push({
+        outContexts.push({
           kind: 'terminal_output',
           label: 'Terminal',
           content: termSnap
@@ -9396,27 +9452,52 @@ export class OrbitHarmonyStore {
     for (let i = 0; i < sourceQuotes.length; i++) {
       const snip = sourceQuotes[i];
       if (snip.kind === 'reply') {
-        contexts.push({
+        outContexts.push({
           kind: 'assistant_quote',
           label: snip.lineLabel,
           content: snip.content
         });
       } else if (snip.kind === 'file_quote') {
-        // Explicit cross-project/cross-host file excerpt carrying its own source path & read body (P1-6).
-        quotes.push({
+        outQuotes.push({
           path: snip.path.length > 0 ? snip.path : snip.lineLabel,
           line_number: null,
           code: snip.content
         });
       } else {
         const prefix = snip.kind === 'added' ? '+' : snip.kind === 'removed' ? '-' : ' ';
-        quotes.push({
+        outQuotes.push({
           path: snip.path.length > 0 ? snip.path : snip.lineLabel,
           line_number: this.parseQuoteLineNumber(snip.lineLabel),
           code: `${prefix}${snip.content}`
         });
       }
     }
+    return effectiveExplicit;
+  }
+
+  private composePromptViaCore(
+    rawInput: string,
+    explicitDirectiveRaw: string,
+    sourceBadges: PromptBadgeDto[],
+    sourceQuotes: QuotedDiffSnippet[],
+    sourceAttachments: ComposerAttachmentItem[],
+    sourceInlineMentions: InlineMentionRegistration[]
+  ): ComposedPromptWithActionsDto | null {
+    if (this.bridge === null) {
+      return null;
+    }
+    const contexts: ComposerContextInputDto[] = [];
+    const quotes: ComposerQuoteInputDto[] = [];
+    const effectiveExplicit = this.buildComposeContextsAndQuotes(
+      rawInput,
+      explicitDirectiveRaw,
+      sourceBadges,
+      sourceQuotes,
+      sourceAttachments,
+      sourceInlineMentions,
+      contexts,
+      quotes
+    );
 
     const req: ComposePromptRequestDto = {
       provider: this.composerProvider,
@@ -9512,6 +9593,22 @@ export class OrbitHarmonyStore {
     }
     if (cleanFocus.length === 0) {
       void this.compactActiveAgentContext(this.selectedHostId, this.selectedAgentId);
+      return;
+    }
+    const detailForCompact = this.fleetStore.getHostDetail(this.selectedHostId);
+    if (detailForCompact !== null && detailForCompact.host.supports_command_kernel_v2 === true) {
+      const compactReq: Record<string, Object | null> = {
+        'host_id': this.selectedHostId,
+        'agent_id': this.selectedAgentId,
+        'focus': cleanFocus,
+        'follow_up_prompt': null
+      };
+      void this.bridge.compactAgentContextV2Json(JSON.stringify(compactReq)).then((): void => {
+        this.reloadStage();
+        this.triggerHapticPreset('success');
+      }).catch((err: Object): void => {
+        this.showToast((err as Error).message || 'Failed to compact context', true);
+      });
       return;
     }
     const req: ComposePromptRequestDto = {
@@ -9985,14 +10082,234 @@ export class OrbitHarmonyStore {
     if (this.bridge === null || this.selectedHostId.length === 0) {
       return;
     }
-    const composed = this.composePromptViaCore(
-      rawInput,
-      overridePrompt === undefined ? this.activeSlashDirective : '',
-      overridePrompt === undefined ? this.composerBadges : [],
-      overridePrompt === undefined ? this.quotedSnippets : [],
-      overridePrompt === undefined ? this.stagedAttachments : [],
-      overridePrompt === undefined ? this.inlineMentions : []
-    );
+    const trimmedForKernel = rawInput.trim();
+    const hasSlashPrefix = this.activeSlashDirective.trim().length > 0 || trimmedForKernel.startsWith('/');
+    let resolvedCommandInvocation: Object | null = null;
+    let resolvedModeOverride: string | null = null;
+    let composedFromPlan: ComposedPromptWithActionsDto | null = null;
+    if (overridePrompt === undefined && hasSlashPrefix && this.bridge !== null) {
+      const detail = this.fleetStore.getHostDetail(this.selectedHostId);
+      const supportsV2 = detail !== null && detail.host.supports_command_kernel_v2 === true;
+      const managedSkills: Object[] = detail !== null && detail.managed_skills !== undefined
+        ? (detail.managed_skills as Object[])
+        : [];
+      const kernelContexts: ComposerContextInputDto[] = [];
+      const kernelQuotes: ComposerQuoteInputDto[] = [];
+      this.buildComposeContextsAndQuotes(
+        rawInput,
+        this.activeSlashDirective,
+        this.composerBadges,
+        this.quotedSnippets,
+        this.stagedAttachments,
+        this.inlineMentions,
+        kernelContexts,
+        kernelQuotes
+      );
+      const slashRaw = this.activeSlashDirective.trim().length > 0
+        ? (trimmedForKernel.length > 0 ? `${this.activeSlashDirective.trim()} ${rawInput}` : this.activeSlashDirective.trim())
+        : rawInput;
+      try {
+        const resolveReq: Record<string, Object | null> = {
+          'host_id': this.selectedHostId,
+          'cwd': this.activeCwd.length > 0 ? this.activeCwd : null,
+          'raw_text': slashRaw,
+          'contexts': kernelContexts as Object,
+          'quotes': kernelQuotes as Object,
+          'pastes': [] as Object,
+          'platform': 'harmony',
+          'is_draft_session': this.isNewSessionDraft || this.selectedAgentId.length === 0,
+          'is_from_human': true,
+          'provider': this.composerProvider,
+          'active_mode': normalizeModeSlug(this.composerMode),
+          'fast_mode_enabled': this.composerFastMode,
+          'supports_command_kernel_v2': supportsV2,
+          'managed_skills': managedSkills
+        };
+        const plan = JSON.parse(
+          this.bridge.resolveSlashInputJson(JSON.stringify(resolveReq))
+        ) as Record<string, Object | null>;
+        const planKind = (plan['kind'] as string) ?? 'not_slash';
+        if (planKind === 'error') {
+          this.showToast(((plan['error_message'] as string | null) ?? 'Invalid command'), true);
+          return;
+        }
+        if (planKind === 'set_mode') {
+          const targetMode = (plan['target_mode'] as string | null) ?? null;
+          if (targetMode !== null && targetMode.length > 0) {
+            this.composerText = '';
+            this.activeSlashDirective = '';
+            this.setSessionMode(targetMode);
+            this.showToast(`Mode: ${targetMode}`, false);
+          }
+          return;
+        }
+        if (planKind === 'set_fast_mode') {
+          this.composerText = '';
+          this.activeSlashDirective = '';
+          const en = plan['fast_mode_enabled'] as boolean | null;
+          this.applyFastModeSlashAction(en === true ? 'enable' : en === false ? 'disable' : 'toggle');
+          return;
+        }
+        if (planKind === 'ask_btw') {
+          const q = ((plan['argument_text'] as string | null) ?? '').trim();
+          this.composerText = '';
+          this.activeSlashDirective = '';
+          this.composerHasVoiceOrigin = false;
+          this.submitBtwFromComposer(q);
+          return;
+        }
+        if (planKind === 'fork') {
+          if (this.isNewSessionDraft || this.selectedAgentId.length === 0) {
+            this.showToastResource($r('app.string.slash_unsupported_toast', '/fork'), false);
+            return;
+          }
+          this.composerText = '';
+          this.activeSlashDirective = '';
+          void this.forkCurrentSessionAtSeq(
+            null,
+            (plan['fork_worktree'] as boolean | null) === true,
+            (plan['fork_branch'] as string | null) ?? null,
+            (plan['follow_up_prompt'] as string | null) ?? null
+          );
+          return;
+        }
+        if (planKind === 'copy_last_reply') {
+          this.composerText = '';
+          this.activeSlashDirective = '';
+          const lastReply = this.getLastAssistantReplyText();
+          if (lastReply.length > 0) {
+            this.copyToClipboard(lastReply, $r('app.string.slash_copied_toast'));
+          } else {
+            this.showToastResource($r('app.string.toast_clipboard_empty'), false);
+          }
+          return;
+        }
+        if (planKind === 'new_session') {
+          this.composerText = '';
+          this.activeSlashDirective = '';
+          this.startNewSessionDraft();
+          return;
+        }
+        if (planKind === 'compact') {
+          if (this.isNewSessionDraft || this.selectedAgentId.length === 0) {
+            this.showToast('Start an active session first to compact context', false);
+            return;
+          }
+          const focusOpt = (plan['focus'] as string | null) ?? null;
+          const followOpt = (plan['follow_up_prompt'] as string | null) ?? null;
+          this.composerText = '';
+          this.activeSlashDirective = '';
+          if (supportsV2 || (focusOpt === null && followOpt === null)) {
+            const cReq: Record<string, Object | null> = {
+              'host_id': this.selectedHostId,
+              'agent_id': this.selectedAgentId,
+              'focus': focusOpt,
+              'follow_up_prompt': followOpt
+            };
+            void this.bridge.compactAgentContextV2Json(JSON.stringify(cReq)).then((): void => {
+              this.reloadStage();
+              this.triggerHapticPreset('success');
+            }).catch((err: Object): void => {
+              this.showToast((err as Error).message || 'Failed to compact context', true);
+            });
+            return;
+          }
+        }
+        if (planKind === 'loop_action') {
+          if (this.isNewSessionDraft || this.selectedAgentId.length === 0) {
+            this.showToast('Start an active session first to schedule /loop', false);
+            return;
+          }
+          const sub = (plan['subaction'] as string | null) ?? 'create';
+          const cronExpr = (plan['cron_expr'] as string | null) ?? null;
+          const loopPrompt = (plan['loop_prompt'] as string | null) ?? null;
+          this.composerText = '';
+          this.activeSlashDirective = '';
+          if (sub === 'create' && cronExpr !== null && loopPrompt !== null) {
+            const label = ((plan['interval_label'] as string | null) ?? cronExpr);
+            const schedPayload: Record<string, Object | null> = {
+              'host_id': this.selectedHostId,
+              'name': `Loop (${label})`,
+              'cron_expr': cronExpr,
+              'prompt': loopPrompt,
+              'target': { 'type': 'existing_agent', 'agent_id': this.selectedAgentId },
+              'max_runs': (plan['max_runs'] as number | null) ?? null
+            };
+            this.bridge.createScheduleJson(JSON.stringify(schedPayload));
+            this.showToast(`Started loop (${label})`, false);
+            return;
+          }
+        }
+        if (planKind === 'monitor_action') {
+          if (this.isNewSessionDraft || this.selectedAgentId.length === 0) {
+            this.showToast('Start an active session first to arm /monitor', false);
+            return;
+          }
+          const sub = (plan['subaction'] as string | null) ?? 'create';
+          const dur = (plan['duration_secs'] as number | null) ?? null;
+          const note = (plan['monitor_note'] as string | null) ?? null;
+          this.composerText = '';
+          this.activeSlashDirective = '';
+          if (sub === 'create' && dur !== null && note !== null) {
+            void this.createConditionalTimer(dur, note, 'never');
+            return;
+          }
+        }
+        if (planKind === 'open_panel') {
+          const panel = (plan['panel'] as string | null) ?? 'settings';
+          this.composerText = '';
+          this.activeSlashDirective = '';
+          if (panel === 'diff') {
+            this.toggleTopBarGitDiff();
+          } else if (panel === 'terminal') {
+            this.showPtySheet = !this.showPtySheet;
+          } else if (panel === 'export') {
+            if (!this.isNewSessionDraft && this.selectedAgentId.length > 0) {
+              this.openExportTranscriptSheet();
+            }
+          } else {
+            this.showHostSettingsSheet = true;
+          }
+          return;
+        }
+        if (planKind === 'send_prompt') {
+          resolvedCommandInvocation = (plan['command_invocation'] as Object | null) ?? null;
+          resolvedModeOverride = (plan['effective_mode_override'] as string | null) ?? null;
+          const wireFromPlan = (plan['wire_prompt'] as string | null) ?? '';
+          const displayFromPlan = (plan['display_prompt'] as string | null) ?? '';
+          const badgesFromPlan = (plan['badges'] as PromptBadgeDto[] | null) ?? [];
+          composedFromPlan = {
+            wire_prompt: wireFromPlan,
+            display_prompt: displayFromPlan,
+            badges: badgesFromPlan,
+            effective_directive: this.parseSlashDirectiveEnum(
+              ((plan['leading_command'] as string | null) ?? this.activeSlashDirective)
+            ),
+            is_empty:
+              wireFromPlan.trim().length === 0 &&
+              displayFromPlan.trim().length === 0 &&
+              badgesFromPlan.length === 0 &&
+              resolvedCommandInvocation === null,
+            is_btw: false,
+            btw_question: null,
+            is_compact: false
+          };
+        }
+      } catch (err) {
+        orbitLogWarn('OrbitStore', 'resolveSlashInputJson fallback', err as Object);
+      }
+    }
+
+    const composed = composedFromPlan !== null
+      ? composedFromPlan
+      : this.composePromptViaCore(
+          rawInput,
+          overridePrompt === undefined ? this.activeSlashDirective : '',
+          overridePrompt === undefined ? this.composerBadges : [],
+          overridePrompt === undefined ? this.quotedSnippets : [],
+          overridePrompt === undefined ? this.stagedAttachments : [],
+          overridePrompt === undefined ? this.inlineMentions : []
+        );
     if (composed === null || composed.is_empty) {
       return;
     }
@@ -10165,16 +10482,32 @@ export class OrbitHarmonyStore {
         const stableMsgId = `u_p_${Date.now()}_${this.storeInstanceNonce}_${this.outboundPromptCounter}_${OrbitHarmonyStore.generateEntropyHex(8)}`;
         let sendPromise: Promise<void>;
         try {
-          sendPromise = Promise.resolve(
-            this.bridge.sendPromptWithMeta(
-              targetHostId,
-              targetAgentId,
-              composed.wire_prompt,
-              composed.display_prompt,
-              badgesJson,
-              stableMsgId
-            )
-          );
+          if (resolvedCommandInvocation !== null) {
+            const sendReq: SendPromptWithBehaviorRequestDto = {
+              host_id: targetHostId,
+              agent_id: targetAgentId,
+              prompt: composed.wire_prompt,
+              display_prompt: composed.display_prompt,
+              badges_json: badgesJson,
+              behavior: 'queue',
+              message_id: stableMsgId,
+              command_invocation: resolvedCommandInvocation
+            };
+            sendPromise = Promise.resolve(
+              this.bridge.sendPromptWithBehaviorJson(JSON.stringify(sendReq))
+            );
+          } else {
+            sendPromise = Promise.resolve(
+              this.bridge.sendPromptWithMeta(
+                targetHostId,
+                targetAgentId,
+                composed.wire_prompt,
+                composed.display_prompt,
+                badgesJson,
+                stableMsgId
+              )
+            );
+          }
         } catch (syncErr) {
           if (pendingSnapshot !== null) {
             this.restoreContentIntoDraftScope(
@@ -10235,14 +10568,17 @@ export class OrbitHarmonyStore {
         model: modelOpt,
         effort: effortOpt,
         fast_mode: this.currentModelSupportsFastMode() ? this.composerFastMode : false,
-        mode: normalizeModeSlug(this.composerMode),
+        mode: resolvedModeOverride !== null && resolvedModeOverride.length > 0
+          ? resolvedModeOverride
+          : normalizeModeSlug(this.composerMode),
         initial_prompt: composed.wire_prompt,
         initial_display_prompt: composed.display_prompt,
         initial_badges: composed.badges,
         worktree_branch: wtOpt,
         workspace_id: null,
         handle: null,
-        auto_cluster: null
+        auto_cluster: null,
+        command_invocation: resolvedCommandInvocation
       };
       const optId = this.bridge.createSessionJson(JSON.stringify(createReq));
       if (optId.trim().length > 0) {
@@ -16254,14 +16590,241 @@ export class OrbitHarmonyStore {
     }
 
     // Active-turn steer or interrupt dispatch via core `send_prompt_with_behavior_json`
-    const composed = this.composePromptViaCore(
-      rawInput,
-      overridePrompt === undefined ? this.activeSlashDirective : '',
-      overridePrompt === undefined ? this.composerBadges : [],
-      overridePrompt === undefined ? this.quotedSnippets : [],
-      overridePrompt === undefined ? this.stagedAttachments : [],
-      overridePrompt === undefined ? this.inlineMentions : []
-    );
+    const trimmedForKernel = rawInput.trim();
+    const hasSlashPrefix = this.activeSlashDirective.trim().length > 0 || trimmedForKernel.startsWith('/');
+    let resolvedCommandInvocation: Object | null = null;
+    let resolvedModeOverride: string | null = null;
+    let composedFromPlan: ComposedPromptWithActionsDto | null = null;
+    if (overridePrompt === undefined && hasSlashPrefix && this.bridge !== null) {
+      const detail = this.fleetStore.getHostDetail(this.selectedHostId);
+      const supportsV2 = detail !== null && detail.host.supports_command_kernel_v2 === true;
+      const managedSkills: Object[] = detail !== null && detail.managed_skills !== undefined
+        ? (detail.managed_skills as Object[])
+        : [];
+      const kernelContexts: ComposerContextInputDto[] = [];
+      const kernelQuotes: ComposerQuoteInputDto[] = [];
+      this.buildComposeContextsAndQuotes(
+        rawInput,
+        this.activeSlashDirective,
+        this.composerBadges,
+        this.quotedSnippets,
+        this.stagedAttachments,
+        this.inlineMentions,
+        kernelContexts,
+        kernelQuotes
+      );
+      const slashRaw = this.activeSlashDirective.trim().length > 0
+        ? (trimmedForKernel.length > 0 ? `${this.activeSlashDirective.trim()} ${rawInput}` : this.activeSlashDirective.trim())
+        : rawInput;
+      try {
+        const resolveReq: Record<string, Object | null> = {
+          'host_id': this.selectedHostId,
+          'cwd': this.activeCwd.length > 0 ? this.activeCwd : null,
+          'raw_text': slashRaw,
+          'contexts': kernelContexts as Object,
+          'quotes': kernelQuotes as Object,
+          'pastes': [] as Object,
+          'platform': 'harmony',
+          'is_draft_session': this.isNewSessionDraft || this.selectedAgentId.length === 0,
+          'is_from_human': true,
+          'provider': this.composerProvider,
+          'active_mode': normalizeModeSlug(this.composerMode),
+          'fast_mode_enabled': this.composerFastMode,
+          'supports_command_kernel_v2': supportsV2,
+          'managed_skills': managedSkills
+        };
+        const plan = JSON.parse(
+          this.bridge.resolveSlashInputJson(JSON.stringify(resolveReq))
+        ) as Record<string, Object | null>;
+        const planKind = (plan['kind'] as string) ?? 'not_slash';
+        if (planKind === 'error') {
+          this.showToast(((plan['error_message'] as string | null) ?? 'Invalid command'), true);
+          return;
+        }
+        if (planKind === 'set_mode') {
+          const targetMode = (plan['target_mode'] as string | null) ?? null;
+          if (targetMode !== null && targetMode.length > 0) {
+            this.composerText = '';
+            this.activeSlashDirective = '';
+            this.setSessionMode(targetMode);
+            this.showToast(`Mode: ${targetMode}`, false);
+          }
+          return;
+        }
+        if (planKind === 'set_fast_mode') {
+          this.composerText = '';
+          this.activeSlashDirective = '';
+          const en = plan['fast_mode_enabled'] as boolean | null;
+          this.applyFastModeSlashAction(en === true ? 'enable' : en === false ? 'disable' : 'toggle');
+          return;
+        }
+        if (planKind === 'ask_btw') {
+          const q = ((plan['argument_text'] as string | null) ?? '').trim();
+          this.composerText = '';
+          this.activeSlashDirective = '';
+          this.composerHasVoiceOrigin = false;
+          this.submitBtwFromComposer(q);
+          return;
+        }
+        if (planKind === 'fork') {
+          if (this.isNewSessionDraft || this.selectedAgentId.length === 0) {
+            this.showToastResource($r('app.string.slash_unsupported_toast', '/fork'), false);
+            return;
+          }
+          this.composerText = '';
+          this.activeSlashDirective = '';
+          void this.forkCurrentSessionAtSeq(
+            null,
+            (plan['fork_worktree'] as boolean | null) === true,
+            (plan['fork_branch'] as string | null) ?? null,
+            (plan['follow_up_prompt'] as string | null) ?? null
+          );
+          return;
+        }
+        if (planKind === 'copy_last_reply') {
+          this.composerText = '';
+          this.activeSlashDirective = '';
+          const lastReply = this.getLastAssistantReplyText();
+          if (lastReply.length > 0) {
+            this.copyToClipboard(lastReply, $r('app.string.slash_copied_toast'));
+          } else {
+            this.showToastResource($r('app.string.toast_clipboard_empty'), false);
+          }
+          return;
+        }
+        if (planKind === 'new_session') {
+          this.composerText = '';
+          this.activeSlashDirective = '';
+          this.startNewSessionDraft();
+          return;
+        }
+        if (planKind === 'compact') {
+          if (this.isNewSessionDraft || this.selectedAgentId.length === 0) {
+            this.showToast('Start an active session first to compact context', false);
+            return;
+          }
+          const focusOpt = (plan['focus'] as string | null) ?? null;
+          const followOpt = (plan['follow_up_prompt'] as string | null) ?? null;
+          this.composerText = '';
+          this.activeSlashDirective = '';
+          if (supportsV2 || (focusOpt === null && followOpt === null)) {
+            const cReq: Record<string, Object | null> = {
+              'host_id': this.selectedHostId,
+              'agent_id': this.selectedAgentId,
+              'focus': focusOpt,
+              'follow_up_prompt': followOpt
+            };
+            void this.bridge.compactAgentContextV2Json(JSON.stringify(cReq)).then((): void => {
+              this.reloadStage();
+              this.triggerHapticPreset('success');
+            }).catch((err: Object): void => {
+              this.showToast((err as Error).message || 'Failed to compact context', true);
+            });
+            return;
+          }
+        }
+        if (planKind === 'loop_action') {
+          if (this.isNewSessionDraft || this.selectedAgentId.length === 0) {
+            this.showToast('Start an active session first to schedule /loop', false);
+            return;
+          }
+          const sub = (plan['subaction'] as string | null) ?? 'create';
+          const cronExpr = (plan['cron_expr'] as string | null) ?? null;
+          const loopPrompt = (plan['loop_prompt'] as string | null) ?? null;
+          this.composerText = '';
+          this.activeSlashDirective = '';
+          if (sub === 'create' && cronExpr !== null && loopPrompt !== null) {
+            const label = ((plan['interval_label'] as string | null) ?? cronExpr);
+            const schedPayload: Record<string, Object | null> = {
+              'host_id': this.selectedHostId,
+              'name': `Loop (${label})`,
+              'cron_expr': cronExpr,
+              'prompt': loopPrompt,
+              'target': { 'type': 'existing_agent', 'agent_id': this.selectedAgentId },
+              'max_runs': (plan['max_runs'] as number | null) ?? null
+            };
+            this.bridge.createScheduleJson(JSON.stringify(schedPayload));
+            this.showToast(`Started loop (${label})`, false);
+            return;
+          }
+        }
+        if (planKind === 'monitor_action') {
+          if (this.isNewSessionDraft || this.selectedAgentId.length === 0) {
+            this.showToast('Start an active session first to arm /monitor', false);
+            return;
+          }
+          const sub = (plan['subaction'] as string | null) ?? 'create';
+          const dur = (plan['duration_secs'] as number | null) ?? null;
+          const note = (plan['monitor_note'] as string | null) ?? null;
+          this.composerText = '';
+          this.activeSlashDirective = '';
+          if (sub === 'create' && dur !== null && note !== null) {
+            void this.createConditionalTimer(dur, note, 'never');
+            return;
+          }
+        }
+        if (planKind === 'open_panel') {
+          const panel = (plan['panel'] as string | null) ?? 'settings';
+          this.composerText = '';
+          this.activeSlashDirective = '';
+          if (panel === 'diff') {
+            this.toggleTopBarGitDiff();
+          } else if (panel === 'terminal') {
+            this.showPtySheet = !this.showPtySheet;
+          } else if (panel === 'export') {
+            if (!this.isNewSessionDraft && this.selectedAgentId.length > 0) {
+              this.openExportTranscriptSheet();
+            }
+          } else {
+            this.showHostSettingsSheet = true;
+          }
+          return;
+        }
+        if (planKind === 'send_prompt') {
+          if (
+            (plan['force_queue_if_busy_non_plan'] as boolean | null) === true &&
+            normalizeModeSlug(this.composerMode) !== 'plan'
+          ) {
+            this.enqueueCurrentDraft();
+            return;
+          }
+          resolvedCommandInvocation = (plan['command_invocation'] as Object | null) ?? null;
+          resolvedModeOverride = (plan['effective_mode_override'] as string | null) ?? null;
+          const wireFromPlan = (plan['wire_prompt'] as string | null) ?? '';
+          const displayFromPlan = (plan['display_prompt'] as string | null) ?? '';
+          const badgesFromPlan = (plan['badges'] as PromptBadgeDto[] | null) ?? [];
+          composedFromPlan = {
+            wire_prompt: wireFromPlan,
+            display_prompt: displayFromPlan,
+            badges: badgesFromPlan,
+            effective_directive: this.parseSlashDirectiveEnum(
+              ((plan['leading_command'] as string | null) ?? this.activeSlashDirective)
+            ),
+            is_empty:
+              wireFromPlan.trim().length === 0 &&
+              displayFromPlan.trim().length === 0 &&
+              badgesFromPlan.length === 0 &&
+              resolvedCommandInvocation === null,
+            is_btw: false,
+            btw_question: null,
+            is_compact: false
+          };
+        }
+      } catch (err) {
+        orbitLogWarn('OrbitStore', 'resolveSlashInputJson fallback', err as Object);
+      }
+    }
+
+    const composed = composedFromPlan !== null
+      ? composedFromPlan
+      : this.composePromptViaCore(
+          rawInput,
+          overridePrompt === undefined ? this.activeSlashDirective : '',
+          overridePrompt === undefined ? this.composerBadges : [],
+          overridePrompt === undefined ? this.quotedSnippets : [],
+          overridePrompt === undefined ? this.stagedAttachments : [],
+          overridePrompt === undefined ? this.inlineMentions : []
+        );
     if (composed === null || composed.is_empty) {
       return;
     }
@@ -16334,7 +16897,8 @@ export class OrbitHarmonyStore {
       display_prompt: composed.display_prompt,
       badges_json: badgesJson,
       behavior: 'steer',
-      message_id: stableMsgId
+      message_id: stableMsgId,
+      command_invocation: resolvedCommandInvocation
     };
     // Await remote Ack/RpcError BEFORE unlinking temporary clipboard previews or showing success
     // toast, restoring the full draft snapshot losslessly on rejection (R6-04 parity).

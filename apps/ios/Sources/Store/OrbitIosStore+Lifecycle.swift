@@ -309,7 +309,23 @@ extension OrbitIosStore {
         }
 
         let catalogs = instance.fallbackProviderCatalogs()
-        let cmds = instance.slashCommands(platform: .ios, query: nil)
+        let descriptors = instance.querySlashCommands(
+            req: FfiCommandCatalogQuery(platform: .ios)
+        )
+        let cmds: [FfiSlashCommand] = descriptors.isEmpty
+            ? instance.slashCommands(platform: .ios, query: nil)
+            : descriptors.map { d in
+                FfiSlashCommand(
+                    id: d.id,
+                    command: d.command,
+                    label: d.label,
+                    description: d.description,
+                    shortcutKey: d.shortcutKey,
+                    iconKey: d.iconKey,
+                    keywords: d.keywords + d.aliases,
+                    desktopOnly: false
+                )
+            }
         let localUri = instance.discoverLocalDaemonUri()
         let syncStatus = instance.cloudSyncStatus()
         if let legacyUiPrefsSeed {

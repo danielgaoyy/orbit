@@ -15,6 +15,7 @@ import {
   canSubmitPlanChanges,
   createInitialPlanDraft,
   createPlanReviewDraftCache,
+  extractGoalCriteriaFromPlanMarkdown,
   isPlanDraftModified,
   planDraftScopeKey,
   resetPlanDraftMarkdown,
@@ -334,6 +335,7 @@ it("renders PlanReviewCard with Preview/Edit tabs and Approve & Build CTA while 
     assert.match(html, /aria-selected="true"[^>]*>Preview</);
     assert.match(html, /aria-selected="false"[^>]*>Edit</);
     assert.match(html, /Approve &amp; Build/);
+    assert.match(html, /Approve &amp; \/goal/);
     assert.match(html, /Request Changes/);
     assert.match(html, /Dismiss/);
     assert.match(html, /\.claude\/plans\/auth-migration\.md/);
@@ -374,4 +376,26 @@ it("renders PlanReviewCard with Preview/Edit tabs and Approve & Build CTA while 
   } finally {
     await server.close();
   }
+});
+
+it("extracts deterministic Goal criteria from plan checklists or numbered steps while ignoring fenced code", () => {
+  const mdWithChecklist = [
+    "# Migration Plan",
+    "```markdown",
+    "- [ ] Fake step inside code fence",
+    "```",
+    "- [ ] **Add SQLite migration** for pre_plan_mode",
+    "- [x] Wire turn-boundary mode switch",
+    "1. Ignored numbered fallback when checklist exists",
+  ].join("\n");
+  assert.deepEqual(extractGoalCriteriaFromPlanMarkdown(mdWithChecklist), [
+    "Add SQLite migration for pre_plan_mode",
+    "Wire turn-boundary mode switch",
+  ]);
+
+  const mdNumberedOnly = "# Steps\n1. Update protocol types\n2. Add regression tests\n";
+  assert.deepEqual(extractGoalCriteriaFromPlanMarkdown(mdNumberedOnly), [
+    "Update protocol types",
+    "Add regression tests",
+  ]);
 });

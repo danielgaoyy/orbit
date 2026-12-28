@@ -137,7 +137,7 @@ ffi_from_struct!(SlashCommandDescriptorView => FfiSlashCommandDescriptor {
 ffi_from_struct!(FfiResolveSlashInputRequest => ResolveSlashInputRequest {
     host_id, cwd, raw_text, vec contexts, vec quotes, vec pastes, platform, is_draft_session,
     is_from_human, opt provider, opt active_mode, fast_mode_enabled, supports_command_kernel_v2,
-    vec managed_skills
+    vec managed_skills, ..Default::default()
 });
 ffi_from_struct!(ResolvedSlashPlanView => FfiResolvedSlashPlan {
     kind, leading_command, subaction, wire_prompt, display_prompt, vec badges,

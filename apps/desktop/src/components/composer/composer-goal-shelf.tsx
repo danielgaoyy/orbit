@@ -38,6 +38,7 @@ import {
   type SessionMode,
   orbitIpc,
 } from "@/lib/orbit-ipc";
+import { suggestVerifyCommandFromWorkspaceFiles } from "@/lib/slash-dialog-events";
 import { cn } from "@/lib/utils";
 import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
 import { selectDockGoalForAgent } from "@/state/selectors/session-selectors";
@@ -54,6 +55,7 @@ const dismissedGoals = sharedDismissedGoals;
 const COLLAPSE_HOVER_RESYNC_MS = 220;
 const EMPTY_SCHEDULES: ScheduleSpec[] = [];
 const EMPTY_TIMERS: ConditionalTimerRecord[] = [];
+const EMPTY_WORKSPACE_FILES: readonly string[] = [];
 
 function formatLoopCadence(cronExpr: string): string {
   const trimmed = cronExpr.trim();
@@ -297,6 +299,25 @@ function VisibleStatusShelf({
   const isPaused = goal?.status === "paused";
   const isSucceeded = goal?.status === "succeeded";
   const isGoalControllable = goal ? isGoalActiveOrPaused(goal.status) : false;
+  const agentCwd = useOrbitSelector(
+    (s): string =>
+      s.hostDetails[hostId]?.agents.find((a) => a.agent_id === agentId)?.cwd ?? "",
+  );
+  const workspaceFiles = useOrbitSelector((s) =>
+    agentCwd ? (s.workspaceFilesCache[`${hostId}::${agentCwd}`] ?? EMPTY_WORKSPACE_FILES) : EMPTY_WORKSPACE_FILES,
+  );
+  useEffect(() => {
+    if (open && goal && !goal.verify_command && isGoalControllable && agentCwd && workspaceFiles.length === 0) {
+      void orbitActions.ensureWorkspaceFiles(hostId, agentCwd);
+    }
+  }, [agentCwd, goal, hostId, isGoalControllable, open, workspaceFiles.length]);
+  const suggestedVerifyCmd = useMemo(
+    () =>
+      goal && !goal.verify_command && isGoalControllable
+        ? suggestVerifyCommandFromWorkspaceFiles(workspaceFiles)
+        : null,
+    [goal, isGoalControllable, workspaceFiles],
+  );
   const primaryLoop = loops[0] ?? null;
   const primaryTimer = timers[0] ?? null;
   const showAutoModePill =
@@ -721,6 +742,34 @@ function VisibleStatusShelf({
                           </li>
                         ))}
                       </ul>
+                    )}
+
+                    {!goal.verify_command && suggestedVerifyCmd && (
+                      <div className="bg-surface-recessed border-border-subtle/80 flex items-center justify-between gap-2 rounded-[9px] border px-2.5 py-1.5 text-[11.5px]">
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <Terminal className="text-ink-muted size-3 shrink-0" />
+                          <span className="text-ink-tertiary shrink-0">Suggested verify:</span>
+                          <code className="text-ink-primary truncate font-mono">
+                            $ {suggestedVerifyCmd}
+                          </code>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={busyAction !== null}
+                          onClick={() =>
+                            void runAction("goal:apply-verify", async () => {
+                              await orbitActions.updateGoalRun({
+                                hostId,
+                                goalId: goal.goal_id,
+                                verifyCommand: suggestedVerifyCmd,
+                              });
+                            })
+                          }
+                          className="bg-surface-raised border-border-subtle text-ink-primary hover:bg-accent shrink-0 cursor-pointer rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors disabled:opacity-50"
+                        >
+                          Use command
+                        </button>
+                      </div>
                     )}
 
                     {goal.verify_command && (

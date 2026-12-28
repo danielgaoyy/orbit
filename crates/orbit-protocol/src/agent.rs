@@ -902,6 +902,20 @@ pub const LABEL_PRE_PLAN_MODE: &str = "orbit.pre_plan_mode";
 /// [`LABEL_PRE_PLAN_MODE`].
 pub const LABEL_PLAN_FROM_SLASH: &str = "orbit.plan_from_slash";
 
+/// Persisted `AgentSummary.labels` key storing JSON-encoded `Vec<ProviderSlashCommand>` broadcast
+/// dynamically by the running provider session (ACP `available_commands_update`, Claude `init.slash_commands`).
+pub const LABEL_PROVIDER_SLASH_COMMANDS: &str = "orbit.provider_slash_commands";
+
+/// Runtime slash command advertised dynamically by an active provider session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ProviderSlashCommand {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argument_hint: Option<String>,
+}
+
 /// Truncate a UTF-8 string cleanly at a valid char boundary so its byte length is `<= max_bytes`.
 pub fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> String {
     if input.len() <= max_bytes {

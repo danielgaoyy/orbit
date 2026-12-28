@@ -46,6 +46,7 @@ pub(super) fn extra_contracts(host: &str) -> Result<Vec<(String, Value)>, Box<dy
             }),
         }],
         external_conflicts: vec!["README.md".into()],
+        safety_warnings: None,
     };
     let context_occupancy = ContextOccupancyBreakdown {
         agent_id: "ag_1".into(),
@@ -60,6 +61,7 @@ pub(super) fn extra_contracts(host: &str) -> Result<Vec<(String, Value)>, Box<dy
             tokens: 140_000,
             percent: 70.0,
         }],
+        top_consumers: Vec::new(),
     };
     let mut labels = HashMap::new();
     labels.insert("role".into(), "reviewer".into());
@@ -228,6 +230,7 @@ pub(super) fn extra_contracts(host: &str) -> Result<Vec<(String, Value)>, Box<dy
                         name: "read_file".into(),
                         description: "Read workspace file".into(),
                     }],
+                    prompts: Vec::new(),
                     latency_ms: 42,
                     error: None,
                     probed_at_ms: 1_760_000_000_000,

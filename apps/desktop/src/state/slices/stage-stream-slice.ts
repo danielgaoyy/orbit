@@ -36,6 +36,11 @@ import {
   resolveSupportedEffortForModel,
 } from "@/lib/model-catalog";
 import {
+  dispatchOpenComposerModelPicker,
+  dispatchOpenStageRewindDialog,
+  dispatchSlashCommandDialog,
+} from "@/lib/slash-dialog-events";
+import {
   projectAccountSlotKey,
   resolveEffectiveDraftAccount,
   resolveProjectAccountSlotId,
@@ -2486,7 +2491,11 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
             const desired = (plan.target_model ?? "").trim();
             if (!desired) {
               clearScopeDraft(submitTarget.scopeKey, true);
-              ctx.actions.openSettings("agents");
+              if (isStillOnSubmitOriginNow()) {
+                dispatchOpenComposerModelPicker();
+              } else {
+                ctx.actions.openSettings("agents");
+              }
               return;
             }
             const cat = getCatalogForProvider(
@@ -2532,7 +2541,11 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
           if (plan.kind === "set_effort") {
             if (!plan.target_effort) {
               clearScopeDraft(submitTarget.scopeKey, true);
-              ctx.actions.openSettings("agents");
+              if (isStillOnSubmitOriginNow()) {
+                dispatchOpenComposerModelPicker();
+              } else {
+                ctx.actions.openSettings("agents");
+              }
               return;
             }
             clearScopeDraft(submitTarget.scopeKey, true);
@@ -2636,14 +2649,12 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
               return;
             }
             clearScopeDraft(submitTarget.scopeKey, true);
-            const rewound = await ctx.actions.rewindAgent(
-              submitTarget.hostId,
-              submitTarget.agentId,
-              targetTurn.anchor_seq,
-              true,
-            );
-            if (rewound) {
-              notifyToast(translateGlobal("composer.toastRewindDone", { count: steps }));
+            if (isStillOnSubmitOriginNow()) {
+              dispatchOpenStageRewindDialog({
+                hostId: submitTarget.hostId,
+                agentId: submitTarget.agentId,
+                anchorSeq: targetTurn.anchor_seq,
+              });
             }
             return;
           }
@@ -2799,21 +2810,46 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
                 }
                 break;
               case "skills":
-              case "learn":
                 ctx.actions.openSettings("skills");
+                break;
+              case "learn":
+                dispatchSlashCommandDialog({
+                  kind: "learn",
+                  hostId: submitTarget.hostId,
+                  cwd,
+                  initialMarkdown: plan.argument_text.trim(),
+                });
                 break;
               case "mcp":
                 ctx.actions.openSettings("mcp");
                 break;
               case "doctor":
-                ctx.actions.openSettings("data_diagnostics");
+                dispatchSlashCommandDialog({
+                  kind: "doctor",
+                  hostId: submitTarget.hostId,
+                });
                 break;
               case "schedule":
-              case "arena":
                 ctx.actions.openAutomations();
                 break;
+              case "arena":
+                dispatchSlashCommandDialog({
+                  kind: "arena",
+                  hostId: submitTarget.hostId,
+                  cwd,
+                  initialPrompt: plan.argument_text.trim(),
+                });
+                break;
               case "context":
-                ctx.actions.openSettings("usage");
+                if (submitTarget.agentId && !submitTarget.isDraftNewSession) {
+                  dispatchSlashCommandDialog({
+                    kind: "context",
+                    hostId: submitTarget.hostId,
+                    agentId: submitTarget.agentId,
+                  });
+                } else {
+                  ctx.actions.openSettings("usage");
+                }
                 break;
               default:
                 ctx.actions.openSettings();

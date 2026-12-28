@@ -1739,6 +1739,7 @@ mod tests {
                     tokens: 50_000,
                     percent: 25.0,
                 }],
+                top_consumers: Vec::new(),
             });
         assert_eq!(occupancy.segments.len(), 1);
         assert_eq!(occupancy.total_used_tokens, 50_000);

@@ -761,6 +761,11 @@ pub enum DriverEvent {
     SessionModelsUpdated {
         models: Vec<orbit_protocol::ProviderModelSpec>,
     },
+    /// Live provider-advertised runtime slash commands (ACP `available_commands_update`,
+    /// Claude `init.slash_commands`).
+    SessionCommandsUpdated {
+        commands: Vec<orbit_protocol::ProviderSlashCommand>,
+    },
     /// Provider-advertised session title update (e.g. ACP `session_info_update`).
     SessionTitleUpdated {
         title: String,

@@ -1288,6 +1288,8 @@ pub enum WireMessage {
         files: Vec<RewindPreviewFile>,
         #[serde(default)]
         external_conflicts: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        safety_warnings: Option<Box<RewindSafetyWarnings>>,
     },
     /// Rewind an agent session to strictly before `to_before_seq` (removing that user prompt and all
     /// subsequent events), optionally restoring workspace files back to the pre-turn checkpoint.

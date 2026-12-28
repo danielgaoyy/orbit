@@ -129,6 +129,7 @@ pub struct RewindPreviewOutcome {
     pub checkpoint_kind: orbit_protocol::RewindCheckpointKind,
     pub files: Vec<orbit_protocol::RewindPreviewFile>,
     pub external_conflicts: Vec<String>,
+    pub safety_warnings: Option<orbit_protocol::RewindSafetyWarnings>,
 }
 
 pub struct ForkAgentSpec {

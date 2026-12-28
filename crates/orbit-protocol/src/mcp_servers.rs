@@ -68,7 +68,17 @@ pub struct McpToolSummary {
     pub description: String,
 }
 
-/// Live probe outcome (`initialize` -> `notifications/initialized` -> `tools/list`).
+/// Concise summary of a prompt template advertised by an external MCP server during `prompts/list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpPromptSummary {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argument_hint: Option<String>,
+}
+
+/// Live probe outcome (`initialize` -> `notifications/initialized` -> `tools/list` + optional `prompts/list`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpProbeResult {
     pub ok: bool,
@@ -80,6 +90,8 @@ pub struct McpProbeResult {
     pub protocol_version: Option<String>,
     #[serde(default)]
     pub tools: Vec<McpToolSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prompts: Vec<McpPromptSummary>,
     pub latency_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,

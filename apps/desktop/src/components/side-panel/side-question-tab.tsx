@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowUpRight,
+  BookMarked,
   Check,
   ChevronDown,
   FileCode2,
@@ -10,6 +11,7 @@ import {
   Globe,
   Paperclip,
   Plus,
+  Quote,
   Search,
   ShieldAlert,
   Sparkles,
@@ -65,6 +67,7 @@ import {
   type SideQuestionStepKind,
   type SideQuestionStepRecord,
 } from "@/lib/orbit-ipc";
+import { dispatchSlashCommandDialog } from "@/lib/slash-dialog-events";
 import { cn } from "@/lib/utils";
 import {
   orbitActions,
@@ -901,6 +904,41 @@ export const SideQuestionTab = memo(function SideQuestionTab({ tab }: { tab: Sid
                           metaLabel={entryMetaLabel}
                           rightSlot={
                             <div className="flex items-center gap-1">
+                              <SimpleTooltip label="Quote answer into main composer" side="top">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    orbitActions.quoteDiffLineToComposer(
+                                      "Side question (/btw)",
+                                      null,
+                                      entry.answer.trim().slice(0, 1600),
+                                    )
+                                  }
+                                  className="text-ink-tertiary hover:text-ink-primary hover:bg-accent inline-flex cursor-pointer items-center gap-1 rounded-[6px] px-1.5 py-0.5 text-[11px] transition-colors"
+                                >
+                                  <Quote className="size-3" />
+                                  <span>Quote</span>
+                                </button>
+                              </SimpleTooltip>
+                              {hostId && (
+                                <SimpleTooltip label="Distill into a reviewed project rule (/learn)" side="top">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      dispatchSlashCommandDialog({
+                                        kind: "learn",
+                                        hostId,
+                                        cwd,
+                                        initialMarkdown: entry.answer.trim(),
+                                      })
+                                    }
+                                    className="text-ink-tertiary hover:text-ink-primary hover:bg-accent inline-flex cursor-pointer items-center gap-1 rounded-[6px] px-1.5 py-0.5 text-[11px] transition-colors"
+                                  >
+                                    <BookMarked className="size-3" />
+                                    <span>Rule</span>
+                                  </button>
+                                </SimpleTooltip>
+                              )}
                               <SimpleTooltip
                                 label={t("sideQuestion.sendToMainTooltip")}
                                 side="top"

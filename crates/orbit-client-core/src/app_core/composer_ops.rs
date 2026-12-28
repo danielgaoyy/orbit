@@ -2,6 +2,73 @@
 
 use super::*;
 
+fn collect_cached_mcp_prompts(
+    servers: &[orbit_protocol::ExternalMcpServerRecord],
+) -> Vec<crate::composer::RuntimeMcpPromptInput> {
+    let mut out = Vec::new();
+    for srv in servers {
+        if !srv.enabled {
+            continue;
+        }
+        let Some(ref probe) = srv.last_probe else {
+            continue;
+        };
+        if !probe.ok {
+            continue;
+        }
+        for p in &probe.prompts {
+            let pname = p.name.trim();
+            if pname.is_empty() {
+                continue;
+            }
+            out.push(crate::composer::RuntimeMcpPromptInput {
+                server_name: srv.name.clone(),
+                prompt_name: pname.to_string(),
+                description: p.description.clone(),
+                argument_hint: p.argument_hint.clone(),
+            });
+        }
+    }
+    out
+}
+
+fn collect_cached_provider_commands(
+    h: &HostMemoryState,
+    provider: Option<ProviderKind>,
+) -> Vec<crate::composer::RuntimeProviderCommandInput> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for ag in h.agents.values() {
+        if ag.archived_at.is_some() {
+            continue;
+        }
+        if let Some(target_prov) = provider
+            && ag.provider != target_prov
+        {
+            continue;
+        }
+        let Some(raw) = ag.labels.get(orbit_protocol::LABEL_PROVIDER_SLASH_COMMANDS) else {
+            continue;
+        };
+        let Ok(cmds) = serde_json::from_str::<Vec<orbit_protocol::ProviderSlashCommand>>(raw)
+        else {
+            continue;
+        };
+        for cmd in cmds {
+            let clean = cmd.name.trim().trim_start_matches('/').trim();
+            if clean.is_empty() || !seen.insert(clean.to_ascii_lowercase()) {
+                continue;
+            }
+            out.push(crate::composer::RuntimeProviderCommandInput {
+                name: clean.to_string(),
+                description: cmd.description,
+                argument_hint: cmd.argument_hint,
+            });
+        }
+    }
+    out
+}
+
 impl OrbitAppCore {
     pub fn create_session(self: &Arc<Self>, req: crate::contract::CreateSessionRequest) -> String {
         self.create_agent_with_config(CreateAgentRequest {
@@ -107,6 +174,12 @@ impl OrbitAppCore {
             if req.managed_skills.is_empty() && !h.managed_skills.is_empty() {
                 req.managed_skills = h.managed_skills.clone();
             }
+            if req.mcp_prompts.is_empty() && !h.external_mcp_servers.is_empty() {
+                req.mcp_prompts = collect_cached_mcp_prompts(&h.external_mcp_servers);
+            }
+            if req.provider_commands.is_empty() {
+                req.provider_commands = collect_cached_provider_commands(h, req.provider);
+            }
         }
         crate::composer::query_slash_commands(&req)
     }
@@ -123,6 +196,9 @@ impl OrbitAppCore {
             if req.managed_skills.is_empty() && !h.managed_skills.is_empty() {
                 req.managed_skills = h.managed_skills.clone();
             }
+            if req.mcp_prompts.is_empty() && !h.external_mcp_servers.is_empty() {
+                req.mcp_prompts = collect_cached_mcp_prompts(&h.external_mcp_servers);
+            }
         }
         let fallback_diff = std::cell::LazyCell::new(|| {
             let hid = req.host_id.as_deref().filter(|id| !id.is_empty())?;
@@ -132,6 +208,11 @@ impl OrbitAppCore {
         crate::composer::command_kernel::resolve_slash_input_with_diff(&req, |_| {
             fallback_diff.as_deref()
         })
+    }
+
+    pub fn suggest_workspace_verify_command(&self, host_id: &str, cwd: &str) -> Option<String> {
+        let files = self.workspace_files(host_id, cwd);
+        crate::composer::command_kernel::suggest_verify_command_from_workspace_files(&files)
     }
 
     pub fn rank_mention_candidates(

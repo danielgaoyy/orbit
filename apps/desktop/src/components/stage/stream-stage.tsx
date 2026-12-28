@@ -59,6 +59,10 @@ import {
 } from "@/lib/subagents";
 import { openSubagent } from "./subagent-crew-dock";
 import { computePrependRestoredScrollTop } from "@/lib/stage-pagination";
+import {
+  OPEN_STAGE_REWIND_DIALOG_EVENT,
+  type OpenStageRewindDialogDetail,
+} from "@/lib/slash-dialog-events";
 import { stripWorkspacePrefix } from "@/lib/timeline-coalesce";
 import { cn } from "@/lib/utils";
 import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
@@ -608,6 +612,44 @@ export function StreamStage() {
     },
     [],
   );
+
+  const openRewindForTurnAt = useCallback(
+    (turnIndex: number) => {
+      const turns = stageTurnsRef.current;
+      if (turnIndex < 0 || turnIndex >= turns.length) return;
+      const t = turns[turnIndex];
+      if (!t) return;
+      if (t.user_prompt?.item_type === "user_prompt") {
+        const pres = extractUserPromptPresentation(t.user_prompt);
+        handleRequestRewind(t.anchor_seq, pres.cleanText, pres.badges);
+      } else {
+        handleRequestRewind(t.anchor_seq, "", []);
+      }
+    },
+    [handleRequestRewind],
+  );
+
+  useEffect(() => {
+    const onOpenRewind = (e: Event) => {
+      const detail = (e as CustomEvent<OpenStageRewindDialogDetail>).detail;
+      if (!detail) return;
+      if (detail.hostId !== selectedHostId || detail.agentId !== selectedAgentId) return;
+      const turns = stageTurnsRef.current;
+      if (turns.length === 0) return;
+      const matchedIdx =
+        detail.anchorSeq != null
+          ? turns.findIndex((t) => t.anchor_seq === detail.anchorSeq)
+          : turns.length - 1;
+      openRewindForTurnAt(matchedIdx >= 0 ? matchedIdx : turns.length - 1);
+    };
+    window.addEventListener(OPEN_STAGE_REWIND_DIALOG_EVENT, onOpenRewind);
+    return () => window.removeEventListener(OPEN_STAGE_REWIND_DIALOG_EVENT, onOpenRewind);
+  }, [openRewindForTurnAt, selectedAgentId, selectedHostId]);
+
+  const currentRewindTurnIdx = useMemo(() => {
+    if (!rewindTarget) return -1;
+    return stageTurns.findIndex((t) => t.anchor_seq === rewindTarget.seq);
+  }, [rewindTarget, stageTurns]);
 
   const handleRequestFork = useCallback(
     (upToSeq: number | null, worktree: boolean) => {
@@ -1948,6 +1990,15 @@ export function StreamStage() {
             target={rewindTarget}
             isAgentRunning={isAgentRunning}
             submitting={rewindSubmitting}
+            canStepPrevTurn={currentRewindTurnIdx > 0}
+            canStepNextTurn={
+              currentRewindTurnIdx >= 0 && currentRewindTurnIdx + 1 < stageTurns.length
+            }
+            onStepTurn={(delta) => {
+              if (currentRewindTurnIdx >= 0) {
+                openRewindForTurnAt(currentRewindTurnIdx + delta);
+              }
+            }}
             onOpenChange={handleRewindOpenChange}
             onConfirm={handleConfirmRewindSync}
           />

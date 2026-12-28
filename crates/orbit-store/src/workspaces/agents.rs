@@ -982,6 +982,54 @@ impl OrbitStore {
         self.get_agent(agent_id)
     }
 
+    /// Set or clear an internal system label (e.g. `orbit.provider_slash_commands`) in
+    /// `agents.labels_json` without disturbing `updated_at`. Returns `Ok(None)` when the agent
+    /// does not exist OR when the stored value is already identical (preventing redundant
+    /// `AgentUpdated` broadcasts).
+    pub fn set_agent_system_label(
+        &self,
+        agent_id: &str,
+        key: &str,
+        value: Option<&str>,
+    ) -> Result<Option<AgentSummary>, StoreError> {
+        {
+            let mut conn = self.write_conn()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let raw_labels: Option<String> = tx
+                .query_row(
+                    "SELECT labels_json FROM agents WHERE agent_id = ?1",
+                    params![agent_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(raw_labels) = raw_labels else {
+                return Ok(None);
+            };
+            let mut labels: HashMap<String, String> =
+                serde_json::from_str(&raw_labels).unwrap_or_default();
+            let changed = match value {
+                Some(v) => match labels.get(key) {
+                    Some(cur) if cur == v => false,
+                    _ => {
+                        labels.insert(key.to_string(), v.to_string());
+                        true
+                    }
+                },
+                None => labels.remove(key).is_some(),
+            };
+            if !changed {
+                return Ok(None);
+            }
+            let next_labels_json = serde_json::to_string(&labels)?;
+            tx.execute(
+                "UPDATE agents SET labels_json = ?1 WHERE agent_id = ?2",
+                params![next_labels_json, agent_id],
+            )?;
+            tx.commit()?;
+        }
+        self.get_agent(agent_id)
+    }
+
     pub fn get_persistence_ref(&self, agent_id: &str) -> Result<Option<String>, StoreError> {
         let conn = self.read_conn()?;
         let res: Option<Option<String>> = conn

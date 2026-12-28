@@ -5997,14 +5997,68 @@ impl AgentOrchestrator {
             .await?;
 
         let cwd_path = PathBuf::from(&existing.cwd);
+        let existing_cwd = existing.cwd.clone();
         let aid_cp = agent_id.to_string();
-        let (checkpoint_oid, from_events) = self
-            .try_store(move |s| -> anyhow::Result<_> {
+        let (checkpoint_oid, from_events, shared_cwd_peer_handles, active_child_subagent_count) =
+            self.try_store(move |s| -> anyhow::Result<_> {
                 let cp = s.get_turn_checkpoint(&aid_cp, to_seq)?;
                 let evs = s.fetch_timeline_from(&aid_cp, to_seq).unwrap_or_default();
-                Ok((cp, evs))
+                let cutoff_ms = evs.first().map(|ev| ev.timestamp.timestamp_millis());
+                let all_agents = s.list_agents(None).unwrap_or_default();
+                let mut peers = Vec::new();
+                let mut child_count = 0u32;
+                for ag in all_agents {
+                    if ag.agent_id == aid_cp
+                        || ag.archived_at.is_some()
+                        || matches!(ag.status, AgentStatus::Closed)
+                    {
+                        continue;
+                    }
+                    if ag.parent_agent_id.as_deref() == Some(aid_cp.as_str())
+                        && cutoff_ms.is_some_and(|cut| ag.created_at.timestamp_millis() >= cut)
+                    {
+                        child_count = child_count.saturating_add(1);
+                    }
+                    if !existing_cwd.trim().is_empty()
+                        && ag.cwd == existing_cwd
+                        && ag.parent_agent_id.as_deref() != Some(aid_cp.as_str())
+                    {
+                        let label =
+                            ag.handle
+                                .filter(|h| !h.trim().is_empty())
+                                .unwrap_or_else(|| {
+                                    if ag.title.trim().is_empty() {
+                                        ag.agent_id.clone()
+                                    } else {
+                                        ag.title.clone()
+                                    }
+                                });
+                        peers.push(label);
+                    }
+                }
+                Ok((cp, evs, peers, child_count))
             })
             .await?;
+
+        let shell_command_count: u32 = from_events
+            .iter()
+            .filter(|ev| {
+                matches!(
+                    &ev.payload,
+                    TimelinePayload::ToolCall {
+                        detail: ToolCallDetail::Shell { .. },
+                        ..
+                    }
+                )
+            })
+            .count() as u32;
+
+        let warnings = orbit_protocol::RewindSafetyWarnings {
+            shared_cwd_peer_handles,
+            shell_command_count,
+            active_child_subagent_count,
+        };
+        let safety_warnings = (!warnings.is_empty()).then_some(warnings);
 
         let recorded_edits: Vec<(String, String)> = from_events
             .iter()
@@ -6031,6 +6085,7 @@ impl AgentOrchestrator {
                         checkpoint_kind: orbit_protocol::RewindCheckpointKind::GitTree,
                         files,
                         external_conflicts,
+                        safety_warnings,
                     });
                 }
                 Err(_) if !recorded_edits.is_empty() => {
@@ -6042,6 +6097,7 @@ impl AgentOrchestrator {
                         checkpoint_kind: orbit_protocol::RewindCheckpointKind::RecordedDiffs,
                         files,
                         external_conflicts,
+                        safety_warnings,
                     });
                 }
                 Err(_) => {
@@ -6051,6 +6107,7 @@ impl AgentOrchestrator {
                         checkpoint_kind: orbit_protocol::RewindCheckpointKind::None,
                         files: Vec::new(),
                         external_conflicts: Vec::new(),
+                        safety_warnings,
                     });
                 }
             }
@@ -6065,6 +6122,7 @@ impl AgentOrchestrator {
                 checkpoint_kind: orbit_protocol::RewindCheckpointKind::RecordedDiffs,
                 files,
                 external_conflicts,
+                safety_warnings,
             });
         }
 
@@ -6074,6 +6132,7 @@ impl AgentOrchestrator {
             checkpoint_kind: orbit_protocol::RewindCheckpointKind::None,
             files: Vec::new(),
             external_conflicts: Vec::new(),
+            safety_warnings,
         })
     }
 
@@ -6105,6 +6164,71 @@ impl AgentOrchestrator {
             .await?;
 
         let _ = self.stop_and_wait_driver(agent_id).await;
+
+        // Stop any live child subagents spawned in the rewound sequence range and cancel any
+        // active/paused GoalRunRecord started at or after the rewound turn cutoff so orphaned
+        // children or zombie goals never continue mutating files or nudging the rewound session.
+        let aid_cleanup = agent_id.to_string();
+        let (children_to_stop, canceled_goal_opt) = self
+            .try_store(move |s| -> anyhow::Result<_> {
+                let evs = s
+                    .fetch_timeline_from(&aid_cleanup, to_before_seq)
+                    .unwrap_or_default();
+                let Some(cutoff_ms) = evs.first().map(|ev| ev.timestamp.timestamp_millis()) else {
+                    return Ok((Vec::new(), None));
+                };
+                let cutoff_u64 = u64::try_from(cutoff_ms.max(0)).unwrap_or(0);
+                let child_ids: Vec<String> = s
+                    .list_agents(None)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|ag| {
+                        ag.parent_agent_id.as_deref() == Some(aid_cleanup.as_str())
+                            && ag.archived_at.is_none()
+                            && !matches!(ag.status, AgentStatus::Closed)
+                            && ag.created_at.timestamp_millis() >= cutoff_ms
+                    })
+                    .map(|ag| ag.agent_id)
+                    .collect();
+                let mut canceled_goal = None;
+                if let Ok(Some((mut active_goal, failure_hash))) =
+                    s.get_active_goal_for_agent(&aid_cleanup)
+                    && active_goal.started_at_ms >= cutoff_u64
+                {
+                    let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+                    active_goal.status = orbit_protocol::GoalStatus::Canceled;
+                    active_goal.paused_by_user = false;
+                    active_goal.pause_reason = Some("Canceled by session rewind".to_string());
+                    active_goal.finished_at_ms = Some(now_ms);
+                    active_goal.updated_at_ms = now_ms;
+                    if s.upsert_goal_run(&active_goal, failure_hash.as_deref())
+                        .is_ok()
+                    {
+                        canceled_goal = Some(active_goal);
+                    }
+                }
+                Ok((child_ids, canceled_goal))
+            })
+            .await?;
+
+        for child_id in children_to_stop {
+            let _ = self.stop_and_wait_driver(&child_id).await;
+            let cid_close = child_id.clone();
+            if let Ok(Some(closed_child)) = self
+                .try_store(move |s| -> anyhow::Result<_> {
+                    let _ = s.update_agent_status(&cid_close, &AgentStatus::Closed);
+                    Ok(s.get_agent(&cid_close)?)
+                })
+                .await
+            {
+                let _ = self
+                    .broadcast_tx
+                    .send(DaemonBroadcast::AgentUpdated(closed_child));
+            }
+        }
+        if let Some(cg) = canceled_goal_opt {
+            let _ = self.broadcast_tx.send(DaemonBroadcast::GoalRunEvent(cg));
+        }
 
         let mut restored_files: u32 = 0;
         let mut notice: Option<String> = None;

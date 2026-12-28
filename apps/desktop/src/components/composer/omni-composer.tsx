@@ -2474,6 +2474,75 @@ export const OmniComposer = memo(function OmniComposer({
               onRemoveInlineMention={handleRemoveInlineMention}
             />
 
+            {/* Zero-caret-trap quick presets for `/review`, `/loop`, and `/monitor` */}
+            {slashDirective === "review" && (
+              <div className="border-border-subtle/60 flex flex-wrap items-center gap-1.5 border-b px-3.5 py-1.5 text-[11.5px]">
+                <span className="text-ink-muted mr-0.5 text-[11px]">Scope:</span>
+                {(
+                  [
+                    { label: "Smart", token: "" },
+                    { label: "Uncommitted", token: "uncommitted " },
+                    { label: "Staged", token: "staged " },
+                    { label: "Base Branch", token: "branch " },
+                  ] as const
+                ).map((preset) => {
+                  const trimmedLower = draftText.trimStart().toLowerCase();
+                  const active =
+                    preset.token === ""
+                      ? !trimmedLower.startsWith("uncommitted") &&
+                        !trimmedLower.startsWith("staged") &&
+                        !trimmedLower.startsWith("branch") &&
+                        !trimmedLower.startsWith("commit ")
+                      : trimmedLower.startsWith(preset.token.trim());
+                  return (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      onClick={() => {
+                        const rest = draftText
+                          .replace(/^\s*(uncommitted|staged|branch)\b\s*/i, "")
+                          .trimStart();
+                        orbitActions.setComposerDraft(`${preset.token}${rest}`);
+                        textareaRef.current?.focus();
+                      }}
+                      className={cn(
+                        "cursor-pointer rounded-full border px-2 py-0.5 font-medium transition-colors",
+                        active
+                          ? "bg-surface-raised border-border-default text-ink-primary"
+                          : "bg-surface-recessed border-border-subtle text-ink-tertiary hover:text-ink-primary",
+                      )}
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+            {!slashDirective && /^\/(loop|monitor)\s*$/i.test(draftText) && (
+              <div className="border-border-subtle/60 flex flex-wrap items-center gap-1.5 border-b px-3.5 py-1.5 text-[11.5px]">
+                <span className="text-ink-muted mr-0.5 text-[11px]">Interval:</span>
+                {(draftText.trim().toLowerCase().startsWith("/loop")
+                  ? ["1m", "5m", "15m", "30m", "1h"]
+                  : ["5m", "15m", "30m", "1h"]
+                ).map((iv) => {
+                  const cmdToken = draftText.trim().split(/\s+/)[0] || "/loop";
+                  return (
+                    <button
+                      key={iv}
+                      type="button"
+                      onClick={() => {
+                        orbitActions.setComposerDraft(`${cmdToken} ${iv} `);
+                        textareaRef.current?.focus();
+                      }}
+                      className="bg-surface-recessed border-border-subtle text-ink-secondary hover:text-ink-primary cursor-pointer rounded-full border px-2 py-0.5 font-mono transition-colors"
+                    >
+                      {iv}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
             {/* Shared Native Scroll Container (`max-h-(--orbit-composer-max-h)`): inline directive token + inline mention pill backdrop + full-height textarea scroll as one compositor layer */}
             <div
               ref={scrollContainerRef}

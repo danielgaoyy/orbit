@@ -683,6 +683,7 @@ impl OrbitAppCore {
                 occupancy_percent: 0.0,
                 level: orbit_protocol::ContextOccupancyLevel::Normal,
                 segments: Vec::new(),
+                top_consumers: Vec::new(),
             });
         }
         let mut breakdown: ContextOccupancyBreakdown = host_rpc!(

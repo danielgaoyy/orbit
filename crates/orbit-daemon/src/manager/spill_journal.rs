@@ -3610,6 +3610,7 @@ impl AgentOrchestrator {
                 | DriverEvent::Exited { .. }
                 | DriverEvent::SessionInitialized { .. }
                 | DriverEvent::SessionModelsUpdated { .. }
+                | DriverEvent::SessionCommandsUpdated { .. }
                 | DriverEvent::SessionTitleUpdated { .. }
                 | DriverEvent::StatusChanged(
                     AgentStatus::AwaitingPermission { .. } | AgentStatus::Closed

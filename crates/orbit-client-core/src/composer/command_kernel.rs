@@ -151,6 +151,8 @@ pub struct ResolveSlashInputRequest {
     pub supports_command_kernel_v2: bool,
     #[serde(default)]
     pub managed_skills: Vec<ManagedSkillRecord>,
+    #[serde(default)]
+    pub mcp_prompts: Vec<RuntimeMcpPromptInput>,
 }
 
 const fn default_true() -> bool {
@@ -2020,7 +2022,55 @@ pub(crate) fn resolve_slash_input_with_diff<'a>(
         _ => {}
     }
 
-    // 2. Explicit `/cmd:<slug>`, `/skill:<slug>`, `/provider:<slug>` or unshadowed Custom Command / Skill
+    // 2. Explicit `/cmd:<slug>`, `/skill:<slug>`, `/mcp:<server>:<prompt>`, `/provider:<slug>` or unshadowed Custom Command / Skill / MCP Prompt
+    if let Some(mcp_raw) = slug_raw
+        .strip_prefix("mcp:")
+        .or_else(|| slug_raw.strip_prefix("MCP:"))
+        && let Some((srv_raw, pname_raw)) = mcp_raw.split_once(':')
+    {
+        let srv = srv_raw.trim();
+        let pname = pname_raw.trim();
+        if !srv.is_empty() && !pname.is_empty() {
+            if !req.supports_command_kernel_v2 {
+                return ResolvedSlashPlanView {
+                    kind: "error".to_string(),
+                    leading_command: Some(format!("/mcp:{srv}:{pname}")),
+                    error_message: Some(
+                        "Upgrade remote orbit-daemon to invoke MCP prompt templates.".to_string(),
+                    ),
+                    ..Default::default()
+                };
+            }
+            let badge_label = format!("/mcp:{srv}:{pname}");
+            let mut composed = compose_literal(rest);
+            composed.badges.insert(
+                0,
+                PromptBadge {
+                    kind: "slash".to_string(),
+                    label: badge_label.clone(),
+                    path: None,
+                },
+            );
+            if rest.is_empty() {
+                composed.display_prompt = badge_label.clone();
+            }
+            return ResolvedSlashPlanView {
+                kind: "send_prompt".to_string(),
+                leading_command: Some(badge_label),
+                wire_prompt: composed.wire_prompt,
+                display_prompt: composed.display_prompt,
+                badges: composed.badges,
+                command_invocation: Some(SlashCommandInvocation {
+                    command_skill_id: Some(format!("mcp:{srv}:{pname}")),
+                    command_args: rest.to_string(),
+                    skill_ids: Vec::new(),
+                    review_scope: None,
+                }),
+                ..Default::default()
+            };
+        }
+    }
+
     if let Some(provider_cmd) = slug_raw
         .strip_prefix("provider:")
         .or_else(|| slug_raw.strip_prefix("PROVIDER:"))
@@ -2110,11 +2160,94 @@ pub(crate) fn resolve_slash_input_with_diff<'a>(
         };
     }
 
+    if let Some((srv_cand, pname_cand)) = slug_raw.split_once(':')
+        && let Some(mp) = req.mcp_prompts.iter().find(|mp| {
+            mp.server_name.trim().eq_ignore_ascii_case(srv_cand.trim())
+                && mp
+                    .prompt_name
+                    .trim()
+                    .eq_ignore_ascii_case(pname_cand.trim())
+        })
+    {
+        if !req.supports_command_kernel_v2 {
+            return ResolvedSlashPlanView {
+                kind: "error".to_string(),
+                leading_command: Some(format!("/{}:{}", mp.server_name, mp.prompt_name)),
+                error_message: Some(
+                    "Upgrade remote orbit-daemon to invoke MCP prompt templates.".to_string(),
+                ),
+                ..Default::default()
+            };
+        }
+        let srv = mp.server_name.trim();
+        let pname = mp.prompt_name.trim();
+        let badge_label = format!("/{srv}:{pname}");
+        let mut composed = compose_literal(rest);
+        composed.badges.insert(
+            0,
+            PromptBadge {
+                kind: "slash".to_string(),
+                label: badge_label.clone(),
+                path: None,
+            },
+        );
+        if rest.is_empty() {
+            composed.display_prompt = badge_label.clone();
+        }
+        return ResolvedSlashPlanView {
+            kind: "send_prompt".to_string(),
+            leading_command: Some(badge_label),
+            wire_prompt: composed.wire_prompt,
+            display_prompt: composed.display_prompt,
+            badges: composed.badges,
+            command_invocation: Some(SlashCommandInvocation {
+                command_skill_id: Some(format!("mcp:{srv}:{pname}")),
+                command_args: rest.to_string(),
+                skill_ids: Vec::new(),
+                review_scope: None,
+            }),
+            ..Default::default()
+        };
+    }
+
     // Unrecognized `/token`: pass through as regular prompt so provider-native or literal slash text works
     ResolvedSlashPlanView {
         kind: "not_slash".to_string(),
         ..Default::default()
     }
+}
+
+/// Pure-Rust, zero-I/O helper deriving an inert suggested verification command from cached
+/// workspace root file paths (never auto-executed; requires explicit human click).
+pub fn suggest_verify_command_from_workspace_files(files: &[String]) -> Option<String> {
+    let has_root_file = |target: &str| {
+        files.iter().any(|f| {
+            let clean = f.trim().trim_start_matches("./");
+            clean.eq_ignore_ascii_case(target)
+        })
+    };
+    if has_root_file("Cargo.toml") {
+        return Some("cargo test".to_string());
+    }
+    if has_root_file("package.json") {
+        if has_root_file("pnpm-lock.yaml") {
+            return Some("pnpm test".to_string());
+        }
+        if has_root_file("bun.lock") || has_root_file("bun.lockb") {
+            return Some("bun test".to_string());
+        }
+        if has_root_file("yarn.lock") {
+            return Some("yarn test".to_string());
+        }
+        return Some("npm test".to_string());
+    }
+    if has_root_file("pyproject.toml") || has_root_file("pytest.ini") {
+        return Some("pytest".to_string());
+    }
+    if has_root_file("go.mod") {
+        return Some("go test ./...".to_string());
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2916,5 +3049,74 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(file_path.kind, "not_slash");
+
+        // MCP prompt resolution (`/mcp:<server>:<prompt>` & `/<server>:<prompt>`)
+        let mcp_v2 = resolve_slash_input(&ResolveSlashInputRequest {
+            raw_text: "/mcp:sentry:triage_issue PROJ-42".to_string(),
+            supports_command_kernel_v2: true,
+            ..Default::default()
+        });
+        assert_eq!(mcp_v2.kind, "send_prompt");
+        assert_eq!(
+            mcp_v2
+                .command_invocation
+                .as_ref()
+                .and_then(|i| i.command_skill_id.as_deref()),
+            Some("mcp:sentry:triage_issue")
+        );
+        assert_eq!(
+            mcp_v2
+                .command_invocation
+                .as_ref()
+                .map(|i| i.command_args.as_str()),
+            Some("PROJ-42")
+        );
+
+        let mcp_short = resolve_slash_input(&ResolveSlashInputRequest {
+            raw_text: "/linear:plan_sprint Q3".to_string(),
+            supports_command_kernel_v2: true,
+            mcp_prompts: vec![RuntimeMcpPromptInput {
+                server_name: "linear".into(),
+                prompt_name: "plan_sprint".into(),
+                description: "Plan Linear sprint".into(),
+                argument_hint: Some("<quarter>".into()),
+            }],
+            ..Default::default()
+        });
+        assert_eq!(mcp_short.kind, "send_prompt");
+        assert_eq!(
+            mcp_short
+                .command_invocation
+                .as_ref()
+                .and_then(|i| i.command_skill_id.as_deref()),
+            Some("mcp:linear:plan_sprint")
+        );
+
+        let mcp_legacy = resolve_slash_input(&ResolveSlashInputRequest {
+            raw_text: "/mcp:sentry:triage_issue PROJ-42".to_string(),
+            supports_command_kernel_v2: false,
+            ..Default::default()
+        });
+        assert_eq!(mcp_legacy.kind, "error");
+
+        // Inert workspace verify-command suggestion from file list
+        assert_eq!(
+            suggest_verify_command_from_workspace_files(&[
+                "Cargo.toml".into(),
+                "src/lib.rs".into()
+            ]),
+            Some("cargo test".into())
+        );
+        assert_eq!(
+            suggest_verify_command_from_workspace_files(&[
+                "package.json".into(),
+                "pnpm-lock.yaml".into()
+            ]),
+            Some("pnpm test".into())
+        );
+        assert_eq!(
+            suggest_verify_command_from_workspace_files(&["README.md".into()]),
+            None
+        );
     }
 }

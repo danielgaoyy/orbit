@@ -1040,6 +1040,36 @@ pub fn build_context_occupancy_breakdown(
     let mut history_tokens = 0u64;
     let mut tool_output_tokens = 0u64;
     let mut reasoning_tokens = 0u64;
+    let mut consumer_map: std::collections::HashMap<(String, String), (u64, Option<String>)> =
+        std::collections::HashMap::new();
+
+    if instructions_tokens > 0 {
+        consumer_map.insert(
+            ("instructions".into(), "AGENTS.md / Instructions".into()),
+            (
+                instructions_tokens,
+                Some("Workspace & user system instructions".into()),
+            ),
+        );
+    }
+    if rules_tokens > 0 {
+        consumer_map.insert(
+            ("rules".into(), "Path & Project Rules".into()),
+            (
+                rules_tokens,
+                Some("Active .orbit/rules & scoped rules".into()),
+            ),
+        );
+    }
+    if skills_tokens > 0 {
+        consumer_map.insert(
+            ("skills".into(), "Enabled Skills".into()),
+            (
+                skills_tokens,
+                Some("Active SKILL.md metadata & instructions".into()),
+            ),
+        );
+    }
 
     for ev in &events[compaction_idx..] {
         if compaction_telemetry_ts_ms.is_some_and(|cts| ev.timestamp.timestamp_millis() <= cts) {
@@ -1056,12 +1086,73 @@ pub fn build_context_occupancy_breakdown(
                     reasoning_tokens.saturating_add(u64::from(estimate_tokens(text)));
             }
             TimelinePayload::ToolCall { detail, .. } => {
-                tool_output_tokens =
-                    tool_output_tokens.saturating_add(estimate_tool_detail_tokens(detail));
+                let tok = estimate_tool_detail_tokens(detail);
+                tool_output_tokens = tool_output_tokens.saturating_add(tok);
+                if tok > 0 {
+                    let (cat, lbl, det) = match detail {
+                        ToolCallDetail::FileRead { path, .. } => (
+                            "file_read".to_string(),
+                            path.clone(),
+                            Some("File read".to_string()),
+                        ),
+                        ToolCallDetail::FileEdit { path, .. } => (
+                            "file_edit".to_string(),
+                            path.clone(),
+                            Some("File edit diff".to_string()),
+                        ),
+                        ToolCallDetail::Shell { command, .. } => {
+                            let short_cmd: String = command.trim().chars().take(64).collect();
+                            (
+                                "shell".to_string(),
+                                if short_cmd.is_empty() {
+                                    "shell".to_string()
+                                } else {
+                                    short_cmd
+                                },
+                                Some("Shell output".to_string()),
+                            )
+                        }
+                        ToolCallDetail::Search { query, .. } => (
+                            "search".to_string(),
+                            format!(
+                                "search: {}",
+                                query.trim().chars().take(48).collect::<String>()
+                            ),
+                            Some("Code search".to_string()),
+                        ),
+                        ToolCallDetail::Subagent { role, .. } => (
+                            "subagent".to_string(),
+                            format!("subagent: {role}"),
+                            Some("Subagent call".to_string()),
+                        ),
+                        ToolCallDetail::Generic { tool_name, .. } => (
+                            "mcp_tool".to_string(),
+                            tool_name.clone(),
+                            Some("MCP / tool call".to_string()),
+                        ),
+                    };
+                    let entry = consumer_map.entry((cat, lbl)).or_insert((0, det));
+                    entry.0 = entry.0.saturating_add(tok);
+                }
             }
             _ => {}
         }
     }
+
+    let mut top_consumers: Vec<orbit_protocol::ContextConsumerItem> = consumer_map
+        .into_iter()
+        .filter(|(_, (tok, _))| *tok > 0)
+        .map(
+            |((category, label), (tokens, detail))| orbit_protocol::ContextConsumerItem {
+                label,
+                category,
+                tokens,
+                detail,
+            },
+        )
+        .collect();
+    top_consumers.sort_by(|a, b| b.tokens.cmp(&a.tokens).then_with(|| a.label.cmp(&b.label)));
+    top_consumers.truncate(5);
 
     let mut system_tools_tokens = instructions_tokens
         .saturating_add(rules_tokens)
@@ -1175,6 +1266,7 @@ pub fn build_context_occupancy_breakdown(
         occupancy_percent,
         level: orbit_protocol::ContextOccupancyLevel::from_percent(occupancy_percent),
         segments,
+        top_consumers,
     }
 }
 

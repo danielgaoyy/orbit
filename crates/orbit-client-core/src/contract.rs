@@ -211,6 +211,8 @@ pub struct RewindPreviewView {
     pub checkpoint_kind: orbit_protocol::RewindCheckpointKind,
     pub files: Vec<RewindPreviewFileView>,
     pub external_conflicts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safety_warnings: Option<orbit_protocol::RewindSafetyWarnings>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

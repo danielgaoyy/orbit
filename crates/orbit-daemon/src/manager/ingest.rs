@@ -435,6 +435,7 @@ impl AgentOrchestrator {
             | DriverEvent::ReattachFrameConflict { .. }
             | DriverEvent::SessionInitialized { .. }
             | DriverEvent::SessionModelsUpdated { .. }
+            | DriverEvent::SessionCommandsUpdated { .. }
             | DriverEvent::SessionTitleUpdated { .. }
             | DriverEvent::ProviderSubagentUpsert(_)
             | DriverEvent::ProviderSubagentTimeline { .. }
@@ -1385,6 +1386,36 @@ impl AgentOrchestrator {
                             let _ = self
                                 .broadcast_tx
                                 .send(DaemonBroadcast::AcpAgentsUpdated(updated_agents));
+                        }
+                    }
+                }
+                self.advance_spill_checkpoint_if_needed(agent_id, spill_checkpoint)
+                    .await?;
+                Ok(None)
+            }
+            DriverEvent::SessionCommandsUpdated { commands } => {
+                if !commands.is_empty() {
+                    let capped: Vec<orbit_protocol::ProviderSlashCommand> =
+                        commands.into_iter().take(64).collect();
+                    if let Ok(encoded) = serde_json::to_string(&capped)
+                        && encoded.len() <= 16 * 1024
+                    {
+                        let aid_cmds = agent_id.to_string();
+                        if let Ok(Some(updated)) = self
+                            .with_store(move |s| {
+                                s.set_agent_system_label(
+                                    &aid_cmds,
+                                    orbit_protocol::LABEL_PROVIDER_SLASH_COMMANDS,
+                                    Some(&encoded),
+                                )
+                                .ok()
+                                .flatten()
+                            })
+                            .await
+                        {
+                            let _ = self
+                                .broadcast_tx
+                                .send(DaemonBroadcast::AgentUpdated(updated));
                         }
                     }
                 }

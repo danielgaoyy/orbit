@@ -148,12 +148,19 @@ export interface McpToolSummary {
   description: string;
 }
 
+export interface McpPromptSummary {
+  name: string;
+  description: string;
+  argument_hint?: string | null;
+}
+
 export interface McpProbeResult {
   ok: boolean;
   server_name?: string | null;
   server_version?: string | null;
   protocol_version?: string | null;
   tools: McpToolSummary[];
+  prompts?: McpPromptSummary[];
   latency_ms: number;
   error?: string | null;
   probed_at_ms: number;
@@ -3397,12 +3404,19 @@ export interface RewindPreviewFileView {
   diff_file?: DiffFileView | null;
 }
 
+export interface RewindSafetyWarnings {
+  shared_cwd_peer_handles?: string[];
+  shell_command_count: number;
+  active_child_subagent_count: number;
+}
+
 export interface RewindPreviewView {
   agent_id: string;
   to_seq: number;
   checkpoint_kind: RewindCheckpointKind;
   files: RewindPreviewFileView[];
   external_conflicts: string[];
+  safety_warnings?: RewindSafetyWarnings | null;
 }
 
 export interface NativeApprovalNotificationRequest {
@@ -4008,6 +4022,13 @@ export interface ContextSegment {
 
 export type ContextOccupancyLevel = "normal" | "warning" | "critical";
 
+export interface ContextConsumerItem {
+  label: string;
+  category: string;
+  tokens: number;
+  detail?: string | null;
+}
+
 export interface ContextOccupancyBreakdown {
   agent_id: string;
   model: string;
@@ -4016,6 +4037,7 @@ export interface ContextOccupancyBreakdown {
   occupancy_percent: number;
   level?: ContextOccupancyLevel;
   segments: ContextSegment[];
+  top_consumers?: ContextConsumerItem[];
 }
 
 export interface SessionUsage {

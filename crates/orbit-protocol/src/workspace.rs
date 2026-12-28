@@ -367,6 +367,30 @@ pub struct RewindPreviewFile {
     pub has_external_conflict: bool,
 }
 
+/// Safety advisory metadata returned alongside `RewindPreviewResult` so clients can warn when
+/// Mission Workspace peers share a non-worktree directory, shell commands ran in the rewound
+/// turns, or active child subagents will be stopped on rewind.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RewindSafetyWarnings {
+    /// Active sibling/peer agents sharing the exact same `cwd` (risk of clobbering concurrent edits).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_cwd_peer_handles: Vec<String>,
+    /// Number of shell tool executions in the rewound range whose external side effects are not reverted.
+    #[serde(default)]
+    pub shell_command_count: u32,
+    /// Number of live child subagents spawned in the rewound range that will be stopped on rewind.
+    #[serde(default)]
+    pub active_child_subagent_count: u32,
+}
+
+impl RewindSafetyWarnings {
+    pub fn is_empty(&self) -> bool {
+        self.shared_cwd_peer_handles.is_empty()
+            && self.shell_command_count == 0
+            && self.active_child_subagent_count == 0
+    }
+}
+
 /// Host-scoped inline completion policy. Subtle and eager scheduling belong to the editor.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

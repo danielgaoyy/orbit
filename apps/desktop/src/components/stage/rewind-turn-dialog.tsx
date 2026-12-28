@@ -77,7 +77,8 @@ export const RewindTurnDialog = memo(function RewindTurnDialog({
       return;
     }
     const fallbackPaths = target.editedFiles.map((f) => f.displayPath);
-    setRestoreFiles(fallbackPaths.length > 0);
+    const willFetchPreview = Boolean(hostId && agentId);
+    setRestoreFiles(willFetchPreview ? false : fallbackPaths.length > 0);
     setSelectedPaths(new Set(fallbackPaths));
     setInspectedPath(null);
 
@@ -92,15 +93,19 @@ export const RewindTurnDialog = memo(function RewindTurnDialog({
         if (cancelled) return;
         setPreview(res);
         const hasSharedPeers = (res.safety_warnings?.shared_cwd_peer_handles?.length ?? 0) > 0;
+        const hasAnyFiles = res.files.length > 0 || fallbackPaths.length > 0;
+        // Default `restoreFiles = false` when Mission Workspace peers share `cwd` so concurrent
+        // peer work is never clobbered unless the human explicitly checks restore!
+        setRestoreFiles(!hasSharedPeers && hasAnyFiles);
         if (res.files.length > 0) {
-          // Default `restoreFiles = false` when Mission Workspace peers share `cwd` so concurrent
-          // peer work is never clobbered unless the human explicitly checks restore!
-          setRestoreFiles(!hasSharedPeers);
           setSelectedPaths(new Set(res.files.map((f) => f.path)));
         }
       })
       .catch(() => {
         // Older daemon or unsupported checkpoint — keep local editedFiles fallback cleanly
+        if (!cancelled) {
+          setRestoreFiles(fallbackPaths.length > 0);
+        }
       })
       .finally(() => {
         if (!cancelled) setPreviewLoading(false);
@@ -188,7 +193,7 @@ export const RewindTurnDialog = memo(function RewindTurnDialog({
   }, [files, hasFiles, onConfirm, restoreFiles, selectedCount, selectedPaths]);
 
   useEffect(() => {
-    if (!target || submitting) return;
+    if (!target || submitting || previewLoading) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (isImeKeyEvent(e)) return;
       if (e.key !== "Enter" || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
@@ -198,7 +203,7 @@ export const RewindTurnDialog = memo(function RewindTurnDialog({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [target, submitting, triggerConfirm]);
+  }, [target, submitting, previewLoading, triggerConfirm]);
 
   const basenameCounts = useMemo(() => {
     const counts = new Map<string, number>();
@@ -453,13 +458,13 @@ export const RewindTurnDialog = memo(function RewindTurnDialog({
           <Button
             type="button"
             size="sm"
-            disabled={submitting}
+            disabled={submitting || previewLoading}
             onClick={triggerConfirm}
             className="gap-1.5"
           >
-            {submitting && <OrbitSpinner size={13} />}
+            {(submitting || previewLoading) && <OrbitSpinner size={13} />}
             <span>{t("common.confirm")}</span>
-            {!submitting && <span className="text-[11px] opacity-75">↵</span>}
+            {!submitting && !previewLoading && <span className="text-[11px] opacity-75">↵</span>}
           </Button>
         </div>
       </DialogContent>

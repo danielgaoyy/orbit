@@ -385,6 +385,7 @@ export const OmniComposer = memo(function OmniComposer({
   const isDraft = useOrbitSelector((s) => s.isDraftNewSession);
   const draftMode = useOrbitSelector((s) => s.draftMode);
   const draftProvider = useOrbitSelector((s) => s.draftProvider);
+  const draftAcpAgentId = useOrbitSelector((s) => s.draftAcpAgentId);
   const draftModels = useOrbitSelector((s) => s.draftModels);
   const draftFastMode = useOrbitSelector((s) => s.draftFastMode);
   const providerCatalogs = useOrbitSelector((s) =>
@@ -684,12 +685,49 @@ export const OmniComposer = memo(function OmniComposer({
     }
     return count;
   });
+  const activeAgentRuntimeSlashKey = useOrbitSelector((s): string => {
+    if (!s.selectedHostId) return "";
+    if (!s.isDraftNewSession && s.selectedAgentId) {
+      const ag = s.hostDetails[s.selectedHostId]?.agents.find(
+        (a) => a.agent_id === s.selectedAgentId,
+      );
+      if (!ag) return "";
+      return `${ag.acp_agent_id ?? ""}\0${ag.labels?.["orbit.provider_slash_commands"] ?? ""}`;
+    }
+    return "";
+  });
+  const activeAgentAcpId = useMemo(() => {
+    if (!activeAgentRuntimeSlashKey) return null;
+    const [acpRaw] = activeAgentRuntimeSlashKey.split("\0");
+    return acpRaw || null;
+  }, [activeAgentRuntimeSlashKey]);
+  const externalMcpPromptsKey = useOrbitSelector((s): string => {
+    if (!s.selectedHostId) return "";
+    const servers = s.externalMcpServersByHost[s.selectedHostId];
+    if (!servers || servers.length === 0) return "";
+    return servers
+      .map(
+        (srv) =>
+          `${srv.id}:${srv.enabled ? "1" : "0"}:${srv.last_probe?.probed_at_ms ?? 0}:${srv.last_probe?.prompts?.length ?? 0}`,
+      )
+      .join("|");
+  });
+
+  const effectiveAcpAgentId: string | null =
+    effectiveProvider === "acp"
+      ? !isDraft && hasCurrentAgent
+        ? activeAgentAcpId
+        : draftAcpAgentId
+      : null;
 
   useEffect(() => {
     let cancelled = false;
     void orbitIpc
       .querySlashCommands({
         host_id: selectedHostId ?? null,
+        cwd: selectedCwd || null,
+        agent_id: !isDraft && hasCurrentAgent ? (selectedAgentId ?? null) : null,
+        acp_agent_id: effectiveAcpAgentId,
         query: "",
         platform: "desktop",
         is_draft_session: isDraft || !hasCurrentAgent,
@@ -713,6 +751,11 @@ export const OmniComposer = memo(function OmniComposer({
     };
   }, [
     selectedHostId,
+    selectedCwd,
+    selectedAgentId,
+    effectiveAcpAgentId,
+    activeAgentRuntimeSlashKey,
+    externalMcpPromptsKey,
     isDraft,
     hasCurrentAgent,
     effectiveProvider,

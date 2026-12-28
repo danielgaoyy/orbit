@@ -2417,6 +2417,13 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
           const plan = await orbitIpc.resolveSlashInput({
             host_id: submitTarget.hostId,
             cwd,
+            agent_id: submitTarget.isDraftNewSession ? null : submitTarget.agentId,
+            acp_agent_id:
+              providerForCompose === "acp"
+                ? initialActiveAgent
+                  ? (initialActiveAgent.acp_agent_id ?? null)
+                  : submitTarget.draftAcpAgentId
+                : null,
             raw_text: slashRawText,
             contexts: contextInputs,
             quotes: mappedQuotes,

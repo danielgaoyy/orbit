@@ -540,6 +540,11 @@ function ArenaLaunchDialog({
     [workspaceFiles],
   );
 
+  const chosenCandidates = useMemo(
+    () => candidateOptions.filter((_, idx) => selectedIndices.has(idx)),
+    [candidateOptions, selectedIndices],
+  );
+
   const toggleCandidate = useCallback((idx: number, checked: boolean) => {
     setSelectedIndices((prev) => {
       const next = new Set(prev);
@@ -551,8 +556,7 @@ function ArenaLaunchDialog({
 
   const handleLaunch = useCallback(async () => {
     const cleanPrompt = prompt.trim();
-    const chosen = candidateOptions.filter((_, idx) => selectedIndices.has(idx));
-    if (!cleanPrompt || chosen.length < 2 || launching) return;
+    if (!cleanPrompt || chosenCandidates.length < 2 || launching) return;
     setLaunching(true);
     try {
       const shortName =
@@ -562,12 +566,12 @@ function ArenaLaunchDialog({
         name: `Arena: ${shortName}`,
         cwd: cwd || "~",
         prompt: cleanPrompt,
-        candidates: chosen,
+        candidates: chosenCandidates,
         mode: "accept_edits",
         verifyCommand: verifyCommand.trim() || null,
       });
       void orbitIpc.refreshHost(hostId).catch(() => {});
-      orbitActions.showToast(`Launched ${chosen.length} isolated worktree candidates`);
+      orbitActions.showToast(`Launched ${chosenCandidates.length} isolated worktree candidates`);
       onClose();
       orbitActions.openAutomations();
     } catch (err) {
@@ -577,7 +581,7 @@ function ArenaLaunchDialog({
     } finally {
       setLaunching(false);
     }
-  }, [candidateOptions, cwd, hostId, launching, onClose, prompt, selectedIndices, verifyCommand]);
+  }, [chosenCandidates, cwd, hostId, launching, onClose, prompt, verifyCommand]);
 
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
@@ -651,12 +655,12 @@ function ArenaLaunchDialog({
           <Button
             type="button"
             size="sm"
-            disabled={launching || !prompt.trim() || selectedIndices.size < 2}
+            disabled={launching || !prompt.trim() || chosenCandidates.length < 2}
             onClick={() => void handleLaunch()}
             className="gap-1.5"
           >
             {launching ? <OrbitSpinner size={12} /> : <Play className="size-3.5 fill-current" />}
-            <span>Launch {selectedIndices.size} Candidates</span>
+            <span>Launch {chosenCandidates.length} Candidates</span>
           </Button>
         </div>
       </DialogContent>
@@ -709,18 +713,24 @@ function LearnRuleDialog({
     [globsRaw],
   );
 
+  const effectiveGlobs = useMemo(
+    () => (triggerMode === "glob_auto_attach" ? globs : []),
+    [globs, triggerMode],
+  );
+
   const frontmatterPreview = useMemo(() => {
     const lines = [
       "---",
       `description: ${JSON.stringify(description.trim() || name.trim())}`,
+      `trigger: ${triggerMode}`,
       `alwaysApply: ${triggerMode === "always" ? "true" : "false"}`,
     ];
-    if (globs.length > 0) {
-      lines.push(`globs: [${globs.map((g) => JSON.stringify(g)).join(", ")}]`);
+    if (effectiveGlobs.length > 0) {
+      lines.push(`globs: [${effectiveGlobs.map((g) => JSON.stringify(g)).join(", ")}]`);
     }
     lines.push("---");
     return lines.join("\n");
-  }, [description, globs, name, triggerMode]);
+  }, [description, effectiveGlobs, name, triggerMode]);
 
   const securityWarnings = useMemo(
     () => detectSuspiciousRuleContent(triggerMode, body),
@@ -736,14 +746,14 @@ function LearnRuleDialog({
     if (!cleanName || !body.trim() || saving) return;
     setSaving(true);
     try {
-      await orbitIpc.upsertPathRule({
+      await orbitActions.upsertPathRule({
         hostId,
         cwd: cwd || "~",
         scope,
         name: cleanName,
         description: description.trim() || cleanName,
         triggerMode,
-        globs,
+        globs: effectiveGlobs,
         enabled: true,
         body: body.trim(),
       });
@@ -756,7 +766,7 @@ function LearnRuleDialog({
     } finally {
       setSaving(false);
     }
-  }, [body, cwd, description, globs, hostId, name, onClose, saving, scope, triggerMode]);
+  }, [body, cwd, description, effectiveGlobs, hostId, name, onClose, saving, scope, triggerMode]);
 
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>

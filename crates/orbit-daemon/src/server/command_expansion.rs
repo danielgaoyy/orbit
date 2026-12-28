@@ -64,12 +64,12 @@ pub(crate) async fn expand_wire_command_invocation(
     raw_wire_prompt: String,
     raw_display_prompt: Option<String>,
     invocation: Option<&SlashCommandInvocation>,
-) -> ExpandedCommandPrompt {
+) -> Result<ExpandedCommandPrompt, String> {
     let Some(inv) = invocation else {
-        return ExpandedCommandPrompt {
+        return Ok(ExpandedCommandPrompt {
             wire_prompt: raw_wire_prompt,
             display_prompt: raw_display_prompt,
-        };
+        });
     };
 
     let preserved_display = raw_display_prompt.or_else(|| {
@@ -97,7 +97,7 @@ pub(crate) async fn expand_wire_command_invocation(
         {
             let user_home = crate::resolve_user_home();
             let cwd_path = expanded_cwd_opt.as_deref().map(Path::new);
-            if let Ok(mcp_text) = crate::mcp_servers::get_external_mcp_prompt(
+            let mcp_text = crate::mcp_servers::get_external_mcp_prompt(
                 &runtime.home_dir,
                 Some(user_home.as_path()),
                 cwd_path,
@@ -105,16 +105,14 @@ pub(crate) async fn expand_wire_command_invocation(
                 prompt_name.trim(),
                 &inv.command_args,
             )
-            .await
-            {
-                let safe_body = neutralize_reserved_envelope_tags(mcp_text.trim());
-                expanded_custom_command = Some(format!(
-                    "<MCP_PROMPT server=\"{}\" prompt=\"{}\">\n{}\n</MCP_PROMPT>",
-                    escape_xml_attr(srv_name.trim()),
-                    escape_xml_attr(prompt_name.trim()),
-                    safe_body
-                ));
-            }
+            .await?;
+            let safe_body = neutralize_reserved_envelope_tags(mcp_text.trim());
+            expanded_custom_command = Some(format!(
+                "<MCP_PROMPT server=\"{}\" prompt=\"{}\">\n{}\n</MCP_PROMPT>",
+                escape_xml_attr(srv_name.trim()),
+                escape_xml_attr(prompt_name.trim()),
+                safe_body
+            ));
         } else {
             let orbit_home = runtime.home_dir.clone();
             let user_home = crate::resolve_user_home();
@@ -232,18 +230,18 @@ pub(crate) async fn expand_wire_command_invocation(
         if !focus_note.is_empty() {
             sections.push(format!("Review focus:\n{focus_note}"));
         }
-        return ExpandedCommandPrompt {
+        return Ok(ExpandedCommandPrompt {
             wire_prompt: sections.join("\n\n"),
             display_prompt: preserved_display,
-        };
+        });
     }
 
     // 4. Non-review command / skill assembly preserving `<ATTACHED_CONTEXT>` and stacked skills
     if expanded_custom_command.is_none() && skill_instruction_blocks.is_empty() {
-        return ExpandedCommandPrompt {
+        return Ok(ExpandedCommandPrompt {
             wire_prompt: raw_wire_prompt,
             display_prompt: preserved_display,
-        };
+        });
     }
 
     let mut sections: Vec<String> = Vec::new();
@@ -270,10 +268,10 @@ pub(crate) async fn expand_wire_command_invocation(
         }
     }
 
-    ExpandedCommandPrompt {
+    Ok(ExpandedCommandPrompt {
         wire_prompt: sections.join("\n\n"),
         display_prompt: preserved_display,
-    }
+    })
 }
 
 fn escape_xml_attr(s: &str) -> String {
@@ -616,7 +614,8 @@ mod tests {
             Some("/audit auth-module fast".into()),
             Some(&cmd_inv),
         )
-        .await;
+        .await
+        .expect("custom command expansion");
         assert!(
             out.wire_prompt
                 .contains("Check auth-module with auth-module fast")
@@ -645,7 +644,8 @@ mod tests {
             Some("/orbit-helper inspect auth".into()),
             Some(&skill_inv),
         )
-        .await;
+        .await
+        .expect("skill expansion");
         assert!(
             skill_out
                 .wire_prompt
@@ -672,7 +672,28 @@ mod tests {
             Some("check race conditions".into()),
             Some(&rev_inv),
         )
+        .await
+        .expect("review expansion");
+
+        // 4. Explicit `mcp:<server>:<prompt>` failure returns `Err` instead of silently sending a blank prompt
+        let missing_mcp = SlashCommandInvocation {
+            command_skill_id: Some("mcp:nonexistent-srv:triage".into()),
+            command_args: "PROJ-42".into(),
+            skill_ids: Vec::new(),
+            review_scope: None,
+        };
+        let mcp_err = expand_wire_command_invocation(
+            &rt,
+            &ws_str,
+            String::new(),
+            Some("/mcp:nonexistent-srv:triage PROJ-42".into()),
+            Some(&missing_mcp),
+        )
         .await;
+        assert!(
+            mcp_err.is_err(),
+            "missing MCP server must return Err instead of blank prompt"
+        );
         assert!(
             rev_out
                 .wire_prompt

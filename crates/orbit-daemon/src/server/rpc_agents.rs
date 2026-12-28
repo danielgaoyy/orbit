@@ -305,14 +305,23 @@ pub(crate) async fn handle_wire_rpc_agents_and_prompts(
             let subs = Arc::clone(subscribed_agents);
             ctx.spawn_wire(async move {
                 let expanded_initial =
-                    crate::server::command_expansion::expand_wire_command_invocation(
+                    match crate::server::command_expansion::expand_wire_command_invocation(
                         &rt,
                         &r.cwd,
                         r.initial_prompt,
                         r.initial_display_prompt,
                         r.command_invocation.as_ref(),
                     )
-                    .await;
+                    .await
+                    {
+                        Ok(v) => v,
+                        Err(e) => {
+                            if let Some(ref k) = reserved_key {
+                                let _ = rt.store.delete_pending_receipt("agent_create", k);
+                            }
+                            return rpc_err(request_id, "command_expansion_failed", e);
+                        }
+                    };
                 let initial_prompt = expanded_initial.wire_prompt;
                 let initial_display_prompt = expanded_initial.display_prompt;
                 let initial_goal_objective = extract_slash_goal_objective(
@@ -641,14 +650,20 @@ pub(crate) async fn handle_wire_rpc_agents_and_prompts(
                         .map(|a| a.cwd)
                         .unwrap_or_default();
                 let expanded_send =
-                    crate::server::command_expansion::expand_wire_command_invocation(
+                    match crate::server::command_expansion::expand_wire_command_invocation(
                         runtime,
                         &target_cwd,
                         r.prompt,
                         r.display_prompt,
                         r.command_invocation.as_ref(),
                     )
-                    .await;
+                    .await
+                    {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return Ok(Some(rpc_err(r.request_id, "command_expansion_failed", e)));
+                        }
+                    };
                 let prompt = expanded_send.wire_prompt;
                 let display_prompt = expanded_send.display_prompt;
                 let slash_goal =
@@ -764,14 +779,21 @@ pub(crate) async fn handle_wire_rpc_agents_and_prompts(
                 .flatten()
                 .map(|a| a.cwd)
                 .unwrap_or_default();
-            let expanded_enq = crate::server::command_expansion::expand_wire_command_invocation(
-                runtime,
-                &target_cwd,
-                prompt,
-                display_prompt,
-                command_invocation.as_deref(),
-            )
-            .await;
+            let expanded_enq =
+                match crate::server::command_expansion::expand_wire_command_invocation(
+                    runtime,
+                    &target_cwd,
+                    prompt,
+                    display_prompt,
+                    command_invocation.as_deref(),
+                )
+                .await
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return Ok(Some(rpc_err(request_id, "command_expansion_failed", e)));
+                    }
+                };
             let prompt = expanded_enq.wire_prompt;
             let display_prompt = expanded_enq.display_prompt;
             let effective_qid = queue_id

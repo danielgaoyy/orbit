@@ -127,7 +127,7 @@ ffi_from_struct!(FfiRuntimeProviderCommandInput => RuntimeProviderCommandInput {
 ffi_from_struct!(FfiCommandCatalogQuery => CommandCatalogQuery {
     host_id, query, platform, is_draft_session, opt provider, model, opt active_mode,
     fast_mode_enabled, has_active_goal, active_loop_count, supports_command_kernel_v2,
-    vec managed_skills, vec mcp_prompts, vec provider_commands
+    vec managed_skills, vec mcp_prompts, vec provider_commands, ..Default::default()
 });
 ffi_from_struct!(SlashCommandDescriptorView => FfiSlashCommandDescriptor {
     id, command, insert_text, label, description, argument_hint, category, tier, source,

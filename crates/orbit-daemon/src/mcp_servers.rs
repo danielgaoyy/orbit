@@ -2943,11 +2943,13 @@ fn resolve_enabled_external_server(
     let mut servers = discover_all_resolved(orbit_home, user_home, cwd);
     servers.sort_by_key(|s| scope_resolution_priority(s.scope));
 
-    // Prefer exact server ID match first, then exact server name match (project overrides user).
+    // Prefer exact server ID match first, then exact server name match, then case-insensitive fallback.
     let matched = servers
         .iter()
         .find(|s| s.id == needle)
         .or_else(|| servers.iter().find(|s| s.name == needle))
+        .or_else(|| servers.iter().find(|s| s.id.eq_ignore_ascii_case(needle)))
+        .or_else(|| servers.iter().find(|s| s.name.eq_ignore_ascii_case(needle)))
         .cloned();
 
     let Some(server) = matched else {

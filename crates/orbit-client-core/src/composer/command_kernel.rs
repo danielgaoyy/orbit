@@ -56,6 +56,12 @@ pub struct RuntimeProviderCommandInput {
 pub struct CommandCatalogQuery {
     #[serde(default)]
     pub host_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_agent_id: Option<String>,
     #[serde(default)]
     pub query: String,
     #[serde(default)]
@@ -128,6 +134,10 @@ pub struct ResolveSlashInputRequest {
     pub host_id: Option<String>,
     #[serde(default)]
     pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_agent_id: Option<String>,
     pub raw_text: String,
     #[serde(default, alias = "context_items")]
     pub contexts: Vec<ComposerContextInput>,
@@ -153,6 +163,8 @@ pub struct ResolveSlashInputRequest {
     pub managed_skills: Vec<ManagedSkillRecord>,
     #[serde(default)]
     pub mcp_prompts: Vec<RuntimeMcpPromptInput>,
+    #[serde(default)]
+    pub provider_commands: Vec<RuntimeProviderCommandInput>,
 }
 
 const fn default_true() -> bool {

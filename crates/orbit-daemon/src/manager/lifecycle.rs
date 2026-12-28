@@ -6169,7 +6169,7 @@ impl AgentOrchestrator {
         // active/paused GoalRunRecord started at or after the rewound turn cutoff so orphaned
         // children or zombie goals never continue mutating files or nudging the rewound session.
         let aid_cleanup = agent_id.to_string();
-        let (children_to_stop, canceled_goal_opt) = self
+        let (children_to_stop, goal_id_to_cancel) = self
             .try_store(move |s| -> anyhow::Result<_> {
                 let evs = s
                     .fetch_timeline_from(&aid_cleanup, to_before_seq)
@@ -6190,24 +6190,14 @@ impl AgentOrchestrator {
                     })
                     .map(|ag| ag.agent_id)
                     .collect();
-                let mut canceled_goal = None;
-                if let Ok(Some((mut active_goal, failure_hash))) =
-                    s.get_active_goal_for_agent(&aid_cleanup)
-                    && active_goal.started_at_ms >= cutoff_u64
-                {
-                    let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
-                    active_goal.status = orbit_protocol::GoalStatus::Canceled;
-                    active_goal.paused_by_user = false;
-                    active_goal.pause_reason = Some("Canceled by session rewind".to_string());
-                    active_goal.finished_at_ms = Some(now_ms);
-                    active_goal.updated_at_ms = now_ms;
-                    if s.upsert_goal_run(&active_goal, failure_hash.as_deref())
-                        .is_ok()
-                    {
-                        canceled_goal = Some(active_goal);
-                    }
-                }
-                Ok((child_ids, canceled_goal))
+                let eligible_goal_id = s
+                    .get_active_goal_for_agent(&aid_cleanup)
+                    .ok()
+                    .flatten()
+                    .and_then(|(active_goal, _)| {
+                        (active_goal.started_at_ms >= cutoff_u64).then_some(active_goal.goal_id)
+                    });
+                Ok((child_ids, eligible_goal_id))
             })
             .await?;
 
@@ -6226,8 +6216,33 @@ impl AgentOrchestrator {
                     .send(DaemonBroadcast::AgentUpdated(closed_child));
             }
         }
-        if let Some(cg) = canceled_goal_opt {
-            let _ = self.broadcast_tx.send(DaemonBroadcast::GoalRunEvent(cg));
+        if let Some(goal_id) = goal_id_to_cancel {
+            if let Some(goals_engine) = self.goals().await {
+                let _ = goals_engine.cancel_goal_for_rewind(&goal_id).await;
+            } else if let Ok(Some(cg)) = self
+                .try_store(
+                    move |s| -> anyhow::Result<Option<orbit_protocol::GoalRunRecord>> {
+                        let Some((mut active_goal, failure_hash)) = s.get_goal_run(&goal_id)?
+                        else {
+                            return Ok(None);
+                        };
+                        if active_goal.status.is_terminal() {
+                            return Ok(None);
+                        }
+                        let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+                        active_goal.status = orbit_protocol::GoalStatus::Canceled;
+                        active_goal.paused_by_user = false;
+                        active_goal.pause_reason = Some("Canceled by session rewind".to_string());
+                        active_goal.finished_at_ms = Some(now_ms);
+                        active_goal.updated_at_ms = now_ms;
+                        s.upsert_goal_run(&active_goal, failure_hash.as_deref())?;
+                        Ok(Some(active_goal))
+                    },
+                )
+                .await
+            {
+                let _ = self.broadcast_tx.send(DaemonBroadcast::GoalRunEvent(cg));
+            }
         }
 
         let mut restored_files: u32 = 0;

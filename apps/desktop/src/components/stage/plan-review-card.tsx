@@ -197,17 +197,20 @@ function PlanReviewCardInner({
         });
         if (launchGoal && action === "approve_and_build") {
           const criteria = extractGoalCriteriaFromPlanMarkdown(draft.markdown);
-          await orbitIpc
-            .startGoalRun({
+          try {
+            await orbitActions.startGoalRun({
               hostId,
               agentId,
               objective: headerTitle,
               criteria: criteria.length > 0 ? criteria : undefined,
               dispatchInitialPrompt: false,
               replaceExisting: true,
-            })
-            .catch(() => {});
-          void orbitIpc.refreshHost(hostId).catch(() => {});
+            });
+          } catch (goalErr) {
+            const detail =
+              goalErr instanceof Error ? goalErr.message.trim() : String(goalErr).trim();
+            orbitActions.showToast(detail || t("common.actionFailed"));
+          }
         }
         setExiting(true);
         // On approve_and_build / request_changes, the user's edits have been sent to the agent.

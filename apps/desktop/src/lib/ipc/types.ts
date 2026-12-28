@@ -3773,6 +3773,9 @@ export interface RuntimeProviderCommandInput {
 
 export interface CommandCatalogQuery {
   host_id?: string | null;
+  cwd?: string | null;
+  agent_id?: string | null;
+  acp_agent_id?: string | null;
   query?: string;
   platform?: ClientPlatform;
   is_draft_session?: boolean;
@@ -3813,6 +3816,8 @@ export interface SlashCommandDescriptorView {
 export interface ResolveSlashInputRequest {
   host_id?: string | null;
   cwd?: string | null;
+  agent_id?: string | null;
+  acp_agent_id?: string | null;
   raw_text: string;
   contexts?: ComposerContextInput[];
   quotes?: ComposerQuoteInput[];

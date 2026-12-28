@@ -1613,6 +1613,48 @@ impl GoalMonitorEngine {
         }
     }
 
+    /// Cancel a Goal run during a session rewind, aborting any in-flight verification subprocess
+    /// or evaluator, releasing its `KeepAwakeCoordinator` lease, and broadcasting `GoalRunEvent`.
+    pub async fn cancel_goal_for_rewind(
+        self: &Arc<Self>,
+        goal_id: &str,
+    ) -> Result<Option<GoalRunRecord>, String> {
+        let Some((goal, _)) = self
+            .store
+            .get_goal_run(goal_id)
+            .map_err(|e| format!("failed to load goal: {e}"))?
+        else {
+            return Ok(None);
+        };
+        if goal.status.is_terminal() {
+            return Ok(None);
+        }
+        self.abort_active_verification(&goal.goal_id).await;
+        let Some((mut latest, failure_hash)) = self
+            .store
+            .get_goal_run(goal_id)
+            .map_err(|e| format!("failed to reload goal: {e}"))?
+        else {
+            return Ok(None);
+        };
+        if latest.status.is_terminal() {
+            return Ok(None);
+        }
+        let now_ms = now_unix_ms();
+        accumulate_active_duration(&mut latest, now_ms);
+        latest.status = GoalStatus::Canceled;
+        latest.paused_by_user = false;
+        latest.pause_reason = Some("Canceled by session rewind".to_string());
+        latest.finished_at_ms = Some(now_ms);
+        latest.updated_at_ms = now_ms;
+        self.store
+            .upsert_goal_run(&latest, failure_hash.as_deref())
+            .map_err(|e| format!("failed to persist canceled goal: {e}"))?;
+        self.release_goal_keep_awake(&latest.goal_id);
+        self.emit_goal_event(&latest);
+        Ok(Some(latest))
+    }
+
     /// Update acceptance criteria progress on a Goal run (called by MCP `update_goal_progress`).
     pub async fn update_goal_progress(
         self: &Arc<Self>,
@@ -2159,11 +2201,17 @@ impl GoalMonitorEngine {
         let all_criteria_passed =
             !goal.criteria.is_empty() && goal.criteria.iter().all(|c| c.passed);
         let mut eval_rejection_note: Option<String> = None;
+        let mut prev_failure_hash = prev_failure_hash;
 
         if all_criteria_passed {
             let mut allow_succeed = true;
             let mut eval_note: Option<String> = None;
             if let Some(evaluator) = self.current_evaluator() {
+                let pre_eval_status = goal.status;
+                let pre_eval_updated_at_ms = goal.updated_at_ms;
+                let pre_eval_objective = goal.objective.clone();
+                let pre_eval_criteria = goal.criteria.clone();
+                let pre_eval_verify_cmd = goal.verify_command.clone();
                 let agent_provider = self
                     .store
                     .get_agent(&goal.agent_id)
@@ -2179,13 +2227,34 @@ impl GoalMonitorEngine {
                     summary: None,
                     transcript_evidence,
                 };
-                match evaluator.evaluate(eval_req).await {
+                let eval_res = evaluator.evaluate(eval_req).await;
+                let Some((latest, latest_hash)) = self
+                    .store
+                    .get_goal_run(goal_id)
+                    .map_err(|e| format!("failed to reload goal: {e}"))?
+                else {
+                    return Err(format!("goal `{goal_id}` removed during verification"));
+                };
+                if latest.status.is_terminal()
+                    || (latest.status == GoalStatus::Paused && !allow_when_paused)
+                    || latest.status != pre_eval_status
+                    || latest.updated_at_ms != pre_eval_updated_at_ms
+                    || latest.objective != pre_eval_objective
+                    || latest.criteria != pre_eval_criteria
+                    || latest.verify_command != pre_eval_verify_cmd
+                {
+                    return Ok(latest);
+                }
+                goal = latest;
+                prev_failure_hash = latest_hash;
+                match eval_res {
                     Ok(verdict) if verdict.ok => {
                         if !verdict.reason.trim().is_empty() {
                             eval_note = Some(truncate_chars(&verdict.reason, 2000));
                         }
                     }
                     Ok(verdict) if verdict.impossible => {
+                        let done_ms = now_unix_ms();
                         let reason = truncate_chars(
                             if verdict.reason.trim().is_empty() {
                                 "Independent evaluator determined this goal cannot be satisfied in the current session."
@@ -2194,12 +2263,12 @@ impl GoalMonitorEngine {
                             },
                             500,
                         );
-                        accumulate_active_duration(&mut goal, now_ms);
+                        accumulate_active_duration(&mut goal, done_ms);
                         goal.status = GoalStatus::Paused;
                         goal.paused_by_user = false;
                         goal.pause_reason = Some(reason.clone());
                         goal.last_verify_output = Some(reason.clone());
-                        goal.updated_at_ms = now_ms;
+                        goal.updated_at_ms = done_ms;
                         self.store
                             .upsert_goal_run(&goal, prev_failure_hash.as_deref())
                             .map_err(|e| format!("failed to persist paused goal: {e}"))?;
@@ -2239,15 +2308,16 @@ impl GoalMonitorEngine {
                 }
             }
             if allow_succeed {
-                accumulate_active_duration(&mut goal, now_ms);
+                let done_ms = now_unix_ms();
+                accumulate_active_duration(&mut goal, done_ms);
                 goal.status = GoalStatus::Succeeded;
                 goal.paused_by_user = false;
                 goal.pause_reason = None;
                 if let Some(note) = eval_note {
                     goal.last_verify_output = Some(note);
                 }
-                goal.finished_at_ms = Some(now_ms);
-                goal.updated_at_ms = now_ms;
+                goal.finished_at_ms = Some(done_ms);
+                goal.updated_at_ms = done_ms;
                 self.store
                     .upsert_goal_run(&goal, prev_failure_hash.as_deref())
                     .map_err(|e| format!("failed to persist succeeded goal: {e}"))?;
@@ -2267,6 +2337,11 @@ impl GoalMonitorEngine {
             && let Some(evaluator) = self.current_evaluator()
             && latest_turn_has_final_assistant_reply(&self.store, &goal.agent_id)
         {
+            let pre_eval_status = goal.status;
+            let pre_eval_updated_at_ms = goal.updated_at_ms;
+            let pre_eval_objective = goal.objective.clone();
+            let pre_eval_criteria = goal.criteria.clone();
+            let pre_eval_verify_cmd = goal.verify_command.clone();
             let agent_provider = self
                 .store
                 .get_agent(&goal.agent_id)
@@ -2281,17 +2356,38 @@ impl GoalMonitorEngine {
                 summary: None,
                 transcript_evidence,
             };
-            match evaluator.evaluate(eval_req).await {
+            let eval_res = evaluator.evaluate(eval_req).await;
+            let Some((latest, latest_hash)) = self
+                .store
+                .get_goal_run(goal_id)
+                .map_err(|e| format!("failed to reload goal: {e}"))?
+            else {
+                return Err(format!("goal `{goal_id}` removed during verification"));
+            };
+            if latest.status.is_terminal()
+                || (latest.status == GoalStatus::Paused && !allow_when_paused)
+                || latest.status != pre_eval_status
+                || latest.updated_at_ms != pre_eval_updated_at_ms
+                || latest.objective != pre_eval_objective
+                || latest.criteria != pre_eval_criteria
+                || latest.verify_command != pre_eval_verify_cmd
+            {
+                return Ok(latest);
+            }
+            goal = latest;
+            prev_failure_hash = latest_hash;
+            match eval_res {
                 Ok(verdict) if verdict.ok => {
-                    accumulate_active_duration(&mut goal, now_ms);
+                    let done_ms = now_unix_ms();
+                    accumulate_active_duration(&mut goal, done_ms);
                     if !verdict.reason.trim().is_empty() {
                         goal.last_verify_output = Some(truncate_chars(&verdict.reason, 2000));
                     }
                     goal.status = GoalStatus::Succeeded;
                     goal.paused_by_user = false;
                     goal.pause_reason = None;
-                    goal.finished_at_ms = Some(now_ms);
-                    goal.updated_at_ms = now_ms;
+                    goal.finished_at_ms = Some(done_ms);
+                    goal.updated_at_ms = done_ms;
                     self.store
                         .upsert_goal_run(&goal, prev_failure_hash.as_deref())
                         .map_err(|e| format!("failed to persist succeeded goal: {e}"))?;
@@ -2309,6 +2405,7 @@ impl GoalMonitorEngine {
                     return Ok(goal);
                 }
                 Ok(verdict) if verdict.impossible => {
+                    let done_ms = now_unix_ms();
                     let reason = truncate_chars(
                         if verdict.reason.trim().is_empty() {
                             "Independent evaluator determined this goal cannot be satisfied in the current session."
@@ -2317,12 +2414,12 @@ impl GoalMonitorEngine {
                         },
                         500,
                     );
-                    accumulate_active_duration(&mut goal, now_ms);
+                    accumulate_active_duration(&mut goal, done_ms);
                     goal.status = GoalStatus::Paused;
                     goal.paused_by_user = false;
                     goal.pause_reason = Some(reason.clone());
                     goal.last_verify_output = Some(reason.clone());
-                    goal.updated_at_ms = now_ms;
+                    goal.updated_at_ms = done_ms;
                     self.store
                         .upsert_goal_run(&goal, prev_failure_hash.as_deref())
                         .map_err(|e| format!("failed to persist paused goal: {e}"))?;
@@ -2339,9 +2436,10 @@ impl GoalMonitorEngine {
             }
         }
 
-        accumulate_active_duration(&mut goal, now_ms);
+        let settle_ms = now_unix_ms();
+        accumulate_active_duration(&mut goal, settle_ms);
         goal.current_iteration = goal.current_iteration.saturating_add(1);
-        goal.updated_at_ms = now_ms;
+        goal.updated_at_ms = settle_ms;
         let hit_iter_cap = goal.current_iteration >= goal.max_iterations;
         let hit_time_cap =
             goal.max_duration_secs > 0 && goal.active_duration_secs >= goal.max_duration_secs;

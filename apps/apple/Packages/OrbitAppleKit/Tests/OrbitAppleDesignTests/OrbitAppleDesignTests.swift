@@ -89,6 +89,31 @@ final class OrbitAppleDesignTests: XCTestCase {
         )
         XCTAssertFalse(OrbitL10n.tr("System").isEmpty)
 
+        // Verify composer placeholder keys localize across zh-Hans and ja with `{shortcut}` intact.
+        let zhRunningPlaceholder = OrbitL10n.tr(
+            "composer.placeholderRunning",
+            defaultValue: "Ask a follow-up, or {shortcut} to steer…"
+        )
+        XCTAssertTrue(zhRunningPlaceholder.contains("{shortcut}"))
+        XCTAssertNotEqual(zhRunningPlaceholder, "Ask a follow-up, or {shortcut} to steer…")
+        XCTAssertNotEqual(
+            OrbitL10n.tr("composer.placeholderFollowUp", defaultValue: "Ask a follow-up, @ to mention, / for actions"),
+            "Ask a follow-up, @ to mention, / for actions"
+        )
+        XCTAssertNotEqual(
+            OrbitL10n.tr("personalAgent.placeholder", defaultValue: "Tell me what you need—I'll route and follow through…"),
+            "Tell me what you need—I'll route and follow through…"
+        )
+
+        UserDefaults.standard.set("ja", forKey: key)
+        OrbitL10n.invalidateCache()
+        let jaRunningPlaceholder = OrbitL10n.tr(
+            "composer.placeholderRunning",
+            defaultValue: "Ask a follow-up, or {shortcut} to steer…"
+        )
+        XCTAssertTrue(jaRunningPlaceholder.contains("{shortcut}"))
+        XCTAssertNotEqual(jaRunningPlaceholder, "Ask a follow-up, or {shortcut} to steer…")
+
         XCTAssertNil(OrbitMotion.resolve(OrbitMotion.panel, reduceMotion: true))
         XCTAssertNotNil(OrbitMotion.resolve(OrbitMotion.panel, reduceMotion: false))
         XCTAssertTrue(OrbitPalette.raycastObsidian.isDark)

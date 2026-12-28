@@ -21,24 +21,8 @@ extension OrbitIosStore {
         return OrbitFormatters.compareSemver(daemonSemver, appSemver) < 0
     }
 
-    public func isVersionMismatchDismissed(for host: FfiHostCard) -> Bool {
-        let key = OrbitAgentLogic.dismissedVersionKey(hostId: host.hostId, daemonVersion: host.daemonVersion)
-        return dismissedVersionMismatchHosts.contains(key)
-    }
-
     public var outdatedOnlineHosts: [FfiHostCard] {
         hosts.filter { isHostDaemonOutdated($0) || isHostProtocolBehind($0) }
-    }
-
-    public var bannerOutdatedOnlineHosts: [FfiHostCard] {
-        outdatedOnlineHosts.filter { !isVersionMismatchDismissed(for: $0) }
-    }
-
-    public func dismissVersionMismatch(for hostId: String) {
-        let daemonVersion = hosts.first(where: { $0.hostId == hostId })?.daemonVersion
-        let key = OrbitAgentLogic.dismissedVersionKey(hostId: hostId, daemonVersion: daemonVersion)
-        dismissedVersionMismatchHosts.insert(key)
-        hapticLight()
     }
 
     public func upgradeHostDaemon(_ hostId: String, targetVersion: String? = nil) {
@@ -173,76 +157,6 @@ extension OrbitIosStore {
 
     // MARK: - Automations (Cron Schedules & Heartbeats)
 
-    public func createSchedule(
-        name: String,
-        cronExpr: String,
-        prompt: String,
-        cwd: String,
-        provider: FfiProviderKind,
-        mode: FfiSessionMode,
-        worktree: Bool,
-        archiveOnFinish: Bool
-    ) {
-        guard let hid = selectedHostId else { return }
-        let req = FfiCreateScheduleRequest(
-            hostId: hid,
-            name: name.trimmingCharacters(in: .whitespacesAndNewlines),
-            cronExpr: cronExpr.trimmingCharacters(in: .whitespacesAndNewlines),
-            timezone: TimeZone.current.identifier,
-            prompt: prompt.trimmingCharacters(in: .whitespacesAndNewlines),
-            cwd: cwd,
-            workspaceId: activeWorkspace?.workspaceId,
-            provider: provider,
-            acpAgentId: nil,
-            model: selectedModel,
-            effort: selectedEffort,
-            fastMode: false,
-            mode: mode,
-            worktree: worktree,
-            archiveOnFinish: archiveOnFinish,
-            maxRuns: nil
-        )
-        guard let core else { return }
-        Task {
-            await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
-                core.createSchedule(req: req)
-            }
-        }
-        hapticSuccess()
-        showToast(OrbitL10n.tr("Created automation"))
-    }
-
-    public func pauseSchedule(_ scheduleId: String) {
-        guard let hid = selectedHostId, let core else { return }
-        Task {
-            await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
-                core.pauseSchedule(hostId: hid, scheduleId: scheduleId)
-            }
-        }
-        hapticLight()
-    }
-
-    public func resumeSchedule(_ scheduleId: String) {
-        guard let hid = selectedHostId, let core else { return }
-        Task {
-            await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
-                core.resumeSchedule(hostId: hid, scheduleId: scheduleId)
-            }
-        }
-        hapticLight()
-    }
-
-    public func runScheduleOnce(_ scheduleId: String) {
-        guard let hid = selectedHostId, let core else { return }
-        Task {
-            await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
-                core.runScheduleOnce(hostId: hid, scheduleId: scheduleId)
-            }
-        }
-        hapticLight()
-        showToast(OrbitL10n.tr("Triggered automation run"))
-    }
-
     public func deleteSchedule(_ scheduleId: String) {
         guard let hid = selectedHostId, let core else { return }
         Task {
@@ -299,44 +213,6 @@ extension OrbitIosStore {
                 self.scheduleRunsCache[cacheKey] = runs
             }
         }
-    }
-
-    public func refreshScheduleRunsIfNeeded(for scheduleId: String, hostId: String? = nil) {
-        let explicit = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let hid = (explicit?.isEmpty == false) ? explicit : selectedHostId,
-              !hid.isEmpty,
-              let core else { return }
-        let cacheKey = Self.scheduleRunsCacheKey(hostId: hid, scheduleId: scheduleId)
-        guard scheduleRunsCache[cacheKey] == nil,
-              !inflightScheduleRunKeys.contains(cacheKey) else {
-            return
-        }
-        inflightScheduleRunKeys.insert(cacheKey)
-        Task { @MainActor [weak self] in
-            let live: [FfiScheduleRunRecord] = await self?.runOnCoreRpcQueue {
-                core.scheduleRuns(hostId: hid, scheduleId: scheduleId)
-            } ?? []
-            guard let self else { return }
-            self.inflightScheduleRunKeys.remove(cacheKey)
-            guard self.core === core,
-                  self.hosts.contains(where: { $0.hostId == hid }) else {
-                return
-            }
-            if self.scheduleRunsCache[cacheKey] != live {
-                self.scheduleRunsCache[cacheKey] = live
-            }
-        }
-    }
-
-    /// Pure in-memory cache lookup (never spawns synchronous FFI tasks from SwiftUI view getters).
-    public func scheduleRuns(for scheduleId: String, hostId: String? = nil) -> [FfiScheduleRunRecord] {
-        let explicit = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let hid = (explicit?.isEmpty == false) ? explicit : selectedHostId,
-              !hid.isEmpty else {
-            return []
-        }
-        let cacheKey = Self.scheduleRunsCacheKey(hostId: hid, scheduleId: scheduleId)
-        return scheduleRunsCache[cacheKey] ?? []
     }
 
     // MARK: - Stop Background Task (Desktop Parity)

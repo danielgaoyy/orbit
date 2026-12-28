@@ -53,7 +53,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.orbit.android.R
-import dev.orbit.android.store.OrbitAndroidStore
 import dev.orbit.android.ui.theme.OrbitChromeTokens
 import dev.orbit.android.ui.theme.OrbitGroupedInsetCard
 import dev.orbit.android.ui.theme.OrbitHapticTier
@@ -835,19 +834,3 @@ private fun CompactCtaContent(
         overflow = TextOverflow.Ellipsis,
     )
 }
-
-@Deprecated(
-    message = "Moved to OrbitContextOccupancyMenuRow and ContextOccupancyDetailSheet (Parity-6).",
-)
-@Suppress("UNUSED_PARAMETER")
-@Composable
-fun ContextOccupancyPill(
-    store: OrbitAndroidStore?,
-    hostId: String?,
-    agentId: String?,
-    model: String?,
-    isBusy: Boolean,
-    isNewSession: Boolean,
-    isPersonalAgent: Boolean = false,
-    modifier: Modifier = Modifier,
-) = Unit

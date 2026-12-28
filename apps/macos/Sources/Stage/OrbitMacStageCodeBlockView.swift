@@ -478,42 +478,6 @@ struct OrbitMacStageCodeBlockView: View, Equatable {
         return text
     }
 
-    private func buildPerLineAttributedRows(limit: Int) -> [AttributedString] {
-        let isTruncated = limit < totalLineCount
-        let sliceLines: [FfiHighlightedLine] = isTruncated ? Array(lines.prefix(limit)) : lines
-        let sliceRaw: String = isTruncated ? Self.prefixLines(of: rawCode, maxLines: limit) : rawCode
-        let effectiveHash = isTruncated ? "" : contentHash
-
-        return OrbitStageMarkdownCache.cachedWrappedCode(
-            contentHash: effectiveHash,
-            rawCode: sliceRaw,
-            lines: sliceLines,
-            limit: limit,
-            codeFontSize: codeFontSize,
-            isDark: isDark,
-            highlightQuery: highlightQuery,
-            skipCacheWrite: isStreamingTail
-        ) {
-            if !sliceLines.isEmpty {
-                return OrbitStageMarkdownCache.buildHighlightedLineRows(
-                    lines: sliceLines,
-                    codeFontSize: codeFontSize,
-                    isDark: isDark,
-                    highlightQuery: highlightQuery,
-                    useStreamingPrefixCache: isStreamingTail
-                )
-            }
-            let rawLines = sliceRaw.split(separator: "\n", omittingEmptySubsequences: false).prefix(limit)
-            return rawLines.map { sub in
-                var plain = AttributedString(sub.isEmpty ? " " : String(sub))
-                plain.font = .system(size: codeFontSize, design: .monospaced)
-                plain.foregroundColor = palette.fgPrimary
-                OrbitMacStageMarkdownView.applySearchHighlight(query: highlightQuery, to: &plain)
-                return plain
-            }
-        }
-    }
-
     private func buildHighlightedNSAttributedCode(maxLines: Int?) -> (attributed: NSAttributedString, signature: Int) {
         let sliceLines: [FfiHighlightedLine]
         let sliceRaw: String
@@ -560,49 +524,6 @@ struct OrbitMacStageCodeBlockView: View, Equatable {
         h.combine(isDark)
         h.combine(highlightQuery)
         return (attr, h.finalize())
-    }
-
-    private func buildHighlightedAttributedCode(maxLines: Int?) -> AttributedString {
-        let sliceLines: [FfiHighlightedLine]
-        let sliceRaw: String
-        let effectiveHash: String
-        if let maxLines, maxLines < totalLineCount {
-            sliceLines = Array(lines.prefix(maxLines))
-            sliceRaw = Self.prefixLines(of: rawCode, maxLines: maxLines)
-            // Hash the truncated first-`maxLines` slice (via unhashed cache path + exact slice equality)
-            // instead of the full-block `contentHash`, so streaming lines past the fold never bust cache.
-            effectiveHash = ""
-        } else {
-            sliceLines = lines
-            sliceRaw = rawCode
-            effectiveHash = contentHash
-        }
-
-        return OrbitStageMarkdownCache.cachedCode(
-            contentHash: effectiveHash,
-            rawCode: sliceRaw,
-            lines: sliceLines,
-            lineCount: sliceLines.count,
-            codeFontSize: codeFontSize,
-            isDark: isDark,
-            highlightQuery: highlightQuery,
-            skipCacheWrite: isStreamingTail
-        ) {
-            if sliceLines.isEmpty {
-                var plain = AttributedString(sliceRaw)
-                plain.font = .system(size: codeFontSize, design: .monospaced)
-                plain.foregroundColor = palette.fgPrimary
-                OrbitMacStageMarkdownView.applySearchHighlight(query: highlightQuery, to: &plain)
-                return plain
-            }
-            return OrbitStageMarkdownCache.buildHighlightedCodeAttributedString(
-                lines: sliceLines,
-                codeFontSize: codeFontSize,
-                isDark: isDark,
-                highlightQuery: highlightQuery,
-                useStreamingPrefixCache: isStreamingTail
-            )
-        }
     }
 }
 

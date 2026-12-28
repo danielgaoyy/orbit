@@ -74,38 +74,6 @@ extension OrbitIosStore {
         }
     }
 
-    public func cachedWorkspaceFile(path: String) -> FfiWorkspaceFile? {
-        guard let hid = selectedHostId else { return nil }
-        return workspaceFileCache["\(hid)::\(activeCwd)::\(path)"]
-    }
-
-    public func quoteFileLine(path: String, lineNumber: UInt32, content: String) {
-        let snippetId = "\(path):\(lineNumber):\(content.hashValue)"
-        guard !quotedDiffSnippets.contains(where: { $0.id == snippetId }) else {
-            showToast(OrbitL10n.tr("Line already quoted"))
-            return
-        }
-        let snippet = QuotedDiffSnippet(
-            id: snippetId,
-            path: path,
-            lineNumber: lineNumber,
-            kind: .context,
-            content: content
-        )
-        quotedDiffSnippets.append(snippet)
-        hapticLight()
-        showToast(OrbitL10n.fmt("Quoted %@", snippet.chipLabel))
-    }
-
-    public func attachWorkspaceFileToComposer(_ path: String) {
-        let item = ComposerContextItem.file(path: path)
-        if !attachedContexts.contains(item) {
-            attachedContexts.append(item)
-        }
-        hapticLight()
-        showToast(OrbitL10n.fmt("Attached @%@", OrbitFormatters.shortPath(path)))
-    }
-
     // MARK: - Checkpoint Rewind
 
     public func rewindAgent(

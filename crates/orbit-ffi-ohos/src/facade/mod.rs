@@ -95,11 +95,15 @@ mod fleet;
 mod git_terminal;
 #[cfg(test)]
 pub(crate) use git_terminal::validate_ohos_git_discard_path;
+mod links_composer;
 mod memory_cwd_cache;
 mod routing_accounts;
+mod safety;
 mod settings;
 mod settings_ext;
 mod stage;
+mod stage_helpers;
+mod workbench_math;
 
 pub(super) fn to_json<T: serde::Serialize>(v: &T) -> Result<String, String> {
     serde_json::to_string(v).map_err(|e| e.to_string())

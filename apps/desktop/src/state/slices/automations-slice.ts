@@ -12,7 +12,6 @@ import type { OrbitUiState } from "../store-types";
 type GuardianHostState = OrbitUiState["guardianByHost"][string];
 type PermissionRulesHostState = OrbitUiState["permissionRulesByHost"][string];
 type ImChannelsHostState = OrbitUiState["imChannelsByHost"][string];
-type PushHostState = OrbitUiState["pushByHost"][string];
 type LifecycleHooksScopeState = OrbitUiState["lifecycleHooksByScope"][string];
 type EventTriggersHostState = OrbitUiState["eventTriggersByHost"][string];
 type BrowserHostState = OrbitUiState["browserByHost"][string];
@@ -26,7 +25,6 @@ const MAX_HOOKS = 16;
 const DEF_GUARDIAN: GuardianHostState = { status: "idle", config: null, recentAudits: [], saving: false, error: null };
 const DEF_PERM: PermissionRulesHostState = { status: "idle", rules: [], saving: false, error: null };
 const DEF_IM: ImChannelsHostState = { status: "idle", channels: [], bindings: [], baseWebhookUrl: "", saving: false, error: null };
-const DEF_PUSH: PushHostState = { status: "idle", devices: [], preferences: null, saving: false, testing: false, error: null };
 const DEF_HOOKS: LifecycleHooksScopeState = { status: "idle", hooks: [], recentExecutions: [], projectHooksTrusted: false, error: null };
 const DEF_TRIGGERS: EventTriggersHostState = { status: "idle", triggers: [], recentDeliveries: [], baseWebhookUrl: "http://127.0.0.1:6868", error: null };
 const DEF_BROWSER: BrowserHostState = {
@@ -129,9 +127,6 @@ const toGuardianReady = (snap: T.GuardianConfigSnapshotView): GuardianHostState 
 const toImReady = (snap: T.ImChannelsSnapshotView): ImChannelsHostState => ({
   status: "ready", channels: snap.channels, bindings: snap.bindings, baseWebhookUrl: snap.base_webhook_url, saving: false, error: null,
 });
-const toPushReady = (snap: T.PushDevicesSnapshotView): PushHostState => ({
-  status: "ready", devices: snap.devices, preferences: snap.preferences, saving: false, testing: false, error: null,
-});
 const toHooksReady = (snap: T.LifecycleHooksSnapshotView): LifecycleHooksScopeState => ({
   status: "ready", hooks: snap.hooks, recentExecutions: snap.recent_executions, projectHooksTrusted: snap.project_hooks_trusted, error: null,
 });
@@ -152,7 +147,6 @@ export function createAutomationsSlice(ctx: OrbitStoreContext) {
     guardian: new Map<string, number>(),
     permRules: new Map<string, number>(),
     im: new Map<string, number>(),
-    push: new Map<string, number>(),
     pathRules: new Map<string, number>(),
     mcp: new Map<string, number>(),
   };
@@ -394,48 +388,6 @@ export function createAutomationsSlice(ctx: OrbitStoreContext) {
         return res;
       } catch (err) {
         return { ok: false, detail: String(err) };
-      }
-    },
-
-    loadPushDevices: (hostId: string): Promise<T.PushDevicesSnapshotView | null> =>
-      !hostId ? Promise.resolve(null) : loadSeqRecord<"pushByHost", PushHostState, T.PushDevicesSnapshotView | null>({
-        field: "pushByHost", seqMap: seqs.push, key: hostId, fallback: null,
-        onStart: (prev) => ({ ...(prev ?? DEF_PUSH), status: "loading", error: null }),
-        fetch: () => orbitIpc.listPushDevices(hostId),
-        onReady: (snap) => toPushReady(snap!),
-        onError: (err, prev) => ({ ...(prev ?? DEF_PUSH), status: "error", saving: false, testing: false, error: String(err) }),
-      }),
-
-    updatePushPreferences: (hostId: string, request: T.UpdatePushPreferencesRequest): Promise<T.PushDevicesSnapshotView | null> =>
-      !hostId ? Promise.resolve(null) : mutateSeqRecord<"pushByHost", PushHostState, T.PushDevicesSnapshotView>({
-        field: "pushByHost", seqMap: seqs.push, key: hostId, successToast: "Push settings saved", errorToastPrefix: "Save push settings failed",
-        onStart: (prev) => ({ ...(prev ?? DEF_PUSH), status: prev?.status ?? "ready", saving: true, error: null }),
-        run: () => orbitIpc.updatePushPreferences(hostId, request),
-        onReady: toPushReady,
-        onError: (err, prev) => ({ ...(prev ?? DEF_PUSH), status: prev?.status ?? "ready", saving: false, testing: false, error: String(err) }),
-      }),
-
-    unregisterPushDevice: (hostId: string, deviceId: string): Promise<T.PushDevicesSnapshotView | null> =>
-      !hostId || !deviceId ? Promise.resolve(null) : mutateSeqRecord<"pushByHost", PushHostState, T.PushDevicesSnapshotView>({
-        field: "pushByHost", seqMap: seqs.push, key: hostId, successToast: "Device removed", errorToastPrefix: "Remove device failed",
-        run: () => orbitIpc.unregisterPushDevice(hostId, deviceId),
-        onReady: toPushReady,
-      }),
-
-    async testPushNotification(hostId: string, deviceId?: string | null): Promise<T.PushTestResultView> {
-      if (!hostId) return { attempted: 0, delivered: 0, detail: "No host selected." };
-      setMapEntry<"pushByHost", PushHostState>("pushByHost", hostId, (prev) => ({ ...(prev ?? DEF_PUSH), status: prev?.status ?? "ready", testing: true, error: null }));
-      try {
-        const res = await orbitIpc.testPushNotification(hostId, deviceId ?? null);
-        setMapEntry<"pushByHost", PushHostState>("pushByHost", hostId, (prev) => ({ ...(prev ?? DEF_PUSH), status: prev?.status ?? "ready", testing: false }));
-        notifyToast(res.detail);
-        void ctx.actions.loadPushDevices(hostId);
-        return res;
-      } catch (err) {
-        const detail = String(err);
-        setMapEntry<"pushByHost", PushHostState>("pushByHost", hostId, (prev) => ({ ...(prev ?? DEF_PUSH), status: prev?.status ?? "ready", saving: false, testing: false, error: detail }));
-        notifyToast(`Test push failed: ${detail}`);
-        return { attempted: 0, delivered: 0, detail };
       }
     },
 
@@ -736,9 +688,6 @@ export function createAutomationsSlice(ctx: OrbitStoreContext) {
       setState((s) => ({ ...s, goalReplaceConfirmTarget: target })),
     closeGoalReplaceConfirm: (): void => setState((s) => (s.goalReplaceConfirmTarget ? { ...s, goalReplaceConfirmTarget: null } : s)),
 
-    startMonitorWatch: (req: { hostId: string; agentId: string; name: string; kind: T.MonitorKind; expiresInSecs?: number | null }): Promise<T.MonitorWatchRecord | null> =>
-      runHostReloadOp(req.hostId, () => orbitIpc.startMonitorWatch(req), (m) => `Monitor started: ${m.name}`, "Failed to start monitor"),
-
     stopMonitorWatch: (hostId: string, monitorId: string): Promise<T.MonitorWatchRecord | null> =>
       runHostReloadOp(hostId, () => orbitIpc.stopMonitorWatch(hostId, monitorId), (m) => `Stopped monitor: ${m.name}`, "Failed to stop monitor"),
 
@@ -824,14 +773,6 @@ export function createAutomationsSlice(ctx: OrbitStoreContext) {
         onError: (err, prev) => (prev ? { ...prev, busy: false, error: String(err) } : null),
       }),
 
-    updateBrowserPolicy: (hostId: string, policy: T.BrowserPolicyConfig): Promise<T.BrowserSessionsSnapshotView | null> =>
-      !hostId ? Promise.resolve(null) : mutateSeqRecord<"browserByHost", BrowserHostState, T.BrowserSessionsSnapshotView>({
-        field: "browserByHost", seqMap: seqs.browser, key: hostId, successToast: "Browser policy updated",
-        errorToastPrefix: "Failed to update browser policy", returnStaleResult: true,
-        run: () => orbitIpc.updateBrowserPolicy(hostId, policy),
-        onReady: (snap, prev) => toBrowserReady(snap, prev),
-      }),
-
     // Workflows, External MCP & Path Rules
     startBatchFanout: (req: {
       hostId: string; name: string; cwd: string; csvContent: string; promptTemplate: string;
@@ -890,7 +831,5 @@ export function createAutomationsSlice(ctx: OrbitStoreContext) {
 
     upsertPathRule: (params: T.UpsertPathRuleParams) => runPathRulesOp(params.hostId, params.cwd, () => orbitIpc.upsertPathRule(params)),
     deletePathRule: (params: { hostId: string; cwd: string; path: string }) => runPathRulesOp(params.hostId, params.cwd, () => orbitIpc.deletePathRule(params)),
-    matchPathRules: (params: { hostId: string; cwd: string; activePaths: string[]; manualRuleNames: string[] }): Promise<T.MatchedPathRulesView> =>
-      orbitIpc.matchPathRules(params),
   };
 }

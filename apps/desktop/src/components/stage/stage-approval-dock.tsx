@@ -171,6 +171,7 @@ type QueuedDecision =
       allowedDecisions: string[];
       guardianAssessment?: GuardianAssessment | null;
       humanOnly?: boolean;
+      batchEligible?: boolean;
       subagent?: SessionSubagentWithAvatar;
       isPlanApproval?: boolean;
     }
@@ -1522,6 +1523,7 @@ export const DecisionDock = memo(
             allowedDecisions: item.allowed_decisions,
             guardianAssessment: item.guardian_assessment,
             humanOnly: Boolean(item.human_only),
+            batchEligible: item.batch_eligible,
           });
         }
       }
@@ -1794,6 +1796,8 @@ export const DecisionDock = memo(
         np !== undefined &&
         p.request_id === np.request_id &&
         p.allowed_decisions.length === np.allowed_decisions.length &&
+        p.human_only === np.human_only &&
+        p.batch_eligible === np.batch_eligible &&
         sameGuardian(p.guardian_assessment, np.guardian_assessment)
       );
     }) &&
@@ -1811,5 +1815,3 @@ export const DecisionDock = memo(
       );
     }),
 );
-
-export const StickyApprovalDock = DecisionDock;

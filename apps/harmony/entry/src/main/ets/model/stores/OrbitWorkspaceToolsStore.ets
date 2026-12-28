@@ -14,10 +14,8 @@ import { orbitLogWarn } from '../OrbitLogger';
 import {
   AgentCardDto,
   basenameOfPath,
-  CreateWorkspaceEntryRequestDto,
   CreateWorkspaceV2RequestDto,
   cwdPathsEquivalent,
-  DeleteWorkspaceEntryRequestDto,
   ExecuteWorktreeHandoffRequestDto,
   hasBoardCasConflict,
   HostDetailDto,
@@ -31,7 +29,6 @@ import {
   PreviewWorktreeHandoffRequestDto,
   QuotedDiffSnippet,
   ReadWorkspaceFileRequestDto,
-  RenameWorkspaceEntryRequestDto,
   resolveAuthoritativeProjectWorkspaces,
   resolveUniqueCrossHostFileTarget,
   SpawnWorkspacePeerRequestDto,
@@ -478,155 +475,6 @@ export class OrbitWorkspaceToolsStore {
         errorMessage: msg
       };
     }
-  }
-
-  public async createScopedWorkspaceEntry(
-    hostId: string,
-    cwd: string,
-    path: string,
-    isDir: boolean,
-    initialContent: string | null
-  ): Promise<boolean> {
-    const bridge = this.host.getBridge();
-    const cleanHost = hostId.trim();
-    const cleanCwd = nonBlankPath(cwd);
-    const cleanPath = nonBlankPath(path);
-    if (bridge === null || cleanHost.length === 0 || cleanCwd.length === 0 || cleanPath.length === 0) {
-      return false;
-    }
-    try {
-      const req: CreateWorkspaceEntryRequestDto = {
-        host_id: cleanHost,
-        cwd: cleanCwd,
-        path: cleanPath,
-        is_dir: isDir,
-        initial_content: initialContent
-      };
-      await bridge.createWorkspaceEntryJson(JSON.stringify(req));
-      bridge.fetchWorkspaceFiles(cleanHost, cleanCwd);
-      this.host.bumpGitPanelRevision();
-      this.host.showToast(`Created ${basenameOfPath(cleanPath)}`, false);
-      this.host.triggerHapticPreset('selection');
-      return true;
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'createScopedWorkspaceEntry failed', err as Object);
-      this.host.showToast((err as Error).message || 'Create failed', true);
-      return false;
-    }
-  }
-
-  public async renameScopedWorkspaceEntry(
-    hostId: string,
-    cwd: string,
-    oldPath: string,
-    newPath: string
-  ): Promise<boolean> {
-    const bridge = this.host.getBridge();
-    const cleanHost = hostId.trim();
-    const cleanCwd = nonBlankPath(cwd);
-    const cleanOld = nonBlankPath(oldPath);
-    const cleanNew = nonBlankPath(newPath);
-    if (
-      bridge === null ||
-      cleanHost.length === 0 ||
-      cleanCwd.length === 0 ||
-      cleanOld.length === 0 ||
-      cleanNew.length === 0
-    ) {
-      return false;
-    }
-    try {
-      const req: RenameWorkspaceEntryRequestDto = {
-        host_id: cleanHost,
-        cwd: cleanCwd,
-        old_path: cleanOld,
-        new_path: cleanNew
-      };
-      await bridge.renameWorkspaceEntryJson(JSON.stringify(req));
-      bridge.fetchWorkspaceFiles(cleanHost, cleanCwd);
-      this.host.bumpGitPanelRevision();
-      this.host.showToast(`Renamed to ${basenameOfPath(cleanNew)}`, false);
-      this.host.triggerHapticPreset('selection');
-      return true;
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'renameScopedWorkspaceEntry failed', err as Object);
-      this.host.showToast((err as Error).message || 'Rename failed', true);
-      return false;
-    }
-  }
-
-  public async deleteScopedWorkspaceEntry(
-    hostId: string,
-    cwd: string,
-    path: string
-  ): Promise<boolean> {
-    const bridge = this.host.getBridge();
-    const cleanHost = hostId.trim();
-    const cleanCwd = nonBlankPath(cwd);
-    const cleanPath = nonBlankPath(path);
-    if (bridge === null || cleanHost.length === 0 || cleanCwd.length === 0 || cleanPath.length === 0) {
-      return false;
-    }
-    try {
-      const req: DeleteWorkspaceEntryRequestDto = {
-        host_id: cleanHost,
-        cwd: cleanCwd,
-        path: cleanPath
-      };
-      await bridge.deleteWorkspaceEntryJson(JSON.stringify(req));
-      bridge.fetchWorkspaceFiles(cleanHost, cleanCwd);
-      this.host.bumpGitPanelRevision();
-      this.host.showToast(`Deleted ${basenameOfPath(cleanPath)}`, false);
-      this.host.triggerHapticPreset('selection');
-      return true;
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'deleteScopedWorkspaceEntry failed', err as Object);
-      this.host.showToast((err as Error).message || 'Delete failed', true);
-      return false;
-    }
-  }
-
-  public quoteScopedFileIntoComposer(
-    hostId: string,
-    cwd: string,
-    filePath: string,
-    loadedContent: string
-  ): void {
-    const cleanHost = hostId.trim();
-    const cleanCwd = nonBlankPath(cwd);
-    const cleanPath = nonBlankPath(filePath);
-    if (cleanHost.length === 0 || cleanPath.length === 0) {
-      return;
-    }
-    const relPath = cleanCwd.length > 0 && cleanPath.startsWith(`${cleanCwd}/`)
-      ? cleanPath.slice(cleanCwd.length + 1)
-      : cleanPath;
-    const activeCwd = this.host.getActiveCwd();
-    if (
-      cleanHost === this.host.getSelectedHostId() &&
-      cleanCwd.length > 0 &&
-      activeCwd.trim().length > 0 &&
-      cwdPathsEquivalent(cleanCwd, activeCwd)
-    ) {
-      this.host.attachFileBadge(relPath);
-      return;
-    }
-    const originPath = cleanCwd.length > 0
-      ? `${cleanHost}:${cleanCwd.replace(/\/+$/, '')}/${relPath.replace(/^\/+/, '')}`
-      : `${cleanHost}:${relPath}`;
-    const trimmedContent = loadedContent.length > 6000
-      ? `${loadedContent.slice(0, 6000)}\n/* … truncated … */`
-      : loadedContent;
-    const next: QuotedDiffSnippet = {
-      id: `file_quote_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
-      path: originPath,
-      lineLabel: basenameOfPath(relPath),
-      content: trimmedContent.length > 0 ? trimmedContent : `(empty file: ${originPath})`,
-      kind: 'file_quote'
-    };
-    this.host.appendQuotedSnippet(next);
-    this.host.showToast(`Quoted ${basenameOfPath(relPath)} into composer`, false);
-    this.host.triggerHapticPreset('selection');
   }
 
   // --- Scoped PTY Terminal Helpers ---
@@ -1252,25 +1100,6 @@ export class OrbitWorkspaceToolsStore {
         errorCode: isCasUnsupported ? 'cas_unsupported' : 'rpc_error'
       };
     }
-  }
-
-  public async saveScopedWorkspaceBoard(
-    hostId: string,
-    workspaceId: string,
-    content: string,
-    expectedCwd: string = '',
-    expectedAgentId: string | null = null
-  ): Promise<boolean> {
-    const res = await this.saveScopedWorkspaceBoardWithCas(
-      hostId,
-      workspaceId,
-      content,
-      0,
-      true,
-      expectedCwd,
-      expectedAgentId
-    );
-    return res.ok;
   }
 
   // --- Worktree Handoff, Workspace v2 & Dev Scripts Helpers ---

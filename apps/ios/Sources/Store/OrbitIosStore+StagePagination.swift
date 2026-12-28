@@ -4,21 +4,6 @@ import Foundation
 
 extension OrbitIosStore {
 
-    /// Thin typed alias around Wave 0 `fetchStageTurnsSlice` for Parity Stage pagination.
-    public func agentStageTurnsSliceParity(
-        hostId: String,
-        agentId: String,
-        startTurnIndex: UInt32,
-        count: UInt32
-    ) async -> [FfiStageTurn] {
-        await fetchStageTurnsSlice(
-            hostId: hostId,
-            agentId: agentId,
-            startTurnIndex: startTurnIndex,
-            count: count
-        )
-    }
-
     /// Thin typed alias around Wave 0 `previewRewindAgent` for Parity Stage rewind dialogs.
     public func previewRewindAgentParity(
         hostId: String? = nil,

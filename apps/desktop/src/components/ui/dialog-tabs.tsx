@@ -35,27 +35,6 @@ function Dialog({
   return <BaseDialog.Root key={open !== undefined ? instanceKey : undefined} open={open} {...props} />;
 }
 
-type DialogTriggerProps = Omit<React.ComponentProps<typeof BaseDialog.Trigger>, "render"> & {
-  asChild?: boolean;
-  render?: React.ReactElement;
-};
-
-function DialogTrigger({ asChild, render, children, nativeButton, ...props }: DialogTriggerProps) {
-  const targetEl = render ?? (asChild && React.isValidElement(children) ? children : undefined);
-  const isNonNativeButton =
-    targetEl && typeof targetEl.type === "string" && targetEl.type !== "button";
-  return (
-    <BaseDialog.Trigger
-      data-slot="dialog-trigger"
-      render={targetEl}
-      nativeButton={nativeButton ?? (isNonNativeButton ? false : undefined)}
-      {...props}
-    >
-      {asChild && React.isValidElement(children) ? undefined : children}
-    </BaseDialog.Trigger>
-  );
-}
-
 function DialogContent({
   className,
   children,
@@ -173,7 +152,6 @@ function TabsContent({ className, ...props }: React.ComponentProps<typeof BaseTa
 
 export {
   Dialog,
-  DialogTrigger,
   DialogContent,
   DialogHeader,
   DialogFooter,

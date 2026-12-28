@@ -92,20 +92,6 @@ extension OrbitMacAppStore {
         syncDerivedActiveState()
     }
 
-    public func scheduleSidebarSearchRefresh() {
-        sidebarSearchTask?.cancel()
-        guard let core = session?.core else { return }
-        sidebarSearchTask = Task { @MainActor [weak self] in
-            do {
-                try await Task.sleep(nanoseconds: 150_000_000)
-            } catch {
-                return
-            }
-            guard let self, !Task.isCancelled, self.session != nil else { return }
-            await self.fleet.refreshSidebar(core: core)
-        }
-    }
-
     /// Ensures the containing project and curated/legacy workspace in `fleet.sidebar` are expanded
     /// so the selected conversation is visible in the sidebar, and bumps `sidebarScrollToSelectedNonce`.
     public func revealSessionInSidebar(

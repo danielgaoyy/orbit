@@ -4,8 +4,6 @@ import type {
   DiagramKind,
   ProviderKind,
   ProviderMeta,
-  StepDisplayMode,
-  TimelineItemView,
   TimerCondition,
   UiZoomState,
 } from "./types.ts";
@@ -252,31 +250,6 @@ export function detectDiagramKind(language: string, source: string): DiagramKind
   return null;
 }
 
-export function normalizeStepDisplayMode(raw: unknown): StepDisplayMode | null {
-  if (typeof raw !== "string") return null;
-  switch (raw.trim().toLowerCase()) {
-    case "always_collapsed":
-    case "alwayscollapsed":
-    case "collapsed":
-      return "always_collapsed";
-    case "expand_active":
-    case "expandactive":
-    case "active":
-    case "auto":
-      return "expand_active";
-    case "always_expanded":
-    case "alwaysexpanded":
-    case "expanded":
-      return "always_expanded";
-    default:
-      return null;
-  }
-}
-
-export function stepDisplayModeCoalesces(mode: StepDisplayMode): boolean {
-  return mode !== "always_expanded";
-}
-
 export const COMPOSER_DRAFT_NEW_SESSION_SCOPE = "__draft__";
 
 export function isTauriRuntime(): boolean {
@@ -284,29 +257,6 @@ export function isTauriRuntime(): boolean {
 }
 
 export * from "../platform.ts";
-
-export function timelineItemLogicalKey(item: TimelineItemView): string {
-  switch (item.item_type) {
-    case "user_prompt":
-      return `msg:${item.message_id}`;
-    case "assistant_thinking":
-      return `think:${item.item_id}`;
-    case "assistant_message":
-      return `asst:${item.item_id}`;
-    case "tool_call":
-      return `tool:${item.call_id}`;
-    case "permission_request":
-      return `perm:${item.request_id}`;
-    case "question_request":
-      return `quest:${item.request_id}`;
-    case "notice":
-      return item.seq > 0
-        ? `notice:${item.seq}`
-        : `notice:0:${item.timestamp_ms ?? 0}:${item.message}`;
-    case "agent_message":
-      return `am:${item.message_id}`;
-  }
-}
 
 export function normalizeBinaryChunk(payload: unknown): Uint8Array | null {
   if (payload instanceof Uint8Array) {

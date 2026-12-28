@@ -14,7 +14,27 @@ public enum OrbitMacDiagramLanguage: String, Equatable, Hashable, Sendable {
     case plantuml
     case svg
 
-    public static func detect(language: String, source: String) -> OrbitMacDiagramLanguage? {
+    /// Pure-Swift zero-FFI resolver for `@MainActor` layout/scroll/pacing paths.
+    /// Trusts Rust's precomputed `FfiRichBlock.codeBlock.diagramKind` for all Rust-detected
+    /// diagrams (including standalone `xml`/`html` SVGs), and falls back only to explicit
+    /// language tags (including macOS-only `d2` / `plantuml`) without crossing UniFFI on `@MainActor`.
+    public static func resolve(
+        rustDiagramKind: String?,
+        language: String
+    ) -> OrbitMacDiagramLanguage? {
+        if let rustKind = rustDiagramKind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !rustKind.isEmpty {
+            switch rustKind {
+            case "mermaid": return .mermaid
+            case "graphviz": return .graphviz
+            case "svg": return .svg
+            default: break
+            }
+        }
+        return detectByExplicitLanguageTag(language)
+    }
+
+    public static func detectByExplicitLanguageTag(_ language: String) -> OrbitMacDiagramLanguage? {
         let lang = language.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         switch lang {
         case "mermaid", "mmd":
@@ -27,11 +47,20 @@ public enum OrbitMacDiagramLanguage: String, Equatable, Hashable, Sendable {
             return .plantuml
         case "svg":
             return .svg
-        case "xml", "html":
-            return looksLikeStandaloneSVG(source) ? .svg : nil
         default:
             return nil
         }
+    }
+
+    public static func detect(language: String, source: String) -> OrbitMacDiagramLanguage? {
+        if let direct = detectByExplicitLanguageTag(language) {
+            return direct
+        }
+        let lang = language.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lang == "xml" || lang == "html" {
+            return detectDiagramKind(language: lang, source: source) == .svg ? .svg : nil
+        }
+        return nil
     }
 
     public var ffiKind: FfiDiagramKind? {
@@ -61,30 +90,6 @@ public enum OrbitMacDiagramLanguage: String, Equatable, Hashable, Sendable {
         case .plantuml: return "rectangle.3.group"
         case .svg: return "scribble.variable"
         }
-    }
-
-    private static func looksLikeStandaloneSVG(_ source: String) -> Bool {
-        var rest = source.trimmingCharacters(in: .whitespacesAndNewlines)
-        if rest.hasPrefix("\u{FEFF}") {
-            rest.removeFirst()
-            rest = rest.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        while true {
-            if rest.hasPrefix("<?"), let end = rest.range(of: "?>") {
-                rest = String(rest[end.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            } else if rest.hasPrefix("<!--"), let end = rest.range(of: "-->") {
-                rest = String(rest[end.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            } else if rest.lowercased().hasPrefix("<!doctype"), let end = rest.firstIndex(of: ">") {
-                rest = String(rest[rest.index(after: end)...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            } else {
-                break
-            }
-        }
-        guard rest.lowercased().hasPrefix("<svg") else { return false }
-        let idx = rest.index(rest.startIndex, offsetBy: min(4, rest.count))
-        guard idx < rest.endIndex else { return false }
-        let next = rest[idx]
-        return next == ">" || next.isWhitespace
     }
 }
 

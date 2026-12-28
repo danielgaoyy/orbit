@@ -148,10 +148,6 @@ extension OrbitIosStore {
         activeProviderSubagents.filter { !isSubagentArchived(kind: "native", id: $0.subagentId) }
     }
 
-    public var activeVisibleSubagentCount: Int {
-        visibleManagedSubagents.count + visibleProviderSubagents.count
-    }
-
     public var activeRunningBackgroundTaskCount: Int {
         (agentStage?.insights.backgroundTasks ?? []).filter { $0.status == .running }.count
     }
@@ -185,7 +181,7 @@ extension OrbitIosStore {
         guard let aid = agentId, !aid.isEmpty else { return false }
         let detailGoals = detail(forHostId: hostId)?.goalRuns ?? []
         let isSameHost = (hostId ?? selectedHostId) == selectedHostId
-        guard let goal = OrbitGoalShelfModel.selectSessionGoalRun(
+        guard let goal = OrbitIosGoalShelfModel.selectSessionGoalRun(
             hostDetailGoals: detailGoals,
             storeGoals: isSameHost ? goalRuns : [],
             agentId: aid
@@ -420,6 +416,7 @@ extension OrbitIosStore {
                 switch task.kind {
                 case .shell: return .shell
                 case .queued: return .queued
+                case .timer: return .timer
                 case .wakeup: return OrbitStageActivityWaveLogic.mapFfiWakeupTaskKind(id: task.id)
                 }
             }()
@@ -442,27 +439,6 @@ extension OrbitIosStore {
             return nil
         }
         return (summary: summary, firstActiveSubagent: subagents.firstActive)
-    }
-
-    public func openProviderSubagentTimeline(parentAgentId: String, subagentId: String, hostId: String? = nil) {
-        guard let hid = hostId ?? selectedHostId, !hid.isEmpty, let core else { return }
-        openProviderTimelineByHost[hid] = ProviderTimelineKey(hostId: hid, parentAgentId: parentAgentId, subagentId: subagentId)
-        coreWriteQueue.async { [weak self] in
-            core.openProviderSubagentTimeline(hostId: hid, parentAgentId: parentAgentId, subagentId: subagentId)
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.core === core, self.openProviderTimelineByHost[hid]?.subagentId == subagentId,
-                      self.openProviderTimelineByHost[hid]?.parentAgentId == parentAgentId else { return }
-                self.scheduleProviderSubagentEventsRefresh(parentAgentId: parentAgentId, subagentId: subagentId, hostId: hid)
-            }
-        }
-    }
-
-    public func providerSubagentEvents(
-        parentAgentId: String, subagentId: String, hostId: String? = nil
-    ) -> [FfiProviderSubagentEvent] {
-        guard let hid = hostId ?? selectedHostId, !hid.isEmpty else { return [] }
-        let key = ProviderTimelineKey(hostId: hid, parentAgentId: parentAgentId, subagentId: subagentId)
-        return subagentTimelinesCache[key.storageKey] ?? []
     }
 
     func touchProviderTimeline(_ key: ProviderTimelineKey) {

@@ -272,7 +272,7 @@ ffi_from_enum!(ToolIconKind => FfiToolIconKind {
 });
 ffi_from_struct!(ToolStepDescriptorView => FfiToolStepDescriptor {
     kind, verb, target, secondary_meta, open_path, additions, deletions, exit_code,
-    is_running, is_failed, is_denied, has_expandable_detail, icon_kind
+    is_running, is_failed, is_denied, has_expandable_detail, icon_kind, verb_key
 });
 ffi_from_struct!(QuestionItem => FfiQuestionItem { id, header, question, options, is_multi_select });
 ffi_from_enum!(AgentMessageKind => FfiAgentMessageKind {

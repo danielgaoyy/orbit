@@ -25,7 +25,6 @@ export const SIDE_PANEL_MIN_WIDTH_PX = 320;
 export const SIDE_PANEL_MAX_WIDTH_PX = 1400;
 
 export const STAGE_MIN_WIDTH_PX = 360;
-export const STAGE_COMFORT_WIDTH_PX = 440;
 
 export const OVERVIEW_PANEL_WIDTH_PX = 304;
 export const OVERVIEW_DOCK_RIGHT_INSET_PX = 16;

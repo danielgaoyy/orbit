@@ -3,6 +3,7 @@ import { UIContext, UIUtils } from '@kit.ArkUI';
 import {
   StepDisplayMode,
   TurnFoldHintDto,
+  WorkSummaryClauseDto,
   resolveScopedCwd,
   stripWorkspacePrefix
 } from '../../model/OrbitTypes';
@@ -115,6 +116,193 @@ function applyStepSyncSafely(mutate: () => void): void {
  *   failure); thought-only disclosures show static thinking icon; active groups show the
  *   running tool/thinking icon + smooth shimmer + live elapsed timer.
  */
+function localizeWorkSummaryClauseStructured(
+  clause: WorkSummaryClauseDto,
+  lang: string
+): string {
+  const target = clause.target !== undefined && clause.target !== null ? clause.target.trim() : '';
+  const isZh = lang === 'zh_CN';
+  const isJa = lang === 'ja_JP';
+  if (isZh) {
+    const failed = clause.failed === true;
+    let base = '';
+    switch (clause.kind) {
+      case 'edited_files':
+        base = target.length > 0 ? `编辑了 ${target}` : '编辑了文件';
+        break;
+      case 'created_files':
+        base = target.length > 0 ? `创建了 ${target}` : '创建了文件';
+        break;
+      case 'read_files':
+        base = target.length > 0 ? `读取了 ${target}` : '读取了文件';
+        break;
+      case 'searched_files':
+        base = '搜索了代码';
+        break;
+      case 'looked_for_files':
+        base = '查找了文件';
+        break;
+      case 'searched_web':
+        if (failed) {
+          return '搜索网页失败';
+        }
+        base = '搜索了网页';
+        break;
+      case 'ran_commands':
+        if (failed) {
+          return '命令执行失败';
+        }
+        base = '执行了命令';
+        break;
+      case 'ran_agents':
+        base = '运行了子代理';
+        break;
+      case 'used_integration':
+        base = target.length > 0 ? `调用了 ${target} 集成` : '调用了集成';
+        break;
+      case 'used_tools':
+        base = target.length > 0 ? `调用了 ${target}` : '调用了工具';
+        break;
+      case 'updated_plan':
+        if (failed) {
+          return '更新计划失败';
+        }
+        base = '更新了计划';
+        break;
+      case 'thought':
+        base = target.length > 0 ? `思考了 ${target}` : '进行了思考';
+        break;
+      case 'asked_question':
+        base = '提出了问题';
+        break;
+      case 'checked_permissions':
+        base = '检查了权限';
+        break;
+      case 'notes':
+        base = `${Math.max(1, clause.count)} 条说明`;
+        break;
+      case 'declined':
+        return '已拒绝';
+      case 'completed_steps':
+        base = '已完成步骤';
+        break;
+      default:
+        return '';
+    }
+    return failed ? `${base}（失败）` : base;
+  }
+  if (isJa) {
+    const failed = clause.failed === true;
+    let base = '';
+    switch (clause.kind) {
+      case 'edited_files':
+        base = target.length > 0 ? `${target} を編集` : 'ファイルを編集';
+        break;
+      case 'created_files':
+        base = target.length > 0 ? `${target} を作成` : 'ファイルを作成';
+        break;
+      case 'read_files':
+        base = target.length > 0 ? `${target} を読み取り` : 'ファイルを読み取り';
+        break;
+      case 'searched_files':
+        base = 'コードを検索';
+        break;
+      case 'looked_for_files':
+        base = 'ファイルを検索';
+        break;
+      case 'searched_web':
+        if (failed) {
+          return 'Web検索に失敗';
+        }
+        base = 'Webを検索';
+        break;
+      case 'ran_commands':
+        if (failed) {
+          return 'コマンド失敗';
+        }
+        base = 'コマンドを実行';
+        break;
+      case 'ran_agents':
+        base = 'サブエージェントを実行';
+        break;
+      case 'used_integration':
+        base = target.length > 0 ? `${target} 連携を使用` : '連携を使用';
+        break;
+      case 'used_tools':
+        base = target.length > 0 ? `${target} を使用` : 'ツールを使用';
+        break;
+      case 'updated_plan':
+        if (failed) {
+          return 'プラン更新に失敗';
+        }
+        base = 'プランを更新';
+        break;
+      case 'thought':
+        base = target.length > 0 ? `${target} 思考` : '思考';
+        break;
+      case 'asked_question':
+        base = '質問しました';
+        break;
+      case 'checked_permissions':
+        base = '権限を確認';
+        break;
+      case 'notes':
+        base = `${Math.max(1, clause.count)} 件のメモ`;
+        break;
+      case 'declined':
+        return '拒否されました';
+      case 'completed_steps':
+        base = 'ステップ完了';
+        break;
+      default:
+        return '';
+    }
+    return failed ? `${base}（失敗）` : base;
+  }
+  return '';
+}
+
+/**
+ * Localizes settled step-group summaries using Rust-projected structured `WorkSummaryClauseDto[]`
+ * when available (eliminating brittle English-sentence regex parsing for zh-CN / ja-JP), with a
+ * clean fallback to `localizeWorkSummaryLabel` for live streaming strings or legacy caches.
+ */
+export function localizeWorkSummary(
+  clauses: WorkSummaryClauseDto[] | undefined | null,
+  raw: string,
+  appLanguage: string,
+  includesFailure: boolean = false
+): string {
+  const lang = resolveEffectiveOrbitLanguage(appLanguage);
+  if ((lang === 'zh_CN' || lang === 'ja_JP') && clauses !== undefined && clauses !== null && clauses.length > 0) {
+    const rendered: string[] = [];
+    let clauseIndicatesFailure = false;
+    for (let i = 0; i < clauses.length; i++) {
+      const c = clauses[i];
+      if (c.failed === true || c.kind === 'declined') {
+        clauseIndicatesFailure = true;
+      }
+      const part = localizeWorkSummaryClauseStructured(c, lang);
+      if (part.length > 0) {
+        rendered.push(part);
+      }
+    }
+    if (rendered.length > 0) {
+      const sep = '、';
+      const clean = raw.trim();
+      const failMatch = clean.match(STEP_FAILURE_SUFFIX_REGEX);
+      let failureSuffix = '';
+      if (failMatch !== null) {
+        failureSuffix = lang === 'zh_CN' ? `（${failMatch[1]} 项失败）` : `（${failMatch[1]} 件失敗）`;
+      } else if (includesFailure && !clauseIndicatesFailure) {
+        failureSuffix = lang === 'zh_CN' ? '（失败）' : '（失敗）';
+      }
+      return `${rendered.join(sep)}${failureSuffix}`;
+    }
+  }
+  return localizeWorkSummaryLabel(raw, appLanguage);
+}
+
 function localizeWorkSummaryClauseZh(clause: string): string {
   const c = clause.trim();
   const lower = c.toLowerCase();
@@ -210,6 +398,7 @@ export struct StageStepGroup {
   @Param isActive: boolean = false;
   @Param isTrailingLatest: boolean = false;
   @Param workSummaryLabel: string = '';
+  @Param workSummaryClauses: WorkSummaryClauseDto[] = [];
   @Param workSummaryLiveLabel: string = '';
   @Param workSummaryIncludesFailure: boolean = false;
   @Param unrecoveredFailureCount: number = 0;
@@ -591,8 +780,13 @@ export struct StageStepGroup {
         const dur = formatElapsedDurationSec(Math.round(this.workDurationMs / 1000));
         return $r('app.string.stage_worked_for', dur);
       }
-      if (this.workSummaryLabel.trim().length > 0) {
-        return localizeWorkSummaryLabel(this.workSummaryLabel, this.store.appLanguage);
+      if (this.workSummaryLabel.trim().length > 0 || this.workSummaryClauses.length > 0) {
+        return localizeWorkSummary(
+          this.workSummaryClauses,
+          this.workSummaryLabel,
+          this.store.appLanguage,
+          this.workSummaryIncludesFailure
+        );
       }
       return $r('app.string.stage_worked');
     }
@@ -605,8 +799,13 @@ export struct StageStepGroup {
         ? $r('app.string.stage_thought_process')
         : $r('app.string.stage_thought_about_it');
     }
-    if (this.workSummaryLabel.trim().length > 0) {
-      return localizeWorkSummaryLabel(this.workSummaryLabel, this.store.appLanguage);
+    if (this.workSummaryLabel.trim().length > 0 || this.workSummaryClauses.length > 0) {
+      return localizeWorkSummary(
+        this.workSummaryClauses,
+        this.workSummaryLabel,
+        this.store.appLanguage,
+        this.workSummaryIncludesFailure
+      );
     }
     return $r('app.string.stage_worked');
   }

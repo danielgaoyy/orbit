@@ -462,12 +462,6 @@ extension OrbitIosStore {
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(50), execute: work)
     }
 
-    public func loadOlderStageTurns() {
-        Task { [weak self] in
-            _ = await self?.loadOlderStagePrependParity(localPageSize: 20, remoteEventStep: 200)
-        }
-    }
-
     /// Recovery when core cannot describe the head splice. Keep the existing window size
     /// as the minimum for the next full read, with room for the requested older page.
     func reloadExpandedStageWindow(hostId: String, agentId: String, additionalTurns: UInt32) {

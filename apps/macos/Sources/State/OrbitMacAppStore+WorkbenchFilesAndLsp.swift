@@ -178,31 +178,6 @@ extension OrbitMacAppStore {
         }
     }
 
-    public func writeWorkspaceFile(
-        path: String,
-        content: String,
-        expectedEtag: String?,
-        hostId: String? = nil,
-        cwd: String? = nil
-    ) async -> OrbitFileSaveOutcome {
-        let outcome = await saveWorkspaceFileWithEtag(
-            path: path,
-            content: content,
-            expectedEtag: expectedEtag,
-            hostId: hostId,
-            cwd: cwd
-        )
-        switch outcome {
-        case let .success(file):
-            return .saved(etag: file.etag ?? "")
-        case let .failure(error):
-            if case .etagConflict = error as? OrbitWorkbenchFileError {
-                return .conflict(message: error.localizedDescription)
-            }
-            return .failed(message: error.localizedDescription)
-        }
-    }
-
     public func saveWorkspaceFileWithEtag(
         path: String,
         content: String,
@@ -303,17 +278,6 @@ extension OrbitMacAppStore {
         } catch {
             return nil
         }
-    }
-
-    public func fetchLspDiagnostics(
-        path: String,
-        hostId: String? = nil,
-        cwd: String? = nil
-    ) async -> [OrbitEditorDiagnostic] {
-        guard let json = await fetchLspDiagnosticsJson(path: path, hostId: hostId, cwd: cwd) else {
-            return []
-        }
-        return OrbitEditorDiagnostic.parse(fromLspJson: json)
     }
 
     public func fetchLspDiagnosticsJson(

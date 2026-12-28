@@ -516,9 +516,6 @@ export class OrbitFleetStore {
     return next;
   }
 
-  public getHostDetailGeneration(hostId: string): number {
-    return this.hostGenById.get(hostId) ?? 0;
-  }
   private sidebarGen: number = 0;
 
   private bumpHostGen(hostId: string): number {
@@ -557,27 +554,6 @@ export class OrbitFleetStore {
       out.push(hid);
     });
     return out;
-  }
-
-  public setCachedHostDetailForTest(hostId: string, detail: HostDetailDto | null): void {
-    const clean = hostId.trim();
-    if (clean.length === 0) {
-      return;
-    }
-    this.bumpHostGen(clean);
-    this.removedHostIds.delete(clean);
-    this.inFlightHostDetailGenById.delete(clean);
-    this.inFlightHostDetailPromiseById.delete(clean);
-    this.lastHostDetailRawJsonById.delete(clean);
-    if (detail !== null) {
-      this.hostDetailById.set(clean, detail);
-    } else {
-      this.hostDetailById.delete(clean);
-    }
-    if (clean === this.selectedHostId) {
-      this.currentHostDetail = detail;
-    }
-    this.hostDetailRevision += 1;
   }
 
   public ensureHostDetailAsync(hostId: string): void {
@@ -695,10 +671,6 @@ export class OrbitFleetStore {
     return fallbackCached !== undefined ? fallbackCached : null;
   }
 
-  public async ensureHostDetailLoadedAsync(hostId: string): Promise<HostDetailDto | null> {
-    return await this.awaitLatestHostDetailAsync(hostId, false);
-  }
-
   public bindBridge(bridge: OrbitFleetBridge | null): void {
     this.bridge = bridge;
     this.lastFleetOverviewRawJson = null;
@@ -731,25 +703,6 @@ export class OrbitFleetStore {
       this.collapsedProjectIds.add(projectId);
     }
     this.rebuildSidebarRows();
-  }
-
-  public isWorkspaceCollapsed(workspaceId: string): boolean {
-    return this.collapsedWorkspaceIds.has(workspaceId);
-  }
-
-  public toggleWorkspaceCollapsed(workspaceId: string): boolean {
-    if (workspaceId.length === 0) {
-      return false;
-    }
-    let nextCollapsed = false;
-    if (this.collapsedWorkspaceIds.has(workspaceId)) {
-      this.collapsedWorkspaceIds.delete(workspaceId);
-      nextCollapsed = false;
-    } else {
-      this.collapsedWorkspaceIds.add(workspaceId);
-      nextCollapsed = true;
-    }
-    return nextCollapsed;
   }
 
   public applySyncedUiPrefsState(
@@ -833,10 +786,6 @@ export class OrbitFleetStore {
       this.rebuildSidebarRows();
     }
     return projChanged || wsChanged || hiddenChanged;
-  }
-
-  public isProjectMoreExpanded(projectId: string): boolean {
-    return this.expandedMoreProjectIds.has(projectId);
   }
 
   public toggleProjectMoreExpanded(projectId: string): void {
@@ -1210,30 +1159,6 @@ export class OrbitFleetStore {
     };
   }
 
-  public refreshSidebarSync(
-    activeAgentId: string | null,
-    activeCwd: string | null
-  ): FleetSidebarDto | null {
-    if (this.bridge === null) {
-      return null;
-    }
-    this.sidebarGen += 1;
-    try {
-      const req = this.buildSidebarRequest(activeAgentId, activeCwd);
-      const raw = this.bridge.fleetSidebarByRequestJson(JSON.stringify(req));
-      if (this.lastSidebarRawJson === raw && this.sidebarView !== null) {
-        return this.sidebarView;
-      }
-      const parsed = JSON.parse(raw) as FleetSidebarDto;
-      this.applySidebarView(parsed);
-      this.lastSidebarRawJson = raw;
-      return parsed;
-    } catch (err) {
-      orbitLogWarn('OrbitFleetStore', 'fleetSidebarByRequestJson failed', err as Object);
-      return null;
-    }
-  }
-
   public async refreshSidebarAsync(
     activeAgentId: string | null,
     activeCwd: string | null
@@ -1260,16 +1185,6 @@ export class OrbitFleetStore {
       orbitLogWarn('OrbitFleetStore', 'fleetSidebarByRequestJsonAsync failed', err as Object);
       return null;
     }
-  }
-
-  public otherHostsPendingApprovals(): number {
-    let total = 0;
-    for (let i = 0; i < this.hosts.length; i += 1) {
-      if (this.hosts[i].host_id !== this.selectedHostId) {
-        total += this.hosts[i].pending_approval_count;
-      }
-    }
-    return total;
   }
 
   /**

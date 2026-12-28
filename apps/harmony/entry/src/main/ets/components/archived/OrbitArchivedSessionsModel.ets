@@ -6,7 +6,6 @@ import {
   parseRfc3339Ms
 } from '../../model/OrbitTypes';
 import { ArchivedSessionEntryDto } from '../../model/OrbitHarmonyStore';
-import { ORBIT_COLOR, OrbitTokens } from '../../theme/OrbitTokens';
 import {
   mapAgentCardToListStatus,
   resolveAgentEffortDisplay,
@@ -95,35 +94,6 @@ export function resolveArchivedBucketTitle(bucket: OrbitArchivedTimeBucket): Res
     return $r('app.string.archived_bucket_this_week');
   }
   return $r('app.string.archived_bucket_earlier');
-}
-
-export function resolveArchivedCardRadius(
-  isFirstInGroup: boolean,
-  isLastInGroup: boolean
-): BorderRadiuses {
-  const topR = isFirstInGroup ? OrbitTokens.RADIUS_LG : 0;
-  const botR = isLastInGroup ? OrbitTokens.RADIUS_LG : 0;
-  return {
-    topLeft: topR,
-    topRight: topR,
-    bottomLeft: botR,
-    bottomRight: botR
-  };
-}
-
-export function resolveArchivedCardBorder(
-  isFirstInGroup: boolean,
-  isLastInGroup: boolean
-): BorderOptions {
-  return {
-    width: {
-      top: isFirstInGroup ? OrbitTokens.HAIRLINE : 0,
-      bottom: isLastInGroup ? OrbitTokens.HAIRLINE : 0,
-      left: OrbitTokens.HAIRLINE,
-      right: OrbitTokens.HAIRLINE
-    },
-    color: ORBIT_COLOR.hairline
-  };
 }
 
 /**

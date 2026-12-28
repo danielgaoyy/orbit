@@ -10,7 +10,7 @@ enum OrbitSettingsGroupId: String, CaseIterable, Hashable {
     case contextExtensions
 }
 
-enum OrbitSettingsDestination: Hashable {
+enum OrbitIosSettingsDestination: Hashable {
     case general(focusKey: String? = nil)
     case appearance(focusKey: String? = nil)
     case notifications(focusKey: String? = nil)
@@ -29,7 +29,7 @@ enum OrbitSettingsDestination: Hashable {
     case sandbox(focusKey: String? = nil)
 }
 
-struct OrbitSettingsSearchEntry: Identifiable, Hashable {
+struct OrbitIosSettingsSearchEntry: Identifiable, Hashable {
     let id: String
     let group: OrbitSettingsGroupId
     let destinationKind: String
@@ -44,7 +44,7 @@ struct OrbitSettingsSearchEntry: Identifiable, Hashable {
     let keywords: String
     let systemImage: String
 
-    func destination(resolvedHostId: String) -> OrbitSettingsDestination {
+    func destination(resolvedHostId: String) -> OrbitIosSettingsDestination {
         switch destinationKind {
         case "general": return .general(focusKey: focusKey)
         case "appearance": return .appearance(focusKey: focusKey)
@@ -98,15 +98,15 @@ struct OrbitSettingsSearchEntry: Identifiable, Hashable {
 }
 
 struct OrbitSettingsSearchHit: Identifiable {
-    let entry: OrbitSettingsSearchEntry
+    let entry: OrbitIosSettingsSearchEntry
     let score: Int
     var id: String { entry.id }
 }
 
-enum OrbitSettingsSearchCatalog {
-    static let entries: [OrbitSettingsSearchEntry] = [
+enum OrbitIosSettingsSearchCatalog {
+    static let entries: [OrbitIosSettingsSearchEntry] = [
         // Group 1: Preferences
-        OrbitSettingsSearchEntry(
+        OrbitIosSettingsSearchEntry(
             id: "pref_general",
             group: .preferences,
             destinationKind: "general",
@@ -121,7 +121,7 @@ enum OrbitSettingsSearchCatalog {
             keywords: "general preferences language locale send behavior worktree step display collapse expand active thinking tool about version 通用 偏好 语言 默认发送 工作区 步骤展示 折叠 展开 仅展开当前 思考 工具 关于 版本 一般 言語 送信 ステップの表示 折りたたみ 展開 実行中のみ 思考 ツール バージョン",
             systemImage: "slider.horizontal.3"
         ),
-        OrbitSettingsSearchEntry(
+        OrbitIosSettingsSearchEntry(
             id: "pref_default_permission_mode",
             group: .preferences,
             destinationKind: "general",
@@ -136,7 +136,7 @@ enum OrbitSettingsSearchCatalog {
             keywords: "permission mode default always ask auto guardian accept edits full access 默认权限模式 始终询问 自动 接受编辑 完全访问 権限モード 自動承認",
             systemImage: "checkmark.shield"
         ),
-        OrbitSettingsSearchEntry(
+        OrbitIosSettingsSearchEntry(
             id: "pref_send_behavior",
             group: .preferences,
             destinationKind: "general",
@@ -151,7 +151,7 @@ enum OrbitSettingsSearchCatalog {
             keywords: "send behavior queue steer interrupt composer running 排队 引导 中断 发送行为 キュー ステア 中断 送信",
             systemImage: "arrow.up.circle"
         ),
-        OrbitSettingsSearchEntry(
+        OrbitIosSettingsSearchEntry(
             id: "pref_language",
             group: .preferences,
             destinationKind: "general",
@@ -166,7 +166,7 @@ enum OrbitSettingsSearchCatalog {
             keywords: "language locale i18n english chinese japanese zh-hans ja 语言 简体中文 日语 言語 日本語",
             systemImage: "globe"
         ),
-        OrbitSettingsSearchEntry(
+        OrbitIosSettingsSearchEntry(
             id: "pref_step_display",
             group: .preferences,
             destinationKind: "general",
@@ -181,7 +181,7 @@ enum OrbitSettingsSearchCatalog {
             keywords: "step display thinking tool collapse expand active only always collapsed always expanded 步骤展示方式 步骤 思考 工具 始终折叠 仅展开当前 始终展开 ステップの表示 思考 ツール 常に折りたたむ 実行中のみ 常に展開",
             systemImage: "list.bullet.indent"
         ),
-        OrbitSettingsSearchEntry(
+        OrbitIosSettingsSearchEntry(
             id: "pref_appearance",
             group: .preferences,
             destinationKind: "appearance",
@@ -196,7 +196,7 @@ enum OrbitSettingsSearchCatalog {
             keywords: "appearance theme mode system light dark color scheme 外观 主题 深色 浅色 跟随系统 外観 テーマ ダーク ライト システム",
             systemImage: "circle.lefthalf.filled"
         ),
-        OrbitSettingsSearchEntry(
+        OrbitIosSettingsSearchEntry(
             id: "pref_notifications",
             group: .preferences,
             destinationKind: "notifications",
@@ -213,7 +213,7 @@ enum OrbitSettingsSearchCatalog {
         ),
 
         // Group 2: Fleet & Sync
-        OrbitSettingsSearchEntry(
+        OrbitIosSettingsSearchEntry(
             id: "fleet_hosts",
             group: .fleetSync,
             destinationKind: "hosts",
@@ -228,7 +228,7 @@ enum OrbitSettingsSearchCatalog {
             keywords: "hosts fleet relay direct route mode daemon update 主机 配对 中继 直连 守护进程 升级 ホスト フリート リレー",
             systemImage: "server.rack"
         ),
-        OrbitSettingsSearchEntry(
+        OrbitIosSettingsSearchEntry(
             id: "fleet_host_detail",
             group: .fleetSync,
             destinationKind: "host_detail",
@@ -243,7 +243,7 @@ enum OrbitSettingsSearchCatalog {
             keywords: "host detail share pairing qr uri export daemon upgrade pubkey reconnect direct relay mesh participate 主机详情 分享配对 二维码 导出 升级 公钥 重连 网格 ホスト詳細 ペアリングQR 共有 エクスポート メッシュ",
             systemImage: "qrcode"
         ),
-        OrbitSettingsSearchEntry(
+        OrbitIosSettingsSearchEntry(
             id: "fleet_pair_host",
             group: .fleetSync,
             destinationKind: "pair_host",
@@ -258,7 +258,7 @@ enum OrbitSettingsSearchCatalog {
             keywords: "pair new host scan qr code paste uri orbit://pair 添加主机 扫码配对 粘贴 ホスト追加 スキャン",
             systemImage: "qrcode.viewfinder"
         ),
-        OrbitSettingsSearchEntry(
+        OrbitIosSettingsSearchEntry(
             id: "fleet_cloud_sync",
             group: .fleetSync,
             destinationKind: "cloud_sync",
@@ -273,7 +273,7 @@ enum OrbitSettingsSearchCatalog {
             keywords: "cloud sync github gist e2ee vault device link qr passphrase auto sync token 云同步 密钥 口令 设备关联 クラウド同期 パスフレーズ",
             systemImage: "icloud"
         ),
-        OrbitSettingsSearchEntry(
+        OrbitIosSettingsSearchEntry(
             id: "fleet_archived_sessions",
             group: .fleetSync,
             destinationKind: "archived_sessions",
@@ -290,7 +290,7 @@ enum OrbitSettingsSearchCatalog {
         ),
 
         // Group 3: Agents & Safety
-        OrbitSettingsSearchEntry(
+        OrbitIosSettingsSearchEntry(
             id: "agents_models",
             group: .agentsSafety,
             destinationKind: "agents_models",
@@ -305,7 +305,7 @@ enum OrbitSettingsSearchCatalog {
             keywords: "agents models providers default effort claude codex antigravity pi acp registry custom test 代理 模型 提供商 推理深度 注册表 エージェント モデル プロバイダー レジストリ",
             systemImage: "cpu"
         ),
-        OrbitSettingsSearchEntry(
+        OrbitIosSettingsSearchEntry(
             id: "agents_permissions_guardian",
             group: .agentsSafety,
             destinationKind: "permissions_guardian",
@@ -320,7 +320,7 @@ enum OrbitSettingsSearchCatalog {
             keywords: "permissions guardian policy auto approve risk threshold rules allow deny safety audit 权限规则 策略 自动批准 风险阈值 安全 审计 権限ルール ガーディアン 承認 ルール",
             systemImage: "shield.lefthalf.filled"
         ),
-        OrbitSettingsSearchEntry(
+        OrbitIosSettingsSearchEntry(
             id: "agents_usage_quotas",
             group: .agentsSafety,
             destinationKind: "usage_quotas",
@@ -337,7 +337,7 @@ enum OrbitSettingsSearchCatalog {
         ),
 
         // Group 4: Context & Extensions
-        OrbitSettingsSearchEntry(
+        OrbitIosSettingsSearchEntry(
             id: "ext_mcp",
             group: .contextExtensions,
             destinationKind: "mcp",
@@ -352,7 +352,7 @@ enum OrbitSettingsSearchCatalog {
             keywords: "mcp model context protocol external servers stdio http toggle tools 工具 服务 启停 MCPサーバー サーバー",
             systemImage: "powerplug"
         ),
-        OrbitSettingsSearchEntry(
+        OrbitIosSettingsSearchEntry(
             id: "ext_skills",
             group: .contextExtensions,
             destinationKind: "skills",
@@ -367,7 +367,7 @@ enum OrbitSettingsSearchCatalog {
             keywords: "skills skill.md workflows commands triggers read only 技能 扩展 命令 スキル コマンド",
             systemImage: "book.closed"
         ),
-        OrbitSettingsSearchEntry(
+        OrbitIosSettingsSearchEntry(
             id: "ext_memory",
             group: .contextExtensions,
             destinationKind: "memory",
@@ -382,7 +382,7 @@ enum OrbitSettingsSearchCatalog {
             keywords: "project memory conventions architecture confirm delete hypothesis 项目记忆 确认 删除 プロジェクトメモリ 確認 削除",
             systemImage: "brain"
         ),
-        OrbitSettingsSearchEntry(
+        OrbitIosSettingsSearchEntry(
             id: "ext_plugins",
             group: .contextExtensions,
             destinationKind: "plugins",
@@ -397,7 +397,7 @@ enum OrbitSettingsSearchCatalog {
             keywords: "plugins wasm extensions enable disable capabilities 插件 扩展 启停 プラグイン 有効 無効",
             systemImage: "puzzlepiece.extension"
         ),
-        OrbitSettingsSearchEntry(
+        OrbitIosSettingsSearchEntry(
             id: "ext_sandbox",
             group: .contextExtensions,
             destinationKind: "sandbox",
@@ -415,7 +415,7 @@ enum OrbitSettingsSearchCatalog {
     ]
 
     private struct IndexedEntry {
-        let entry: OrbitSettingsSearchEntry
+        let entry: OrbitIosSettingsSearchEntry
         let titleEn: String
         let titleZh: String
         let titleJa: String
@@ -423,7 +423,7 @@ enum OrbitSettingsSearchCatalog {
         let groups: String
         let haystack: String
 
-        init(entry: OrbitSettingsSearchEntry) {
+        init(entry: OrbitIosSettingsSearchEntry) {
             self.entry = entry
             let tEn = entry.titleEn.lowercased()
             let tZh = entry.titleZh.lowercased()

@@ -1,6 +1,5 @@
 import {
   AgentCardDto,
-  AgentWaitingSummaryDto,
   SessionBackgroundTaskDto,
   SessionSubagentEntryDto
 } from '../../model/OrbitTypes';
@@ -215,29 +214,6 @@ export function isAgentCardForegroundRunning(agent: AgentCardDto | null | undefi
     return false;
   }
   return false;
-}
-
-/**
- * Merges top-level `agent.waiting_on` with `agent.status.waiting_on` using per-field `max`,
- * mirroring Rust `AgentWaitingSummary::merge_max` (`crates/orbit-protocol/src/lib.rs`).
- */
-export function resolveEffectiveWaitingSummary(
-  agent: AgentCardDto | null | undefined
-): AgentWaitingSummaryDto {
-  const top = agent !== null && agent !== undefined && agent.waiting_on !== undefined && agent.waiting_on !== null
-    ? agent.waiting_on
-    : null;
-  const nested = agent !== null && agent !== undefined && agent.status.waiting_on !== undefined
-    ? agent.status.waiting_on
-    : null;
-  const safeCount = (v: number | undefined): number =>
-    typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.floor(v) : 0;
-  return {
-    timers: Math.max(safeCount(top?.timers), safeCount(nested?.timers)),
-    subagents: Math.max(safeCount(top?.subagents), safeCount(nested?.subagents)),
-    background_tasks: Math.max(safeCount(top?.background_tasks), safeCount(nested?.background_tasks)),
-    goals: Math.max(safeCount(top?.goals), safeCount(nested?.goals))
-  };
 }
 
 function formatConciseTaskHint(task: SessionBackgroundTaskDto | null): string | null {

@@ -6,7 +6,6 @@ export const DRAG_THRESHOLD_SORT_PX = 4;
 export const DRAG_THRESHOLD_RESIZE_PX = 2;
 export const DRAG_THRESHOLD_PAN_PX = 4;
 export const DRAG_SETTLE_DURATION_MS = 140;
-export const DRAG_GHOST_FADE_MS = 110;
 export const AUTO_SCROLL_EDGE_PX = 36;
 export const AUTO_SCROLL_MAX_SPEED_PX = 10;
 

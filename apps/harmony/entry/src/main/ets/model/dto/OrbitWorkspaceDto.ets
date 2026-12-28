@@ -373,26 +373,8 @@ export interface WriteWorkspaceFileRequestDto {
   force: boolean;
 }
 
-export interface CreateWorkspaceEntryRequestDto {
-  host_id: string;
-  cwd: string;
-  path: string;
-  is_dir: boolean;
-  initial_content: string | null;
-}
 
-export interface RenameWorkspaceEntryRequestDto {
-  host_id: string;
-  cwd: string;
-  old_path: string;
-  new_path: string;
-}
 
-export interface DeleteWorkspaceEntryRequestDto {
-  host_id: string;
-  cwd: string;
-  path: string;
-}
 
 export interface GitCommitResultDto {
   commit_sha: string;

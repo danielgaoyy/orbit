@@ -9,7 +9,6 @@ import android.os.PersistableBundle
 import android.os.SystemClock
 import androidx.activity.compose.BackHandler
 import androidx.annotation.DrawableRes
-import androidx.annotation.StringRes
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
@@ -2806,29 +2805,3 @@ internal fun collectHostScopedCwds(
     }
     return out
 }
-
-internal fun formatTokenCompact(n: ULong): String {
-    val value = n.toDouble()
-    return when {
-        value >= 1_000_000_000.0 -> "%.2fB".format(Locale.US, value / 1_000_000_000.0)
-        value >= 1_000_000.0 -> "%.2fM".format(Locale.US, value / 1_000_000.0)
-        value >= 1_000.0 -> "%.1fk".format(Locale.US, value / 1_000.0)
-        else -> n.toString()
-    }
-}
-
-internal fun formatUsdAmount(usd: Double): String {
-    val neg = usd < 0.0
-    val absVal = if (neg) -usd else usd
-    val formatted = "%,.2f".format(Locale.US, absVal)
-    return if (neg) "-$$formatted" else "$$formatted"
-}
-
-internal fun settingsGroupLabelRes(group: SettingsGroupId): Int = when (group) {
-    SettingsGroupId.PREFERENCES -> R.string.w2_settings_group_preferences
-    SettingsGroupId.FLEET_SYNC -> R.string.w2_settings_group_fleet_sync
-    SettingsGroupId.AGENTS_SAFETY -> R.string.w2_settings_group_agents_safety
-    SettingsGroupId.CONTEXT_EXTENSIONS -> R.string.w2_settings_group_context_extensions
-}
-
-internal fun settingsResTitle(@StringRes resId: Int): Int = resId

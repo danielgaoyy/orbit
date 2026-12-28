@@ -599,16 +599,6 @@ impl PersonalRouterManager {
         results
     }
 
-    /// List discovered projects on the local host, a specific remote host, or ALL online hosts
-    /// in the Multi-Host Fleet (`target_host_id == Some("all")` or `None` when `GlobalFleet`).
-    pub async fn list_fleet_projects(
-        &self,
-        target_host_id: Option<&str>,
-    ) -> Vec<FleetProjectEntry> {
-        self.list_fleet_projects_for_scope(None, target_host_id)
-            .await
-    }
-
     pub async fn list_fleet_projects_for_scope(
         &self,
         scope: Option<&MeshScope>,
@@ -677,17 +667,6 @@ impl PersonalRouterManager {
             }
         }
         out
-    }
-
-    /// Inspect a project's concise context (`AGENTS.md`, `README.md`, git branch, top-level files,
-    /// active workspaces & active workers) on the local host OR any connected remote host!
-    pub async fn inspect_project_context(
-        &self,
-        target_host_id: Option<&str>,
-        cwd: &str,
-    ) -> anyhow::Result<ProjectContextPacket> {
-        self.inspect_project_context_for_scope(None, target_host_id, cwd)
-            .await
     }
 
     pub async fn inspect_project_context_for_scope(
@@ -915,10 +894,6 @@ impl PersonalRouterManager {
         let mut guard = self.remote_fleet_cache.write().await;
         guard.insert(key, snap.clone());
         snap
-    }
-
-    pub async fn invalidate_remote_fleet_cache(&self) {
-        self.remote_fleet_cache.write().await.clear();
     }
 
     pub async fn reset_fleet_context_state(&self) {
@@ -2079,13 +2054,6 @@ fn save_router_file(home_dir: &Path, data: &PersistedRouterFile) -> anyhow::Resu
     }
     std::fs::rename(&tmp, &path)?;
     Ok(())
-}
-
-/// Helper for checking whether a raw label map marks an agent as `PersonalRouter`.
-pub fn labels_mark_personal_router(labels: &HashMap<String, String>) -> bool {
-    labels
-        .get(LABEL_AGENT_ROLE)
-        .is_some_and(|v| v == AGENT_ROLE_PERSONAL_ROUTER)
 }
 
 #[cfg(test)]

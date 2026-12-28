@@ -562,6 +562,9 @@ fn stage_turn_auto_folding_thought_duration_and_active_running_guard() {
             resolved_decision: None,
             guardian_assessment: None,
             plan_approval: None,
+            human_only: false,
+            batch_eligible: false,
+            safety_risk_level: None,
             diff_files: Vec::new(),
             timestamp_ms: Some(23_000),
         },
@@ -718,12 +721,16 @@ fn wakeup_live_detail_work_duration_compactions_and_insights_match_desktop() {
             source: "cron".into(),
             turn_id: "wk_cron".into(),
         },
+        session_tier: orbit_protocol::SessionTier::Conversation,
         activity_state: orbit_protocol::AgentActivityState::Idle,
         foreground_phase: None,
         status_label: "Waking (cron)".into(),
         is_running: true,
         is_foreground_running: true,
         is_background_waiting: false,
+        is_timer_waiting: false,
+        is_async_work_running: false,
+        is_session_in_flight: false,
         supports_fast_mode: false,
         has_background_tasks: false,
         has_armed_timers: false,
@@ -907,12 +914,16 @@ fn derive_session_insights_separates_background_tasks_from_foreground_shells_and
         } else {
             AgentStatus::Idle
         },
+        session_tier: orbit_protocol::SessionTier::Conversation,
         activity_state: orbit_protocol::AgentActivityState::Idle,
         foreground_phase: None,
         status_label: status_label.into(),
         is_running: running,
         is_foreground_running: running,
         is_background_waiting: false,
+        is_timer_waiting: false,
+        is_async_work_running: false,
+        is_session_in_flight: false,
         supports_fast_mode: false,
         has_background_tasks: false,
         has_armed_timers: false,
@@ -1172,12 +1183,16 @@ fn derive_session_insights_filters_legacy_manage_subagents_and_syncs_provider_su
         } else {
             AgentStatus::Idle
         },
+        session_tier: orbit_protocol::SessionTier::Conversation,
         activity_state: orbit_protocol::AgentActivityState::Idle,
         foreground_phase: None,
         status_label: status_label.into(),
         is_running: running,
         is_foreground_running: running,
         is_background_waiting: false,
+        is_timer_waiting: false,
+        is_async_work_running: false,
+        is_session_in_flight: false,
         supports_fast_mode: false,
         has_background_tasks: false,
         has_armed_timers: false,
@@ -1452,12 +1467,16 @@ fn background_waiting_keeps_tasks_visible_when_foreground_is_idle() {
                 ..Default::default()
             },
         },
+        session_tier: orbit_protocol::SessionTier::Conversation,
         activity_state: orbit_protocol::AgentActivityState::Idle,
         foreground_phase: None,
         status_label: "1 background task".into(),
         is_running: false,
         is_foreground_running: false,
         is_background_waiting: true,
+        is_timer_waiting: false,
+        is_async_work_running: false,
+        is_session_in_flight: false,
         supports_fast_mode: false,
         has_background_tasks: true,
         has_armed_timers: false,
@@ -2184,6 +2203,9 @@ fn collects_pending_plan_approval_strictly_from_typed_payload() {
             allowed_prompts: vec!["Bash: cargo test".into()],
             source: Some("exit_plan_mode".into()),
         }),
+        human_only: true,
+        batch_eligible: false,
+        safety_risk_level: None,
         diff_files: Vec::new(),
         timestamp_ms: Some(12_000),
     };
@@ -2215,6 +2237,9 @@ fn collects_pending_plan_approval_strictly_from_typed_payload() {
         resolved_decision: None,
         guardian_assessment: None,
         plan_approval: None,
+        human_only: false,
+        batch_eligible: false,
+        safety_risk_level: None,
         diff_files: Vec::new(),
         timestamp_ms: Some(12_500),
     };
@@ -2236,6 +2261,9 @@ fn collects_pending_plan_approval_strictly_from_typed_payload() {
         resolved_decision: Some("approve_and_build".into()),
         guardian_assessment: None,
         plan_approval: None,
+        human_only: false,
+        batch_eligible: false,
+        safety_risk_level: None,
         diff_files: Vec::new(),
         timestamp_ms: Some(12_000),
     };
@@ -3642,12 +3670,16 @@ fn derive_session_insights_classifies_schedule_timer_background_task_as_timer_ki
         } else {
             orbit_protocol::AgentStatus::Idle
         },
+        session_tier: orbit_protocol::SessionTier::Conversation,
         activity_state: orbit_protocol::AgentActivityState::Idle,
         foreground_phase: None,
         status_label: status_label.into(),
         is_running: false,
         is_foreground_running: false,
         is_background_waiting: is_bg_waiting,
+        is_timer_waiting: false,
+        is_async_work_running: false,
+        is_session_in_flight: false,
         supports_fast_mode: false,
         is_awaiting_permission: false,
         has_background_tasks: false,
@@ -3757,6 +3789,9 @@ fn closed_or_archived_agent_suppresses_stale_unresolved_permission_and_question_
             resolved_decision: None,
             guardian_assessment: None,
             plan_approval: None,
+            human_only: false,
+            batch_eligible: false,
+            safety_risk_level: None,
             diff_files: Vec::new(),
             timestamp_ms: Some(1_000),
         },
@@ -3782,12 +3817,16 @@ fn closed_or_archived_agent_suppresses_stale_unresolved_permission_and_question_
         fast_mode: false,
         mode: orbit_protocol::SessionMode::Default,
         status: orbit_protocol::AgentStatus::Closed,
+        session_tier: orbit_protocol::SessionTier::Conversation,
         activity_state: orbit_protocol::AgentActivityState::Idle,
         foreground_phase: None,
         status_label: "Closed".into(),
         is_running: false,
         is_foreground_running: false,
         is_background_waiting: false,
+        is_timer_waiting: false,
+        is_async_work_running: false,
+        is_session_in_flight: false,
         supports_fast_mode: false,
         is_awaiting_permission: false,
         has_background_tasks: false,
@@ -3975,12 +4014,16 @@ fn derive_session_insights_ignores_running_provider_subagents_when_parent_archiv
         fast_mode: false,
         mode: SessionMode::FullAccess,
         status,
+        session_tier: orbit_protocol::SessionTier::Conversation,
         activity_state: orbit_protocol::AgentActivityState::Idle,
         foreground_phase: None,
         status_label: "Idle".into(),
         is_running: false,
         is_foreground_running: false,
         is_background_waiting: false,
+        is_timer_waiting: false,
+        is_async_work_running: false,
+        is_session_in_flight: false,
         supports_fast_mode: false,
         has_background_tasks: false,
         has_armed_timers: false,
@@ -4327,12 +4370,16 @@ fn managed_subagents_with_pending_async_work_stay_running_in_session_insights() 
         fast_mode: false,
         mode: orbit_protocol::SessionMode::AcceptEdits,
         status,
+        session_tier: orbit_protocol::SessionTier::Conversation,
         activity_state: orbit_protocol::AgentActivityState::Idle,
         foreground_phase: None,
         status_label: status_label.into(),
         is_running: false,
         is_foreground_running: false,
         is_background_waiting: false,
+        is_timer_waiting: false,
+        is_async_work_running: false,
+        is_session_in_flight: false,
         supports_fast_mode: false,
         has_background_tasks: false,
         has_armed_timers: false,
@@ -4481,12 +4528,16 @@ fn duplicate_call_id_upgrade_and_timer_waiting_parent_settle_unbound_subagents()
                 ..Default::default()
             },
         },
+        session_tier: orbit_protocol::SessionTier::Conversation,
         activity_state: orbit_protocol::AgentActivityState::Idle,
         foreground_phase: None,
         status_label: "Waiting".into(),
         is_running: true,
         is_foreground_running: false,
         is_background_waiting: true,
+        is_timer_waiting: false,
+        is_async_work_running: false,
+        is_session_in_flight: false,
         supports_fast_mode: false,
         has_background_tasks: false,
         has_armed_timers: true,
@@ -4524,11 +4575,15 @@ fn duplicate_call_id_upgrade_and_timer_waiting_parent_settle_unbound_subagents()
     let child_archived = AgentCardView {
         agent_id: "ag_r2".into(),
         status: orbit_protocol::AgentStatus::Idle,
+        session_tier: orbit_protocol::SessionTier::Conversation,
         activity_state: orbit_protocol::AgentActivityState::Idle,
         foreground_phase: None,
         status_label: "Idle".into(),
         is_running: false,
         is_background_waiting: false,
+        is_timer_waiting: false,
+        is_async_work_running: false,
+        is_session_in_flight: false,
         has_armed_timers: false,
         parent_agent_id: Some("ag_parent".into()),
         archived_at_rfc3339: Some("2026-01-01T00:01:00Z".into()),
@@ -4891,6 +4946,9 @@ fn resolved_permission_at_step_group_tail_does_not_regress_live_status_to_workin
             allowed_decisions: vec!["allow".into(), "deny".into()],
             guardian_assessment: None,
             plan_approval: None,
+            human_only: false,
+            batch_eligible: false,
+            safety_risk_level: None,
             resolved_decision: Some("allow".into()),
             diff_files: Vec::new(),
             timestamp_ms: Some(2_000),
@@ -5178,4 +5236,67 @@ fn stage_turn_clone_modes_strip_redundant_projections_without_losing_metadata() 
     assert!(mobile.folded_steps.is_empty());
     assert!(mobile.terminal_reply.is_none());
     assert_eq!(mobile.live_segments.len(), 2);
+
+    // Tail-patched deltas must respect mode-specific terminal_reply preservation too.
+    let patched_desktop =
+        base.clone_tail_patched_with_mode(7, 1, None, true, StageTurnCloneMode::DesktopSegmented);
+    assert!(matches!(
+        patched_desktop.terminal_reply.as_ref(),
+        Some(TimelineItemView::AssistantMessage { seq: 3, blocks, .. }) if blocks.is_empty()
+    ));
+    let patched_full =
+        base.clone_tail_patched_with_mode(7, 1, None, true, StageTurnCloneMode::Full);
+    assert!(matches!(
+        patched_full.terminal_reply.as_ref(),
+        Some(TimelineItemView::AssistantMessage { blocks, .. }) if !blocks.is_empty()
+    ));
+    let patched_mobile =
+        base.clone_tail_patched_with_mode(7, 1, None, true, StageTurnCloneMode::MobileSegmented);
+    assert!(patched_mobile.terminal_reply.is_none());
+}
+
+#[test]
+fn single_tool_failure_marks_work_summary_clause_failed() {
+    let failed_shell = make_tool(
+        1,
+        ToolCallStatus::Failed,
+        "Run command",
+        ToolCallDetail::Shell {
+            command: "cargo test".into(),
+            cwd: Some("/repo".into()),
+            exit_code: Some(1),
+            output_preview: Some("failed".into()),
+        },
+        Vec::new(),
+        1_000,
+    );
+    let summary = summarize_work_items(&[failed_shell], None);
+    assert_eq!(summary.label, "Command failed");
+    assert!(summary.label_includes_failure);
+    assert_eq!(summary.clauses.len(), 1);
+    assert_eq!(summary.clauses[0].kind, WorkSummaryClauseKind::RanCommands);
+    assert!(summary.clauses[0].failed);
+
+    let failed_read = make_tool(
+        2,
+        ToolCallStatus::Failed,
+        "Read file",
+        ToolCallDetail::FileRead {
+            path: "/repo/src/lib.rs".into(),
+            start_line: None,
+            end_line: None,
+        },
+        Vec::new(),
+        2_000,
+    );
+    let read_summary = summarize_work_items(&[failed_read], None);
+    assert_eq!(read_summary.label, "Read lib.rs (failed)");
+    assert!(read_summary.label_includes_failure);
+    assert_eq!(read_summary.clauses.len(), 1);
+    assert_eq!(
+        read_summary.clauses[0].kind,
+        WorkSummaryClauseKind::ReadFiles
+    );
+    assert_eq!(read_summary.clauses[0].target.as_deref(), Some("lib.rs"));
+    assert!(read_summary.clauses[0].failed);
 }

@@ -1,4 +1,4 @@
-import { TurnFoldHintDto } from '../OrbitTypes';
+import { TurnFoldHintDto, WorkSummaryClauseDto } from '../OrbitTypes';
 import { orbitLogWarn } from '../OrbitLogger';
 import { OrbitTokens } from '../../theme/OrbitTokens';
 import {
@@ -72,6 +72,30 @@ function timelineItemRefsEqual(
 }
 
 const EMPTY_STEP_ITEMS: OrbitTimelineItemModel[] = [];
+export const EMPTY_WORK_SUMMARY_CLAUSES: WorkSummaryClauseDto[] = [];
+
+function rowWorkSummaryClausesEqual(
+  a: WorkSummaryClauseDto[],
+  b: WorkSummaryClauseDto[]
+): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i++) {
+    if (
+      a[i].kind !== b[i].kind ||
+      a[i].count !== b[i].count ||
+      (a[i].target ?? null) !== (b[i].target ?? null) ||
+      (a[i].failed === true) !== (b[i].failed === true)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
 
 @ObservedV2
 export class OrbitStageRow {
@@ -96,6 +120,10 @@ export class OrbitStageRow {
   @Trace stepAutoOpenForError: boolean = false;
   @Trace stepUnrecoveredFailureCount: number = 0;
   @Trace stepWorkSummaryLabel: string = '';
+  // Kept non-`@Trace` like `stepItems` to avoid per-row ArkUI V2 `ArrayProxy` allocations;
+  // `@Trace stepWorkSummaryClausesVersion` triggers re-render whenever clause content changes.
+  stepWorkSummaryClauses: WorkSummaryClauseDto[] = EMPTY_WORK_SUMMARY_CLAUSES;
+  @Trace stepWorkSummaryClausesVersion: number = 0;
   @Trace stepWorkSummaryLiveLabel: string = '';
   @Trace stepWorkSummaryIncludesFailure: boolean = false;
   @Trace stepWorkDurationMs: number = 0;
@@ -176,6 +204,10 @@ export class OrbitStageRow {
       }
       if (this.stepWorkSummaryLabel !== other.stepWorkSummaryLabel) {
         this.stepWorkSummaryLabel = other.stepWorkSummaryLabel;
+      }
+      if (!rowWorkSummaryClausesEqual(this.stepWorkSummaryClauses, other.stepWorkSummaryClauses)) {
+        this.stepWorkSummaryClauses = other.stepWorkSummaryClauses;
+        this.stepWorkSummaryClausesVersion += 1;
       }
       if (this.stepWorkSummaryLiveLabel !== other.stepWorkSummaryLiveLabel) {
         this.stepWorkSummaryLiveLabel = other.stepWorkSummaryLiveLabel;
@@ -629,6 +661,8 @@ export function projectTurnToStageRows(
       stepRow.stepUnrecoveredFailureCount = failCount;
       stepRow.stepAutoOpenForError = turn.hasUnrecoveredError && failCount > 0;
       stepRow.stepWorkSummaryLabel = turn.workSummaryLabel;
+      stepRow.stepWorkSummaryClauses =
+        turn.workSummaryClauses.length > 0 ? turn.workSummaryClauses : EMPTY_WORK_SUMMARY_CLAUSES;
       stepRow.stepWorkSummaryLiveLabel = turn.workSummaryLiveLabel;
       stepRow.stepWorkSummaryIncludesFailure = turn.workSummaryIncludesFailure;
       stepRow.stepWorkDurationMs = effectiveWorkMs;
@@ -679,6 +713,10 @@ export function projectTurnToStageRows(
           stepRow.stepAutoOpenForError = !active && !seg.hasFollowingContent && failCount > 0;
           stepRow.stepWorkSummaryLabel =
             seg.summary.length > 0 ? seg.summary : turn.workSummaryLabel;
+          const resolvedClauses =
+            seg.summaryClauses.length > 0 ? seg.summaryClauses : turn.workSummaryClauses;
+          stepRow.stepWorkSummaryClauses =
+            resolvedClauses.length > 0 ? resolvedClauses : EMPTY_WORK_SUMMARY_CLAUSES;
           stepRow.stepWorkSummaryLiveLabel =
             seg.liveSummaryLabel.length > 0 ? seg.liveSummaryLabel : turn.workSummaryLiveLabel;
           stepRow.stepWorkSummaryIncludesFailure =
@@ -780,6 +818,8 @@ export function projectTurnToStageRows(
       stepRow.stepUnrecoveredFailureCount = failCount;
       stepRow.stepAutoOpenForError = turn.hasUnrecoveredError && failCount > 0;
       stepRow.stepWorkSummaryLabel = turn.workSummaryLabel;
+      stepRow.stepWorkSummaryClauses =
+        turn.workSummaryClauses.length > 0 ? turn.workSummaryClauses : EMPTY_WORK_SUMMARY_CLAUSES;
       stepRow.stepWorkSummaryLiveLabel = turn.workSummaryLiveLabel;
       stepRow.stepWorkSummaryIncludesFailure = turn.workSummaryIncludesFailure;
       stepRow.stepWorkDurationMs = effectiveWorkMs;

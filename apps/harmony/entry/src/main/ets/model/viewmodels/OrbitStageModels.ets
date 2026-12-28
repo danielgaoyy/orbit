@@ -16,7 +16,8 @@ import {
   TurnCompactionItemDto,
   TurnFileDiffSummaryDto,
   TurnFoldHintDto,
-  TurnLiveSegmentDto
+  TurnLiveSegmentDto,
+  WorkSummaryClauseDto
 } from '../OrbitTypes';
 
 function fnv1aUpdate(hash: number, str: string): number {
@@ -1827,6 +1828,7 @@ export class OrbitLiveSegmentModel {
   itemsVersion: number = 0;
   @Trace item: OrbitTimelineItemModel | null = null;
   @Trace summary: string = '';
+  summaryClauses: WorkSummaryClauseDto[] = [];
   @Trace liveSummaryLabel: string = '';
   @Trace summaryIncludesFailure: boolean = false;
   @Trace actionSteps: number = 0;
@@ -1869,6 +1871,11 @@ export class OrbitLiveSegmentModel {
     const nextSummary = dto.summary?.label ?? '';
     if (this.summary !== nextSummary) {
       this.summary = nextSummary;
+      structureChanged = true;
+    }
+    const nextSummaryClauses = dto.summary?.clauses ?? [];
+    if (!workSummaryClausesEqual(this.summaryClauses, nextSummaryClauses)) {
+      this.summaryClauses = nextSummaryClauses;
       structureChanged = true;
     }
     const nextLiveSummary = dto.summary?.live_label ?? '';
@@ -2108,6 +2115,29 @@ export class OrbitLiveSegmentModel {
   }
 }
 
+function workSummaryClausesEqual(
+  a: WorkSummaryClauseDto[],
+  b: WorkSummaryClauseDto[]
+): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i++) {
+    if (
+      a[i].kind !== b[i].kind ||
+      a[i].count !== b[i].count ||
+      (a[i].target ?? null) !== (b[i].target ?? null) ||
+      (a[i].failed === true) !== (b[i].failed === true)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function turnDiffsEqual(a: TurnFileDiffSummaryDto[], b: TurnFileDiffSummaryDto[]): boolean {
   if (a.length !== b.length) {
     return false;
@@ -2145,6 +2175,7 @@ export class OrbitStageTurnModel {
   compactions: OrbitCompactionModel[] = [];
   @Trace turnDiffs: TurnFileDiffSummaryDto[] = [];
   @Trace workSummaryLabel: string = '';
+  workSummaryClauses: WorkSummaryClauseDto[] = [];
   @Trace workSummaryLiveLabel: string = '';
   @Trace workSummaryLiveDetail: string = '';
   @Trace workSummaryIncludesFailure: boolean = false;
@@ -2264,6 +2295,11 @@ export class OrbitStageTurnModel {
     }
     if (this.workSummaryLabel !== dto.work_summary_label) {
       this.workSummaryLabel = dto.work_summary_label;
+      structureChanged = true;
+    }
+    const nextWorkClauses = dto.work_summary_clauses ?? [];
+    if (!workSummaryClausesEqual(this.workSummaryClauses, nextWorkClauses)) {
+      this.workSummaryClauses = nextWorkClauses;
       structureChanged = true;
     }
     if (this.workSummaryLiveLabel !== dto.work_summary_live_label) {

@@ -11,20 +11,35 @@ use orbit_client_core::app_core::{
 use orbit_client_core::catalog::ResolvedModelSelectionView;
 use orbit_client_core::composer::{
     ClientPlatform, CommandCatalogQuery, ComposePromptRequest, ComposedPromptView,
-    MentionCandidateView, ResolveSlashInputRequest, ResolvedSlashPlanView,
-    SlashCommandDescriptorView, SlashCommandView,
+    ComposerPromptDispatchAction, ComposerPromptDispatchInput, MentionCandidateView,
+    ResolveSlashInputRequest, ResolvedSlashPlanView, SanitizedComposerDraftView,
+    SlashCommandDescriptorView, SlashCommandView, suggest_verify_command_from_workspace_files,
 };
 use orbit_client_core::contract::{
     AgentStagePrependRequest, ConversationSearchHit, ForkAgentRequest, ForkAgentResultView,
     MentionRankRequest, ModelSelectionRequest, RewindPreviewView, SearchMessagesRequest,
     SearchMessagesResponse,
 };
-use orbit_client_core::desktop_ops::resolve_user_home;
+use orbit_client_core::desktop_ops::{list_local_workspace_files, resolve_user_home};
 use orbit_client_core::export::{
     ExportOptions, ExportedTranscript, ExtractedCodeBlock, write_file_atomically,
 };
-use orbit_client_core::render::parse_markdown_blocks;
-use orbit_client_core::stage::{AgentStageDeltaView, AgentStagePrependDeltaView, StageTurnView};
+use orbit_client_core::links::{
+    ExternalLinkClassification, InlineArtifactDirectiveView, OrbitLinkTargetView,
+};
+use orbit_client_core::math::{MathDisplay, MathUnicodeFallback};
+use orbit_client_core::render::{DiffFileView, parse_markdown_blocks};
+use orbit_client_core::side_question::{
+    OverviewSideQuestionSummaryView, OverviewSideQuestionThreadInput,
+};
+use orbit_client_core::stage::{
+    AgentStageDeltaView, AgentStagePrependDeltaView, StageActivityWaveInput, StageActivityWaveView,
+    StageTurnView,
+};
+use orbit_client_core::workbench::{
+    CronValidationView, DiffHunkInput, GitBranchValidationView, IndexedDiffHunkView,
+    ParsedHunkHeaderView, ParsedWorkspaceBoardView,
+};
 use orbit_protocol::{
     ActiveTurnBehavior, ComposerDraftConfig, ComposerDraftState, ContextOccupancyBreakdown,
     ForkTarget, PlanApprovalAction, PromptBadge, ProviderKind, ProviderModelCatalog,
@@ -45,13 +60,19 @@ core_blocking! {
         agent_id: String,
         since_revision: u64,
         since_aux_revision: Option<u64>,
-        tail_turn_limit: Option<usize>
-    ) -> AgentStageDeltaView => |c| c.agent_stage_delta_for_desktop(
+        tail_turn_limit: Option<usize>,
+        known_tail_turn_key: Option<String>,
+        known_tail_live_segment_count: Option<u32>,
+        known_tail_display_segment_count: Option<u32>
+    ) -> AgentStageDeltaView => |c| c.agent_stage_delta_for_desktop_with_tail_hint(
         &host_id,
         &agent_id,
         since_revision,
         since_aux_revision,
         tail_turn_limit,
+        known_tail_turn_key.as_deref(),
+        known_tail_live_segment_count,
+        known_tail_display_segment_count,
     );
     get_agent_stage_turns_slice(
         host_id: String,
@@ -78,12 +99,83 @@ core_blocking! {
         => |c| c.query_slash_commands(req);
     resolve_slash_input(req: ResolveSlashInputRequest) -> ResolvedSlashPlanView
         => |c| c.resolve_slash_input(req);
+    suggest_workspace_verify_command(host_id: String, cwd: String) -> Option<String> => |c| {
+        if let Some(cmd) = c.suggest_workspace_verify_command(&host_id, &cwd) {
+            return Some(cmd);
+        }
+        if c.workspace_files(&host_id, &cwd).is_empty() && c.is_local_host(&host_id) {
+            let files = list_local_workspace_files(&cwd, 10_000).unwrap_or_default();
+            return suggest_verify_command_from_workspace_files(&files);
+        }
+        None
+    };
     compose_prompt(req: ComposePromptRequest) -> ComposedPromptView
         => |c| c.compose_prompt_for_host(&req);
     rank_mention_candidates(req: MentionRankRequest) -> Vec<MentionCandidateView>
         => |c| c.rank_mention_candidates(&req);
     build_side_question_context(host_id: String, agent_id: String, max_chars: Option<usize>) -> String
         => |c| c.build_side_question_context(&host_id, &agent_id, max_chars);
+    summarize_stage_activity_wave(req: StageActivityWaveInput) -> Option<StageActivityWaveView>
+        => |_c| orbit_client_core::stage::summarize_stage_activity_wave(&req);
+    disambiguate_file_paths(paths: Vec<String>) -> Vec<String>
+        => |_c| orbit_client_core::stage::disambiguate_file_paths(&paths);
+    collect_overview_side_question_entries(
+        threads: Vec<OverviewSideQuestionThreadInput>
+    ) -> OverviewSideQuestionSummaryView
+        => |_c| orbit_client_core::side_question::collect_overview_side_question_entries(&threads);
+    classify_external_link(raw_url: String) -> ExternalLinkClassification
+        => |_c| orbit_client_core::links::classify_external_link(&raw_url);
+    is_valid_https_reference_url(raw_url: String) -> bool
+        => |_c| orbit_client_core::links::is_valid_https_reference_url(&raw_url);
+    parse_orbit_link_target(raw_href: String) -> Option<OrbitLinkTargetView>
+        => |_c| orbit_client_core::links::parse_orbit_link_target(&raw_href);
+    extract_inline_artifact_directives(markdown: String) -> Vec<InlineArtifactDirectiveView>
+        => |_c| orbit_client_core::links::extract_inline_artifact_directives(&markdown);
+    resolve_composer_prompt_dispatch(req: ComposerPromptDispatchInput) -> ComposerPromptDispatchAction
+        => |_c| orbit_client_core::composer::resolve_composer_prompt_dispatch(&req);
+    sanitize_composer_draft_utf8(raw_text: String, max_bytes: Option<u32>) -> SanitizedComposerDraftView
+        => |_c| orbit_client_core::composer::sanitize_composer_draft_utf8(
+            &raw_text,
+            max_bytes.map(|n| n as usize),
+        );
+    estimate_context_window_label(provider: ProviderKind, model_id: Option<String>) -> Option<String>
+        => |_c| orbit_client_core::catalog::estimate_context_window_label(
+            provider,
+            model_id.as_deref(),
+        )
+        .map(ToString::to_string);
+    validate_git_branch_name(raw: String) -> GitBranchValidationView
+        => |_c| orbit_client_core::workbench::check_git_branch_name(&raw);
+    parse_hunk_header(header: String) -> Option<ParsedHunkHeaderView>
+        => |_c| orbit_client_core::workbench::parse_hunk_header(&header);
+    extract_file_hunks(file: DiffFileView) -> Vec<IndexedDiffHunkView>
+        => |_c| orbit_client_core::workbench::extract_file_hunks(&file);
+    derive_default_pr_title(branch: Option<String>, last_commit_summary: Option<String>) -> String
+        => |_c| orbit_client_core::workbench::derive_default_pr_title(
+            branch.as_deref(),
+            last_commit_summary.as_deref(),
+        );
+    parse_board_markdown(raw: String) -> ParsedWorkspaceBoardView
+        => |_c| orbit_client_core::workbench::parse_board_markdown(&raw);
+    validate_cron_expr(expr: String) -> CronValidationView
+        => |_c| orbit_client_core::workbench::validate_cron_expr(&expr);
+    describe_cron_expr(expr: String) -> Option<String>
+        => |_c| orbit_client_core::workbench::describe_cron_expr(&expr);
+    is_math_code_fence_lang(language: String, raw_code: String) -> bool
+        => |_c| orbit_client_core::math::is_math_code_fence_lang(&language, &raw_code);
+    preprocess_markdown_math(markdown: String) -> String
+        => |_c| orbit_client_core::math::preprocess_markdown_math(&markdown);
+    render_latex_to_mathml(latex: String, display_block: bool) -> String
+        => |_c| orbit_client_core::math::render_latex_to_mathml(
+            &latex,
+            if display_block {
+                MathDisplay::Block
+            } else {
+                MathDisplay::Inline
+            },
+        );
+    latex_to_unicode_fallback(tex: String) -> MathUnicodeFallback
+        => |_c| orbit_client_core::math::latex_to_unicode_fallback(&tex);
     mark_agent_seen(host_id: String, agent_id: String, seq: u64) -> ()
         => |c| c.mark_agent_seen(&host_id, &agent_id, seq);
     mark_agent_unread(host_id: String, agent_id: String) -> ()
@@ -130,6 +222,10 @@ core_blocking_try! {
         => |c| c.set_composer_draft(&draft_key, &draft_json);
     delete_composer_draft(draft_key: String) -> ()
         => |c| c.delete_composer_draft(&draft_key);
+    normalize_and_validate_patch_path(file_path: String) -> String
+        => |_c| orbit_client_core::workbench::normalize_and_validate_patch_path(&file_path);
+    build_single_hunk_patch(file_path: String, hunk: DiffHunkInput) -> String
+        => |_c| orbit_client_core::workbench::build_single_hunk_patch(&file_path, &hunk);
 }
 
 #[tauri::command]
@@ -249,10 +345,6 @@ core_passthrough! {
         queue_id,
         command_invocation,
     );
-    flush_queued_prompt_now(host_id: String, agent_id: String, queue_id: String)
-        => |c| c.flush_queued_prompt_now(&host_id, &agent_id, &queue_id);
-    reorder_queued_prompts(host_id: String, agent_id: String, queue_ids: Vec<String>)
-        => |c| c.reorder_queued_prompts(&host_id, &agent_id, queue_ids);
     interrupt_agent(host_id: String, agent_id: String)
         => |c| c.interrupt_agent(&host_id, &agent_id);
     interrupt_agent_and_continue(host_id: String, agent_id: String)
@@ -316,6 +408,10 @@ core_passthrough! {
 core_async! {
     remove_queued_prompt(host_id: String, agent_id: String, queue_id: String) -> ()
         => |c| c.remove_queued_prompt_async(&host_id, &agent_id, &queue_id);
+    flush_queued_prompt_now(host_id: String, agent_id: String, queue_id: String) -> ()
+        => |c| c.flush_queued_prompt_now_preserving_gates_async(&host_id, &agent_id, &queue_id);
+    reorder_queued_prompts(host_id: String, agent_id: String, queue_ids: Vec<String>) -> ()
+        => |c| c.reorder_queued_prompts_async(&host_id, &agent_id, queue_ids);
     preview_rewind_agent(host_id: String, agent_id: String, to_seq: u64) -> RewindPreviewView
         => |c| c.preview_rewind_agent_on_host(&host_id, &agent_id, to_seq);
     rewind_agent(

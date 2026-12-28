@@ -73,10 +73,6 @@ export function detectRichMediaKind(
   return null;
 }
 
-export function isRichMediaContentKind(kind: string | null | undefined): kind is RichMediaKind {
-  return kind === "pdf" || kind === "audio" || kind === "video";
-}
-
 export function defaultMimeForMedia(filename: string, kind: RichMediaKind): string {
   const ext = extensionOfPath(filename);
   if (kind === "pdf") return "application/pdf";

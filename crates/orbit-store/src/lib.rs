@@ -64,9 +64,8 @@ pub use search::{
 };
 pub use shim_recovery::{
     ConfirmedOpenSegmentSnapshot, GAP_OPEN_SEGMENT_NONE_SENTINEL, GapOpenSegmentSnapshotState,
-    REPLAY_CHECKPOINT_STATE_COMPLETED_PENDING_CLEANUP, REPLAY_CHECKPOINT_STATE_REPLAYING,
-    StoredOpenStreamingSegment, StoredTurnFrameGap, StoredTurnReplayCheckpoint,
-    StoredTurnReplayTailRecord, VerifiedGapDigest,
+    REPLAY_CHECKPOINT_STATE_COMPLETED_PENDING_CLEANUP, StoredOpenStreamingSegment,
+    StoredTurnFrameGap, StoredTurnReplayCheckpoint, StoredTurnReplayTailRecord, VerifiedGapDigest,
 };
 pub use side_question::{
     MAX_ENTRIES_PER_SIDE_THREAD, SIDE_QUESTION_RETENTION_MS, UpsertSideQuestionThreadInput,

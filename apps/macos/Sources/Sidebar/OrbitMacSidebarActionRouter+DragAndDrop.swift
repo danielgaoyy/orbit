@@ -53,97 +53,6 @@ extension OrbitMacSidebarActionRouter {
         return payload.encodeWireString()
     }
 
-    /// Resolves whether a drop line should appear above (`.before`) or below (`.after`) the target
-    /// conversation row, returning `nil` when the drag would be a no-op or invalid drop.
-    func dropPosition(ontoConversation target: OrbitSidebarConversationRowModel) -> OrbitLinearDropPosition? {
-        guard let payload = activeDragPayload else { return .before }
-        switch payload {
-        case let .pinnedConversation(sourceThreadKey, _, _):
-            guard target.sectionKind == .pinned, sourceThreadKey != target.threadKey else { return nil }
-            let currentOrder = structuralIndex?.pinnedItems.map(\.threadKey) ?? []
-            let pos = Self.resolveLinearDropPosition(
-                orderedIds: currentOrder,
-                sourceId: sourceThreadKey,
-                targetId: target.threadKey
-            )
-            return OrbitSidebarFilterLogic.isNoOpLinearDrop(
-                orderedIds: currentOrder,
-                sourceId: sourceThreadKey,
-                targetId: target.threadKey,
-                position: pos
-            ) ? nil : pos
-
-        case let .conversation(sourceThreadKey, sourceHostId, sourceAgentId, sourceProjectId, sourceWsId, sourceScopeKey):
-            guard sourceThreadKey != target.threadKey,
-                  sourceHostId == target.hostId,
-                  sourceProjectId == target.projectId else {
-                return nil
-            }
-            if sourceScopeKey != target.scopeKey {
-                if target.sectionKind == .workspace && target.workspaceId != nil {
-                    return .before
-                }
-                if target.sectionKind == .unclassified && sourceWsId != nil {
-                    return .before
-                }
-                return nil
-            }
-            let currentIds = currentAgentIds(
-                inScopeKey: target.scopeKey,
-                projectId: target.projectId,
-                workspaceId: target.workspaceId
-            )
-            let pos = Self.resolveLinearDropPosition(
-                orderedIds: currentIds,
-                sourceId: sourceAgentId,
-                targetId: target.agentId
-            )
-            return OrbitSidebarFilterLogic.isNoOpLinearDrop(
-                orderedIds: currentIds,
-                sourceId: sourceAgentId,
-                targetId: target.agentId,
-                position: pos
-            ) ? nil : pos
-
-        case .project:
-            return nil
-        }
-    }
-
-    func dropPosition(ontoProject target: OrbitSidebarProjectHeaderModel) -> OrbitLinearDropPosition? {
-        guard let payload = activeDragPayload else { return .before }
-        switch payload {
-        case let .project(sourceProjectId, _, sourceOrderKey):
-            guard sourceProjectId != target.projectId, let index = structuralIndex else { return nil }
-            let currentOrder = index.projects.map { parsed -> String in
-                let p = parsed.project
-                return p.sortOrderKey.isEmpty ? p.id : p.sortOrderKey
-            }
-            let pos = Self.resolveLinearDropPosition(
-                orderedIds: currentOrder,
-                sourceId: sourceOrderKey,
-                targetId: target.sortOrderKey
-            )
-            return OrbitSidebarFilterLogic.isNoOpLinearDrop(
-                orderedIds: currentOrder,
-                sourceId: sourceOrderKey,
-                targetId: target.sortOrderKey,
-                position: pos
-            ) ? nil : pos
-
-        case let .conversation(_, sourceHostId, _, sourceProjectId, sourceWsId, _):
-            guard sourceHostId == target.hostId,
-                  sourceProjectId == target.projectId,
-                  sourceWsId != nil else {
-                return nil
-            }
-            return .before
-
-        case .pinnedConversation:
-            return nil
-        }
-    }
-
     private static func resolveLinearDropPosition(
         orderedIds: [String],
         sourceId: String,
@@ -272,32 +181,6 @@ extension OrbitMacSidebarActionRouter {
             hostId: sourceHostId,
             agentId: sourceAgentId,
             targetWorkspaceId: target.workspaceId,
-            makeUnclassified: false
-        )
-        return true
-    }
-
-    @discardableResult
-    func handleDropIntoEmptyWorkspace(
-        wireStrings: [String],
-        projectId: String,
-        workspaceId: String
-    ) -> Bool {
-        clearActiveDragPayload()
-        guard let store,
-              let first = wireStrings.first,
-              let payload = OrbitSidebarDragPayload.decode(from: first),
-              case let .conversation(_, sourceHostId, sourceAgentId, sourceProjectId, sourceWsId, _) = payload,
-              let project = self.project(forId: projectId),
-              sourceHostId == project.hostId,
-              sourceProjectId == projectId,
-              sourceWsId != workspaceId else {
-            return false
-        }
-        store.moveConversationToWorkspace(
-            hostId: sourceHostId,
-            agentId: sourceAgentId,
-            targetWorkspaceId: workspaceId,
             makeUnclassified: false
         )
         return true

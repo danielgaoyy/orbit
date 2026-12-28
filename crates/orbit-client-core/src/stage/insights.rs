@@ -1725,6 +1725,7 @@ pub(crate) fn derive_session_insights_borrowed<T: std::borrow::Borrow<TimelineIt
                                 .or_insert_with(|| SessionTouchedFileView {
                                     path: raw_path.to_string(),
                                     display_path,
+                                    short_label: String::new(),
                                     action: SessionTouchedFileAction::Read,
                                     additions: 0,
                                     deletions: 0,
@@ -1760,6 +1761,7 @@ pub(crate) fn derive_session_insights_borrowed<T: std::borrow::Borrow<TimelineIt
                                 .or_insert_with(|| SessionTouchedFileView {
                                     path: raw_path.to_string(),
                                     display_path,
+                                    short_label: String::new(),
                                     action: if is_create {
                                         SessionTouchedFileAction::Created
                                     } else {
@@ -2297,6 +2299,7 @@ pub(crate) fn derive_session_insights_borrowed<T: std::borrow::Borrow<TimelineIt
             .cmp(&a_edit)
             .then_with(|| b.last_seq.cmp(&a.last_seq))
     });
+    super::activity_wave::disambiguate_touched_file_labels(&mut touched_files);
 
     let parent_foreground_settled = current_agent.is_some_and(|a| {
         let act = a.effective_activity_state();

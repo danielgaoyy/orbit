@@ -77,7 +77,6 @@ impl AgentOrchestrator {
         .await;
     }
 
-    #[allow(dead_code)]
     pub(super) async fn ingest_driver_event_checked_with_shim_source(
         self: &Arc<Self>,
         agent_id: &str,
@@ -639,14 +638,10 @@ impl AgentOrchestrator {
                         st.conflict_blocked_turns
                             .entry(latch_key)
                             .and_modify(|f| {
-                                f.first_unresolved_conflict_seq =
-                                    f.first_unresolved_conflict_seq.min(seq_mark);
                                 f.block_from_shim_seq = f.block_from_shim_seq.min(seq_mark);
                             })
                             .or_insert(ConflictTurnFence {
                                 shim_generation_id: eff_gen.clone(),
-                                shim_instance_id: eff_inst.clone(),
-                                first_unresolved_conflict_seq: seq_mark,
                                 block_from_shim_seq: seq_mark,
                             });
                     }

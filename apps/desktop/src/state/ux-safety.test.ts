@@ -988,6 +988,85 @@ describe("Wave 1A P0 UX Safety", () => {
     assert.equal(sendMock.mock.calls[1]?.arguments[3]?.activeTurnBehavior, "steer");
   });
 
+  it("server-queue flushQueuedPromptImmediately preserves scrollNonce on rejection and reorderQueuedPrompts rolls back on rejection", async (t) => {
+    const { orbitActions, getOrbitState } = await server.ssrLoadModule("/src/state/orbit-store.ts");
+    const { orbitIpc } = await server.ssrLoadModule("/src/lib/orbit-ipc.ts");
+
+    const flushMock = t.mock.method(orbitIpc, "flushQueuedPromptNow", async () => {
+      throw new Error("Cannot steer while approval gate is pending");
+    });
+    const reorderMock = t.mock.method(orbitIpc, "reorderQueuedPrompts", async () => {
+      throw new Error("Host disconnected");
+    });
+
+    const q1 = {
+      queue_id: "q_srv_1",
+      display_text: "first queued",
+      badges: [],
+      created_at: "2026-01-01T00:00:01Z",
+    };
+    const q2 = {
+      queue_id: "q_srv_2",
+      display_text: "second queued",
+      badges: [],
+      created_at: "2026-01-01T00:00:02Z",
+    };
+    const agent = makeAgentCard("srv-q-agent", {
+      is_running: true,
+      queued_prompts: [q1, q2],
+    });
+    const beforeScrollNonce = getOrbitState().sessionScrollNonce;
+    Object.assign(getOrbitState(), {
+      selectedHostId: "local",
+      selectedAgentId: "srv-q-agent",
+      isDraftNewSession: false,
+      hostDetails: {
+        local: {
+          host: { ...makeHostCard("local"), supports_server_queue: true },
+          agents: [agent],
+          acp_agents: [],
+          discovered_projects: [],
+          workspaces: [],
+        },
+      },
+      stages: {
+        "local::srv-q-agent": {
+          revision: 1,
+          host_id: "local",
+          agent,
+          turns: [],
+          pending_permissions: [],
+          pending_questions: [],
+          session_turn_diffs: [],
+          insights: { touched_files: [], background_tasks: [], subagents: [], detected_local_urls: [] },
+          latest_seq: 1,
+        },
+      },
+    });
+
+    // 1. Flush rejection must not bump sessionScrollNonce and must surface a toast.
+    await orbitActions.flushQueuedPromptImmediately(0, "q_srv_1");
+    assert.equal(flushMock.mock.callCount(), 1);
+    assert.equal(getOrbitState().sessionScrollNonce, beforeScrollNonce);
+
+    // 2. Reorder rejection must roll back both hostDetails and stages to [q_srv_1, q_srv_2].
+    orbitActions.reorderQueuedPrompts(0, 1);
+    assert.deepEqual(
+      getOrbitState().hostDetails.local?.agents[0]?.queued_prompts.map((q: { queue_id: string }) => q.queue_id),
+      ["q_srv_2", "q_srv_1"],
+    );
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(reorderMock.mock.callCount(), 1);
+    assert.deepEqual(
+      getOrbitState().hostDetails.local?.agents[0]?.queued_prompts.map((q: { queue_id: string }) => q.queue_id),
+      ["q_srv_1", "q_srv_2"],
+    );
+    assert.deepEqual(
+      getOrbitState().stages["local::srv-q-agent"]?.agent?.queued_prompts.map((q: { queue_id: string }) => q.queue_id),
+      ["q_srv_1", "q_srv_2"],
+    );
+  });
+
   it("Voice helpers respect activeTurnSendBehavior, Option A permission gate, and server queue counts", async () => {
     const {
       resolveVoiceSendPromptSteer,

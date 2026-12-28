@@ -3,11 +3,15 @@ pub mod composer;
 pub mod core;
 pub mod fleet_stage;
 pub mod git_files_terminal;
+pub mod links_composer;
 pub mod pr5_tools;
 pub mod pr6_settings;
 pub mod routing_accounts;
+pub mod safety;
 pub mod settings_sync;
+pub mod stage_helpers;
 pub mod state;
+pub mod workbench_math;
 pub mod workspace_auto;
 
 use crate::OhosCoreFacade;

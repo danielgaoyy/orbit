@@ -14,7 +14,6 @@ import type {
   LspDiagnostic,
   PromptBadge,
   ProviderKind,
-  PushDevicesSnapshotView,
   ReasoningEffort,
   ReleaseUpdateInfo,
   SessionMode,
@@ -201,11 +200,8 @@ export interface OrbitCrossSliceActions {
     restorePaths?: string[] | null,
   ): Promise<boolean>;
   setPrimaryRouterHostId(hostId: string | null): void;
-  refreshPrimaryRouterSelection(): Promise<string | null>;
   setCustomKeybinding(actionId: ShortcutActionId, chord: string | null): void;
   setCustomKeybindings(next: Record<string, string>): void;
-  resetCustomKeybinding(actionId: ShortcutActionId): void;
-  resetAllCustomKeybindings(): void;
   openReviewTab(opts?: {
     path?: string | null;
     scope?: ReviewScope;
@@ -259,7 +255,6 @@ export interface OrbitCrossSliceActions {
     force?: boolean,
   ): Promise<"saved" | "conflict" | "error">;
   loadImChannels(hostId: string): Promise<ImChannelsSnapshotView | null>;
-  loadPushDevices(hostId: string): Promise<PushDevicesSnapshotView | null>;
   loadFileDiagnostics(
     hostId: string,
     cwd: string,

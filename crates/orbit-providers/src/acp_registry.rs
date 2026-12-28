@@ -842,17 +842,6 @@ fn save_persisted_acp_registry_unlocked(
     })
 }
 
-/// Atomically persist `$ORBIT_HOME/acp_registry.json` with restrictive `0600` Unix permissions.
-pub fn save_persisted_acp_registry(
-    home_dir: &Path,
-    reg: &PersistedAcpRegistry,
-) -> Result<(), String> {
-    let _guard = REGISTRY_IO_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    save_persisted_acp_registry_unlocked(home_dir, reg)
-}
-
 /// Normalize & upsert a user-defined custom ACP agent in `$ORBIT_HOME/acp_registry.json`.
 pub fn upsert_custom_acp_agent(
     home_dir: &Path,

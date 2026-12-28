@@ -2,20 +2,6 @@ import Foundation
 
 // MARK: - 1-Screen Auto-Prefetch Threshold Helper (H-09 / H-10)
 
-/// Computes the 1-screen lookahead prefetch threshold in flattened rows:
-/// `min(max(visibleRowSpan, 6), 14)` with a safe fallback of `8` when span is unknown.
-func computeOlderPrefetchThresholdRows(visibleRowSpan: Int) -> Int {
-    guard visibleRowSpan > 0 else { return 8 }
-    return min(max(visibleRowSpan, 6), 14)
-}
-
-func computeOlderPrefetchThresholdRows(firstVisibleIndex: Int, lastVisibleIndex: Int) -> Int {
-    guard firstVisibleIndex >= 0, lastVisibleIndex >= firstVisibleIndex else {
-        return 8
-    }
-    return computeOlderPrefetchThresholdRows(visibleRowSpan: lastVisibleIndex - firstVisibleIndex + 1)
-}
-
 // MARK: - Stage Fold & Wakeup Filtering Logic (H-12 / H-17 Parity)
 
 enum OrbitStageFoldLogic {

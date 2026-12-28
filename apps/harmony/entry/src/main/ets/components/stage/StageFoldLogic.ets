@@ -187,23 +187,6 @@ export function isAgentMessageVisible(rawVisibility: string): boolean {
   return resolveAgentVisibility(rawVisibility) !== 'hidden';
 }
 
-export const DIRECTIVE_COLLAPSE_CHAR_THRESHOLD: number = 240;
-export const DIRECTIVE_COLLAPSE_LINE_THRESHOLD: number = 4;
-
-/**
- * Canonical 4-client threshold: collapse delegated directives over 240 chars or 4 lines.
- */
-export function isDelegatedDirectiveLong(text: string): boolean {
-  const trimmed = text.trim();
-  if (trimmed.length === 0) {
-    return false;
-  }
-  return (
-    trimmed.length > DIRECTIVE_COLLAPSE_CHAR_THRESHOLD ||
-    trimmed.split('\n').length > DIRECTIVE_COLLAPSE_LINE_THRESHOLD
-  );
-}
-
 /**
  * Scheme A1 cross-client rule distinguishing delegated task directives (left-aligned recessed card)
  * from human-authored prompts (right-aligned elevated bubble):

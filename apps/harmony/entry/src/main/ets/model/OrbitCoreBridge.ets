@@ -653,6 +653,44 @@ export class OrbitCoreBridge
     });
   }
 
+  public suggestWorkspaceVerifyCommand(hostId: string, cwd: string): string | null {
+    return this.core.suggestWorkspaceVerifyCommand(hostId, cwd) ?? null;
+  }
+
+  public assessShellCommandRisk(command: string): string {
+    return this.core.assessShellCommandRisk(command);
+  }
+
+  public assessPermissionSafetyJson(reqJson: string): string {
+    return this.core.assessPermissionSafetyJson(reqJson);
+  }
+
+  public isPotentiallyDestructiveShellSnippet(command: string): boolean {
+    return this.core.isPotentiallyDestructiveShellSnippet(command);
+  }
+
+  public resolveNotificationActionsMode(
+    permissionRequestId: string | null,
+    isPlanApproval: boolean,
+    humanOnly: boolean,
+    riskLevel: string | null
+  ): string {
+    return this.core.resolveNotificationActionsMode(
+      permissionRequestId,
+      isPlanApproval,
+      humanOnly,
+      riskLevel
+    );
+  }
+
+  public parseQuotaWindowLabelJson(provider: string, rawLabel: string): string {
+    return this.core.parseQuotaWindowLabelJson(provider, rawLabel);
+  }
+
+  public resolveQuotaErrorKey(rawError?: string | null): string {
+    return this.core.resolveQuotaErrorKey(rawError ?? null);
+  }
+
   public async compactAgentContextV2Json(reqJson: string): Promise<void> {
     await this.core.compactAgentContextV2Json(reqJson);
   }
@@ -2092,5 +2130,107 @@ export class OrbitCoreBridge
     return this.traceJsonSync('reorderPinnedAgentsJson', (): string => {
       return this.core.reorderPinnedAgentsJson(orderedKeysJson);
     });
+  }
+
+  public summarizeStageActivityWaveJson(reqJson: string): string | null {
+    return this.core.summarizeStageActivityWaveJson(reqJson);
+  }
+
+  public disambiguateFilePathsJson(pathsJson: string): string {
+    return this.core.disambiguateFilePathsJson(pathsJson);
+  }
+
+  public canonicalSideQuestionScopeKey(
+    hostId: string,
+    agentId: string | null = null,
+    cwd: string | null = null,
+    threadKey: string | null = null
+  ): string {
+    return this.core.canonicalSideQuestionScopeKey(hostId, agentId, cwd, threadKey);
+  }
+
+  public collectOverviewSideQuestionEntriesJson(threadsJson: string): string {
+    return this.core.collectOverviewSideQuestionEntriesJson(threadsJson);
+  }
+
+  public classifyExternalLink(rawUrl: string): string {
+    return this.core.classifyExternalLink(rawUrl);
+  }
+
+  public isValidHttpsReferenceUrl(rawUrl: string): boolean {
+    return this.core.isValidHttpsReferenceUrl(rawUrl);
+  }
+
+  public parseOrbitLinkTargetJson(rawHref: string): string | null {
+    return this.core.parseOrbitLinkTargetJson(rawHref);
+  }
+
+  public extractInlineArtifactDirectivesJson(markdown: string): string {
+    return this.core.extractInlineArtifactDirectivesJson(markdown);
+  }
+
+  /** Returns plain dispatch action slug (`send_idle` | `steer` | `enqueue_server` | `enqueue_local`). */
+  public resolveComposerPromptDispatchJson(reqJson: string): string {
+    return this.core.resolveComposerPromptDispatchJson(reqJson);
+  }
+
+  public sanitizeComposerDraftUtf8Json(rawText: string, maxBytes: number | null = null): string {
+    return this.core.sanitizeComposerDraftUtf8Json(rawText, maxBytes);
+  }
+
+  public estimateContextWindowLabel(provider: string, modelId: string | null = null): string | null {
+    return this.core.estimateContextWindowLabel(provider, modelId);
+  }
+
+  public validateGitBranchNameJson(raw: string): string {
+    return this.core.validateGitBranchNameJson(raw);
+  }
+
+  public parseHunkHeaderJson(header: string): string | null {
+    return this.core.parseHunkHeaderJson(header);
+  }
+
+  public normalizeAndValidatePatchPath(filePath: string): string {
+    return this.core.normalizeAndValidatePatchPath(filePath);
+  }
+
+  public extractFileHunksJson(fileJson: string): string {
+    return this.core.extractFileHunksJson(fileJson);
+  }
+
+  public buildSingleHunkPatch(filePath: string, hunkJson: string): string {
+    return this.core.buildSingleHunkPatch(filePath, hunkJson);
+  }
+
+  public deriveDefaultPrTitle(branch: string | null = null, lastCommitSummary: string | null = null): string {
+    return this.core.deriveDefaultPrTitle(branch, lastCommitSummary);
+  }
+
+  public parseBoardMarkdownJson(raw: string): string {
+    return this.core.parseBoardMarkdownJson(raw);
+  }
+
+  public validateCronExprJson(expr: string): string {
+    return this.core.validateCronExprJson(expr);
+  }
+
+  public describeCronExpr(expr: string): string | null {
+    return this.core.describeCronExpr(expr);
+  }
+
+  public isMathCodeFenceLang(language: string, rawCode: string): boolean {
+    return this.core.isMathCodeFenceLang(language, rawCode);
+  }
+
+  public preprocessMarkdownMath(markdown: string): string {
+    return this.core.preprocessMarkdownMath(markdown);
+  }
+
+  public renderLatexToMathml(latex: string, displayBlock: boolean): string {
+    return this.core.renderLatexToMathml(latex, displayBlock);
+  }
+
+  public latexToUnicodeFallbackJson(tex: string): string {
+    return this.core.latexToUnicodeFallbackJson(tex);
   }
 }

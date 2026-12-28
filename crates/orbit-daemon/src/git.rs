@@ -385,53 +385,6 @@ pub(crate) async fn compute_git_diff_with_limit(
     Ok(diff_text)
 }
 
-/// Create an isolated git worktree under `$ORBIT_HOME/worktrees/<repo>-<branch>`.
-pub async fn create_isolated_worktree(
-    orbit_home: &Path,
-    source_cwd: &Path,
-    branch_name: &str,
-    base_ref: Option<&str>,
-) -> anyhow::Result<PathBuf> {
-    let sanitized: String = branch_name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let repo_name = source_cwd
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("repo");
-
-    let target_dir = orbit_home
-        .join("worktrees")
-        .join(format!("{repo_name}-{sanitized}"));
-    if let Some(parent) = target_dir.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-
-    let mut cmd = git_cmd();
-    cmd.arg("worktree")
-        .arg("add")
-        .arg("-b")
-        .arg(branch_name)
-        .arg(&target_dir);
-    if let Some(base) = base_ref {
-        cmd.arg(base);
-    }
-    let out = cmd.current_dir(source_cwd).output().await?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        anyhow::bail!("git worktree add failed: {stderr}");
-    }
-
-    Ok(target_dir)
-}
-
 /// Fast repository file listing (`git ls-files`) for `@` context mention autocomplete across local & remote hosts.
 pub async fn list_workspace_files(cwd: &Path, limit: usize) -> Vec<String> {
     if let Ok(out) = git_cmd()

@@ -279,7 +279,7 @@ struct ComposerGoalShelfView: View {
     // MARK: - Shelf Card UI
 
     private func shelfCard(for goal: FfiGoalRunRecord) -> some View {
-        let criteriaCounts = OrbitGoalShelfModel.countCriteria(goal)
+        let criteriaCounts = OrbitIosGoalShelfModel.countCriteria(goal)
 
         return VStack(alignment: .leading, spacing: 0) {
             // Compact single-line header row (both disclosure & dismiss >= 44pt touch target)
@@ -482,7 +482,7 @@ struct ComposerGoalShelfView: View {
             detailsByHostId: store.hostDetailsByHostId,
             selectedHostDetail: store.selectedHostDetail
         )
-        return OrbitGoalShelfModel.selectSessionGoalRun(
+        return OrbitIosGoalShelfModel.selectSessionGoalRun(
             hostDetailGoals: detailGoals,
             storeGoals: store.goalRuns,
             agentId: aid
@@ -535,7 +535,7 @@ struct ComposerGoalShelfView: View {
                 detailsByHostId: detailsByHostId,
                 selectedHostDetail: selectedHostDetail
             )
-            return OrbitGoalShelfModel.selectSessionGoalRun(
+            return OrbitIosGoalShelfModel.selectSessionGoalRun(
                 hostDetailGoals: detailGoals,
                 storeGoals: goalRuns,
                 agentId: aid
@@ -579,7 +579,7 @@ struct ComposerGoalShelfView: View {
             totalTurnCount: totalTurnCount
         )
         guard nextSnap != lastTailTurn else { return }
-        let appended = OrbitGoalShelfModel.detectNewTurnAppendedForScope(
+        let appended = OrbitIosGoalShelfModel.detectNewTurnAppendedForScope(
             prev: lastTailTurn,
             scopeKey: nextSnap.scopeKey,
             tailTurnKey: nextSnap.tailTurnKey,
@@ -622,7 +622,7 @@ struct ComposerGoalShelfView: View {
             guard input.isDismissed, let gid = goal?.goalId else { return [] }
             return [gid]
         }()
-        let result = OrbitGoalShelfModel.reconcile(
+        let result = OrbitIosGoalShelfModel.reconcile(
             prev: shelfState,
             goal: goal,
             nowMs: nowMs,
@@ -666,7 +666,7 @@ struct ComposerGoalShelfView: View {
             return
         }
         let elapsed = max(0, nowMs - sinceMs)
-        let remainingMs = max(0, OrbitGoalShelfModel.succeededAutoDismissMs - elapsed) + 25
+        let remainingMs = max(0, OrbitIosGoalShelfModel.succeededAutoDismissMs - elapsed) + 25
         let capturedGoalId = visible.goalId
         autoDismissTask = Task { @MainActor in
             do {
@@ -871,9 +871,9 @@ struct ComposerGoalShelfView: View {
 
     private func goalHeaderAccessibilityLabel(goal: FfiGoalRunRecord) -> String {
         let status = statusLabel(for: goal.status)
-        let counts = OrbitGoalShelfModel.countCriteria(goal)
-        let elapsedText = OrbitGoalShelfModel.formatDuration(
-            OrbitGoalShelfModel.resolveElapsedSecs(goal, nowMs: currentNowMs())
+        let counts = OrbitIosGoalShelfModel.countCriteria(goal)
+        let elapsedText = OrbitIosGoalShelfModel.formatDuration(
+            OrbitIosGoalShelfModel.resolveElapsedSecs(goal, nowMs: currentNowMs())
         )
         if counts.total > 0 {
             return "\(status): \(goal.objective), \(counts.passed) / \(counts.total), \(elapsedText)"

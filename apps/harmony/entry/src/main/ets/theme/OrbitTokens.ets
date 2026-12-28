@@ -664,12 +664,6 @@ export function orbitCompactMenu(
   return mod;
 }
 
-export class OrbitNativeHeaderMenuModifier extends OrbitMenuModifier {
-  constructor(menuWidth: number, fgColor: ResourceColor, dividerColor: ResourceColor) {
-    super(menuWidth, fgColor, dividerColor);
-  }
-}
-
 export function orbitNativeHeaderMenu(
   palette: OrbitThemePalette,
   menuWidth: number = OrbitTokens.MENU_WIDTH_STANDARD
@@ -1023,20 +1017,6 @@ export function orbitTextSheetTitle(
 ): OrbitTextModifier {
   return cachedTextMod(
     'sheet_title',
-    OrbitTokens.FONT_SHEET_TITLE,
-    color,
-    weight,
-    false,
-    OrbitTokens.MAX_FONT_SCALE_CHROME
-  );
-}
-
-export function orbitTextSubtitle(
-  color: ResourceColor,
-  weight: FontWeight = FontWeight.Medium
-): OrbitTextModifier {
-  return cachedTextMod(
-    'subtitle',
     OrbitTokens.FONT_SHEET_TITLE,
     color,
     weight,

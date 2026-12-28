@@ -69,6 +69,9 @@ struct OrbitMacStageScrollObserverBridge: View {
                     controller.visibleTurnWindow = nextWindow
                 }
             },
+            onTopSafeAreaInsetChanged: { topInset in
+                controller.updateTopSafeAreaInset(topInset)
+            },
             onRegisterWidthTransitionPrep: { handler in
                 controller.scrollObserverOnPrepareForWidthTransition = handler
             },
@@ -421,6 +424,7 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
     let onNearBottomChanged: (Bool) -> Void
     let onActiveTurnChanged: (String?) -> Void
     let onVisibleTurnWindowChanged: (OrbitVisibleTurnWindow?) -> Void
+    var onTopSafeAreaInsetChanged: ((CGFloat) -> Void)? = nil
     var onRegisterWidthTransitionPrep: ((@escaping @MainActor () -> Void) -> Void)? = nil
     var onRegisterWidthTransitionEnd: ((@escaping @MainActor () -> Void) -> Void)? = nil
     var onRegisterWindowMaterializePrep: ((@escaping @MainActor () -> Void) -> Void)? = nil
@@ -461,6 +465,7 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
         private var onNearBottom: ((Bool) -> Void)?
         private var onActiveTurnChanged: ((String?) -> Void)?
         private var onVisibleTurnWindowChanged: ((OrbitVisibleTurnWindow?) -> Void)?
+        private var onTopSafeAreaInsetChanged: ((CGFloat) -> Void)?
         private var onFallbackScrollToTurn: ((String) -> Void)?
         private var onTop: ((CGFloat?) -> Void)?
         private var orderedTurnKeys: [String] = []
@@ -486,6 +491,7 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
         private var lastReportedVisibleRange: ClosedRange<Int>?
         private var lastReportedVisibleWindow: OrbitVisibleTurnWindow?
         private var lastReportedVisibleTurnCount: Int = 0
+        private var lastReportedTopSafeAreaInset: CGFloat = -1
         private var scrollVelocityPtPerSec: CGFloat = 0
         private var lastVelocitySampleMediaTime: CFTimeInterval = 0
         private var postScrollTrimWorkItem: DispatchWorkItem?
@@ -536,6 +542,7 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
             onNearBottom = rep.onNearBottomChanged
             onActiveTurnChanged = rep.onActiveTurnChanged
             onVisibleTurnWindowChanged = rep.onVisibleTurnWindowChanged
+            onTopSafeAreaInsetChanged = rep.onTopSafeAreaInsetChanged
             onFallbackScrollToTurn = rep.onFallbackScrollToTurn
             onTop = rep.onReachedTop
             rep.onRegisterWidthTransitionPrep? { [weak self] in
@@ -740,6 +747,7 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
             scrollView.contentView.postsBoundsChangedNotifications = true
             scrollView.contentView.postsFrameChangedNotifications = true
             lastKnownVisibleHeight = scrollView.contentView.bounds.height
+            publishTopSafeAreaInset(scrollView.contentView.contentInsets.top)
 
             boundsObserver = NotificationCenter.default.addObserver(
                 forName: NSView.boundsDidChangeNotification,
@@ -820,6 +828,15 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
             lastReportedNearBottom = nearBottom
             DispatchQueue.main.async { [weak self] in
                 self?.onNearBottom?(nearBottom)
+            }
+        }
+
+        private func publishTopSafeAreaInset(_ rawInset: CGFloat) {
+            let clamped = rawInset.isFinite ? max(0, rawInset) : 0
+            guard abs(clamped - lastReportedTopSafeAreaInset) > 0.5 else { return }
+            lastReportedTopSafeAreaInset = clamped
+            DispatchQueue.main.async { [weak self] in
+                self?.onTopSafeAreaInsetChanged?(clamped)
             }
         }
 
@@ -1178,6 +1195,7 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
         private func handleClipFrameDidChange() {
             guard let scrollView = observedScrollView,
                   let docView = scrollView.documentView else { return }
+            publishTopSafeAreaInset(scrollView.contentView.contentInsets.top)
             let nextVisibleHeight = scrollView.contentView.bounds.height
             let visibleChanged = abs(nextVisibleHeight - lastKnownVisibleHeight) > 0.5
             lastKnownVisibleHeight = nextVisibleHeight
@@ -1265,7 +1283,7 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
             }
             let clipView = scrollView.contentView
             let geometry = makeGeometry(scrollView: scrollView, docView: docView)
-            let targetY = geometry.originYForTurn(frameMinY: frame.minY, topPadding: 16)
+            let targetY = geometry.originYForTurn(frameMinY: frame.minY, topPadding: 20)
             guard targetY.isFinite else {
                 OrbitMacLogger.shared.log(
                     category: "stage",

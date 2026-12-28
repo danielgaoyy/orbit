@@ -28,7 +28,7 @@ pub const DEFAULT_TOOL_CALL_CACHE_CAPACITY: usize = 512;
 /// sleep future starting at `now + dur` on every loop iteration and starves indefinitely under
 /// continuous higher-priority event traffic — `ActorDeadline` anchors a single
 /// `tokio::time::Instant` when its guard condition first becomes active and keeps that exact
-/// deadline across select iterations until either the deadline fires (`clear` / `rearm`) or the
+/// deadline across select iterations until either the deadline fires (`clear`) or the
 /// guard condition becomes inactive.
 #[derive(Debug, Clone, Copy)]
 pub struct ActorDeadline {
@@ -79,15 +79,6 @@ impl ActorDeadline {
     /// guard condition remains active.
     pub fn clear(&mut self) {
         self.deadline = None;
-    }
-
-    /// Rearms immediately to `now + period` if `still_active`, otherwise clears.
-    pub fn rearm(&mut self, still_active: bool) {
-        self.deadline = if still_active {
-            Some(tokio::time::Instant::now() + self.period)
-        } else {
-            None
-        };
     }
 }
 

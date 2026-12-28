@@ -45,19 +45,6 @@ impl OrbitAppCore {
         })
     }
 
-    pub async fn stage_attachment_b64_on_host(
-        self: &Arc<Self>,
-        host_id: &str,
-        filename: &str,
-        data_b64: &str,
-    ) -> Result<StagedAttachmentInfo, String> {
-        let bytes = B64
-            .decode(data_b64.trim())
-            .map_err(|e| format!("invalid base64 attachment payload: {e}"))?;
-        self.stage_attachment_on_host(host_id, filename, bytes)
-            .await
-    }
-
     pub async fn stage_attachment_on_host(
         self: &Arc<Self>,
         host_id: &str,

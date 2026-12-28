@@ -10,7 +10,7 @@ struct SettingsAndQuotasSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.orbitPalette) private var palette
 
-    @State private var navPath: [OrbitSettingsDestination] = []
+    @State private var navPath: [OrbitIosSettingsDestination] = []
     @State private var searchQuery: String = ""
     @State private var targetHostId: String = ""
     @State private var rootScopeEpoch: UInt64 = 0
@@ -33,7 +33,7 @@ struct SettingsAndQuotasSheet: View {
     }
 
     private var searchHits: [OrbitSettingsSearchHit] {
-        OrbitSettingsSearchCatalog.search(query: searchQuery, hasHost: !store.hosts.isEmpty)
+        OrbitIosSettingsSearchCatalog.search(query: searchQuery, hasHost: !store.hosts.isEmpty)
     }
 
     private var appVersionLabel: String {
@@ -162,7 +162,7 @@ struct SettingsAndQuotasSheet: View {
                     .accessibilityLabel(OrbitL10n.tr("Close"))
                 }
             }
-            .navigationDestination(for: OrbitSettingsDestination.self) { dest in
+            .navigationDestination(for: OrbitIosSettingsDestination.self) { dest in
                 destinationView(for: dest)
                     .environment(\.orbitPalette, palette)
             }
@@ -535,7 +535,7 @@ struct SettingsAndQuotasSheet: View {
     // MARK: - Single NavigationStack Destination Router (All 15 Subpages)
 
     @ViewBuilder
-    private func destinationView(for dest: OrbitSettingsDestination) -> some View {
+    private func destinationView(for dest: OrbitIosSettingsDestination) -> some View {
         switch dest {
         case let .general(focusKey):
             OrbitSettingsGeneralPage(store: store, composerState: store.composerState, focusKey: focusKey)

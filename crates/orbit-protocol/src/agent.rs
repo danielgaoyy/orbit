@@ -248,23 +248,6 @@ impl ProviderKind {
             Self::Acp => "acp-generic-stdio",
         }
     }
-
-    /// Returns `true` for the 10 first-class ACP stdio providers powered by `acp_providers`.
-    pub const fn is_acp_stdio_provider(self) -> bool {
-        matches!(
-            self,
-            Self::OpenCode
-                | Self::GeminiCli
-                | Self::CursorAgent
-                | Self::Copilot
-                | Self::Goose
-                | Self::Kimi
-                | Self::Cline
-                | Self::MistralVibe
-                | Self::Augment
-                | Self::Dsh
-        )
-    }
 }
 
 /// Normalized permission/execution mode across all providers.

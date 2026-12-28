@@ -607,27 +607,6 @@ pub async fn validate_git_base_ref(repo_cwd: &Path, raw: &str) -> anyhow::Result
     Ok(trimmed)
 }
 
-/// Create a git worktree supporting all 3 modes: `branch_off`, `checkout_branch`, `checkout_pr`.
-pub async fn create_worktree_with_mode(
-    orbit_home: &Path,
-    source_cwd: &Path,
-    mode: WorktreeCreateMode,
-    branch_name: Option<&str>,
-    base_ref: Option<&str>,
-    pr_number: Option<u32>,
-) -> anyhow::Result<(PathBuf, Option<String>)> {
-    create_worktree_with_mode_pooled(
-        orbit_home,
-        source_cwd,
-        mode,
-        branch_name,
-        base_ref,
-        pr_number,
-        None,
-    )
-    .await
-}
-
 /// Create a git worktree supporting all 3 modes, accelerating provisioning with an optional warm
 /// detached-HEAD [`WorktreePool`] and CoW `.worktreeinclude` copying.
 pub async fn create_worktree_with_mode_pooled(

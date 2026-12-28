@@ -781,10 +781,16 @@ struct OrbitMacTopAnchoredDisclosureLayout: Layout {
         cache.lastWidthKey = Self.normalizedWidthKey(proposal.width)
         cache.naturalSize = measured
         cache.hasMeasured = true
+        let resolvedWidth: CGFloat = {
+            if let proposedWidth = proposal.width, proposedWidth.isFinite {
+                return min(measured.width, proposedWidth)
+            }
+            return measured.width
+        }()
         if clamped >= 1 {
-            return measured
+            return CGSize(width: resolvedWidth, height: measured.height)
         }
-        return CGSize(width: measured.width, height: measured.height * clamped)
+        return CGSize(width: resolvedWidth, height: measured.height * clamped)
     }
 
     func placeSubviews(

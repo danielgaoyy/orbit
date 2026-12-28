@@ -176,12 +176,12 @@ final class FleetDrawerChrome: ObservableObject {
 
             var goalStatuses: [String: FfiGoalStatus] = [:]
             for (hid, detail) in store.hostDetailsByHostId {
-                for goal in detail.goalRuns where OrbitGoalShelfModel.isActiveOrPaused(goal.status) {
+                for goal in detail.goalRuns where OrbitIosGoalShelfModel.isActiveOrPaused(goal.status) {
                     goalStatuses["\(hid)::\(goal.agentId)"] = goal.status
                 }
             }
             if let hid = store.selectedHostId, !hid.isEmpty {
-                for goal in store.goalRuns where OrbitGoalShelfModel.isActiveOrPaused(goal.status) {
+                for goal in store.goalRuns where OrbitIosGoalShelfModel.isActiveOrPaused(goal.status) {
                     goalStatuses["\(hid)::\(goal.agentId)"] = goal.status
                 }
             }
@@ -238,7 +238,7 @@ final class FleetDrawerChrome: ObservableObject {
                         }
                         return details.mapValues { detail in
                             let activeGoalSig = detail.goalRuns
-                                .filter { OrbitGoalShelfModel.isActiveOrPaused($0.status) }
+                                .filter { OrbitIosGoalShelfModel.isActiveOrPaused($0.status) }
                                 .map { "\($0.agentId):\($0.status)" }
                                 .sorted()
                             return "\(detail.archivedAgents.count)|\(activeGoalSig.joined(separator: ","))"
@@ -477,133 +477,6 @@ struct OrbitProjectTitleHostLayout: Layout {
             )
             x += placedWidth + spacing
         }
-    }
-}
-
-struct OrbitHostPickerPopover: View {
-    @ObservedObject var store: OrbitIosStore
-    let showPairingActions: Bool
-    let onSelectHost: (String) -> Void
-    var onPairNewHost: (() -> Void)? = nil
-    var onConnectLocalHost: (() -> Void)? = nil
-    var title: String = OrbitL10n.tr("Hosts")
-
-    @Environment(\.orbitPalette) private var palette
-
-    private struct HostRowEntry: Identifiable, Equatable {
-        let hostId: String
-        let compactLabel: String
-        let detail: String
-        let connectionState: FfiConnectionState
-        let pendingApprovalCount: UInt32
-        let isSelected: Bool
-
-        var id: String { hostId }
-    }
-
-    private func makeHostEntries() -> [HostRowEntry] {
-        let hosts = store.hosts
-        let selectedId = store.selectedHostId
-        var seen = Set<String>()
-        var entries: [HostRowEntry] = []
-        entries.reserveCapacity(hosts.count)
-        for h in hosts {
-            guard seen.insert(h.hostId).inserted else { continue }
-            let compactLabel = OrbitFormatters.compactHostLabel(for: h, in: hosts)
-            let route = OrbitFormatters.compactTopBarConnectionLabel(for: h)
-            let detail = h.lastPingMs.map { "\(route) · \($0)ms" } ?? route
-            entries.append(
-                HostRowEntry(
-                    hostId: h.hostId,
-                    compactLabel: compactLabel,
-                    detail: detail,
-                    connectionState: h.connectionState,
-                    pendingApprovalCount: h.pendingApprovalCount,
-                    isSelected: h.hostId == selectedId
-                )
-            )
-        }
-        return entries
-    }
-
-    var body: some View {
-        let entries = makeHostEntries()
-        return VStack(alignment: .leading, spacing: 6) {
-            OrbitPopoverSectionHeader(title: title)
-                .padding(.horizontal, 10)
-
-            ViewThatFits(in: .vertical) {
-                hostRowsStack(entries: entries)
-
-                ScrollView(.vertical, showsIndicators: true) {
-                    hostRowsStack(entries: entries)
-                }
-                .frame(height: 260)
-            }
-            .frame(maxHeight: 260)
-
-            if showPairingActions {
-                OrbitHairline()
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 2)
-
-                VStack(alignment: .leading, spacing: 2) {
-                    OrbitPopoverActionRow(
-                        title: OrbitL10n.tr("Pair New Host"),
-                        systemImage: "qrcode.viewfinder"
-                    ) {
-                        onPairNewHost?()
-                    }
-
-                    if store.localDaemonUri != nil {
-                        OrbitPopoverActionRow(
-                            title: OrbitL10n.tr("Connect Local Host"),
-                            systemImage: "bolt.horizontal.circle"
-                        ) {
-                            onConnectLocalHost?()
-                        }
-                    }
-                }
-                .padding(.horizontal, 10)
-            }
-        }
-        .padding(.vertical, 10)
-        .frame(width: 268)
-        .fixedSize(horizontal: false, vertical: true)
-    }
-
-    private func hostRowsStack(entries: [HostRowEntry]) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            ForEach(entries) { entry in
-                OrbitPopoverOptionRow(
-                    title: entry.compactLabel,
-                    subtitle: entry.detail,
-                    isSelected: entry.isSelected,
-                    action: {
-                        onSelectHost(entry.hostId)
-                    },
-                    leading: {
-                        Circle()
-                            .fill(palette.connectionColor(entry.connectionState))
-                            .frame(width: 7, height: 7)
-                            .frame(width: 16, alignment: .center)
-                            .accessibilityHidden(true)
-                    },
-                    trailingBadge: {
-                        if entry.pendingApprovalCount > 0 {
-                            Text("\(entry.pendingApprovalCount)")
-                                .font(OrbitTypography.meta(.semibold))
-                                .foregroundStyle(palette.warning)
-                                .monospacedDigit()
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1)
-                                .background(palette.warning.opacity(0.16), in: Capsule())
-                        }
-                    }
-                )
-            }
-        }
-        .padding(.horizontal, 10)
     }
 }
 

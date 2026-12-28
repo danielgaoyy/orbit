@@ -700,7 +700,23 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
               orbitIpc.getFallbackProviderCatalogs().catch(() => []),
               curSnap.slashCommands.length > 0
                 ? Promise.resolve(curSnap.slashCommands)
-                : orbitIpc.getSlashCommands("desktop").catch(() => []),
+                : orbitIpc
+                    .querySlashCommands({ platform: "desktop" })
+                    .then((list) =>
+                      list.map((d) => ({
+                        id: d.id,
+                        command: d.command,
+                        label: d.label,
+                        description: d.description,
+                        shortcut_key: d.shortcut_key ?? null,
+                        icon_key: d.icon_key,
+                        keywords: [...(d.keywords ?? []), ...(d.aliases ?? [])],
+                        desktop_only: false,
+                        argument_hint: d.argument_hint ?? null,
+                        skill_id: d.skill_id ?? undefined,
+                      })),
+                    )
+                    .catch(() => []),
             ]);
             if (fallbackCatalogs.length > 0) {
               seedFallbackProviderCatalogs(fallbackCatalogs);
@@ -1908,16 +1924,6 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
 
     setPrimaryRouterHostId(hostId: string | null): void {
       setState((s) => (s.primaryRouterHostId === hostId ? s : { ...s, primaryRouterHostId: hostId }));
-    },
-
-
-    async refreshPrimaryRouterSelection(): Promise<string | null> {
-      const sel = await orbitIpc.getPrimaryRouterSelection().catch(() => null);
-      const nextHostId = sel?.host_id ?? null;
-      setState((s) =>
-        s.primaryRouterHostId === nextHostId ? s : { ...s, primaryRouterHostId: nextHostId },
-      );
-      return nextHostId;
     },
 
 
@@ -3295,17 +3301,6 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
     },
 
 
-    toggleHostCollapsed(hostId: string): void {
-      setState((s) => ({
-        ...s,
-        collapsedHostIds: {
-          ...s.collapsedHostIds,
-          [hostId]: !s.collapsedHostIds[hostId],
-        },
-      }));
-    },
-
-
     toggleProjectCollapsed(projectId: string): void {
       const nextCollapsed = !getState().collapsedProjectIds[projectId];
       setState(
@@ -3450,16 +3445,6 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
 
     closeRemoteFolderPicker(): void {
       setState((s) => ({ ...s, remoteFolderPickerHostId: null }));
-    },
-
-
-    async removePinnedProject(projectId: string): Promise<void> {
-      try {
-        await orbitIpc.removeProject(projectId);
-        await ctx.actions.reloadFleetOnly();
-      } catch (err) {
-        notifyToast(t("store.failedRemoveProject", { detail: String(err) }));
-      }
     },
 
 

@@ -707,10 +707,6 @@ export const SettingResourceRow = memo(function SettingResourceRow({
   );
 });
 
-export function SettingNavRow(props: ResourceRowProps & { onClick: () => void }) {
-  return <SettingResourceRow {...props} />;
-}
-
 export const SettingsDrawerPortalContext = createContext<HTMLElement | null>(null);
 
 export function SettingDrawer({

@@ -11,7 +11,8 @@ use super::insights::{
 };
 use super::turns::{build_live_step_status, summarize_single_tool_call};
 use super::{
-    ToolIconKind, ToolStepDescriptorView, ToolStepKind, TurnWorkCountsView, WorkSummaryResultView,
+    ToolIconKind, ToolStepDescriptorView, ToolStepKind, TurnWorkCountsView, WorkSummaryClauseKind,
+    WorkSummaryClauseView, WorkSummaryResultView,
 };
 use crate::render::DiffFileView;
 use crate::viewmodel::TimelineItemView;
@@ -405,6 +406,7 @@ pub fn describe_tool_detail(
             ToolStepDescriptorView {
                 kind: ToolStepKind::FileRead,
                 icon_kind: ToolIconKind::FileRead,
+                verb_key: "file_read".to_string(),
                 verb: verb.to_string(),
                 target,
                 secondary_meta,
@@ -455,6 +457,11 @@ pub fn describe_tool_detail(
                     ToolIconKind::FileCreate
                 } else {
                     ToolIconKind::FileEdit
+                },
+                verb_key: if is_create {
+                    "file_create".to_string()
+                } else {
+                    "file_edit".to_string()
                 },
                 verb: verb.to_string(),
                 target,
@@ -528,6 +535,12 @@ pub fn describe_tool_detail(
             ToolStepDescriptorView {
                 kind: ToolStepKind::Search,
                 icon_kind: search_icon,
+                verb_key: match subkind {
+                    SearchSubkind::Web => "search_web",
+                    SearchSubkind::Glob => "search_files",
+                    SearchSubkind::Grep => "search_text",
+                }
+                .to_string(),
                 verb: verb.to_string(),
                 target: query.clone(),
                 secondary_meta: scope_rel.map(|s| format!("in {s}")),
@@ -559,6 +572,7 @@ pub fn describe_tool_detail(
             ToolStepDescriptorView {
                 kind: ToolStepKind::Shell,
                 icon_kind: ToolIconKind::Shell,
+                verb_key: "shell".to_string(),
                 verb: verb.to_string(),
                 target: if command.is_empty() {
                     "command".to_string()
@@ -594,6 +608,7 @@ pub fn describe_tool_detail(
             ToolStepDescriptorView {
                 kind: ToolStepKind::Subagent,
                 icon_kind: ToolIconKind::Subagent,
+                verb_key: "subagent".to_string(),
                 verb: verb.to_string(),
                 target: if !role.is_empty() {
                     role.clone()
@@ -637,6 +652,7 @@ pub fn describe_tool_detail(
                 return ToolStepDescriptorView {
                     kind: ToolStepKind::Generic,
                     icon_kind: ToolIconKind::Subagent,
+                    verb_key: "wait_subagents".to_string(),
                     verb,
                     target: String::new(),
                     secondary_meta: None,
@@ -708,9 +724,25 @@ pub fn describe_tool_detail(
             } else {
                 ToolIconKind::Generic
             };
+            let verb_key = if is_plan {
+                "plan"
+            } else if is_plan_approval {
+                "plan_approval"
+            } else if icon_kind == ToolIconKind::Timer {
+                "timer"
+            } else if icon_kind == ToolIconKind::Message {
+                "message"
+            } else if icon_kind == ToolIconKind::Mcp {
+                "mcp"
+            } else if icon_kind == ToolIconKind::Web {
+                "web"
+            } else {
+                "generic"
+            };
             ToolStepDescriptorView {
                 kind: ToolStepKind::Generic,
                 icon_kind,
+                verb_key: verb_key.to_string(),
                 verb,
                 target,
                 secondary_meta: None,
@@ -1024,38 +1056,80 @@ pub fn summarize_work_items(
     let (live_label, live_detail) = build_live_step_status(active_tail);
 
     let mut label_includes_failure = false;
+    let mut clauses: Vec<WorkSummaryClauseView> = Vec::new();
     let label = if tool_calls.is_empty() {
         if thought_count > 0 {
+            let duration_target = thought_duration_ms
+                .filter(|&ms| ms >= 1000)
+                .map(format_duration_compact);
+            clauses.push(WorkSummaryClauseView {
+                kind: WorkSummaryClauseKind::Thought,
+                count: thought_count,
+                target: duration_target,
+                failed: false,
+            });
             format_thought_summary_label(thought_duration_ms, thought_count)
         } else if question_count > 0 {
+            clauses.push(WorkSummaryClauseView {
+                kind: WorkSummaryClauseKind::AskedQuestion,
+                count: question_count,
+                target: None,
+                failed: false,
+            });
             if question_count == 1 {
                 "Asked a question".to_string()
             } else {
                 format!("Asked {question_count} questions")
             }
         } else if permission_count > 0 {
+            clauses.push(WorkSummaryClauseView {
+                kind: WorkSummaryClauseKind::CheckedPermissions,
+                count: permission_count,
+                target: None,
+                failed: false,
+            });
             "Checked permissions".to_string()
         } else if narration_count > 0 {
+            clauses.push(WorkSummaryClauseView {
+                kind: WorkSummaryClauseKind::Notes,
+                count: narration_count,
+                target: None,
+                failed: false,
+            });
             if narration_count == 1 {
                 "1 note".to_string()
             } else {
                 format!("{narration_count} notes")
             }
         } else {
+            clauses.push(WorkSummaryClauseView {
+                kind: WorkSummaryClauseKind::CompletedSteps,
+                count: total_steps.max(1),
+                target: None,
+                failed: false,
+            });
             "Completed steps".to_string()
         }
     } else if tool_calls.len() == 1 {
         let single = &tool_calls[0];
-        let (single_label, inc_fail) =
+        let (single_label, inc_fail, single_clause) =
             summarize_single_tool_call(single.status, single.summary_title, single.detail);
         label_includes_failure = inc_fail;
+        clauses.push(single_clause);
         single_label
     } else if denied_count == total_tc {
         label_includes_failure = true;
+        clauses.push(WorkSummaryClauseView {
+            kind: WorkSummaryClauseKind::Declined,
+            count: denied_count,
+            target: None,
+            failed: false,
+        });
         "You declined".to_string()
     } else {
         struct Bucket {
             label: String,
+            clause: WorkSummaryClauseView,
             tier: u8,
             raw_call_count: u32,
             first_order: usize,
@@ -1079,6 +1153,12 @@ pub fn summarize_work_items(
             };
             buckets.push(Bucket {
                 label: lbl,
+                clause: WorkSummaryClauseView {
+                    kind: WorkSummaryClauseKind::EditedFiles,
+                    count: edited_file_count,
+                    target: (!sole_name.is_empty()).then_some(sole_name),
+                    failed: false,
+                },
                 tier: 1,
                 raw_call_count: edit_calls,
                 first_order: first_seen.get("edit").copied().unwrap_or(0),
@@ -1100,6 +1180,12 @@ pub fn summarize_work_items(
             };
             buckets.push(Bucket {
                 label: lbl,
+                clause: WorkSummaryClauseView {
+                    kind: WorkSummaryClauseKind::CreatedFiles,
+                    count: created_file_count,
+                    target: (!sole_name.is_empty()).then_some(sole_name),
+                    failed: false,
+                },
                 tier: 1,
                 raw_call_count: create_calls,
                 first_order: first_seen.get("create").copied().unwrap_or(0),
@@ -1112,6 +1198,12 @@ pub fn summarize_work_items(
                     "Ran an agent".to_string()
                 } else {
                     "Ran agents".to_string()
+                },
+                clause: WorkSummaryClauseView {
+                    kind: WorkSummaryClauseKind::RanAgents,
+                    count: subagent_count,
+                    target: None,
+                    failed: false,
                 },
                 tier: 2,
                 raw_call_count: subagent_count,
@@ -1130,6 +1222,12 @@ pub fn summarize_work_items(
                 } else {
                     "Used integrations".to_string()
                 },
+                clause: WorkSummaryClauseView {
+                    kind: WorkSummaryClauseKind::UsedIntegration,
+                    count: mcp_server_count,
+                    target: (mcp_server_count == 1).then(|| first_server.to_string()),
+                    failed: false,
+                },
                 tier: 2,
                 raw_call_count: mcp_call_count,
                 first_order: first_seen.get("mcp").copied().unwrap_or(0),
@@ -1138,7 +1236,7 @@ pub fn summarize_work_items(
 
         if read_file_count > 0 || grep_count > 0 || glob_count > 0 {
             let explore_calls = read_calls + grep_count + glob_count;
-            let lbl = if read_file_count > 0 {
+            let (lbl, clause) = if read_file_count > 0 {
                 let sole_name = if is_sole_category
                     && read_paths.len() == 1
                     && grep_count == 0
@@ -1148,20 +1246,44 @@ pub fn summarize_work_items(
                 } else {
                     String::new()
                 };
-                if !sole_name.is_empty() {
+                let lbl = if !sole_name.is_empty() {
                     format!("Read {sole_name}")
                 } else if read_file_count == 1 && grep_count == 0 && glob_count == 0 {
                     "Read a file".to_string()
                 } else {
                     "Read files".to_string()
-                }
+                };
+                let clause = WorkSummaryClauseView {
+                    kind: WorkSummaryClauseKind::ReadFiles,
+                    count: read_file_count,
+                    target: (!sole_name.is_empty()).then_some(sole_name),
+                    failed: false,
+                };
+                (lbl, clause)
             } else if grep_count > 0 {
-                "Searched files".to_string()
+                (
+                    "Searched files".to_string(),
+                    WorkSummaryClauseView {
+                        kind: WorkSummaryClauseKind::SearchedFiles,
+                        count: grep_count,
+                        target: None,
+                        failed: false,
+                    },
+                )
             } else {
-                "Looked for files".to_string()
+                (
+                    "Looked for files".to_string(),
+                    WorkSummaryClauseView {
+                        kind: WorkSummaryClauseKind::LookedForFiles,
+                        count: glob_count,
+                        target: None,
+                        failed: false,
+                    },
+                )
             };
             buckets.push(Bucket {
                 label: lbl,
+                clause,
                 tier: 3,
                 raw_call_count: explore_calls,
                 first_order: first_seen.get("explore").copied().unwrap_or(0),
@@ -1171,6 +1293,12 @@ pub fn summarize_work_items(
         if web_search_count > 0 {
             buckets.push(Bucket {
                 label: "Searched the web".to_string(),
+                clause: WorkSummaryClauseView {
+                    kind: WorkSummaryClauseKind::SearchedWeb,
+                    count: web_search_count,
+                    target: None,
+                    failed: false,
+                },
                 tier: 3,
                 raw_call_count: web_search_count,
                 first_order: first_seen.get("search_web").copied().unwrap_or(0),
@@ -1183,6 +1311,12 @@ pub fn summarize_work_items(
                     "Ran a command".to_string()
                 } else {
                     "Ran commands".to_string()
+                },
+                clause: WorkSummaryClauseView {
+                    kind: WorkSummaryClauseKind::RanCommands,
+                    count: command_count,
+                    target: None,
+                    failed: false,
                 },
                 tier: 4,
                 raw_call_count: command_count,
@@ -1197,6 +1331,12 @@ pub fn summarize_work_items(
                 } else {
                     "Used tools".to_string()
                 },
+                clause: WorkSummaryClauseView {
+                    kind: WorkSummaryClauseKind::UsedTools,
+                    count: other_tool_count,
+                    target: None,
+                    failed: false,
+                },
                 tier: 4,
                 raw_call_count: other_tool_count,
                 first_order: first_seen.get("other").copied().unwrap_or(0),
@@ -1206,6 +1346,12 @@ pub fn summarize_work_items(
         if let Some(status) = last_plan_status {
             buckets.push(Bucket {
                 label: plan_action_label(status).to_owned(),
+                clause: WorkSummaryClauseView {
+                    kind: WorkSummaryClauseKind::UpdatedPlan,
+                    count: plan_call_count,
+                    target: None,
+                    failed: false,
+                },
                 tier: 5,
                 raw_call_count: plan_call_count,
                 first_order: first_seen.get("plan").copied().unwrap_or(0),
@@ -1218,6 +1364,8 @@ pub fn summarize_work_items(
                 .then_with(|| b.raw_call_count.cmp(&a.raw_call_count))
                 .then_with(|| a.first_order.cmp(&b.first_order))
         });
+
+        clauses = buckets.iter().map(|b| b.clause.clone()).collect();
 
         let formatted = buckets
             .iter()
@@ -1235,6 +1383,12 @@ pub fn summarize_work_items(
         if !formatted.is_empty() {
             formatted
         } else {
+            clauses.push(WorkSummaryClauseView {
+                kind: WorkSummaryClauseKind::UsedTools,
+                count: total_tc.max(1),
+                target: None,
+                failed: false,
+            });
             "Used tools".to_string()
         }
     };
@@ -1259,6 +1413,7 @@ pub fn summarize_work_items(
             additions,
             deletions,
         },
+        clauses,
         label,
         live_label,
         live_detail,

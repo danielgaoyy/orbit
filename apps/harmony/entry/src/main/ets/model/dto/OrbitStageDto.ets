@@ -48,6 +48,7 @@ export interface ToolCallDetailDto {
 export interface ToolStepDescriptorDto {
   kind: string;
   icon_kind?: string;
+  verb_key?: string;
   verb: string;
   target: string;
   secondary_meta: string | null;
@@ -112,6 +113,9 @@ export interface TimelineItemDto {
   resolved_decision?: string | null;
   guardian_assessment?: GuardianAssessmentDto | null;
   plan_approval?: PlanApprovalPayloadDto | null;
+  human_only?: boolean;
+  batch_eligible?: boolean;
+  safety_risk_level?: string | null;
   questions?: QuestionItemDto[];
   resolved_answers?: string[][] | null;
   level?: string;
@@ -171,8 +175,16 @@ export interface TurnWorkCountsDto {
   deletions: number;
 }
 
+export interface WorkSummaryClauseDto {
+  kind: string;
+  count: number;
+  target?: string | null;
+  failed?: boolean;
+}
+
 export interface WorkSummaryResultDto {
   counts: TurnWorkCountsDto;
+  clauses?: WorkSummaryClauseDto[];
   label: string;
   live_label: string;
   live_detail?: string | null;
@@ -219,6 +231,7 @@ export interface StageTurnDto {
   is_compaction_command: boolean;
   folded_steps: TimelineItemDto[];
   work_counts: TurnWorkCountsDto;
+  work_summary_clauses?: WorkSummaryClauseDto[];
   work_summary_label: string;
   work_summary_live_label: string;
   work_summary_live_detail?: string | null;

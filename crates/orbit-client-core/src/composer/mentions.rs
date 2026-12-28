@@ -77,23 +77,6 @@ pub fn rank_mention_candidates(
     rank_mention_candidates_with_peers_and_rules(query, workspace_files, git_files, &[], &[], limit)
 }
 
-pub fn rank_mention_candidates_with_peers(
-    query: &str,
-    workspace_files: &[String],
-    git_files: &[(String, String)],
-    workspace_peers: &[WorkspacePeerMentionInput],
-    limit: usize,
-) -> Vec<MentionCandidateView> {
-    rank_mention_candidates_with_peers_and_rules(
-        query,
-        workspace_files,
-        git_files,
-        workspace_peers,
-        &[],
-        limit,
-    )
-}
-
 pub fn rank_mention_candidates_with_peers_and_rules(
     query: &str,
     workspace_files: &[String],

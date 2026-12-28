@@ -1,9 +1,5 @@
 import type { InvokeArgs, InvokeOptions } from "@tauri-apps/api/core";
 
-export type { ParsedVoiceRpcError } from "../voice-audio-pcm.ts";
-export type { SessionTier } from "../session-tier.ts";
-export type { PromptDispatchMode } from "../agent-status.ts";
-
 export type ForegroundTurnPhase = "thinking" | "working" | "responding" | "compacting";
 
 export type AgentActivityState =
@@ -103,23 +99,6 @@ export interface AcpAgentAvailability {
   installed: boolean;
   resolved_path?: string | null;
   available_models?: ProviderModelSpec[];
-}
-
-export interface AcpRegistryRefreshView {
-  agents: AcpAgentAvailability[];
-  warning?: string | null;
-}
-
-export interface AcpProbeResult {
-  agent_id: string;
-  ok: boolean;
-  protocol_version?: string | null;
-  server_name?: string | null;
-  server_version?: string | null;
-  capabilities_summary: string[];
-  auth_methods: string[];
-  latency_ms: number;
-  error?: string | null;
 }
 
 export type McpTransportKind =
@@ -614,53 +593,6 @@ export interface ImChannelsSnapshotView {
 export interface ImChannelTestResultView {
   ok: boolean;
   detail: string;
-}
-
-export type PushPlatform = "apns" | "fcm" | "harmony_push_kit";
-
-export interface PushPreferences {
-  enabled: boolean;
-  notify_permission_required: boolean;
-  notify_turn_completed: boolean;
-  notify_agent_error: boolean;
-  notify_goal_finished: boolean;
-  notify_timer_fired: boolean;
-  include_message_preview: boolean;
-  quiet_hours_enabled: boolean;
-  quiet_start_hour: number;
-  quiet_end_hour: number;
-  push_gateway_url?: string | null;
-  has_gateway_auth_token: boolean;
-}
-
-export interface PushDeviceRecord {
-  device_id: string;
-  platform: PushPlatform;
-  device_name: string;
-  masked_token: string;
-  sandbox: boolean;
-  enabled: boolean;
-  last_delivered_at_ms?: number | null;
-  last_error?: string | null;
-  registered_at_ms: number;
-  updated_at_ms: number;
-}
-
-export interface PushDevicesSnapshotView {
-  devices: PushDeviceRecord[];
-  preferences: PushPreferences;
-}
-
-export interface PushTestResultView {
-  attempted: number;
-  delivered: number;
-  detail: string;
-}
-
-export interface UpdatePushPreferencesRequest {
-  preferences: PushPreferences;
-  gateway_auth_token?: string | null;
-  keep_existing_gateway_token: boolean;
 }
 
 export interface UpsertImChannelRequest {
@@ -1420,12 +1352,16 @@ export interface AgentCardView {
   fast_mode?: boolean;
   mode: SessionMode;
   status?: AgentStatus;
+  session_tier?: "conversation" | "subagent" | "personal_router" | "automation";
   activity_state?: AgentActivityState;
   foreground_phase?: ForegroundTurnPhase | null;
   status_label: string;
   is_running: boolean;
   is_foreground_running?: boolean;
   is_background_waiting?: boolean;
+  is_timer_waiting?: boolean;
+  is_async_work_running?: boolean;
+  is_session_in_flight?: boolean;
   supports_fast_mode?: boolean;
   has_background_tasks?: boolean;
   has_armed_timers?: boolean;
@@ -2479,6 +2415,8 @@ export type TimelineItemView =
       resolved_decision: string | null;
       guardian_assessment?: GuardianAssessment | null;
       human_only?: boolean;
+      batch_eligible?: boolean;
+      safety_risk_level?: "low" | "medium" | "high" | "critical" | null;
       plan_approval?: PlanApprovalPayload | null;
       diff_files?: DiffFileView[];
       timestamp_ms?: number | null;
@@ -2953,14 +2891,6 @@ export interface PathScopedRule {
   etag: string;
 }
 
-export interface MatchedRuleSummary {
-  id: string;
-  name: string;
-  trigger_mode: RuleTriggerMode;
-  matched_globs: string[];
-  approx_tokens: number;
-}
-
 export interface PathRulesSnapshotView {
   host_id: string;
   cwd: string;
@@ -2980,14 +2910,6 @@ export interface UpsertPathRuleParams {
   enabled: boolean;
   body: string;
   expectedEtag?: string | null;
-}
-
-export interface MatchedPathRulesView {
-  host_id: string;
-  cwd: string;
-  matched: MatchedRuleSummary[];
-  injected_markdown: string;
-  total_tokens: number;
 }
 
 export type DiagramKind = "mermaid" | "svg" | "graphviz";
@@ -3206,6 +3128,7 @@ export type ToolStepKind =
 export interface ToolStepDescriptorView {
   kind: ToolStepKind;
   icon_kind?: ToolIconKindView;
+  verb_key?: string;
   verb: string;
   target: string;
   secondary_meta: string | null;
@@ -3245,8 +3168,35 @@ export interface TurnWorkCountsView {
   deletions: number;
 }
 
+export type WorkSummaryClauseKind =
+  | "edited_files"
+  | "created_files"
+  | "read_files"
+  | "searched_files"
+  | "looked_for_files"
+  | "searched_web"
+  | "ran_commands"
+  | "ran_agents"
+  | "used_integration"
+  | "used_tools"
+  | "updated_plan"
+  | "thought"
+  | "asked_question"
+  | "checked_permissions"
+  | "notes"
+  | "declined"
+  | "completed_steps";
+
+export interface WorkSummaryClauseView {
+  kind: WorkSummaryClauseKind;
+  count: number;
+  target?: string | null;
+  failed?: boolean;
+}
+
 export interface WorkSummaryResultView {
   counts: TurnWorkCountsView;
+  clauses?: WorkSummaryClauseView[];
   label: string;
   live_label: string;
   live_detail?: string | null;
@@ -3309,6 +3259,7 @@ export interface StageTurnView {
   is_compaction_command: boolean;
   folded_steps: TimelineItemView[];
   work_counts: TurnWorkCountsView;
+  work_summary_clauses?: WorkSummaryClauseView[];
   work_summary_label: string;
   work_summary_live_label: string;
   work_summary_live_detail?: string | null;
@@ -3343,10 +3294,83 @@ export type SessionTouchedFileAction = "created" | "edited" | "read";
 export interface SessionTouchedFileView {
   path: string;
   display_path: string;
+  short_label?: string;
   action: SessionTouchedFileAction;
   additions: number;
   deletions: number;
   last_seq: number;
+}
+
+export type StageActivityWavePartKind =
+  | "awaiting_subagents"
+  | "running_subagents"
+  | "background_tasks"
+  | "timers"
+  | "goal";
+
+export type StageActivityWaveTone = "normal" | "warning";
+
+export type StageActivityWavePrimarySection = "subagents" | "tasks" | "goals";
+
+export interface StageActivityBackgroundTaskInput {
+  id: string;
+  kind: SessionBackgroundTaskKind;
+  title?: string | null;
+  command?: string | null;
+}
+
+export interface StageActivityWaveInput {
+  running_subagents_count: number;
+  awaiting_subagents_count: number;
+  running_background_tasks: StageActivityBackgroundTaskInput[];
+  armed_timers_count: number;
+  has_active_goal: boolean;
+  is_foreground_running: boolean;
+}
+
+export interface StageActivityWavePartView {
+  kind: StageActivityWavePartKind;
+  count: number;
+  tone: StageActivityWaveTone;
+}
+
+export interface StageActivityWaveView {
+  parts: StageActivityWavePartView[];
+  secondary_hint?: string | null;
+  tone: StageActivityWaveTone;
+  primary_section: StageActivityWavePrimarySection;
+  awaiting_subagent_count: number;
+  running_subagent_count: number;
+  background_task_count: number;
+  armed_timer_count: number;
+  has_goal: boolean;
+}
+
+export interface OverviewSideQuestionItemInput {
+  id: string;
+  question: string;
+  is_streaming?: boolean;
+}
+
+export interface OverviewSideQuestionThreadInput {
+  storage_key: string;
+  thread_key: string;
+  is_streaming?: boolean;
+  entries: OverviewSideQuestionItemInput[];
+}
+
+export interface OverviewSideQuestionEntryView {
+  id: string;
+  storage_key: string;
+  thread_key: string;
+  thread_label?: string | null;
+  text: string;
+  is_streaming: boolean;
+}
+
+export interface OverviewSideQuestionSummaryView {
+  entries: OverviewSideQuestionEntryView[];
+  any_streaming: boolean;
 }
 
 export type SessionBackgroundTaskKind = "shell" | "wakeup" | "queued" | "timer";
@@ -3717,6 +3741,56 @@ export interface ResolvedModelSelectionView {
   selected_effort_label: string | null;
   thinking_options: ThinkingOptionSpec[];
   supports_fast_mode?: boolean;
+  context_window_label?: string | null;
+}
+
+export type ExternalLinkClassification =
+  | "unsupported"
+  | "public_web"
+  | "local_or_private_web"
+  | "non_web_scheme";
+
+export type OrbitLinkTargetView =
+  | { kind: "anchor"; fragment: string }
+  | { kind: "external"; url: string }
+  | { kind: "browser"; url: string }
+  | {
+      kind: "file";
+      raw_path: string;
+      start_line?: number | null;
+      end_line?: number | null;
+      column?: number | null;
+    };
+
+export interface InlineArtifactDirectiveView {
+  id?: string | null;
+  title?: string | null;
+  resource_uri?: string | null;
+  index: number;
+}
+
+export type ComposerPromptDispatchAction =
+  | "send_idle"
+  | "steer"
+  | "enqueue_server"
+  | "enqueue_local";
+
+export interface ComposerPromptDispatchInput {
+  has_active_agent: boolean;
+  is_foreground_running: boolean;
+  is_awaiting_permission: boolean;
+  has_pending_permissions?: boolean;
+  has_pending_questions?: boolean;
+  supports_server_queue: boolean;
+  wants_steer: boolean;
+  is_voice?: boolean;
+}
+
+export interface SanitizedComposerDraftView {
+  text: string;
+  original_bytes: number;
+  sanitized_bytes: number;
+  truncated: boolean;
 }
 
 export type ClientPlatform = "desktop" | "ios" | "android" | "harmony" | "web";
@@ -4803,4 +4877,79 @@ export interface VoiceSpeechResult {
   mime_type: string;
   duration_ms: number;
   backend_used: VoiceTtsBackend;
+}
+
+export interface GitBranchValidationView {
+  valid: boolean;
+  normalized: string | null;
+  error: string | null;
+}
+
+export interface ParsedHunkHeaderView {
+  old_start: number;
+  old_count: number;
+  new_start: number;
+  new_count: number;
+  section_heading: string;
+}
+
+export interface DiffHunkInput {
+  header?: string | null;
+  old_start?: number | null;
+  old_count?: number | null;
+  new_start?: number | null;
+  new_count?: number | null;
+  section_heading?: string | null;
+  lines: DiffLineView[];
+  is_new_file?: boolean;
+  is_deleted_file?: boolean;
+  truncated?: boolean;
+}
+
+export interface IndexedDiffHunkView {
+  hunk_index: number;
+  header_line_index: number;
+  header: string;
+  old_start: number;
+  old_count: number;
+  new_start: number;
+  new_count: number;
+  section_heading: string | null;
+  lines: DiffLineView[];
+  is_new_file: boolean;
+  is_deleted_file: boolean;
+  truncated: boolean;
+}
+
+export type BoardSectionKind = "decisions" | "tasks" | "findings" | "custom";
+
+export interface ParsedBoardSectionView {
+  key: string;
+  raw_heading: string;
+  display_title: string;
+  kind: BoardSectionKind;
+  markdown: string;
+}
+
+export interface ParsedWorkspaceBoardView {
+  extracted_goal: string | null;
+  sections: ParsedBoardSectionView[];
+  open_task_count: number;
+  done_task_count: number;
+  is_empty_or_boilerplate: boolean;
+}
+
+export type CronExprKind = "cron5" | "every_interval";
+
+export interface CronValidationView {
+  valid: boolean;
+  normalized: string | null;
+  kind: CronExprKind | null;
+  description: string | null;
+  error: string | null;
+}
+
+export interface MathUnicodeFallbackView {
+  text: string;
+  complex: boolean;
 }

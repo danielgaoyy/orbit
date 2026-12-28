@@ -3,9 +3,6 @@ package dev.orbit.android.notifications
 import android.content.Context
 import com.google.firebase.FirebaseApp
 import com.google.firebase.messaging.FirebaseMessaging
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import java.net.URLDecoder
 import java.util.Base64
 import java.util.Locale
@@ -386,9 +383,6 @@ object OrbitFirebaseMessagingBridge {
     private const val PREFS_NAME = "orbit_push_bridge"
     private const val KEY_FCM_TOKEN = "fcm_token"
 
-    private val _cachedToken = MutableStateFlow<String?>(null)
-    val cachedToken: StateFlow<String?> = _cachedToken.asStateFlow()
-
     @Volatile
     private var tokenListener: ((String) -> Unit)? = null
 
@@ -408,7 +402,6 @@ object OrbitFirebaseMessagingBridge {
         tokenListener = listener
         val persisted = loadPersistedToken(context)
         if (!persisted.isNullOrBlank()) {
-            _cachedToken.value = persisted
             listener(persisted)
         }
     }
@@ -427,14 +420,7 @@ object OrbitFirebaseMessagingBridge {
         if (clean.isEmpty()) return
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         prefs.edit().putString(KEY_FCM_TOKEN, clean).apply()
-        _cachedToken.value = clean
         tokenListener?.invoke(clean)
-    }
-
-    fun clearToken(context: Context) {
-        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        prefs.edit().remove(KEY_FCM_TOKEN).apply()
-        _cachedToken.value = null
     }
 
     /**

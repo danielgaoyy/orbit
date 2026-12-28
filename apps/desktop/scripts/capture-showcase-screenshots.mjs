@@ -2008,6 +2008,8 @@ export function buildShowcaseFixture(theme, opts = {}) {
             return providerCatalogs;
           case "refresh_provider_models":
             return null;
+          case "suggest_workspace_verify_command":
+            return null;
           case "list_external_editors":
           case "list_ssh_hosts":
           case "get_slash_commands":

@@ -1,41 +1,6 @@
 import AppKit
 import Foundation
 import SwiftUI
-import UniformTypeIdentifiers
-
-// MARK: - Shared Subagent & Peer Crew Models
-
-struct OrbitSubagentCrewEntry: Identifiable, Equatable {
-    let id: String
-    let hostId: String
-    let managedAgentId: String?
-    let providerSubagentId: String?
-    let parentAgentId: String?
-    let parentHostId: String?
-    let title: String
-    let subtitle: String?
-    let provider: FfiProviderKind?
-    let isRunning: Bool
-    let isAwaitingPermission: Bool
-    let isFailed: Bool
-    let isCanceled: Bool
-    let avatarSlug: String?
-    let worktreeBranch: String?
-
-    var avatarSeed: String {
-        if let managed = managedAgentId, !managed.isEmpty { return managed }
-        if let providerSub = providerSubagentId, !providerSub.isEmpty { return providerSub }
-        return id
-    }
-
-    var avatarStatus: OrbitSubagentAvatarStatus {
-        if isAwaitingPermission { return .awaitingPermission }
-        if isRunning { return .running }
-        if isFailed { return .failed }
-        if isCanceled { return .canceled }
-        return .completed
-    }
-}
 
 func orbitPeerAvatarStatus(for card: FfiAgentCard?) -> OrbitSubagentAvatarStatus {
     guard let card else { return .idle }

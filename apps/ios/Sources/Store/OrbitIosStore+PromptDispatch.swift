@@ -54,42 +54,6 @@ extension OrbitIosStore {
         return (ffiContexts, ffiQuotes, ffiPastes)
     }
 
-    func composePromptDraftAsync(
-        hostId hid: String,
-        provider: FfiProviderKind? = nil,
-        cwd: String? = nil,
-        rawInput: String,
-        explicitDirective: OrbitSlashDirective?,
-        contexts: [ComposerContextItem],
-        quotes: [QuotedDiffSnippet]
-    ) async -> FfiComposedPrompt? {
-        guard let core else { return nil }
-        let resolvedProvider = provider ?? selectedProvider
-        let resolvedCwd = cwd ?? activeCwd
-        let matchingGitDiff: String? = (hid == selectedHostId && OrbitPathLogic.areCanonicalPathsEqual(resolvedCwd, activeCwd))
-            ? activeScopedGitReview?.rawDiff
-            : nil
-        let inputs = buildFfiComposerInputs(
-            contexts: contexts,
-            quotes: quotes,
-            scopedGitRawDiff: matchingGitDiff
-        )
-        return await runOnCoreRpcQueue(lane: .userInitiated) {
-            core.composePrompt(
-                req: FfiComposePromptRequest(
-                    provider: resolvedProvider,
-                    rawText: rawInput,
-                    explicitDirective: explicitDirective?.ffiValue,
-                    hostId: hid,
-                    cwd: resolvedCwd,
-                    contexts: inputs.contexts,
-                    quotes: inputs.quotes,
-                    pastes: inputs.pastes
-                )
-            )
-        }
-    }
-
     func dispatchPromptInputs(
         hostId hid: String,
         agentId: String?,
@@ -183,6 +147,8 @@ extension OrbitIosStore {
                     req: FfiResolveSlashInputRequest(
                         hostId: hid,
                         cwd: cwdSnap,
+                        agentId: agentId,
+                        acpAgentId: targetCard?.acpAgentId,
                         rawText: slashRaw,
                         contexts: inputs.contexts,
                         quotes: inputs.quotes,
@@ -868,63 +834,6 @@ extension OrbitIosStore {
             core.interruptAgent(hostId: hid, agentId: agentId)
         }
         hapticRigid()
-    }
-
-    public func previewWorktreeHandoff(
-        workspaceId: String,
-        sourceAgentId: String? = nil,
-        direction: FfiWorktreeHandoffDirection,
-        includeCommitted: Bool
-    ) async throws -> FfiWorktreeHandoffPreview {
-        guard let core, let hid = selectedHostId else {
-            throw OrbitStorageError.applicationSupportUnavailable
-        }
-        let req = FfiPreviewWorktreeHandoffRequest(
-            hostId: hid,
-            workspaceId: workspaceId,
-            sourceAgentId: sourceAgentId,
-            direction: direction,
-            targetWorkspaceId: nil,
-            includeCommitted: includeCommitted
-        )
-        return try await runOnCoreRpcQueue(lane: .userInitiated) {
-            try core.previewWorktreeHandoff(req: req)
-        }
-    }
-
-    public func executeWorktreeHandoff(
-        workspaceId: String,
-        sourceAgentId: String? = nil,
-        direction: FfiWorktreeHandoffDirection,
-        mode: FfiWorktreeHandoffMode,
-        includeCommitted: Bool,
-        branch: String? = nil,
-        allowThreeWayConflicts: Bool = false
-    ) async throws -> FfiWorktreeHandoffOutcome {
-        guard let core, let hid = selectedHostId else {
-            throw OrbitStorageError.applicationSupportUnavailable
-        }
-        let cleanBranch = branch?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let req = FfiExecuteWorktreeHandoffRequest(
-            hostId: hid,
-            workspaceId: workspaceId,
-            sourceAgentId: sourceAgentId,
-            direction: direction,
-            mode: mode,
-            targetWorkspaceId: nil,
-            includeCommitted: includeCommitted,
-            branch: (cleanBranch?.isEmpty == false) ? cleanBranch : nil,
-            allowThreeWayConflicts: allowThreeWayConflicts
-        )
-        let outcome: FfiWorktreeHandoffOutcome = try await runOnCoreRpcQueue(lane: .userInitiated) {
-            try core.executeWorktreeHandoff(req: req)
-        }
-        if self.core === core && self.selectedHostId == hid {
-            hapticSuccess()
-            showToast(outcome.summary.isEmpty ? OrbitL10n.tr("Handoff completed") : outcome.summary)
-            refreshGitReview()
-        }
-        return outcome
     }
 
     public func interruptAgentAndContinue(hostId: String? = nil, agentId: String? = nil) {

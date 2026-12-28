@@ -98,17 +98,6 @@ extension OrbitIosStore {
         return agent.isPersonalRouter
     }
 
-    /// True when no foreground turn is active, yet the agent still has running background tasks.
-    public var isActiveAgentBackgroundWaiting: Bool {
-        guard let agent = activeAgent else { return false }
-        if let state = agent.activityState {
-            return state == .waitingForBackgroundTask || state == .waitingForTimer
-        }
-        if agent.isBackgroundWaiting { return true }
-        let hasBgTasks = agent.hasBackgroundTasks || !(agentStage?.insights.backgroundTasks.isEmpty ?? true)
-        return hasBgTasks && !agent.isForegroundRunning
-    }
-
     var activePlanSessionKey: String? {
         guard let hostId = selectedHostId?.trimmingCharacters(in: .whitespacesAndNewlines),
               !hostId.isEmpty,
@@ -263,7 +252,7 @@ extension OrbitIosStore {
             .contains(where: { $0.status == .running })
         let hasRunningSubagents = agent.hasRunningSubagents || hasRunningManagedSubagents || hasRunningProviderSubagents
         let hasActiveGoal = (detail?.goalRuns ?? []).contains(where: {
-            $0.agentId == agent.agentId && OrbitGoalShelfModel.isActiveOrPaused($0.status)
+            $0.agentId == agent.agentId && OrbitIosGoalShelfModel.isActiveOrPaused($0.status)
         })
         let hasArmedTimers = agent.hasArmedTimers || (detail?.conditionalTimers ?? []).contains(where: {
             $0.agentId == agent.agentId && $0.state == .armed
@@ -353,11 +342,6 @@ extension OrbitIosStore {
             return branch
         }
         return nil
-    }
-
-    public var hostPinnedProjects: [FfiClientProject] {
-        guard let hid = selectedHostId else { return [] }
-        return projects.filter { $0.hostId == hid }
     }
 
     public var launchpadProjects: [FfiLaunchpadProject] {
@@ -484,16 +468,6 @@ extension OrbitIosStore {
         }
     }
 
-    public var otherHostsPendingApprovals: UInt32 {
-        hosts.reduce(UInt32(0)) { total, host in
-            host.hostId == selectedHostId ? total : OrbitNumericSafety.saturatingAdd(total, host.pendingApprovalCount)
-        }
-    }
-
-    public func threadKey(hostId: String, agentId: String) -> String {
-        "\(hostId)::\(agentId)"
-    }
-
     public func isThreadPinned(hostId: String, agentId: String) -> Bool {
         (sidebarView?.pinnedConversations ?? []).contains {
             $0.hostId == hostId && $0.agent.agentId == agentId
@@ -551,14 +525,6 @@ extension OrbitIosStore {
         }
         updateUiPreferencesPatch(FfiClientUiPreferencesPatch(collapsedProjectIds: patch))
         hapticLight()
-    }
-
-    public func hideProject(hostId: String, primaryCwd: String) {
-        let key = "\(hostId)::\(OrbitPathLogic.normalizePath(primaryCwd))"
-        updateUiPreferencesPatch(FfiClientUiPreferencesPatch(hiddenProjectKeys: [key: true]))
-        hapticLight()
-        showToast(OrbitL10n.tr("Project hidden"))
-        refreshSidebar()
     }
 
     public func removeSidebarProject(_ project: FfiSidebarProjectGroup) {
@@ -736,39 +702,6 @@ extension OrbitIosStore {
         return fallbackProviderCatalog(provider: provider)
     }
 
-    /// Cache-only lookup (never runs synchronous UniFFI on `@MainActor`); use `resolvedModelSelectionAsync` for fresh queries.
-    public func resolvedModelSelection(
-        provider: FfiProviderKind,
-        desiredModel: String?,
-        desiredEffort: FfiReasoningEffort?
-    ) -> FfiResolvedModelSelection? {
-        let effortPart = desiredEffort.map { String(describing: $0) } ?? ""
-        let queryKey = "\(selectedHostId ?? "")::\(provider)::\(desiredModel ?? "")::\(effortPart)"
-        if resolvedModelSelectionKey == queryKey {
-            return cachedResolvedModelSelection
-        }
-        return nil
-    }
-
-    public func resolvedModelSelectionAsync(
-        provider: FfiProviderKind,
-        desiredModel: String?,
-        desiredEffort: FfiReasoningEffort?
-    ) async -> FfiResolvedModelSelection? {
-        guard let core else { return nil }
-        let hid = selectedHostId
-        return await runOnCoreRpcQueue(lane: .userInteractive) {
-            core.resolveModelSelection(
-                req: FfiModelSelectionRequest(
-                    hostId: hid,
-                    provider: provider,
-                    desiredModel: desiredModel,
-                    desiredEffort: desiredEffort
-                )
-            )
-        }
-    }
-
     public var activeModelSpec: FfiProviderModelSpec? {
         let cat = catalog(for: selectedProvider)
         if let modelId = selectedModel {
@@ -878,14 +811,6 @@ extension OrbitIosStore {
         return formatEffortLabel(effort: effort)
     }
 
-    public var composerModelSummaryLabel: String {
-        if let effortLabel = composerEffortDisplayLabel {
-            return "\(composerModelDisplayName) \(effortLabel)"
-        }
-        return composerModelDisplayName
-    }
-
-    public var hasUploadingAttachments: Bool { attachmentReadiness(attachedContexts).hasUploading }
     public var hasFailedAttachments: Bool { attachmentReadiness(attachedContexts).hasFailed }
     public var canSubmitComposerWithAttachments: Bool { attachmentReadiness(attachedContexts).canSubmit }
     public var composerAttachmentWarning: String? { attachmentWarning(for: attachedContexts) }

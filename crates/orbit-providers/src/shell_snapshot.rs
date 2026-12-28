@@ -1073,11 +1073,6 @@ pub fn resolve_login_shell_env_cached() -> Option<HashMap<String, String>> {
     None
 }
 
-/// Trigger non-blocking background warm-up of the global login-shell snapshot cache.
-pub fn warm_login_shell_env_in_background() {
-    global_shell_snapshot_cache().warm_in_background();
-}
-
 /// Invalidate both in-memory and on-disk shell snapshots.
 pub fn invalidate_shell_snapshot() {
     global_shell_snapshot_cache().invalidate();

@@ -218,14 +218,4 @@ impl CliInstallerManager {
         }
         Ok(removed)
     }
-
-    pub async fn active_jobs(&self) -> Vec<CliHarnessInstallJob> {
-        self.jobs
-            .read()
-            .await
-            .values()
-            .filter(|e| !e.latest.stage.is_terminal())
-            .map(|e| e.latest.clone())
-            .collect()
-    }
 }

@@ -1,7 +1,6 @@
 import {
   isAgentAsyncWorkRunning,
   isAgentForegroundRunning,
-  isAgentSessionInFlight,
   isAgentTimerWaiting,
 } from "./agent-status.ts";
 import { isSubagentCard } from "./session-tier.ts";
@@ -789,19 +788,4 @@ export function evaluateTitlebarHorizontalSwipe(
     consumed: true,
     nextState: base,
   };
-}
-
-export function isWorkspaceSessionInFlight(
-  agent: Pick<
-    AgentCardView,
-    | "is_running"
-    | "has_background_tasks"
-    | "has_armed_timers"
-    | "has_running_subagents"
-    | "has_pending_async_work"
-    | "status_label"
-  >,
-  hasRunningSubagents = false,
-): boolean {
-  return isAgentSessionInFlight(agent, hasRunningSubagents);
 }

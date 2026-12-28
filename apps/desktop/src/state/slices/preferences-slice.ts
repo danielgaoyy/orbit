@@ -57,8 +57,6 @@ import type {
   ResolvedTheme,
   SettingsSection,
   SettingsSectionTarget,
-  TerminalCursorStyle,
-  TerminalThemeMode,
   ThemeMode,
   ToastAction,
 } from "../store-types";
@@ -267,8 +265,22 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
 
     async ensureSlashCommandsLoaded(): Promise<void> {
       if (getState().slashCommands.length > 0) return;
-      const slashCommands = await orbitIpc.getSlashCommands("desktop").catch(() => []);
-      if (slashCommands.length > 0) {
+      const descriptors = await orbitIpc
+        .querySlashCommands({ platform: "desktop" })
+        .catch(() => []);
+      if (descriptors.length > 0) {
+        const slashCommands = descriptors.map((d) => ({
+          id: d.id,
+          command: d.command,
+          label: d.label,
+          description: d.description,
+          shortcut_key: d.shortcut_key ?? null,
+          icon_key: d.icon_key,
+          keywords: [...(d.keywords ?? []), ...(d.aliases ?? [])],
+          desktop_only: false,
+          argument_hint: d.argument_hint ?? null,
+          skill_id: d.skill_id ?? undefined,
+        }));
         setState((s) => (s.slashCommands.length > 0 ? s : { ...s, slashCommands }));
       }
     },
@@ -334,25 +346,6 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
     },
 
 
-    setPairDialogOpen(open: boolean): void {
-      if (open) {
-        ctx.actions.openSettings("add_host");
-      } else {
-        setState((s) => ({ ...s, pairDialogOpen: false }));
-      }
-    },
-
-
-    async openRelayDialog(): Promise<void> {
-      ctx.actions.openSettings("hosts");
-    },
-
-
-    setRelayDialogOpen(open: boolean): void {
-      setState((s) => ({ ...s, relayDialogOpen: open }));
-    },
-
-
     setLocale(locale: OrbitLocale): void {
       const resolved = resolveLocale(locale);
       setI18nLocale(resolved);
@@ -365,13 +358,6 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
       const resolved = applyThemeWithUnlockSync(theme);
       setState((s) => ({ ...s, theme, resolvedTheme: resolved }), true);
       void pushUiPrefPatch({ theme_mode: theme });
-    },
-
-
-    cycleTheme(): void {
-      const order: ThemeMode[] = ["system", "light", "dark"];
-      const next = order[(order.indexOf(getState().theme) + 1) % order.length];
-      ctx.actions.setTheme(next);
     },
 
 
@@ -465,28 +451,6 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
       const sanitized = sanitizeCustomKeybindings(next);
       setState((s) => ({ ...s, customKeybindings: sanitized }), true);
       void pushUiPrefPatch({ custom_keybindings: sanitized });
-    },
-
-
-    resetCustomKeybinding(actionId: ShortcutActionId): void {
-      let nextBindings: Record<string, string> = {};
-      setState((s) => {
-        if (!(actionId in s.customKeybindings)) {
-          nextBindings = s.customKeybindings;
-          return s;
-        }
-        const next = { ...s.customKeybindings };
-        delete next[actionId];
-        nextBindings = next;
-        return { ...s, customKeybindings: next };
-      }, true);
-      void pushUiPrefPatch({ custom_keybindings: nextBindings });
-    },
-
-
-    resetAllCustomKeybindings(): void {
-      setState((s) => ({ ...s, customKeybindings: {} }), true);
-      void pushUiPrefPatch({ custom_keybindings: {} });
     },
 
 
@@ -666,16 +630,6 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
       } catch {
         return null;
       }
-    },
-
-
-    setTerminalPrefs(_patch: {
-      fontSize?: number;
-      cursorStyle?: TerminalCursorStyle;
-      scrollback?: number;
-      themeMode?: TerminalThemeMode;
-    }): void {
-      // Terminal always uses Orbit's curated factory defaults and is not user-configurable.
     },
 
 

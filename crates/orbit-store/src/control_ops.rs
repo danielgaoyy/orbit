@@ -2397,15 +2397,6 @@ impl OrbitStore {
         }
         out
     }
-    /// Lists all currently readable uncollected `R39-04` durable control settlement handoff
-    /// records (optionally filtered by `agent_id`). Prefer [`Self::inspect_control_settlement_handoff`]
-    /// whenever callers need fail-closed `had_io_error` detection (`R40-05`).
-    pub fn list_control_settlement_handoff(
-        &self,
-        agent_id: Option<&str>,
-    ) -> Vec<DurableControlSettlementRecord> {
-        self.inspect_control_settlement_handoff(agent_id).records
-    }
     /// Per-file fail-closed idempotent replay of ALL `R39-04` / `R40-05` handoff files (primary +
     /// overflow spills). Never touches or deletes an unreadable/malformed file (sets
     /// `report.had_io_error = true` and continues replaying other readable files); reclaims a file

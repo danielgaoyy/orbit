@@ -1173,41 +1173,6 @@ impl ShimClient {
         )
     }
 
-    /// Constructs a read-only offline replay `ShimClient` backed by preserved `ShimFrame`s and an
-    /// authoritative [`crate::ShimExitLedgerSnapshot`] (R27-03).
-    pub fn from_offline_replay(
-        frames: Vec<ShimFrame>,
-        dispatched_prompts: Vec<DispatchedPromptRecord>,
-        write_entries: Vec<ShimWriteStatusEntry>,
-        shim_instance_id: Option<String>,
-        exit_code: Option<i32>,
-    ) -> Self {
-        let earliest_buffered_seq = frames.iter().filter_map(ShimFrame::seq).min().unwrap_or(0);
-        let latest_seq = frames.iter().filter_map(ShimFrame::seq).max().unwrap_or(0);
-        let (client, out_tx) = Self::from_offline_replay_stream(
-            earliest_buffered_seq,
-            latest_seq,
-            dispatched_prompts,
-            write_entries,
-            shim_instance_id,
-        );
-        tokio::spawn(async move {
-            let mut saw_exited = false;
-            for frame in frames {
-                if matches!(frame, ShimFrame::Exited { .. }) {
-                    saw_exited = true;
-                }
-                if out_tx.send(frame).await.is_err() {
-                    return;
-                }
-            }
-            if !saw_exited {
-                let _ = out_tx.send(ShimFrame::Exited { code: exit_code }).await;
-            }
-        });
-        client
-    }
-
     /// Returns the physical `shim_instance_id` advertised by `AttachAck`, if any (R27-03).
     pub fn shim_instance_id(&self) -> Option<&str> {
         self.shim_instance_id.as_deref()

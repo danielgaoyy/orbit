@@ -600,36 +600,6 @@ fun OrbitMenuOptionRow(
 @Composable
 fun OrbitMenuActionRow(
     title: String,
-    icon: ImageVector,
-    onClick: () -> Unit,
-    isDestructive: Boolean = false,
-    modifier: Modifier = Modifier,
-    subtitle: String? = null,
-    enabled: Boolean = true,
-    trailingBadge: (@Composable () -> Unit)? = null,
-) {
-    OrbitMenuActionRowLayout(
-        title = title,
-        subtitle = subtitle,
-        isDestructive = isDestructive,
-        enabled = enabled,
-        onClick = onClick,
-        trailingBadge = trailingBadge,
-        modifier = modifier,
-        leadingIcon = { iconTint ->
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = iconTint,
-                modifier = Modifier.size(OrbitSpacing.iconSm),
-            )
-        },
-    )
-}
-
-@Composable
-fun OrbitMenuActionRow(
-    title: String,
     @DrawableRes lucideIconRes: Int,
     onClick: () -> Unit,
     subtitle: String? = null,

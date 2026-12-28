@@ -1,30 +1,8 @@
 import SwiftUI
 
-// MARK: - Context Occupancy Thresholds & Formatting (H-29 / Parity-6)
-
-public enum OrbitContextOccupancyLevel: Equatable, Sendable {
-    case normal
-    case warning
-    case critical
-
-    /// Warning (amber) at >= 70%, critical (danger red) at >= 90%, evaluated on raw float percent.
-    public static let warningThreshold: Double = OrbitContextOccupancyLogic.warningThreshold
-    public static let criticalThreshold: Double = OrbitContextOccupancyLogic.criticalThreshold
-
-    public static func resolve(rawPercent: Double) -> OrbitContextOccupancyLevel {
-        switch OrbitContextOccupancyLogic.tier(forPercent: rawPercent) {
-        case .critical: return .critical
-        case .warning: return .warning
-        case .normal: return .normal
-        }
-    }
-}
+// MARK: - Context Occupancy Formatting (H-29 / Parity-6)
 
 public enum OrbitContextOccupancyFormatter {
-    public static func formatCompactTokens(_ tokens: UInt64) -> String {
-        OrbitContextOccupancyLogic.formatTokenCount(tokens)
-    }
-
     public static func localizedSegmentLabel(category: String, fallbackLabel: String) -> String {
         switch category {
         case "system_tools":

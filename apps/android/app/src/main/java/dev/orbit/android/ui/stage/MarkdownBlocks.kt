@@ -318,25 +318,6 @@ internal object OrbitStyledTextCache {
         }
         return built
     }
-
-    fun trimMemory(fraction: Float = 0.5f) {
-        val ratio = fraction.coerceIn(0f, 1f)
-        synchronized(lock) {
-            proseCache.trimToSize((MAX_PROSE_WEIGHT * ratio).toInt())
-            codeCache.trimToSize((MAX_CODE_WEIGHT * ratio).toInt())
-            if (ratio == 0f) {
-                hexColorCache.evictAll()
-            }
-        }
-    }
-
-    fun clear() {
-        synchronized(lock) {
-            proseCache.evictAll()
-            codeCache.evictAll()
-            hexColorCache.evictAll()
-        }
-    }
 }
 
 internal fun packedRgbToComposeColor(rgb: UInt): Color =
@@ -2227,23 +2208,5 @@ private fun MarkdownTableSurface(
                 }
             }
         }
-    }
-}
-
-internal fun buildHighlightedLine(
-    line: FfiHighlightedLine,
-    fallbackFg: Color,
-    isDark: Boolean = true,
-): AnnotatedString = buildAnnotatedString {
-    line.tokens.forEach { tok ->
-        pushStyle(
-            SpanStyle(
-                color = resolveHighlightTokenColor(tok, fallbackFg, isDark),
-                fontWeight = if (tok.bold) FontWeight.SemiBold else FontWeight.Normal,
-                fontStyle = if (tok.italic) FontStyle.Italic else FontStyle.Normal,
-            )
-        )
-        append(tok.text)
-        pop()
     }
 }

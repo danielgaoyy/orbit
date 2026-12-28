@@ -55,45 +55,6 @@ export function formatThoughtSummaryLabel(
   return translate(locale, thoughtCount > 1 ? "stage.thoughtProcess" : "stage.thoughtAboutIt");
 }
 
-/**
- * Extracts a clean one-line headline from raw reasoning markdown (skipping code fences
- * and stripping markdown headings, bullets, blockquotes, links, and inline formatting).
- */
-export function extractThinkingHeadline(rawText: string, preferLatest = false): string {
-  if (!rawText) return "";
-  const lines = rawText.split(/\r?\n/);
-  const cleanedLines: string[] = [];
-  let inFence = false;
-
-  for (const rawLine of lines) {
-    const trimmed = rawLine.trim();
-    if (/^```/.test(trimmed)) {
-      inFence = !inFence;
-      continue;
-    }
-    if (inFence || !trimmed) continue;
-
-    const plain = trimmed
-      .replace(/^#{1,6}\s+/, "")
-      .replace(/^(?:[-*+]|\d{1,3}\.)\s+/, "")
-      .replace(/^>\s*/, "")
-      .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
-      .replace(/[*_`~]+/g, "")
-      .replace(/\s+/g, " ")
-      .trim();
-
-    if (plain.length > 0) {
-      cleanedLines.push(plain);
-      if (!preferLatest) break;
-    }
-  }
-
-  const chosen = preferLatest
-    ? (cleanedLines[cleanedLines.length - 1] ?? "")
-    : (cleanedLines[0] ?? "");
-  return chosen.length > 88 ? `${chosen.slice(0, 87)}…` : chosen;
-}
-
 function humanizeIdentifier(raw: string): string {
   const clean = raw
     .trim()

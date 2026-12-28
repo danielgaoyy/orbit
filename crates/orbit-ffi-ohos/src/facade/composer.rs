@@ -358,7 +358,7 @@ impl OhosCoreFacade {
                 quotes: payload.quotes,
                 force_fresh_fork: payload.force_fresh_fork,
                 entry_id: payload.entry_id,
-                thread_key: None,
+                thread_key: payload.thread_key,
             },
             move |ev| {
                 if let Ok(json) = serde_json::to_string(&ev) {
@@ -381,7 +381,7 @@ impl OhosCoreFacade {
                     model: payload.model,
                     effort: parse_effort_opt(payload.effort.as_deref()),
                     fast_mode: payload.fast_mode,
-                    thread_key: None,
+                    thread_key: payload.thread_key,
                 }),
         )
     }

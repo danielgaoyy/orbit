@@ -675,6 +675,14 @@ struct OrbitMacStageConversationView: View {
                     }
                 }
 
+                if !currentSlots.isEmpty {
+                    OrbitMacStageTopFadeMaskOverlay(
+                        controller: controller,
+                        canvasColor: palette.canvas,
+                        compactMode: compactMode
+                    )
+                }
+
                 if (!compactMode || hasFloatingBottomDock) && !currentSlots.isEmpty {
                     OrbitMacStageBottomFadeMaskOverlay(controller: controller, canvasColor: palette.canvas)
                 }

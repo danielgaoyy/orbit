@@ -221,6 +221,79 @@ pub struct FfiResolvedModelSelection {
     pub selected_effort_label: Option<String>,
     pub thinking_options: Vec<FfiThinkingOptionSpec>,
     pub supports_fast_mode: bool,
+    #[uniffi(default = None)]
+    pub context_window_label: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiExternalLinkClassification {
+    Unsupported,
+    PublicWeb,
+    LocalOrPrivateWeb,
+    NonWebScheme,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiOrbitLinkTarget {
+    Anchor {
+        fragment: String,
+    },
+    External {
+        url: String,
+    },
+    Browser {
+        url: String,
+    },
+    File {
+        raw_path: String,
+        start_line: Option<u32>,
+        end_line: Option<u32>,
+        column: Option<u32>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiInlineArtifactDirective {
+    pub id: Option<String>,
+    pub title: Option<String>,
+    pub resource_uri: Option<String>,
+    pub index: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiComposerPromptDispatchAction {
+    SendIdle,
+    Steer,
+    EnqueueServer,
+    EnqueueLocal,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, uniffi::Record)]
+pub struct FfiComposerPromptDispatchInput {
+    #[uniffi(default = false)]
+    pub has_active_agent: bool,
+    #[uniffi(default = false)]
+    pub is_foreground_running: bool,
+    #[uniffi(default = false)]
+    pub is_awaiting_permission: bool,
+    #[uniffi(default = false)]
+    pub has_pending_permissions: bool,
+    #[uniffi(default = false)]
+    pub has_pending_questions: bool,
+    #[uniffi(default = false)]
+    pub supports_server_queue: bool,
+    #[uniffi(default = false)]
+    pub wants_steer: bool,
+    #[uniffi(default = false)]
+    pub is_voice: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiSanitizedComposerDraft {
+    pub text: String,
+    pub original_bytes: u32,
+    pub sanitized_bytes: u32,
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -304,6 +377,12 @@ pub struct FfiRuntimeProviderCommandInput {
 pub struct FfiCommandCatalogQuery {
     #[uniffi(default = None)]
     pub host_id: Option<String>,
+    #[uniffi(default = None)]
+    pub cwd: Option<String>,
+    #[uniffi(default = None)]
+    pub agent_id: Option<String>,
+    #[uniffi(default = None)]
+    pub acp_agent_id: Option<String>,
     #[uniffi(default = "")]
     pub query: String,
     pub platform: FfiClientPlatform,
@@ -360,6 +439,10 @@ pub struct FfiResolveSlashInputRequest {
     pub host_id: Option<String>,
     #[uniffi(default = None)]
     pub cwd: Option<String>,
+    #[uniffi(default = None)]
+    pub agent_id: Option<String>,
+    #[uniffi(default = None)]
+    pub acp_agent_id: Option<String>,
     pub raw_text: String,
     #[uniffi(default = [])]
     pub contexts: Vec<FfiComposerContextInput>,
@@ -382,6 +465,10 @@ pub struct FfiResolveSlashInputRequest {
     pub supports_command_kernel_v2: bool,
     #[uniffi(default = [])]
     pub managed_skills: Vec<crate::harmony_parity::FfiManagedSkillRecord>,
+    #[uniffi(default = [])]
+    pub mcp_prompts: Vec<FfiRuntimeMcpPromptInput>,
+    #[uniffi(default = [])]
+    pub provider_commands: Vec<FfiRuntimeProviderCommandInput>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]

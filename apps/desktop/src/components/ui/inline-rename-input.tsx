@@ -11,8 +11,6 @@ export const INLINE_RENAME_INSET_PX = {
   row: 6,
 } as const;
 
-export const TOPBAR_TITLE_FRAME_INSET_PX = INLINE_RENAME_INSET_PX.header;
-
 export type InlineRenameInputSize = keyof typeof INLINE_RENAME_INSET_PX;
 export type InlineRenameInputSurface = "base" | "recessed";
 

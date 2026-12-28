@@ -119,23 +119,6 @@ fn push_capped_diff_line(
     }
 }
 
-/// Fast single-pass count of added and removed lines in a unified diff without syntax highlighting.
-pub fn count_unified_diff_stats(unified_diff: &str) -> (u32, u32) {
-    let mut additions = 0u32;
-    let mut deletions = 0u32;
-    for raw_line in unified_diff.lines() {
-        if raw_line.starts_with("+++ ") || raw_line.starts_with("--- ") {
-            continue;
-        }
-        if raw_line.starts_with('+') {
-            additions = additions.saturating_add(1);
-        } else if raw_line.starts_with('-') {
-            deletions = deletions.saturating_add(1);
-        }
-    }
-    (additions, deletions)
-}
-
 /// Parse a `git diff` unified output string into per-file structured diff lines with dual line numbers.
 /// Counts exact `additions` / `deletions` across arbitrarily large files while capping rendered lines per file
 /// and sorting handwritten source files ahead of lockfiles & generated bindings.

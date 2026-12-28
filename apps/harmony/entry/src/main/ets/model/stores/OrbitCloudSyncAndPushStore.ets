@@ -13,7 +13,6 @@ import { OrbitCoreBridge } from '../OrbitCoreBridge';
 import {
   OrbitHapticPreset,
   checkHarmonyNotificationEnabled,
-  publishOrbitDeepLinkNotification,
   registerHarmonyPushToken,
   requestHarmonyNotificationPermission,
   scanPairingQrCode
@@ -108,22 +107,6 @@ export class OrbitCloudSyncAndPushStore {
       return fallback;
     }
     return defaultPushPreferences();
-  }
-
-  public syncPushPrefsForSelectedHost(hostId: string): void {
-    const scopeKey = hostId.trim().length > 0 ? hostId.trim() : '__default__';
-    const cached = this.pushPrefsByHost.get(scopeKey);
-    if (cached !== undefined) {
-      this.pushPrefs = clonePushPreferences(cached);
-      return;
-    }
-    const persistedMap = this.host.getPrefsStore().getPushPreferencesMap();
-    const persisted = persistedMap[scopeKey];
-    if (persisted !== undefined) {
-      const copy = clonePushPreferences(persisted);
-      this.pushPrefsByHost.set(scopeKey, copy);
-      this.pushPrefs = copy;
-    }
   }
 
   public evictHost(hostId: string): void {
@@ -630,57 +613,4 @@ export class OrbitCloudSyncAndPushStore {
     this.notificationsEnabled = await requestHarmonyNotificationPermission(context);
   }
 
-  public async configurePushAndNotifications(context: common.Context | undefined): Promise<void> {
-    const notifOk = await requestHarmonyNotificationPermission(context);
-    this.notificationsEnabled = notifOk;
-    const outcome = await registerHarmonyPushToken();
-    if (outcome.token.length > 0) {
-      this.pushToken = outcome.token;
-      this.registerPushTokenInCore(outcome.token);
-      await this.syncPushTokenToAllHosts(true);
-      this.pushStatusMessage = this.pushSyncedHostIds.length > 0
-        ? `Registered on ${this.pushSyncedHostIds.length} host(s)`
-        : 'Push Kit token registered';
-    } else {
-      this.pushStatusMessage = outcome.errorMessage;
-    }
-    if (notifOk && outcome.token.length > 0) {
-      this.host.showToast('Push Kit synced & notifications ready', false);
-    } else if (notifOk) {
-      this.host.showToast(
-        outcome.errorMessage.length > 0
-          ? `Notifications enabled · ${outcome.errorMessage}`
-          : 'Notifications enabled',
-        false
-      );
-    } else if (outcome.token.length > 0) {
-      this.host.showToast('Push Kit synced · enable notifications in Settings', false);
-    } else {
-      this.host.showToast(outcome.errorMessage || 'Notifications unavailable', true);
-    }
-    this.host.triggerHapticPreset('success');
-  }
-
-  public async notifyDeepLinkForActiveSession(
-    context: common.Context | undefined,
-    title: string,
-    body: string,
-    selectedAgentId: string
-  ): Promise<void> {
-    const selectedHostId = this.host.getSelectedHostId();
-    if (selectedHostId.length === 0) {
-      return;
-    }
-    const ok = await publishOrbitDeepLinkNotification(
-      context,
-      Math.floor(Date.now() % 1000000),
-      title,
-      body,
-      selectedHostId,
-      selectedAgentId
-    );
-    if (ok) {
-      this.host.showToast('Notification dispatched', false);
-    }
-  }
 }

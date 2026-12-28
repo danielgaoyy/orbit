@@ -12,7 +12,6 @@ import type { OrbitUiState } from "../../state/store-types.ts";
 export type PermissionRuleFilterTab = "all" | "always_allow" | "manual" | "deny";
 
 export const EMPTY_PERMISSION_RULES: readonly PermissionRuleRecord[] = Object.freeze([]);
-export const EMPTY_WORKSPACE_PATHS: readonly string[] = Object.freeze([]);
 
 export interface PermissionRulesHostSnapshot {
   readonly status: "idle" | "loading" | "ready" | "error";

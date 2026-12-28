@@ -10,36 +10,6 @@ extension OrbitMacAppStore {
         publishLiveComposerDraft(immediate: composer.text.isEmpty)
     }
 
-    public func addDroppedFileAttachments(_ urls: [URL]) {
-        let key = composer.activeDraftKey
-        guard !key.isEmpty else { return }
-        var list = attachmentsByDraftKey[key] ?? []
-        for url in urls {
-            let path = url.path
-            guard !list.contains(where: { $0.referencePath == path }) else { continue }
-            list.append(
-                OrbitMacComposerAttachment(
-                    displayName: OrbitPathLogic.basename(path),
-                    referencePath: path,
-                    isImage: false
-                )
-            )
-        }
-        attachmentsByDraftKey[key] = list
-        pruneAttachmentsCacheIfNeeded(keeping: key)
-    }
-
-    private func pruneAttachmentsCacheIfNeeded(keeping activeKey: String) {
-        guard attachmentsByDraftKey.count > 32 else { return }
-        attachmentsByDraftKey = attachmentsByDraftKey.filter { $0.key == activeKey || !$0.value.isEmpty }
-        if attachmentsByDraftKey.count > 32 {
-            for key in attachmentsByDraftKey.keys where key != activeKey {
-                attachmentsByDraftKey.removeValue(forKey: key)
-                if attachmentsByDraftKey.count <= 32 { break }
-            }
-        }
-    }
-
     public func removeAttachment(id: String) {
         let key = composer.activeDraftKey
         guard !key.isEmpty else { return }
@@ -325,60 +295,6 @@ extension OrbitMacAppStore {
         }
     }
 
-    public func answerPendingQuestion(requestId: String, answers: [[String]]) {
-        guard let core = session?.core, let scope = activeScope else { return }
-        Task { @MainActor [weak self] in
-            await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
-                core.answerQuestion(
-                    hostId: scope.hostId,
-                    agentId: scope.agentId,
-                    questionRequestId: requestId,
-                    answers: answers
-                )
-            }
-            guard let self, self.session != nil else { return }
-            if let store = self.stagePool.existingStore(for: scope) {
-                await store.refreshDelta(core: core)
-                if self.activeScope == scope {
-                    self.syncDerivedActiveState()
-                }
-            }
-        }
-    }
-
-    public func resolvePendingPlanApproval(
-        requestId: String,
-        action: PlanApprovalAction,
-        feedback: String?
-    ) {
-        guard let core = session?.core, let scope = activeScope else { return }
-        Task { @MainActor [weak self] in
-            do {
-                try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                    try core.resolvePlanApproval(
-                        hostId: scope.hostId,
-                        agentId: scope.agentId,
-                        permissionRequestId: requestId,
-                        action: action,
-                        editedPlanMarkdown: nil,
-                        feedback: feedback,
-                        targetMode: action == .approveAndBuild ? .acceptEdits : nil
-                    )
-                }
-                guard let self, self.session != nil else { return }
-                if let store = self.stagePool.existingStore(for: scope) {
-                    await store.refreshDelta(core: core)
-                    if self.activeScope == scope {
-                        self.syncDerivedActiveState()
-                    }
-                }
-            } catch {
-                self?.lastActionError = error.localizedDescription
-                self?.showToast(error.localizedDescription)
-            }
-        }
-    }
-
     public func forkActiveSession(upToSeq: UInt64?, worktree: Bool) {
         guard let core = session?.core, let scope = activeScope else { return }
         Task { @MainActor [weak self] in
@@ -409,64 +325,4 @@ extension OrbitMacAppStore {
         }
     }
 
-    public func previewRewindActiveSession(toSeq: UInt64) async -> FfiRewindPreview? {
-        guard let core = session?.core, let scope = activeScope else { return nil }
-        return await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
-            try? core.previewRewindAgent(hostId: scope.hostId, agentId: scope.agentId, toSeq: toSeq)
-        }
-    }
-
-    public func rewindActiveSession(toBeforeSeq: UInt64, restoreFiles: Bool) async -> Bool {
-        guard let core = session?.core, let scope = activeScope else { return false }
-        do {
-            let result: FfiRewindAgentResult = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                try core.rewindAgentRequest(
-                    req: FfiRewindAgentRequest(
-                        hostId: scope.hostId,
-                        agentId: scope.agentId,
-                        toBeforeSeq: toBeforeSeq,
-                        restoreFiles: restoreFiles,
-                        restorePaths: nil
-                    )
-                )
-            }
-            if activeScope == scope,
-               let restoredPrompt = result.restoredPrompt?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !restoredPrompt.isEmpty,
-               composer.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                composer.text = restoredPrompt
-                composer.schedulePersist(core: core)
-                publishLiveComposerDraft(immediate: true)
-            }
-            let stageStore = stagePool.existingStore(for: scope)
-            Task { @MainActor [weak self, weak stageStore] in
-                guard let self else { return }
-                await withTaskGroup(of: Void.self) { group in
-                    if let stageStore {
-                        group.addTask { @MainActor in
-                            await stageStore.refreshDelta(core: core, forceFull: true)
-                        }
-                    }
-                    group.addTask { @MainActor in
-                        await self.refreshAndReconcileHostDetail(hostId: scope.hostId, core: core)
-                    }
-                    group.addTask { @MainActor in
-                        await self.fleet.refreshSidebar(core: core)
-                    }
-                }
-                guard self.session != nil else { return }
-                self.syncDerivedActiveState()
-            }
-            if result.restoredFiles > 0 {
-                showToast(OrbitL10n.fmt("Rewound turn and restored %d file(s)", result.restoredFiles))
-            } else {
-                showToast(OrbitL10n.tr("Rewound conversation"))
-            }
-            return true
-        } catch {
-            lastActionError = error.localizedDescription
-            showToast(error.localizedDescription)
-            return false
-        }
-    }
 }

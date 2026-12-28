@@ -226,6 +226,8 @@ pub struct FfiToolStepDescriptor {
     pub is_denied: bool,
     pub has_expandable_detail: bool,
     pub icon_kind: FfiToolIconKind,
+    #[uniffi(default = "")]
+    pub verb_key: String,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]

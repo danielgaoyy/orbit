@@ -14,47 +14,6 @@ public struct OrbitGoalReplaceConfirmation: Identifiable {
 // MARK: - 6-Tab Automations Store Extensions (Goals, Schedules, Monitors, Triggers, Workflows, Hooks)
 
 extension OrbitIosStore {
-    public func refreshAllAutomations() {
-        guard let core, let hid = selectedHostId else { return }
-        let cwd = activeCwd
-        let hostEpoch = hostSelectionEpoch
-        automationsRefreshGeneration &+= 1
-        let generation = automationsRefreshGeneration
-        automationsLoading = true
-        Task { @MainActor [weak self] in
-            let fetched: (
-                [FfiGoalRunRecord],
-                [FfiMonitorWatchRecord],
-                [FfiConditionalTimerRecord],
-                [FfiWorkflowRunRecord],
-                [PermissionRuleRecord],
-                GuardianConfigSnapshotView?
-            ) = await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
-                let goals = (try? core.listGoalRuns(hostId: hid, agentId: nil)) ?? []
-                let monitors = (try? core.listMonitorWatches(hostId: hid, agentId: nil)) ?? []
-                let timers = (try? core.listConditionalTimers(hostId: hid, agentId: nil, includeResolved: true)) ?? []
-                let workflows = (try? core.listWorkflowRuns(hostId: hid, includeCompleted: true)) ?? []
-                let rules = (try? core.listPermissionRules(hostId: hid, projectCwd: cwd == "~" ? nil : cwd)) ?? []
-                let guardian = try? core.getGuardianConfig(hostId: hid)
-                return (goals, monitors, timers, workflows, rules, guardian)
-            }
-            guard let self,
-                  self.core === core,
-                  self.selectedHostId == hid,
-                  self.hostSelectionEpoch == hostEpoch,
-                  self.automationsRefreshGeneration == generation else {
-                return
-            }
-            self.goalRuns = fetched.0
-            self.monitorWatches = fetched.1
-            self.conditionalTimers = fetched.2
-            self.workflowRuns = fetched.3
-            self.permissionRules = fetched.4
-            self.guardianConfigSnapshot = fetched.5
-            self.automationsLoading = false
-        }
-    }
-
     // MARK: - 1. Goals
 
     public func activeGoalRun(forHostId hostId: String?, agentId: String?) -> FfiGoalRunRecord? {
@@ -63,11 +22,11 @@ extension OrbitIosStore {
         let resolvedHostId = (trimmedHost?.isEmpty == false) ? trimmedHost : selectedHostId
         let detailGoals = detail(forHostId: resolvedHostId)?.goalRuns ?? []
         let scopedStoreGoals: [FfiGoalRunRecord] = (resolvedHostId != nil && resolvedHostId == selectedHostId) ? goalRuns : []
-        guard let goal = OrbitGoalShelfModel.selectSessionGoalRun(
+        guard let goal = OrbitIosGoalShelfModel.selectSessionGoalRun(
             hostDetailGoals: detailGoals,
             storeGoals: scopedStoreGoals,
             agentId: aid
-        ), OrbitGoalShelfModel.isActiveOrPaused(goal.status) else {
+        ), OrbitIosGoalShelfModel.isActiveOrPaused(goal.status) else {
             return nil
         }
         return goal
@@ -75,10 +34,6 @@ extension OrbitIosStore {
 
     public var activeGoalRunForSelectedAgent: FfiGoalRunRecord? {
         activeGoalRun(forHostId: selectedHostId, agentId: selectedAgentId)
-    }
-
-    public func hasActiveGoalRun(hostId: String, agentId: String) -> Bool {
-        activeGoalRun(forHostId: hostId, agentId: agentId) != nil
     }
 
     public func requestEditActiveGoal() {
@@ -155,50 +110,6 @@ extension OrbitIosStore {
         slashDirective = nil
         if let hid = selectedHostId {
             composerState.clearSqliteDraftNow(store: self, hostId: hid, agentId: selectedAgentId)
-        }
-    }
-
-    public func startGoalRun(
-        objective: String,
-        criteria: [String],
-        verifyCommand: String?,
-        maxIterations: UInt32?,
-        maxDurationSecs: UInt64?
-    ) {
-        guard let core, let hid = selectedHostId else { return }
-        let targetAgentId = selectedAgentId
-            ?? selectedHostDetail?.agents.first(where: { $0.archivedAtRfc3339 == nil })?.agentId
-            ?? ""
-        guard !targetAgentId.isEmpty else {
-            showToast("Start or select a session first")
-            return
-        }
-        let cleanVerify = verifyCommand?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let req = StartGoalRunRequest(
-            hostId: hid,
-            agentId: targetAgentId,
-            objective: objective.trimmingCharacters(in: .whitespacesAndNewlines),
-            criteria: criteria.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty },
-            verifyCommand: (cleanVerify?.isEmpty == false) ? cleanVerify : nil,
-            maxIterations: maxIterations,
-            maxDurationSecs: maxDurationSecs,
-            replaceExisting: false,
-            dispatchInitialPrompt: nil
-        )
-        let hostEpoch = hostSelectionEpoch
-        Task { @MainActor [weak self] in
-            do {
-                let record: FfiGoalRunRecord = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                    try core.startGoal(req: req)
-                }
-                guard let self, self.core === core, self.selectedHostId == hid, self.hostSelectionEpoch == hostEpoch else { return }
-                self.upsertGoalRecord(record)
-                self.hapticSuccess()
-                self.showToast("Goal started")
-            } catch {
-                guard let self, self.core === core, self.selectedHostId == hid, self.hostSelectionEpoch == hostEpoch else { return }
-                self.lastError = OrbitErrorFormatter.humanize(error)
-            }
         }
     }
 
@@ -285,43 +196,6 @@ extension OrbitIosStore {
 
     // MARK: - 3. Monitors
 
-    public func createMonitorWatch(
-        name: String,
-        kind: MonitorKind,
-        expiresInSecs: UInt64?
-    ) {
-        guard let core, let hid = selectedHostId else { return }
-        let targetAgentId = selectedAgentId
-            ?? selectedHostDetail?.agents.first(where: { $0.archivedAtRfc3339 == nil })?.agentId
-            ?? ""
-        guard !targetAgentId.isEmpty else {
-            showToast("Start or select a session first")
-            return
-        }
-        let req = StartMonitorWatchRequest(
-            hostId: hid,
-            agentId: targetAgentId,
-            name: name.trimmingCharacters(in: .whitespacesAndNewlines),
-            kind: kind,
-            expiresInSecs: expiresInSecs
-        )
-        let hostEpoch = hostSelectionEpoch
-        Task { @MainActor [weak self] in
-            do {
-                let record: FfiMonitorWatchRecord = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                    try core.createMonitor(req: req)
-                }
-                guard let self, self.core === core, self.selectedHostId == hid, self.hostSelectionEpoch == hostEpoch else { return }
-                self.upsertMonitorRecord(record)
-                self.hapticSuccess()
-                self.showToast("Monitor active")
-            } catch {
-                guard let self, self.core === core, self.selectedHostId == hid, self.hostSelectionEpoch == hostEpoch else { return }
-                self.lastError = OrbitErrorFormatter.humanize(error)
-            }
-        }
-    }
-
     public func stopMonitor(monitorId: String) {
         guard let core, let hid = selectedHostId else { return }
         let hostEpoch = hostSelectionEpoch
@@ -350,123 +224,7 @@ extension OrbitIosStore {
 
     // MARK: - 4. Triggers (Conditional Timers)
 
-    public func createConditionalTrigger(
-        durationSeconds: UInt64,
-        prompt: String,
-        condition: TimerCondition
-    ) {
-        guard let core, let hid = selectedHostId else { return }
-        let targetAgentId = selectedAgentId
-            ?? selectedHostDetail?.agents.first(where: { $0.archivedAtRfc3339 == nil })?.agentId
-            ?? ""
-        guard !targetAgentId.isEmpty else {
-            showToast("Start or select a session first")
-            return
-        }
-        let cleanPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        let hostEpoch = hostSelectionEpoch
-        Task { @MainActor [weak self] in
-            do {
-                let record: FfiConditionalTimerRecord = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                    try core.createTimer(
-                        hostId: hid,
-                        agentId: targetAgentId,
-                        durationSeconds: durationSeconds,
-                        prompt: cleanPrompt,
-                        condition: condition
-                    )
-                }
-                guard let self, self.core === core, self.selectedHostId == hid, self.hostSelectionEpoch == hostEpoch else { return }
-                self.upsertTimerRecord(record)
-                self.hapticSuccess()
-                self.showToast("Trigger armed")
-            } catch {
-                guard let self, self.core === core, self.selectedHostId == hid, self.hostSelectionEpoch == hostEpoch else { return }
-                self.lastError = OrbitErrorFormatter.humanize(error)
-            }
-        }
-    }
-
-    public func fireConditionalTriggerNow(timerId: String) {
-        guard let core, let hid = selectedHostId else { return }
-        let hostEpoch = hostSelectionEpoch
-        Task { @MainActor [weak self] in
-            do {
-                let updated: FfiConditionalTimerRecord = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                    try core.fireConditionalTimerNow(hostId: hid, timerId: timerId)
-                }
-                guard let self, self.core === core, self.selectedHostId == hid, self.hostSelectionEpoch == hostEpoch else { return }
-                self.upsertTimerRecord(updated)
-                self.hapticMedium()
-            } catch {
-                guard let self, self.core === core, self.selectedHostId == hid, self.hostSelectionEpoch == hostEpoch else { return }
-                self.lastError = OrbitErrorFormatter.humanize(error)
-            }
-        }
-    }
-
-    public func cancelConditionalTrigger(timerId: String) {
-        guard let core, let hid = selectedHostId else { return }
-        let hostEpoch = hostSelectionEpoch
-        Task { @MainActor [weak self] in
-            do {
-                let updated: FfiConditionalTimerRecord = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                    try core.cancelConditionalTimer(hostId: hid, timerId: timerId)
-                }
-                guard let self, self.core === core, self.selectedHostId == hid, self.hostSelectionEpoch == hostEpoch else { return }
-                self.upsertTimerRecord(updated)
-                self.hapticLight()
-            } catch {
-                guard let self, self.core === core, self.selectedHostId == hid, self.hostSelectionEpoch == hostEpoch else { return }
-                self.lastError = OrbitErrorFormatter.humanize(error)
-            }
-        }
-    }
-
-    private func upsertTimerRecord(_ record: FfiConditionalTimerRecord) {
-        if let idx = conditionalTimers.firstIndex(where: { $0.timerId == record.timerId }) {
-            conditionalTimers[idx] = record
-        } else {
-            conditionalTimers.insert(record, at: 0)
-        }
-    }
-
     // MARK: - 5. Workflows (DAG / Multi-Step)
-
-    public func startDagWorkflow(
-        name: String,
-        cwd: String,
-        steps: [DagStepSpec],
-        defaultProvider: FfiProviderKind,
-        defaultMode: FfiSessionMode,
-        maxConcurrency: UInt32? = 2
-    ) {
-        guard let core, let hid = selectedHostId else { return }
-        let req = StartDagWorkflowRequest(
-            hostId: hid,
-            name: name.trimmingCharacters(in: .whitespacesAndNewlines),
-            cwd: cwd,
-            steps: steps,
-            defaultProvider: defaultProvider.coreProviderKind,
-            defaultMode: defaultMode.coreSessionMode,
-            maxConcurrency: maxConcurrency
-        )
-        let hostEpoch = hostSelectionEpoch
-        Task { @MainActor [weak self] in
-            do {
-                let record: FfiWorkflowRunRecord = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                    try core.startWorkflow(req: req)
-                }
-                guard let self, self.core === core, self.selectedHostId == hid, self.hostSelectionEpoch == hostEpoch else { return }
-                self.upsertWorkflowRecord(record)
-                self.hapticSuccess()
-                self.showToast("Workflow started")
-            } catch {
-                guard let self, self.core === core, self.selectedHostId == hid, self.hostSelectionEpoch == hostEpoch else { return }
-                self.lastError = OrbitErrorFormatter.humanize(error)
-            }
-        }
-    }
 
     public func cancelWorkflow(runId: String) {
         guard let core, let hid = selectedHostId else { return }
@@ -496,62 +254,4 @@ extension OrbitIosStore {
 
     // MARK: - 6. Hooks (Permission Rules & Guardian Policy)
 
-    public func upsertHookPermissionRule(_ input: UpsertPermissionRuleInput) {
-        guard let core, let hid = selectedHostId else { return }
-        let hostEpoch = hostSelectionEpoch
-        Task { @MainActor [weak self] in
-            do {
-                let saved: PermissionRuleRecord = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                    try core.upsertPermissionRule(hostId: hid, rule: input)
-                }
-                guard let self, self.core === core, self.selectedHostId == hid, self.hostSelectionEpoch == hostEpoch else { return }
-                if let idx = self.permissionRules.firstIndex(where: { $0.id == saved.id }) {
-                    self.permissionRules[idx] = saved
-                } else {
-                    self.permissionRules.insert(saved, at: 0)
-                }
-                self.hapticSuccess()
-                self.showToast("Rule saved")
-            } catch {
-                guard let self, self.core === core, self.selectedHostId == hid, self.hostSelectionEpoch == hostEpoch else { return }
-                self.lastError = OrbitErrorFormatter.humanize(error)
-            }
-        }
-    }
-
-    public func deleteHookPermissionRule(ruleId: String) {
-        guard let core, let hid = selectedHostId else { return }
-        let hostEpoch = hostSelectionEpoch
-        Task { @MainActor [weak self] in
-            do {
-                _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                    try core.deletePermissionRule(hostId: hid, ruleId: ruleId)
-                }
-                guard let self, self.core === core, self.selectedHostId == hid, self.hostSelectionEpoch == hostEpoch else { return }
-                self.permissionRules.removeAll(where: { $0.id == ruleId })
-                self.hapticMedium()
-            } catch {
-                guard let self, self.core === core, self.selectedHostId == hid, self.hostSelectionEpoch == hostEpoch else { return }
-                self.lastError = OrbitErrorFormatter.humanize(error)
-            }
-        }
-    }
-
-    public func updateGuardianPolicy(_ config: GuardianPolicyConfig) {
-        guard let core, let hid = selectedHostId else { return }
-        let hostEpoch = hostSelectionEpoch
-        Task { @MainActor [weak self] in
-            do {
-                let snap: GuardianConfigSnapshotView = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
-                    try core.updateGuardianConfig(hostId: hid, config: config)
-                }
-                guard let self, self.core === core, self.selectedHostId == hid, self.hostSelectionEpoch == hostEpoch else { return }
-                self.guardianConfigSnapshot = snap
-                self.hapticLight()
-            } catch {
-                guard let self, self.core === core, self.selectedHostId == hid, self.hostSelectionEpoch == hostEpoch else { return }
-                self.lastError = OrbitErrorFormatter.humanize(error)
-            }
-        }
-    }
 }

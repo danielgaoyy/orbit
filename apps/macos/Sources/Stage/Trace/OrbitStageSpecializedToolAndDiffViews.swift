@@ -75,12 +75,16 @@ extension OrbitMacStepItemRow {
                                     in: palette
                                 )
                             )
-                            .fixedSize()
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .layoutPriority(1)
 
                         if let scheduleSummary, !scheduleSummary.isEmpty {
                             Text(scheduleSummary)
                                 .font(.system(size: 13, weight: .medium, design: .monospaced))
                                 .foregroundStyle(OrbitStageTraceHierarchy.stepTargetForeground(isHovered: isRowHovered, isError: isError, in: palette))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 1.5)
                                 .background(palette.subtleFill, in: Capsule())
@@ -101,6 +105,7 @@ extension OrbitMacStepItemRow {
                                 isHovered: isRowHovered,
                                 size: 10
                             )
+                            .layoutPriority(2)
                         }
                     }
                     .frame(minHeight: 24)
@@ -351,7 +356,9 @@ extension OrbitMacStepItemRow {
                                     in: palette
                                 )
                             )
-                            .fixedSize()
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .layoutPriority(1)
 
                         highlightedInlineLabel(
                             recipientLabel,
@@ -364,12 +371,14 @@ extension OrbitMacStepItemRow {
                             )
                         )
                         .lineLimit(1)
+                        .truncationMode(.tail)
 
                         if !open, let msg = parsed.message, !msg.isEmpty {
                             Text(msg.replacingOccurrences(of: "\n", with: " "))
                                 .font(.system(size: 13))
                                 .foregroundStyle(OrbitStageTraceHierarchy.stepMetaForeground(in: palette))
                                 .lineLimit(1)
+                                .truncationMode(.tail)
                         }
 
                         if hasMessage {
@@ -379,6 +388,7 @@ extension OrbitMacStepItemRow {
                                 isHovered: isRowHovered,
                                 size: 10
                             )
+                            .layoutPriority(2)
                         }
                     }
                     .frame(minHeight: 24)

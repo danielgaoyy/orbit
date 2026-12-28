@@ -229,6 +229,8 @@ const MOCK_TAURI_INIT_SCRIPT = `(() => {
           return "orbit://pair/smoke-fixture";
         case "render_qr_svg":
           return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><path d="M1 1h3v3H1z"/></svg>';
+        case "suggest_workspace_verify_command":
+          return null;
         case "list_external_editors":
         case "list_external_mcp_servers":
         case "list_acp_agents":

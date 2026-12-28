@@ -414,14 +414,6 @@ impl OrbitStore {
         tx.commit()?;
         Ok(item)
     }
-    pub fn clear_queued_prompts(&self, agent_id: &str) -> Result<usize, StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        let affected = conn.execute(
-            "DELETE FROM agent_queued_prompts WHERE agent_id = ?1",
-            params![agent_id],
-        )?;
-        Ok(affected)
-    }
     pub fn reorder_queued_prompts(
         &self,
         agent_id: &str,
@@ -917,14 +909,6 @@ impl OrbitStore {
         )?;
         Ok(())
     }
-    /// Legacy alias preserved for callers/tests expecting `mark_pending_prompt_dispatch_sent`.
-    pub fn mark_pending_prompt_dispatch_sent(
-        &self,
-        agent_id: &str,
-        message_id: &str,
-    ) -> Result<(), StoreError> {
-        self.mark_pending_prompt_dispatch_delivered(agent_id, message_id)
-    }
     /// Promotes any unverified `pending_prompt_dispatches` row matching `(agent_id, turn_id)` to
     /// `'delivered'` once the live driver emits an event referencing `turn_id` (receiver-side
     /// receipt promotion, R8-01).
@@ -1005,21 +989,6 @@ impl OrbitStore {
         )?;
         Ok(rows > 0)
     }
-    /// Removes an unsent `'prepared'` / legacy `'pending'` prompt dispatch intent when delivery
-    /// was aborted BEFORE sending to the driver. Never deletes a `'delivered'` / `'sent'` row.
-    pub fn delete_pending_prompt_dispatch(
-        &self,
-        agent_id: &str,
-        message_id: &str,
-    ) -> Result<(), StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        conn.execute(
-            "DELETE FROM pending_prompt_dispatches
-             WHERE agent_id = ?1 AND message_id = ?2 AND state IN ('prepared', 'pending')",
-            params![agent_id, message_id],
-        )?;
-        Ok(())
-    }
     /// Returns true if an unfinalized `'pending'` dispatch intent exists for `(agent_id, message_id)`.
     pub fn has_pending_prompt_dispatch(
         &self,
@@ -1047,161 +1016,6 @@ impl OrbitStore {
             )
             .optional()?;
         Ok(found.is_some())
-    }
-    /// Phase C of two-phase recoverable prompt dispatch (R5-03 / R5-07): atomically deletes the
-    /// queued prompt (when `delete_queue_item` is true), inserts `UserPrompt` + FTS5 + turn
-    /// checkpoint + `agents` cursor updates, and clears `pending_prompt_dispatches` in ONE SQLite
-    /// transaction. If `tx.commit()` fails, SQLite rolls back completely with 0 visible timeline
-    /// or FTS5 mutations while preserving `pending_prompt_dispatches` for idempotent recovery.
-    pub fn finalize_prompt_dispatch_atomic(
-        &self,
-        req: ProtectiveQueueCommitRequest<'_>,
-        delete_queue_item: bool,
-    ) -> Result<ProtectiveQueueCommitOutcome, StoreError> {
-        let ProtectiveQueueCommitRequest {
-            agent_id,
-            queue_id,
-            turn_id,
-            message_id,
-            visible_text,
-            badges,
-            tree_oid,
-        } = req;
-        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-
-        let mut duplicate_prompt = false;
-        if !message_id.trim().is_empty() {
-            let mut dup_stmt = tx.prepare(
-                "SELECT payload_json
-                 FROM timeline_events
-                 WHERE agent_id = ?1
-                   AND event_type = 'user_prompt'",
-            )?;
-            let mut rows = dup_stmt.query(params![agent_id])?;
-            while let Some(row) = rows.next()? {
-                let payload_str: String = row.get(0)?;
-                if let Ok(TimelinePayload::UserPrompt {
-                    message_id: existing_id,
-                    ..
-                }) = serde_json::from_str::<TimelinePayload>(&payload_str)
-                    && existing_id == message_id
-                {
-                    duplicate_prompt = true;
-                    break;
-                }
-            }
-        }
-
-        if delete_queue_item && !queue_id.trim().is_empty() {
-            let item_exists: Option<String> = tx
-                .query_row(
-                    "SELECT queue_id FROM agent_queued_prompts WHERE agent_id = ?1 AND queue_id = ?2",
-                    params![agent_id, queue_id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if item_exists.is_none() && !duplicate_prompt {
-                tx.execute(
-                    "DELETE FROM pending_prompt_dispatches WHERE agent_id = ?1 AND message_id = ?2",
-                    params![agent_id, message_id],
-                )?;
-                tx.commit()?;
-                return Ok(ProtectiveQueueCommitOutcome::QueueItemMissing);
-            }
-            if item_exists.is_some() {
-                tx.execute(
-                    "DELETE FROM agent_queued_prompts WHERE agent_id = ?1 AND queue_id = ?2",
-                    params![agent_id, queue_id],
-                )?;
-            }
-        }
-
-        let now = Utc::now();
-        let now_str = now.to_rfc3339();
-        let none_attention = serde_json::to_string(&orbit_protocol::AttentionState::None)?
-            .trim_matches('"')
-            .to_string();
-
-        if duplicate_prompt {
-            tx.execute(
-                "UPDATE agents
-                 SET attention_state = ?1, last_activity_at = ?2, updated_at = ?2
-                 WHERE agent_id = ?3",
-                params![none_attention, now_str, agent_id],
-            )?;
-            tx.execute(
-                "DELETE FROM pending_prompt_dispatches WHERE agent_id = ?1 AND message_id = ?2",
-                params![agent_id, message_id],
-            )?;
-            tx.commit()?;
-            return Ok(ProtectiveQueueCommitOutcome::DuplicatePrompt);
-        }
-
-        let payload = TimelinePayload::UserPrompt {
-            message_id: message_id.to_string(),
-            text: visible_text.to_string(),
-            badges,
-        };
-        let payload_json = serde_json::to_string(&payload)?;
-        {
-            let mut ins_stmt = tx.prepare_cached(
-                "INSERT INTO timeline_events (epoch, agent_id, turn_id, timestamp, payload_json, event_type, coalesce_key)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            )?;
-            ins_stmt.execute(params![
-                1u32,
-                agent_id,
-                Some(turn_id),
-                now_str,
-                payload_json,
-                "user_prompt",
-                None::<&str>
-            ])?;
-        }
-        let seq = tx.last_insert_rowid() as u64;
-        search::sync_daemon_fts_insert(&tx, seq as i64, agent_id, &payload)?;
-
-        if let Some(oid) = tree_oid {
-            let prompt_seq_i64 = i64::try_from(seq)
-                .map_err(|_| StoreError::InvalidArgument("prompt_seq exceeds i64".into()))?;
-            tx.execute(
-                "INSERT INTO turn_checkpoints (agent_id, prompt_seq, turn_id, tree_oid, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(agent_id, prompt_seq) DO UPDATE SET
-                    turn_id = excluded.turn_id,
-                    tree_oid = excluded.tree_oid,
-                    created_at = excluded.created_at",
-                params![agent_id, prompt_seq_i64, Some(turn_id), oid, now_str],
-            )?;
-        }
-
-        tx.execute(
-            "UPDATE agents
-             SET latest_seq = ?1,
-                 read_seq = CASE WHEN read_seq < ?1 THEN ?1 ELSE read_seq END,
-                 attention_state = ?2,
-                 last_activity_at = ?3,
-                 updated_at = ?3
-             WHERE agent_id = ?4",
-            params![seq as i64, none_attention, now_str, agent_id],
-        )?;
-
-        tx.execute(
-            "DELETE FROM pending_prompt_dispatches WHERE agent_id = ?1 AND message_id = ?2",
-            params![agent_id, message_id],
-        )?;
-
-        let ev = TimelineEvent {
-            seq,
-            epoch: 1,
-            agent_id: agent_id.to_string(),
-            turn_id: Some(turn_id.to_string()),
-            timestamp: now,
-            payload,
-        };
-        tx.commit()?;
-        Ok(ProtectiveQueueCommitOutcome::Committed(Box::new(ev)))
     }
     /// Phase C1 (R10-03 / R10-04): idempotently commits `UserPrompt` (with exact `turn_id`) +
     /// FTS5 + turn checkpoint + `agents` cursor updates WITHOUT deleting `agent_queued_prompts`,
@@ -1396,18 +1210,6 @@ impl OrbitStore {
                 created_at,
             ],
         )?;
-        Ok(())
-    }
-    /// Persists a driver-deferred prompt (`state = 'queued'`) if `TurnActivated` has not already
-    /// marked it `'activated'` (R15-01).
-    pub fn upsert_driver_deferred_prompt_if_not_activated(
-        &self,
-        item: &StoredDriverDeferredPrompt,
-    ) -> Result<(), StoreError> {
-        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        Self::upsert_driver_deferred_prompt_in_tx(&tx, item)?;
-        tx.commit()?;
         Ok(())
     }
     /// Lists all still-queued driver-deferred prompts (`state = 'queued'`) for `agent_id` in exact

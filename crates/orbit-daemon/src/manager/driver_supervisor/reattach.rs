@@ -1029,8 +1029,6 @@ impl AgentOrchestrator {
                     blocked_tid,
                     ConflictTurnFence {
                         shim_generation_id: pre_shim_gen.clone(),
-                        shim_instance_id: expected_inst_opt.unwrap_or("").to_string(),
-                        first_unresolved_conflict_seq: bf,
                         block_from_shim_seq: bf,
                     },
                 );
@@ -1060,14 +1058,10 @@ impl AgentOrchestrator {
                 conflict_blocked_turns
                     .entry(g.turn_id.clone())
                     .and_modify(|fence| {
-                        fence.first_unresolved_conflict_seq =
-                            fence.first_unresolved_conflict_seq.min(block_from);
                         fence.block_from_shim_seq = fence.block_from_shim_seq.min(block_from);
                     })
                     .or_insert(ConflictTurnFence {
                         shim_generation_id: pre_shim_gen.clone(),
-                        shim_instance_id: expected_inst_opt.unwrap_or("").to_string(),
-                        first_unresolved_conflict_seq: block_from,
                         block_from_shim_seq: block_from,
                     });
             }
@@ -1092,14 +1086,10 @@ impl AgentOrchestrator {
                 conflict_blocked_turns
                     .entry(g.turn_id.clone())
                     .and_modify(|fence| {
-                        fence.first_unresolved_conflict_seq =
-                            fence.first_unresolved_conflict_seq.min(first_c);
                         fence.block_from_shim_seq = fence.block_from_shim_seq.min(block_from);
                     })
                     .or_insert(ConflictTurnFence {
                         shim_generation_id: pre_shim_gen.clone(),
-                        shim_instance_id: expected_inst_opt.unwrap_or("").to_string(),
-                        first_unresolved_conflict_seq: first_c,
                         block_from_shim_seq: block_from,
                     });
             }

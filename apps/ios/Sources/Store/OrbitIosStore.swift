@@ -256,13 +256,8 @@ public final class OrbitIosStore: ObservableObject {
     @Published public var subagentInspectorTarget: OrbitSubagentInspectorTarget? = nil
     @Published public var inlineSubagentInspectorTarget: OrbitSubagentInspectorTarget? = nil
 
-    // Shared `@Observable` domain stores (`OrbitAppleKit` Strangler Fig Step 2).
-    // Owned alongside legacy `@Published` properties so iOS migrates incrementally with zero regressions
-    // while sharing identical persistence/scoping state machines with `apps/macos`.
+    // Shared `@Observable` domain store (`OrbitAppleKit`).
     public let sidePanelScopeStore = OrbitSidePanelScopeStore()
-    public let fleetStore = OrbitFleetStore()
-    public let stageStorePool = OrbitStageStorePool()
-    public let composerDomainStore = OrbitComposerDomainStore()
     public let timelineChangedSubject = PassthroughSubject<(hostId: String, agentId: String), Never>()
     public let hostChangedSubject = PassthroughSubject<String, Never>()
     @Published var pendingSheetDestinations: [OrbitSheetDestination] = []

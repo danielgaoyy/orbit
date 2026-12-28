@@ -103,33 +103,6 @@ extension OrbitIosStore {
         }
     }
 
-    public func startTerminalInSlot(
-        hostId: String? = nil,
-        cwd: String? = nil,
-        cols: UInt16,
-        rows: UInt16,
-        slot: UInt8
-    ) {
-        guard let core else { return }
-        let explicitHost = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedHost = (explicitHost?.isEmpty == false ? explicitHost : nil)
-            ?? selectedHostId?.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let hid = resolvedHost, !hid.isEmpty,
-              let resolvedCwd = resolveHostCwd(hostId: hostId, cwd: cwd)
-        else { return }
-        Task {
-            await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
-                core.startTerminalSlot(
-                    hostId: hid,
-                    cwd: resolvedCwd,
-                    cols: cols,
-                    rows: rows,
-                    slot: slot
-                )
-            }
-        }
-    }
-
     public func fetchTerminalScreenDelta(
         hostId: String? = nil,
         slot: UInt8,
@@ -208,15 +181,6 @@ extension OrbitIosStore {
     ) async -> OrbitScopedOutcome<FfiUsageInsightsSnapshot> {
         await runScopedCoreRpc(hostId: hostId) { core, hid in
             try core.getUsageInsights(hostId: hid, days: days)
-        }
-    }
-
-    public func fetchControlOperationStatus(
-        hostId: String? = nil,
-        opId: String
-    ) async -> OrbitScopedOutcome<FfiControlOperationStatus> {
-        await runScopedCoreRpc(hostId: hostId) { core, hid in
-            try core.getControlOperationStatus(hostId: hid, opId: opId)
         }
     }
 

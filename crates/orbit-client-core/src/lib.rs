@@ -9,6 +9,7 @@
 
 #![cfg_attr(not(feature = "app-core"), allow(dead_code))]
 
+pub mod accounts_projection;
 #[cfg(feature = "app-core")]
 pub mod app_core;
 pub mod catalog;
@@ -20,6 +21,7 @@ pub mod contract;
 pub mod desktop_ops;
 #[cfg(feature = "diagram-renderer")]
 pub mod diagram;
+pub mod safety;
 #[cfg(not(feature = "diagram-renderer"))]
 pub mod diagram {
     use serde::{Deserialize, Serialize};
@@ -119,6 +121,7 @@ pub mod diagram {
     }
 }
 pub mod export;
+pub mod links;
 #[cfg(feature = "native")]
 pub mod local_daemon;
 #[cfg(feature = "native")]
@@ -130,6 +133,7 @@ pub mod personal_agent;
 #[cfg(feature = "native")]
 pub mod relay_discovery;
 pub mod render;
+pub mod side_question;
 pub mod sidebar;
 pub mod stage;
 pub mod subagents;
@@ -138,6 +142,7 @@ pub mod term_relay;
 
 pub mod viewmodel;
 pub use viewmodel::{HostConnectionState, HostRouteMode, SavedHostProfile};
+pub mod workbench;
 
 #[cfg(feature = "native")]
 mod native;

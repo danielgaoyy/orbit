@@ -225,22 +225,6 @@ impl OrbitStore {
         Ok(status)
     }
 
-    pub fn list_audit_events(
-        &self,
-        limit: u32,
-        before_seq: Option<u64>,
-        category: Option<&str>,
-    ) -> Result<Vec<AuditEntry>, StoreError> {
-        let conn = self.read_conn()?;
-        let mut stmt=conn.prepare("SELECT * FROM security_audit_chain WHERE (?1 IS NULL OR seq < ?1) AND (?2 IS NULL OR category=?2) ORDER BY seq DESC LIMIT ?3")?;
-        Ok(stmt
-            .query_map(
-                params![before_seq, category, limit.min(1000)],
-                AuditEntry::from_row,
-            )?
-            .collect::<Result<_, _>>()?)
-    }
-
     pub fn list_audit_events_since(
         &self,
         limit: u32,

@@ -375,10 +375,6 @@ pub async fn run_daemon(config: DaemonConfig) -> anyhow::Result<()> {
     run_daemon_until_with_web(config, None, None, wait_daemon_shutdown_signal()).await
 }
 
-pub async fn run_daemon_with_web(config: DaemonConfig, web: Option<Router>) -> anyhow::Result<()> {
-    run_daemon_until_with_web(config, None, web, wait_daemon_shutdown_signal()).await
-}
-
 pub async fn run_daemon_until(
     config: DaemonConfig,
     exporter: Option<Arc<telemetry::Exporter>>,

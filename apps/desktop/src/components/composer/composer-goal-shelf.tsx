@@ -38,7 +38,6 @@ import {
   type SessionMode,
   orbitIpc,
 } from "@/lib/orbit-ipc";
-import { suggestVerifyCommandFromWorkspaceFiles } from "@/lib/slash-dialog-events";
 import { cn } from "@/lib/utils";
 import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
 import { selectDockGoalForAgent } from "@/state/selectors/session-selectors";
@@ -127,8 +126,7 @@ interface ComposerGoalShelfProps {
 }
 
 /**
- * Unified single-row 36px `ComposerStatusShelf` (exported as both `ComposerGoalShelf` and
- * `ComposerStatusShelf` for full backwards compatibility). Consolidates active `/goal` runs,
+ * Unified single-row 36px `ComposerGoalShelf`. Consolidates active `/goal` runs,
  * `/loop` session Heartbeat schedules, and armed `/monitor` ConditionalTimers into one
  * non-stacking accordion shelf docked above `OmniComposer`.
  */
@@ -150,8 +148,6 @@ export const ComposerGoalShelf = memo(function ComposerGoalShelf({
     />
   );
 });
-
-export const ComposerStatusShelf = ComposerGoalShelf;
 
 function SessionStatusShelf({
   scope,
@@ -306,18 +302,29 @@ function VisibleStatusShelf({
   const workspaceFiles = useOrbitSelector((s) =>
     agentCwd ? (s.workspaceFilesCache[`${hostId}::${agentCwd}`] ?? EMPTY_WORKSPACE_FILES) : EMPTY_WORKSPACE_FILES,
   );
+  const hasGoal = Boolean(goal);
+  const hasVerifyCommand = Boolean(goal?.verify_command);
+  const [suggestedVerifyCmd, setSuggestedVerifyCmd] = useState<string | null>(null);
   useEffect(() => {
-    if (open && goal && !goal.verify_command && isGoalControllable && agentCwd && workspaceFiles.length === 0) {
-      void orbitActions.ensureWorkspaceFiles(hostId, agentCwd);
+    if (!open || !hasGoal || hasVerifyCommand || !isGoalControllable || !agentCwd) {
+      setSuggestedVerifyCmd(null);
+      return;
     }
-  }, [agentCwd, goal, hostId, isGoalControllable, open, workspaceFiles.length]);
-  const suggestedVerifyCmd = useMemo(
-    () =>
-      goal && !goal.verify_command && isGoalControllable
-        ? suggestVerifyCommandFromWorkspaceFiles(workspaceFiles)
-        : null,
-    [goal, isGoalControllable, workspaceFiles],
-  );
+    let cancelled = false;
+    const loadSuggestion = async () => {
+      if (workspaceFiles.length === 0) {
+        await orbitActions.ensureWorkspaceFiles(hostId, agentCwd);
+      }
+      const suggested = await orbitIpc.suggestWorkspaceVerifyCommand(hostId, agentCwd).catch(() => null);
+      if (!cancelled) {
+        setSuggestedVerifyCmd(suggested);
+      }
+    };
+    void loadSuggestion();
+    return () => {
+      cancelled = true;
+    };
+  }, [agentCwd, hasGoal, hasVerifyCommand, hostId, isGoalControllable, open, workspaceFiles]);
   const primaryLoop = loops[0] ?? null;
   const primaryTimer = timers[0] ?? null;
   const showAutoModePill =

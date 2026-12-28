@@ -602,13 +602,6 @@ extension OrbitMacAppStore {
         }
     }
 
-    public func listRemoteDirectory(hostId: String, path: String?) async -> FfiDirectoryListing? {
-        guard let core = session?.core else { return nil }
-        return await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
-            try? core.listDirectoryConfirmed(hostId: hostId, path: path)
-        }
-    }
-
     public func setConversationPinned(hostId: String, agentId: String, pinned: Bool) {
         guard let core = session?.core else { return }
         Task { @MainActor [weak self] in
@@ -765,19 +758,6 @@ extension OrbitMacAppStore {
         }
         await refreshPersonalAgentBriefing(openIfDiscovered: false)
         syncDerivedActiveState()
-    }
-
-    public func refreshPendingPermissionsForAllOnlineHosts() async {
-        guard let core = session?.core else { return }
-        let onlineHostIds = fleet.hosts
-            .filter { $0.connectionState == .onlineDirect || $0.connectionState == .onlineRelay }
-            .map(\.hostId)
-        guard !onlineHostIds.isEmpty else { return }
-        await OrbitCoreExecutor.shared.run(lane: .utility) {
-            for hostId in onlineHostIds {
-                core.refreshPendingPermissions(hostId: hostId)
-            }
-        }
     }
 
     public enum LocalDaemonRestartOutcome: Equatable, Sendable {

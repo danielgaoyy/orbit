@@ -620,7 +620,8 @@ struct OrbitMacStepItemRow: View, Equatable {
                                     in: palette
                                 )
                             )
-                            .fixedSize()
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                             .layoutPriority(1)
 
                         if !step.target.isEmpty {
@@ -646,6 +647,7 @@ struct OrbitMacStepItemRow: View, Equatable {
                                 color: OrbitStageTraceHierarchy.stepMetaForeground(in: palette)
                             )
                             .lineLimit(1)
+                            .truncationMode(.tail)
                         }
 
                         if step.additions > 0 || step.deletions > 0 {
@@ -661,7 +663,7 @@ struct OrbitMacStepItemRow: View, Equatable {
                             }
                             .font(.system(size: 12, weight: .medium, design: .monospaced).monospacedDigit())
                             .fixedSize()
-                            .layoutPriority(1)
+                            .layoutPriority(2)
                         }
 
                         if step.kind == .shell, !step.isRunning, let exitCode = step.exitCode, exitCode != 0 {
@@ -669,7 +671,7 @@ struct OrbitMacStepItemRow: View, Equatable {
                                 .font(.system(size: 12, weight: .medium, design: .monospaced))
                                 .foregroundStyle(palette.danger)
                                 .fixedSize()
-                                .layoutPriority(1)
+                                .layoutPriority(2)
                         }
 
                         if step.hasExpandableDetail {
@@ -679,6 +681,7 @@ struct OrbitMacStepItemRow: View, Equatable {
                                 isHovered: isRowHovered,
                                 size: 10
                             )
+                            .layoutPriority(2)
                         }
                     }
                     .frame(minHeight: 24)
@@ -706,6 +709,8 @@ struct OrbitMacStepItemRow: View, Equatable {
                             )
                         )
                     }
+                    .fixedSize()
+                    .layoutPriority(2)
                 }
 
                 if let path = step.openPath, (canOpenFileRead || canOpenFileDiff) {
@@ -723,6 +728,8 @@ struct OrbitMacStepItemRow: View, Equatable {
                             .foregroundStyle(palette.fgMuted)
                     }
                     .buttonStyle(.plain)
+                    .fixedSize()
+                    .layoutPriority(2)
                     .help(
                         isImageOpenPath
                             ? OrbitL10n.fmt("Preview %@", OrbitPathLogic.basename(path))
@@ -739,6 +746,8 @@ struct OrbitMacStepItemRow: View, Equatable {
                             .foregroundStyle(palette.fgMuted)
                     }
                     .buttonStyle(.plain)
+                    .fixedSize()
+                    .layoutPriority(2)
                     .help(OrbitL10n.tr("stage.openSubagentDetails", defaultValue: "Open subagent details"))
                 }
             }

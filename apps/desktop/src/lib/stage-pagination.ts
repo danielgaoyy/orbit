@@ -27,22 +27,6 @@ export type StageDeltaWithWindow = AgentStageDeltaView & {
   oldest_loaded_seq?: number;
 };
 
-export interface StageTurnPaginationIpc {
-  getAgentStageDelta: (
-    hostId: string,
-    agentId: string,
-    sinceRevision: number,
-    sinceAuxRevision?: number | null,
-    tailTurnLimit?: number | null,
-  ) => Promise<StageDeltaWithWindow>;
-  getAgentStageTurnsSlice?: (
-    hostId: string,
-    agentId: string,
-    startTurnIndex: number,
-    count: number,
-  ) => Promise<StageTurnView[]>;
-}
-
 export interface MergedStageTurnsWindow {
   turns: StageTurnView[];
   window_start_turn_index: number;

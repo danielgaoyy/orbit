@@ -185,13 +185,6 @@ fn default_reconnect_true() -> bool {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PreviewRewindAgentRequest {
-    pub host_id: String,
-    pub agent_id: String,
-    pub to_seq: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RewindPreviewFileView {
     pub path: String,
     pub action: String,

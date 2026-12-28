@@ -24,28 +24,6 @@ extension FfiProviderKind {
     }
 }
 
-extension ProviderKind {
-    public var ffiProviderKind: FfiProviderKind {
-        switch self {
-        case .antigravity: return .antigravity
-        case .codex: return .codex
-        case .claudeCode: return .claudeCode
-        case .openCode: return .openCode
-        case .geminiCli: return .geminiCli
-        case .cursorAgent: return .cursorAgent
-        case .copilot: return .copilot
-        case .goose: return .goose
-        case .pi: return .pi
-        case .kimi: return .kimi
-        case .cline: return .cline
-        case .mistralVibe: return .mistralVibe
-        case .augment: return .augment
-        case .dsh: return .dsh
-        case .acp: return .acp
-        }
-    }
-}
-
 extension FfiSessionMode {
     public var coreSessionMode: SessionMode {
         switch self {
@@ -55,20 +33,6 @@ extension FfiSessionMode {
         case .acceptEdits: return .acceptEdits
         case .fullAccess: return .fullAccess
         case let .custom(name): return .custom(name)
-        }
-    }
-}
-
-extension FfiReasoningEffort {
-    public var coreReasoningEffort: ReasoningEffort {
-        switch self {
-        case .off: return .off
-        case .low: return .low
-        case .medium: return .medium
-        case .high: return .high
-        case .xhigh: return .xhigh
-        case .max: return .max
-        case .ultra: return .ultra
         }
     }
 }

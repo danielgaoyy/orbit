@@ -12,8 +12,6 @@ import uniffi.orbit_ffi_uniffi.FfiConnectionState
 import uniffi.orbit_ffi_uniffi.FfiHostCard
 import uniffi.orbit_ffi_uniffi.FfiPendingPlanApproval
 import uniffi.orbit_ffi_uniffi.FfiProviderKind
-import uniffi.orbit_ffi_uniffi.FfiPushPreferences
-import uniffi.orbit_ffi_uniffi.FfiReasoningEffort
 import uniffi.orbit_ffi_uniffi.FfiRewindAgentResult
 import uniffi.orbit_ffi_uniffi.FfiRewindPreview
 import uniffi.orbit_ffi_uniffi.FfiSessionMode
@@ -26,8 +24,6 @@ import uniffi.orbit_ffi_uniffi.GuardianRiskLevel
 import uniffi.orbit_ffi_uniffi.GuardianDecision
 import uniffi.orbit_ffi_uniffi.PlanApprovalAction
 import uniffi.orbit_ffi_uniffi.ProviderKind
-import uniffi.orbit_ffi_uniffi.PushPreferences
-import uniffi.orbit_ffi_uniffi.ReasoningEffort
 import uniffi.orbit_ffi_uniffi.SessionMode
 
 /**
@@ -512,19 +508,6 @@ suspend fun OrbitAndroidStore.loadOlderStagePrependParity(
     }
 }
 
-/** Convenience parity alias for windowed turn slice retrieval (`H-10`). */
-suspend fun OrbitAndroidStore.agentStageTurnsSliceParity(
-    hostId: String,
-    agentId: String,
-    startTurnIndex: UInt,
-    count: UInt,
-): List<FfiStageTurn> = fetchStageTurnsSlice(
-    hostId = hostId,
-    agentId = agentId,
-    startTurnIndex = startTurnIndex,
-    count = count,
-)
-
 /** Convenience parity alias for host-scoped rewind file preview (`H-15`). */
 suspend fun OrbitAndroidStore.previewRewindAgentParity(
     hostId: String? = null,
@@ -888,29 +871,4 @@ object OrbitFfiTypeBridge {
         FfiSessionMode.FullAccess -> SessionMode.FullAccess
         is FfiSessionMode.Custom -> SessionMode.Custom(mode.name)
     }
-
-    fun toReasoningEffort(effort: FfiReasoningEffort): ReasoningEffort = when (effort) {
-        FfiReasoningEffort.OFF -> ReasoningEffort.OFF
-        FfiReasoningEffort.LOW -> ReasoningEffort.LOW
-        FfiReasoningEffort.MEDIUM -> ReasoningEffort.MEDIUM
-        FfiReasoningEffort.HIGH -> ReasoningEffort.HIGH
-        FfiReasoningEffort.XHIGH -> ReasoningEffort.XHIGH
-        FfiReasoningEffort.MAX -> ReasoningEffort.MAX
-        FfiReasoningEffort.ULTRA -> ReasoningEffort.ULTRA
-    }
-
-    fun toPushPreferences(ffi: FfiPushPreferences): PushPreferences = PushPreferences(
-        enabled = ffi.enabled,
-        notifyPermissionRequired = ffi.notifyPermissionRequired,
-        notifyTurnCompleted = ffi.notifyTurnCompleted,
-        notifyAgentError = ffi.notifyAgentError,
-        notifyGoalFinished = ffi.notifyGoalFinished,
-        notifyTimerFired = ffi.notifyTimerFired,
-        includeMessagePreview = ffi.includeMessagePreview,
-        quietHoursEnabled = ffi.quietHoursEnabled,
-        quietStartHour = ffi.quietStartHour,
-        quietEndHour = ffi.quietEndHour,
-        pushGatewayUrl = ffi.pushGatewayUrl,
-        hasGatewayAuthToken = ffi.hasGatewayAuthToken,
-    )
 }

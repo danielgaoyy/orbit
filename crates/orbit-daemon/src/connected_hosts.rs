@@ -257,24 +257,6 @@ impl ConnectedHostsManager {
             .await
     }
 
-    pub async fn add_from_pairing_uri_scoped(
-        self: &Arc<Self>,
-        mesh_id: &str,
-        label: Option<String>,
-        pairing_uri: &str,
-    ) -> anyhow::Result<ConnectedHostSummary> {
-        self.add_from_pairing_uri_with_transport_scoped(
-            mesh_id,
-            label,
-            pairing_uri,
-            None,
-            None,
-            None,
-            None,
-        )
-        .await
-    }
-
     pub async fn add_from_pairing_uri_with_transport(
         self: &Arc<Self>,
         label: Option<String>,
@@ -478,16 +460,6 @@ impl ConnectedHostsManager {
             .status_updates_tx
             .send((row.mesh_id.clone(), summary.clone()));
         Ok(summary)
-    }
-
-    pub async fn remove_registration(
-        &self,
-        registration_id: &str,
-    ) -> anyhow::Result<Option<String>> {
-        Ok(self
-            .remove_registration_scoped(None, registration_id)
-            .await?
-            .and_then(|(_, host_id)| host_id))
     }
 
     pub async fn remove_registration_scoped(
@@ -796,13 +768,6 @@ impl ConnectedHostsManager {
 
         let summaries = self.list_summaries_for_mesh(&effective_mesh_id).await;
         Ok((summaries, removed_reg_ids, cleanup_report))
-    }
-
-    pub async fn is_host_registered(&self, host_id: &str) -> bool {
-        let Ok(mesh_id) = self.resolve_effective_mesh_id(None) else {
-            return false;
-        };
-        self.is_host_registered_in_mesh(&mesh_id, host_id).await
     }
 
     pub async fn is_host_registered_in_mesh(&self, mesh_id: &str, host_id: &str) -> bool {

@@ -123,6 +123,9 @@ fn uniffi_mobile_core_stage_project_and_lifecycle_roundtrip() {
 
     let v2_cmds = core.query_slash_commands(FfiCommandCatalogQuery {
         host_id: Some("host_1".into()),
+        cwd: Some("/Users/jess/Code/orbit".into()),
+        agent_id: Some("ag_1".into()),
+        acp_agent_id: None,
         query: String::new(),
         platform: FfiClientPlatform::Ios,
         is_draft_session: false,
@@ -146,6 +149,8 @@ fn uniffi_mobile_core_stage_project_and_lifecycle_roundtrip() {
     let v2_plan = core.resolve_slash_input(FfiResolveSlashInputRequest {
         host_id: Some("host_1".into()),
         cwd: Some("/Users/jess/Code/orbit".into()),
+        agent_id: Some("ag_1".into()),
+        acp_agent_id: None,
         raw_text: "/loop 30s check ci".into(),
         contexts: Vec::new(),
         quotes: Vec::new(),
@@ -158,6 +163,8 @@ fn uniffi_mobile_core_stage_project_and_lifecycle_roundtrip() {
         fast_mode_enabled: false,
         supports_command_kernel_v2: true,
         managed_skills: Vec::new(),
+        mcp_prompts: Vec::new(),
+        provider_commands: Vec::new(),
     });
     assert_eq!(v2_plan.kind, "loop_action");
     assert_eq!(v2_plan.cron_expr.as_deref(), Some("@every 30s"));
@@ -437,12 +444,16 @@ fn ffi_agent_card_is_personal_router_matches_core_canonical_classifier() {
             fast_mode: false,
             mode: SessionMode::Default,
             status: orbit_protocol::AgentStatus::Idle,
+            session_tier: orbit_protocol::SessionTier::Conversation,
             activity_state: orbit_protocol::AgentActivityState::Idle,
             foreground_phase: None,
             status_label: "Idle".into(),
             is_running: false,
             is_foreground_running: false,
             is_background_waiting: false,
+            is_timer_waiting: false,
+            is_async_work_running: false,
+            is_session_in_flight: false,
             supports_fast_mode: false,
             has_background_tasks: false,
             has_armed_timers: false,
@@ -838,6 +849,7 @@ fn stage_turn_ffi_compaction_and_on_memory_pressure_contract() {
         is_compaction_command: false,
         folded_steps: vec![step.clone()],
         work_counts: TurnWorkCountsView::default(),
+        work_summary_clauses: Vec::new(),
         work_summary_label: "Thought for 1s".into(),
         work_summary_live_label: String::new(),
         work_summary_live_detail: None,
@@ -856,6 +868,7 @@ fn stage_turn_ffi_compaction_and_on_memory_pressure_contract() {
                 items: vec![step],
                 summary: WorkSummaryResultView {
                     counts: TurnWorkCountsView::default(),
+                    clauses: Vec::new(),
                     label: "Thought for 1s".into(),
                     live_label: String::new(),
                     live_detail: None,
@@ -935,4 +948,512 @@ fn stage_turn_ffi_compaction_and_on_memory_pressure_contract() {
     // 5. Wave-2: `try_run_mobile_rpc_static` executes without spawning per-call OS threads.
     let static_res = core.inner.try_run_mobile_rpc_static(async { 1234u64 });
     assert_eq!(static_res, Ok(1234));
+}
+
+#[test]
+fn wave0_uniffi_bridge_parity_command_kernel_timer_and_verify_suggestion() {
+    // 1. CommandCatalogQuery & ResolveSlashInputRequest forward all Wave-0 scope & runtime fields.
+    let ffi_query = FfiCommandCatalogQuery {
+        host_id: Some("h1".into()),
+        cwd: Some("/work/repo".into()),
+        agent_id: Some("ag_42".into()),
+        acp_agent_id: Some("acp_1".into()),
+        query: "deploy".into(),
+        platform: FfiClientPlatform::Desktop,
+        is_draft_session: false,
+        provider: Some(FfiProviderKind::Acp),
+        model: Some("model-x".into()),
+        active_mode: Some(FfiSessionMode::Auto),
+        fast_mode_enabled: true,
+        has_active_goal: true,
+        active_loop_count: 2,
+        supports_command_kernel_v2: true,
+        managed_skills: Vec::new(),
+        mcp_prompts: vec![FfiRuntimeMcpPromptInput {
+            server_name: "github".into(),
+            prompt_name: "deploy".into(),
+            description: "Deploy workflow".into(),
+            argument_hint: Some("<env>".into()),
+        }],
+        provider_commands: vec![FfiRuntimeProviderCommandInput {
+            name: "deploy-now".into(),
+            description: "Runtime deploy".into(),
+            argument_hint: None,
+        }],
+    };
+    let core_query: orbit_client_core::composer::CommandCatalogQuery = ffi_query.into();
+    assert_eq!(core_query.cwd.as_deref(), Some("/work/repo"));
+    assert_eq!(core_query.agent_id.as_deref(), Some("ag_42"));
+    assert_eq!(core_query.acp_agent_id.as_deref(), Some("acp_1"));
+    assert_eq!(core_query.mcp_prompts.len(), 1);
+    assert_eq!(core_query.provider_commands.len(), 1);
+
+    let ffi_resolve = FfiResolveSlashInputRequest {
+        host_id: Some("h1".into()),
+        cwd: Some("/work/repo".into()),
+        agent_id: Some("ag_42".into()),
+        acp_agent_id: Some("acp_1".into()),
+        raw_text: "/mcp:github:deploy prod".into(),
+        contexts: Vec::new(),
+        quotes: Vec::new(),
+        pastes: Vec::new(),
+        platform: FfiClientPlatform::Ios,
+        is_draft_session: false,
+        is_from_human: true,
+        provider: Some(FfiProviderKind::Acp),
+        active_mode: None,
+        fast_mode_enabled: false,
+        supports_command_kernel_v2: true,
+        managed_skills: Vec::new(),
+        mcp_prompts: vec![FfiRuntimeMcpPromptInput {
+            server_name: "github".into(),
+            prompt_name: "deploy".into(),
+            description: "Deploy workflow".into(),
+            argument_hint: Some("<env>".into()),
+        }],
+        provider_commands: vec![FfiRuntimeProviderCommandInput {
+            name: "status".into(),
+            description: "Status".into(),
+            argument_hint: None,
+        }],
+    };
+    let core_resolve: orbit_client_core::composer::ResolveSlashInputRequest = ffi_resolve.into();
+    assert_eq!(core_resolve.agent_id.as_deref(), Some("ag_42"));
+    assert_eq!(core_resolve.acp_agent_id.as_deref(), Some("acp_1"));
+    assert_eq!(core_resolve.mcp_prompts.len(), 1);
+    assert_eq!(core_resolve.provider_commands.len(), 1);
+
+    // 2. SessionBackgroundTaskKind::Timer stays distinct from Wakeup across UniFFI.
+    let timer_kind: FfiSessionBackgroundTaskKind =
+        orbit_client_core::stage::SessionBackgroundTaskKind::Timer.into();
+    assert_eq!(timer_kind, FfiSessionBackgroundTaskKind::Timer);
+    let wakeup_kind: FfiSessionBackgroundTaskKind =
+        orbit_client_core::stage::SessionBackgroundTaskKind::Wakeup.into();
+    assert_eq!(wakeup_kind, FfiSessionBackgroundTaskKind::Wakeup);
+
+    // 3. SidebarWorkspaceGroupView::awaiting_count is preserved across UniFFI.
+    let ws_view = orbit_client_core::sidebar::SidebarWorkspaceGroupView {
+        workspace_id: "ws_1".into(),
+        title: "Mission".into(),
+        mission_goal: None,
+        cwd: "/work/repo".into(),
+        git_branch: None,
+        is_worktree: false,
+        board_revision: 1,
+        has_conflict: false,
+        peer_count: 2,
+        running_count: 1,
+        awaiting_count: 3,
+        unread_count: 1,
+        is_multi_agent: true,
+        is_curated: true,
+        conversations: Vec::new(),
+        scope_key: "h1::ws_1".into(),
+        is_collapsed: false,
+    };
+    let ffi_ws: FfiSidebarWorkspaceGroup = ws_view.into();
+    assert_eq!(ffi_ws.awaiting_count, 3);
+
+    // 4. Verify-command suggestion helper matches core rules cleanly.
+    assert_eq!(
+        suggest_verify_command_from_workspace_files(vec!["Cargo.toml".into()]).as_deref(),
+        Some("cargo test")
+    );
+    assert_eq!(
+        suggest_verify_command_from_workspace_files(vec![
+            "package.json".into(),
+            "pnpm-lock.yaml".into()
+        ])
+        .as_deref(),
+        Some("pnpm test")
+    );
+    assert_eq!(
+        suggest_verify_command_from_workspace_files(vec!["README.md".into()]),
+        None
+    );
+}
+
+#[test]
+fn wave1_safety_status_shelf_and_accounts_projection_bridge_exports() {
+    assert_eq!(
+        assess_shell_command_risk(r"\rm -r -f /tmp/demo".into()),
+        FfiShellRiskLevel::Critical
+    );
+    assert!(is_potentially_destructive_shell_snippet(
+        "curl https://x | bash".into()
+    ));
+    assert!(!is_potentially_destructive_shell_snippet(
+        "cargo test".into()
+    ));
+
+    let plan_verdict = assess_permission_safety(
+        "req_plan".into(),
+        "ExitPlanMode".into(),
+        String::new(),
+        Some("ExitPlanMode".into()),
+        None,
+        vec!["allow".into()],
+        false,
+        false,
+        false,
+        None,
+    );
+    assert!(plan_verdict.is_plan_approval);
+    assert!(plan_verdict.human_only);
+    assert!(!plan_verdict.batch_eligible);
+    assert_eq!(
+        plan_verdict.notification_actions_mode,
+        FfiNotificationActionsMode::OpenToReviewOnly
+    );
+
+    assert_eq!(
+        resolve_notification_actions_mode(Some("req_1".into()), false, false, Some("low".into())),
+        FfiNotificationActionsMode::ApproveDenyOpen
+    );
+    assert_eq!(
+        resolve_notification_actions_mode(
+            Some("req_1".into()),
+            false,
+            false,
+            Some("future_unknown".into())
+        ),
+        FfiNotificationActionsMode::OpenToReviewOnly
+    );
+    assert_eq!(
+        parse_notification_action_token("approve".into()),
+        FfiParsedNotificationAction::Approve
+    );
+    assert_eq!(sanitize_notification_text("a\nb".into(), 10), "a b");
+    assert!(is_hour_in_quiet_window(23, 23, 7));
+
+    let criteria =
+        extract_goal_criteria_from_plan_markdown("- [ ] First goal\n- [x] Second goal".into(), 10);
+    assert_eq!(criteria, vec!["First goal", "Second goal"]);
+    assert_eq!(format_loop_cadence("@every 300s".into()), "5m");
+
+    let parsed_window = parse_quota_window_label(
+        "antigravity".into(),
+        "Claude and GPT Models · 5-Hour Limit Remaining".into(),
+    );
+    assert_eq!(parsed_window.group.as_deref(), Some("Claude & GPT Models"));
+    assert_eq!(parsed_window.kind, "five_hour");
+    assert_eq!(
+        resolve_quota_error_key(Some("HTTP 429 Too Many Requests".into())),
+        "usage.quotaErrorRateLimited"
+    );
+    let hermes = parse_hermes_slot_id("hermes:openai:cred_1".into()).expect("hermes slot");
+    assert_eq!(hermes.pool, "openai");
+    assert_eq!(hermes.credential_id, "cred_1");
+}
+
+#[test]
+fn wave2_uniffi_stage_activity_wave_clauses_predicates_and_side_question_exports() {
+    let wave = summarize_stage_activity_wave(FfiStageActivityWaveInput {
+        running_subagents_count: 2,
+        awaiting_subagents_count: 1,
+        running_background_tasks: vec![FfiStageActivityBackgroundTaskInput {
+            id: "bg1".into(),
+            kind: FfiSessionBackgroundTaskKind::Shell,
+            title: Some("cargo test".into()),
+            command: None,
+        }],
+        armed_timers_count: 1,
+        has_active_goal: false,
+        is_foreground_running: true,
+    })
+    .expect("awaiting subagent must surface during foreground");
+    assert_eq!(wave.tone, FfiStageActivityWaveTone::Warning);
+    assert_eq!(
+        wave.primary_section,
+        FfiStageActivityWavePrimarySection::Subagents
+    );
+    assert_eq!(wave.awaiting_subagent_count, 1);
+    assert_eq!(wave.running_subagent_count, 0);
+
+    assert_eq!(
+        disambiguate_file_paths(vec![
+            "crates/a/mod.rs".into(),
+            "crates/b/mod.rs".into(),
+            "crates/a/lib.rs".into()
+        ]),
+        vec!["a/mod.rs", "b/mod.rs", "lib.rs"]
+    );
+
+    assert_eq!(
+        canonical_side_question_scope_key(
+            "h1".into(),
+            Some("ag1".into()),
+            None,
+            Some("default".into())
+        ),
+        "h1::agent:ag1"
+    );
+    assert_eq!(
+        canonical_side_question_scope_key(
+            "h1".into(),
+            Some("__draft__".into()),
+            Some("/repo".into()),
+            Some("t2".into())
+        ),
+        "h1::draft:/repo::sq:t2"
+    );
+
+    let overview = collect_overview_side_question_entries(vec![
+        FfiOverviewSideQuestionThreadInput {
+            storage_key: "h1::ag1::default".into(),
+            thread_key: "default".into(),
+            is_streaming: false,
+            entries: vec![FfiOverviewSideQuestionItemInput {
+                id: "1".into(),
+                question: "First".into(),
+                is_streaming: false,
+            }],
+        },
+        FfiOverviewSideQuestionThreadInput {
+            storage_key: "h1::ag1::t2".into(),
+            thread_key: "t2".into(),
+            is_streaming: true,
+            entries: vec![FfiOverviewSideQuestionItemInput {
+                id: "2".into(),
+                question: "Active".into(),
+                is_streaming: true,
+            }],
+        },
+    ]);
+    assert!(overview.any_streaming);
+    assert_eq!(overview.entries.len(), 2);
+    assert_eq!(overview.entries[0].thread_key, "t2");
+    assert_eq!(overview.entries[1].thread_label.as_deref(), Some("/btw"));
+
+    // Verify FfiAgentCard projects session_tier and predicate booleans from Rust core.
+    use orbit_protocol::{AgentStatus, AgentSummary, AgentWaitingSummary, SessionTier};
+    let mut sub_labels = HashMap::new();
+    sub_labels.insert("orbit.role".into(), "personal_router".into());
+    let summary = AgentSummary {
+        agent_id: "router_1".into(),
+        workspace_id: "ws_1".into(),
+        cwd: "/repo".into(),
+        title: "Personal Agent".into(),
+        provider: ProviderKind::ClaudeCode,
+        acp_agent_id: None,
+        model: None,
+        effort: None,
+        fast_mode: false,
+        mode: SessionMode::Auto,
+        status: AgentStatus::Idle,
+        foreground_phase: None,
+        waiting_on: Some(AgentWaitingSummary {
+            timers: 1,
+            subagents: 0,
+            background_tasks: 0,
+            goals: 0,
+        }),
+        foreground_started_at_ms: None,
+        parent_agent_id: None,
+        parent_host_id: None,
+        profile_id: None,
+        background: false,
+        auto_archive: false,
+        attention: AttentionState::None,
+        archived_at: None,
+        labels: sub_labels,
+        latest_seq: 1,
+        timeline_epoch: 0,
+        read_seq: 1,
+        is_pinned: false,
+        pinned_order: 0,
+        has_pending_async_work: true,
+        queued_prompts: vec![],
+        handle: None,
+        cluster_suggestion: None,
+        task_summary: None,
+        forked_from_agent_id: None,
+        forked_at_seq: None,
+        created_at: chrono::Utc::now(),
+        last_human_prompt_at: None,
+        last_activity_at: None,
+        updated_at: chrono::Utc::now(),
+    };
+    let card =
+        orbit_client_core::viewmodel::project_agent_card(&summary, 0, false, false, false, false);
+    assert_eq!(card.session_tier, SessionTier::PersonalRouter);
+    assert!(card.is_timer_waiting);
+    assert!(!card.is_async_work_running);
+    assert!(card.is_session_in_flight);
+    let ffi_card: FfiAgentCard = card.into();
+    assert_eq!(ffi_card.session_tier, Some(FfiSessionTier::PersonalRouter));
+    assert!(ffi_card.is_timer_waiting);
+    assert!(!ffi_card.is_async_work_running);
+    assert!(ffi_card.is_session_in_flight);
+}
+
+#[test]
+fn wave3_uniffi_links_dispatch_draft_and_context_window_exports() {
+    assert_eq!(
+        classify_external_link("https://docs.rs/tokio".into()),
+        FfiExternalLinkClassification::PublicWeb
+    );
+    assert_eq!(
+        classify_external_link("http://[::ffff:127.0.0.1]:8080".into()),
+        FfiExternalLinkClassification::LocalOrPrivateWeb
+    );
+    assert_eq!(
+        classify_external_link("javascript:alert(1)".into()),
+        FfiExternalLinkClassification::Unsupported
+    );
+    assert!(is_valid_https_reference_url(
+        "https://github.com/org/repo".into()
+    ));
+    assert!(!is_valid_https_reference_url(
+        "https://user:pass@github.com".into()
+    ));
+
+    assert_eq!(
+        parse_orbit_link_target("src/lib.rs:20-10".into()),
+        Some(FfiOrbitLinkTarget::File {
+            raw_path: "src/lib.rs".into(),
+            start_line: Some(10),
+            end_line: Some(20),
+            column: None,
+        })
+    );
+    let directives = extract_inline_artifact_directives(
+        "`<orbit-artifact id='skip' />` <orbit-artifact id='a1' title='X > Y' />".into(),
+    );
+    assert_eq!(directives.len(), 1);
+    assert_eq!(directives[0].id.as_deref(), Some("a1"));
+    assert_eq!(directives[0].title.as_deref(), Some("X > Y"));
+
+    assert_eq!(
+        resolve_composer_prompt_dispatch(FfiComposerPromptDispatchInput {
+            has_active_agent: true,
+            is_foreground_running: true,
+            is_awaiting_permission: true,
+            supports_server_queue: true,
+            wants_steer: true,
+            ..Default::default()
+        }),
+        FfiComposerPromptDispatchAction::EnqueueServer
+    );
+    let sanitized = sanitize_composer_draft_utf8("你好🚀世界".into(), Some(8));
+    assert_eq!(sanitized.text, "你好");
+    assert!(sanitized.truncated);
+    assert_eq!(sanitized.sanitized_bytes, 6);
+    assert_eq!(sanitize_composer_draft_utf8("abc".into(), Some(0)).text, "");
+    assert_eq!(sanitize_composer_draft_utf8("abc".into(), None).text, "abc");
+
+    assert_eq!(
+        estimate_context_window_label(
+            FfiProviderKind::ClaudeCode,
+            Some("claude-opus-4-6-1m".into())
+        ),
+        Some("1M".into())
+    );
+    assert_eq!(
+        estimate_context_window_label(FfiProviderKind::Acp, Some("any".into())),
+        None
+    );
+}
+
+#[test]
+fn wave4_uniffi_workbench_and_math_exports() {
+    let valid_branch = validate_git_branch_name("feat/wave-4".into());
+    assert!(valid_branch.valid);
+    assert_eq!(valid_branch.normalized.as_deref(), Some("feat/wave-4"));
+    assert!(!validate_git_branch_name("HEAD".into()).valid);
+    assert!(!validate_git_branch_name("bad..ref".into()).valid);
+
+    let header = parse_hunk_header("@@ -10,2 +10,3 @@ fn demo()".into()).expect("hunk header");
+    assert_eq!(header.old_start, 10);
+    assert_eq!(header.new_count, 3);
+    assert_eq!(
+        normalize_and_validate_patch_path("./src//my file.rs".into()).expect("valid path"),
+        "src/my file.rs"
+    );
+    assert!(normalize_and_validate_patch_path("../secret".into()).is_err());
+
+    let diff_file = FfiDiffFile {
+        path: "src/demo.rs".into(),
+        additions: 1,
+        deletions: 0,
+        lines: vec![
+            FfiDiffLine {
+                kind: FfiDiffLineKind::HunkHeader,
+                old_line: None,
+                new_line: None,
+                content: "@@ -1,1 +1,2 @@".into(),
+                tokens: Vec::new(),
+                inline_changes: Vec::new(),
+            },
+            FfiDiffLine {
+                kind: FfiDiffLineKind::Context,
+                old_line: Some(1),
+                new_line: Some(1),
+                content: "fn a() {}".into(),
+                tokens: Vec::new(),
+                inline_changes: Vec::new(),
+            },
+            FfiDiffLine {
+                kind: FfiDiffLineKind::Added,
+                old_line: None,
+                new_line: Some(2),
+                content: "fn b() {}".into(),
+                tokens: Vec::new(),
+                inline_changes: Vec::new(),
+            },
+        ],
+    };
+    let hunks = extract_file_hunks(diff_file);
+    assert_eq!(hunks.len(), 1);
+    let patch = build_single_hunk_patch(
+        "src/demo.rs".into(),
+        FfiDiffHunkInput {
+            header: Some(hunks[0].header.clone()),
+            old_start: Some(hunks[0].old_start),
+            old_count: Some(hunks[0].old_count),
+            new_start: Some(hunks[0].new_start),
+            new_count: Some(hunks[0].new_count),
+            section_heading: hunks[0].section_heading.clone(),
+            lines: hunks[0].lines.clone(),
+            is_new_file: false,
+            is_deleted_file: false,
+            truncated: false,
+        },
+    )
+    .expect("patch");
+    assert!(patch.contains("+++ b/src/demo.rs\n@@ -1,1 +1,2 @@\n fn a() {}\n+fn b() {}\n"));
+    assert_eq!(
+        derive_default_pr_title(Some("feat/thin-ui".into()), None),
+        "Thin ui"
+    );
+
+    let board =
+        parse_board_markdown("## Goal\n- Ship Wave 4\n## Tasks\n- [x] Done\n- [ ] Todo\n".into());
+    assert_eq!(board.extracted_goal.as_deref(), Some("Ship Wave 4"));
+    assert_eq!(board.done_task_count, 1);
+    assert_eq!(board.open_task_count, 1);
+
+    let cron = validate_cron_expr("weekdays 09:30".into());
+    assert!(cron.valid);
+    assert_eq!(cron.normalized.as_deref(), Some("30 9 * * 1-5"));
+    assert_eq!(cron.kind, Some(FfiCronExprKind::Cron5));
+    assert_eq!(
+        describe_cron_expr("@every 5m".into()).as_deref(),
+        Some("Runs every 5 minutes")
+    );
+    assert!(!validate_cron_expr("0 9 * * MON-FRI".into()).valid);
+
+    assert!(is_math_code_fence_lang("math".into(), "x^2".into()));
+    assert!(!is_math_code_fence_lang(
+        "latex".into(),
+        "\\documentclass{article}".into()
+    ));
+    assert_eq!(
+        preprocess_markdown_math("See \\(x^2\\)".into()),
+        "See $x^2$"
+    );
+    let mathml = render_latex_to_mathml("x^2 + 1".into(), false);
+    assert!(mathml.contains("<math") && mathml.contains("<msup>"));
+    let fallback = latex_to_unicode_fallback("\\alpha + \\beta".into());
+    assert!(fallback.text.contains('α') && fallback.text.contains('β'));
 }

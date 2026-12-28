@@ -47,7 +47,8 @@
                 "open_path": "README.md",
                 "secondary_meta": "L1–10",
                 "target": "README.md",
-                "verb": "Read"
+                "verb": "Read",
+                "verb_key": "file_read"
               },
               "summary_title": "Read README.md",
               "timestamp_ms": 50,
@@ -79,7 +80,8 @@
                 "open_path": null,
                 "secondary_meta": null,
                 "target": "cargo test",
-                "verb": "Command failed"
+                "verb": "Command failed",
+                "verb_key": "shell"
               },
               "summary_title": "$ cargo test",
               "timestamp_ms": 100,
@@ -91,6 +93,16 @@
           "latest_activity_ms": 100,
           "started_at_ms": 50,
           "summary": {
+            "clauses": [
+              {
+                "count": 1,
+                "kind": "read_files"
+              },
+              {
+                "count": 1,
+                "kind": "ran_commands"
+              }
+            ],
             "counts": {
               "action_steps": 2,
               "additions": 0,
@@ -189,7 +201,8 @@
             "open_path": "README.md",
             "secondary_meta": "L1–10",
             "target": "README.md",
-            "verb": "Read"
+            "verb": "Read",
+            "verb_key": "file_read"
           },
           "summary_title": "Read README.md",
           "timestamp_ms": 50,
@@ -221,7 +234,8 @@
             "open_path": null,
             "secondary_meta": null,
             "target": "cargo test",
-            "verb": "Command failed"
+            "verb": "Command failed",
+            "verb_key": "shell"
           },
           "summary_title": "$ cargo test",
           "timestamp_ms": 100,
@@ -284,7 +298,8 @@
                 "open_path": "README.md",
                 "secondary_meta": "L1–10",
                 "target": "README.md",
-                "verb": "Read"
+                "verb": "Read",
+                "verb_key": "file_read"
               },
               "summary_title": "Read README.md",
               "timestamp_ms": 50,
@@ -296,6 +311,13 @@
           "latest_activity_ms": 50,
           "started_at_ms": 50,
           "summary": {
+            "clauses": [
+              {
+                "count": 1,
+                "kind": "read_files",
+                "target": "README.md"
+              }
+            ],
             "counts": {
               "action_steps": 1,
               "additions": 0,
@@ -402,7 +424,8 @@
                 "open_path": null,
                 "secondary_meta": null,
                 "target": "cargo test",
-                "verb": "Command failed"
+                "verb": "Command failed",
+                "verb_key": "shell"
               },
               "summary_title": "$ cargo test",
               "timestamp_ms": 100,
@@ -414,6 +437,13 @@
           "latest_activity_ms": 100,
           "started_at_ms": 100,
           "summary": {
+            "clauses": [
+              {
+                "count": 1,
+                "failed": true,
+                "kind": "ran_commands"
+              }
+            ],
             "counts": {
               "action_steps": 1,
               "additions": 0,
@@ -574,6 +604,16 @@
         "unrecovered_failure_count": 1
       },
       "work_duration_ms": null,
+      "work_summary_clauses": [
+        {
+          "count": 1,
+          "kind": "read_files"
+        },
+        {
+          "count": 1,
+          "kind": "ran_commands"
+        }
+      ],
       "work_summary_includes_failure": false,
       "work_summary_label": "Read a file, ran a command",
       "work_summary_live_detail": null,

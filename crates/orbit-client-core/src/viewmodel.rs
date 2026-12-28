@@ -288,6 +288,9 @@ pub struct AgentCardView {
     pub fast_mode: bool,
     pub mode: SessionMode,
     pub status: AgentStatus,
+    /// Canonical session sovereignty tier (`Conversation`, `Subagent`, `PersonalRouter`, `Automation`).
+    #[serde(default)]
+    pub session_tier: SessionTier,
     /// Canonical single-source-of-truth activity state resolved from `(status, foreground_phase, waiting_on, archived)`.
     #[serde(default)]
     pub activity_state: orbit_protocol::AgentActivityState,
@@ -300,6 +303,12 @@ pub struct AgentCardView {
     pub is_foreground_running: bool,
     #[serde(default)]
     pub is_background_waiting: bool,
+    #[serde(default)]
+    pub is_timer_waiting: bool,
+    #[serde(default)]
+    pub is_async_work_running: bool,
+    #[serde(default)]
+    pub is_session_in_flight: bool,
     #[serde(default)]
     pub supports_fast_mode: bool,
     #[serde(default)]
@@ -457,7 +466,15 @@ impl AgentCardView {
     /// cross-host finish subscriptions, and the handoff coalescing grace window.
     #[must_use]
     pub fn is_session_in_flight(&self) -> bool {
-        self.is_foreground_running
+        if self.archived_at_rfc3339.is_some()
+            || matches!(self.status, AgentStatus::Closed | AgentStatus::Error { .. })
+        {
+            return false;
+        }
+        let act = self.effective_activity_state();
+        act.is_foreground_running()
+            || act.is_waiting()
+            || self.is_foreground_running
             || self.has_running_subagents
             || self.has_background_tasks
             || self.has_armed_timers
@@ -631,6 +648,12 @@ pub enum TimelineItemView {
         guardian_assessment: Option<GuardianAssessment>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         plan_approval: Option<PlanApprovalPayload>,
+        #[serde(default)]
+        human_only: bool,
+        #[serde(default)]
+        batch_eligible: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        safety_risk_level: Option<crate::safety::ShellRiskLevel>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         diff_files: Vec<DiffFileView>,
         #[serde(default)]
@@ -2868,6 +2891,15 @@ fn render_timeline_event_view_in_session_core(
             plan_approval,
         } => {
             let (_, diff_files) = summarize_tool_detail(detail, highlight_diff);
+            let safety = crate::safety::assess_permission_from_detail(
+                request_id,
+                title,
+                detail,
+                allowed_decisions,
+                guardian_assessment.as_ref(),
+                plan_approval.as_ref(),
+                false,
+            );
             Some(TimelineItemView::PermissionRequest {
                 seq: ev.seq,
                 turn_id,
@@ -2878,6 +2910,9 @@ fn render_timeline_event_view_in_session_core(
                 resolved_decision: all_resolved_perms.get(request_id).cloned(),
                 guardian_assessment: guardian_assessment.clone(),
                 plan_approval: plan_approval.clone(),
+                human_only: safety.human_only,
+                batch_eligible: safety.batch_eligible,
+                safety_risk_level: Some(safety.risk_level),
                 diff_files,
                 timestamp_ms: ts_ms,
             })
@@ -3311,6 +3346,11 @@ pub fn reconcile_agent_card_activity(
             || combined_waiting.is_some()
             || activity_state.is_waiting());
 
+    card.session_tier = resolve_session_tier(
+        card.background,
+        card.parent_agent_id.as_deref(),
+        &card.labels,
+    );
     card.activity_state = activity_state;
     card.foreground_phase = raw_phase;
     card.status_label =
@@ -3324,6 +3364,9 @@ pub fn reconcile_agent_card_activity(
     card.has_running_subagents = effective_has_running_subagents;
     card.has_pending_async_work = has_pending_async_work;
     card.is_awaiting_permission = is_awaiting_permission;
+    card.is_timer_waiting = card.is_timer_waiting();
+    card.is_async_work_running = card.is_async_work_running();
+    card.is_session_in_flight = card.is_session_in_flight();
     if !is_foreground_running {
         card.foreground_started_at_ms = None;
     }
@@ -3362,12 +3405,16 @@ pub fn project_agent_card(
         fast_mode: a.fast_mode,
         mode: a.mode.clone(),
         status: a.status.clone(),
+        session_tier: resolve_session_tier(a.background, a.parent_agent_id.as_deref(), &a.labels),
         activity_state: orbit_protocol::AgentActivityState::Idle,
         foreground_phase: a.foreground_phase,
         status_label: String::new(),
         is_running: false,
         is_foreground_running: false,
         is_background_waiting: false,
+        is_timer_waiting: false,
+        is_async_work_running: false,
+        is_session_in_flight: false,
         supports_fast_mode,
         has_background_tasks: false,
         has_armed_timers: false,
@@ -3439,15 +3486,6 @@ pub fn project_timeline_items(
         cwd,
         &crate::stage::AgentMessageRenderContext::delegated(),
     )
-}
-
-pub fn project_timeline_items_for_agent(
-    events: &[TimelineEvent],
-    agent: Option<&AgentCardView>,
-    host_agents: &[AgentCardView],
-) -> Vec<TimelineItemView> {
-    let ctx = crate::stage::AgentMessageRenderContext::from_agent_card(agent, host_agents);
-    project_timeline_items_with_context(events, agent.map(|a| a.cwd.as_str()), &ctx)
 }
 
 pub fn project_timeline_items_with_context(
@@ -3753,19 +3791,6 @@ pub struct GitReviewView {
     pub diff_files: Vec<DiffFileView>,
 }
 
-pub fn project_git_review(
-    rev: u64,
-    host_id: &str,
-    cwd: &str,
-    path: Option<&str>,
-    raw_diff: &str,
-    status: Option<GitStatusSnapshot>,
-) -> GitReviewView {
-    project_git_review_for_mode_with_meta(
-        rev, host_id, cwd, path, raw_diff, status, false, 0, false, 0, 0, false, 0, 0, 0,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn project_git_review_for_mode(
     rev: u64,
@@ -3787,37 +3812,6 @@ pub fn project_git_review_for_mode(
         staged,
         diff_revision,
         false,
-        0,
-        0,
-        false,
-        0,
-        0,
-        0,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn project_git_review_for_mode_with_in_flight(
-    rev: u64,
-    host_id: &str,
-    cwd: &str,
-    path: Option<&str>,
-    raw_diff: &str,
-    status: Option<GitStatusSnapshot>,
-    staged: bool,
-    diff_revision: u64,
-    diff_in_flight: bool,
-) -> GitReviewView {
-    project_git_review_for_mode_with_meta(
-        rev,
-        host_id,
-        cwd,
-        path,
-        raw_diff,
-        status,
-        staged,
-        diff_revision,
-        diff_in_flight,
         0,
         0,
         false,

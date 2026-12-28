@@ -2177,23 +2177,6 @@ pub fn prepare_save_dialog_inputs(
     }
 }
 
-/// Open the native save dialog. Cancellation returns `Ok(None)`.
-///
-/// # Errors
-/// Returns an error if the platform save dialog cannot be launched or fails unexpectedly.
-pub fn pick_local_save_file(
-    default_filename: &str,
-    extension: &str,
-    initial_dir: Option<&str>,
-) -> Result<Option<String>, String> {
-    pick_local_save_file_with_title(
-        default_filename,
-        extension,
-        initial_dir,
-        "Export Conversation",
-    )
-}
-
 /// Open the native save dialog with a custom title. Cancellation returns `Ok(None)`.
 ///
 /// # Errors

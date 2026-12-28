@@ -243,8 +243,8 @@ public enum OrbitStageActivityWaveLogic {
         options: []
     )
 
-    /// UniFFI maps both `SessionBackgroundTaskKind::Wakeup` (always prefixed `wakeup:`)
-    /// and concrete `SessionBackgroundTaskKind::Timer` entries to `FfiSessionBackgroundTaskKind.wakeup`.
+    /// Classifies `FfiSessionBackgroundTaskKind.wakeup` entries (`wakeup:` synthetic waits vs
+    /// legacy pre-Timer wakeup IDs); concrete timers now map directly via `.timer`.
     public static func mapFfiWakeupTaskKind(id: String) -> OrbitStageActivityBackgroundTaskKind {
         id.hasPrefix("wakeup:") ? .wakeup : .timer
     }

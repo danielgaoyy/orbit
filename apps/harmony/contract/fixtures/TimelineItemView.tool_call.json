@@ -26,7 +26,8 @@
     "open_path": "README.md",
     "secondary_meta": "L1–10",
     "target": "README.md",
-    "verb": "Read"
+    "verb": "Read",
+    "verb_key": "file_read"
   },
   "summary_title": "Read README.md",
   "timestamp_ms": 100,

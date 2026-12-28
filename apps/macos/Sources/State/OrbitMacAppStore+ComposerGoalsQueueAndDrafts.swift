@@ -2,26 +2,6 @@ import Foundation
 
 // MARK: - Private Wire Decoders (Workspace Symbols & Git Repo Inspection)
 
-private struct MentionSearchBatch: Sendable {
-    let base: [FfiMentionCandidate]
-    let symbols: [FfiMentionCandidate]
-}
-
-private struct DecodedWorkspaceSymbolEntry: Decodable {
-    let name: String
-    let kind: String
-    let path: String
-    let start_line: UInt32
-    let end_line: UInt32
-    let signature: String?
-    let container: String?
-    let language: String
-}
-
-private struct DecodedWorkspaceSymbolsView: Decodable {
-    let symbols: [DecodedWorkspaceSymbolEntry]
-}
-
 private struct DecodedNestedGitRepo: Decodable {
     let path: String
     let relative_path: String
@@ -154,13 +134,6 @@ extension OrbitMacAppStore {
         guard session != nil else { return }
         await refreshAndReconcileHostDetail(hostId: hostId, core: core)
         syncDerivedActiveState()
-    }
-
-    public func reorderQueuedPrompts(hostId: String, agentId: String, orderedIds: [String]) {
-        guard !hostId.isEmpty, !agentId.isEmpty, !orderedIds.isEmpty, session?.core != nil else { return }
-        Task { @MainActor [weak self] in
-            await self?.reorderQueuedPromptsAsync(hostId: hostId, agentId: agentId, orderedIds: orderedIds)
-        }
     }
 
     // MARK: - Autonomous Goal Lifecycle Actions
@@ -647,119 +620,4 @@ extension OrbitMacAppStore {
 
     // MARK: - Ranked Mentions & Managed Skills (Off-Main Rust FFI)
 
-    public func fetchRankedMentions(query: String) async -> [FfiMentionCandidate] {
-        guard let core = session?.core,
-              let hostId = activeComposerHostId else { return [] }
-        let desktop = session?.desktop
-        let cwd = activeCwd
-        let workspaceId = activeWorkspaceId ?? composerParity.draftWorkspaceId
-        let activeAgentId = activeScope?.agentId
-        let parsed = OrbitSymbolMentionsLogic.parseSymbolMentionQuery(query)
-        let shouldSearchSymbols = parsed.symbolOnly || parsed.query.count >= 2
-
-        let results: MentionSearchBatch =
-            await OrbitCoreExecutor.shared.run(lane: .userInitiated) {
-                let baseCandidates: [FfiMentionCandidate] = parsed.symbolOnly
-                    ? []
-                    : core.rankMentionCandidatesWithWorkspace(
-                        hostId: hostId,
-                        cwd: cwd,
-                        query: query,
-                        limit: 16,
-                        workspaceId: workspaceId,
-                        activeAgentId: activeAgentId
-                    )
-
-                var symbolCandidates: [FfiMentionCandidate] = []
-                if shouldSearchSymbols, let desktop {
-                    let payload: [String: Any] = [
-                        "host_id": hostId,
-                        "cwd": cwd,
-                        "query": parsed.query,
-                        "limit": parsed.symbolOnly ? 16 : 8,
-                    ]
-                    if let reqData = try? JSONSerialization.data(withJSONObject: payload),
-                       let reqJson = String(data: reqData, encoding: .utf8),
-                       let respJson = try? desktop.searchWorkspaceSymbolsJson(reqJson: reqJson),
-                       let respData = respJson.data(using: .utf8),
-                       let decoded = try? JSONDecoder().decode(DecodedWorkspaceSymbolsView.self, from: respData) {
-                        symbolCandidates = decoded.symbols.enumerated().map { idx, sym in
-                            let token = OrbitSymbolMentionsLogic.formatSymbolMentionToken(sym.name)
-                            let location = "\(sym.path):L\(sym.start_line)"
-                            let subtitle: String = {
-                                if let container = sym.container, !container.isEmpty {
-                                    return "\(container) · \(location)"
-                                }
-                                return location
-                            }()
-                            return FfiMentionCandidate(
-                                key: "symbol:\(sym.path):\(sym.start_line):\(sym.name)",
-                                kind: "code_symbol",
-                                tokenLabel: token,
-                                title: sym.name,
-                                subtitle: subtitle,
-                                filePath: sym.path,
-                                gitStatus: sym.kind,
-                                score: Int32(max(1, 200 - idx))
-                            )
-                        }
-                    }
-                }
-                return MentionSearchBatch(base: baseCandidates, symbols: symbolCandidates)
-            }
-
-        guard !Task.isCancelled else { return [] }
-        if parsed.symbolOnly {
-            return Array(results.symbols.prefix(16))
-        }
-        var seen = Set<String>()
-        var merged: [FfiMentionCandidate] = []
-        let maxBase = results.symbols.isEmpty ? 16 : 8
-        for item in results.base {
-            if merged.count >= maxBase { break }
-            if seen.insert(item.key).inserted {
-                merged.append(item)
-            }
-        }
-        for sym in results.symbols {
-            if merged.count >= 16 { break }
-            if seen.insert(sym.key).inserted {
-                merged.append(sym)
-            }
-        }
-        return merged
-    }
-
-    public func fetchManagedSkillsForSlash() async -> [OrbitSlashCommandItem] {
-        guard let core = session?.core,
-              let hostId = activeComposerHostId else { return [] }
-        let cwd = activeCwd
-        let scopeKey = "\(hostId)::\(cwd)"
-
-        let records: [FfiManagedSkillRecord] = await OrbitCoreExecutor.shared.run(lane: .utility) {
-            (try? core.listManagedSkills(hostId: hostId, cwd: cwd.isEmpty ? nil : cwd)) ?? []
-        }
-        guard !Task.isCancelled, session != nil else { return [] }
-        if composerParity.managedSkillsByScopeKey[scopeKey] != records {
-            composerParity.managedSkillsByScopeKey[scopeKey] = records
-        }
-
-        return records
-            .filter(\.enabled)
-            .map { skill in
-                let cleanSlug = skill.slug.trimmingCharacters(in: .whitespacesAndNewlines)
-                let label = skill.name.trimmingCharacters(in: .whitespacesAndNewlines)
-                var keywords = skill.triggers
-                if !cleanSlug.isEmpty { keywords.append(cleanSlug) }
-                if !label.isEmpty { keywords.append(label) }
-                return OrbitSlashCommandItem(
-                    id: skill.isCommand ? "cmd:\(cleanSlug)" : "skill:\(cleanSlug)",
-                    command: "/\(cleanSlug)",
-                    label: label.isEmpty ? cleanSlug : label,
-                    description: skill.description,
-                    iconKey: skill.isCommand ? "command" : "skill",
-                    keywords: keywords
-                )
-            }
-    }
 }

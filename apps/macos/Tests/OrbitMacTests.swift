@@ -5674,6 +5674,30 @@ final class OrbitMacTests: XCTestCase {
             logPath: nil
         )
         XCTAssertTrue(OrbitMacStageOverviewLogic.isTimerBackgroundTask(wakeupTask))
+        let timerTask = FfiSessionBackgroundTask(
+            id: "bg-timer-1",
+            kind: .timer,
+            title: "CI watch timer",
+            subtitle: "in 1m",
+            status: .running,
+            startedAtMs: 1_500,
+            command: nil,
+            outputPreview: nil,
+            logPath: nil
+        )
+        XCTAssertTrue(OrbitMacStageOverviewLogic.isTimerBackgroundTask(timerTask))
+        XCTAssertEqual(
+            OrbitMacDiagramLanguage.resolve(rustDiagramKind: "svg", language: "xml"),
+            .svg
+        )
+        XCTAssertEqual(
+            OrbitMacDiagramLanguage.resolve(rustDiagramKind: "mermaid", language: "text"),
+            .mermaid
+        )
+        XCTAssertNil(
+            OrbitMacDiagramLanguage.resolve(rustDiagramKind: nil, language: "html"),
+            "Non-SVG html blocks must resolve to nil without crossing UniFFI on MainActor"
+        )
 
         let approvalSubagent = OrbitOverviewSubagentItem(
             id: "sub-1",
@@ -21702,6 +21726,140 @@ final class OrbitMacTests: XCTestCase {
             ),
             "Unmeasured off-screen turns must never collapse to synthetic guessed heights"
         )
+    }
+
+    @MainActor
+    func testStageTopFadeVeilMetricsAndLongStepRowOverflowContainment() {
+        // 1. Top scroll veil covers unified toolbar safe area (`y = 0 .. safeAreaInsets.top`)
+        //    with solid canvas backing + 20pt feather matching `.padding(.top, 20)` while
+        //    clearing the far-right overlay scrollbar and any docked Overview panel.
+        let regularWithoutOverview = OrbitMacStageTopFadeMetrics.resolve(
+            topSafeAreaInset: 52,
+            overviewReserveWidth: 0
+        )
+        XCTAssertEqual(regularWithoutOverview.solidBackingHeight, 52, accuracy: 0.01)
+        XCTAssertEqual(
+            regularWithoutOverview.fadeHeight,
+            OrbitMacStageTopFadeMetrics.defaultFadeHeight,
+            accuracy: 0.01
+        )
+        XCTAssertEqual(
+            regularWithoutOverview.trailingInset,
+            OrbitMacStageTopFadeMetrics.scrollbarClearance,
+            accuracy: 0.01
+        )
+
+        let regularWithOverview = OrbitMacStageTopFadeMetrics.resolve(
+            topSafeAreaInset: 52,
+            overviewReserveWidth: OrbitMacStageOverviewLogic.dockReserveWidth
+        )
+        XCTAssertEqual(regularWithOverview.solidBackingHeight, 52, accuracy: 0.01)
+        XCTAssertEqual(
+            regularWithOverview.trailingInset,
+            OrbitMacStageOverviewLogic.dockReserveWidth,
+            accuracy: 0.01
+        )
+
+        let compactNoToolbar = OrbitMacStageTopFadeMetrics.resolve(
+            topSafeAreaInset: -4,
+            fadeHeight: OrbitMacStageTopFadeMetrics.compactFadeHeight,
+            overviewReserveWidth: .nan
+        )
+        XCTAssertEqual(compactNoToolbar.solidBackingHeight, 0, accuracy: 0.01)
+        XCTAssertEqual(
+            compactNoToolbar.fadeHeight,
+            OrbitMacStageTopFadeMetrics.compactFadeHeight,
+            accuracy: 0.01
+        )
+        XCTAssertEqual(
+            compactNoToolbar.trailingInset,
+            OrbitMacStageTopFadeMetrics.scrollbarClearance,
+            accuracy: 0.01
+        )
+
+        let controller = OrbitMacStageConversationController()
+        controller.updateTopSafeAreaInset(.nan)
+        XCTAssertEqual(controller.topSafeAreaInset, 0, accuracy: 0.01)
+        controller.updateTopSafeAreaInset(52)
+        XCTAssertEqual(controller.topSafeAreaInset, 52, accuracy: 0.01)
+
+        // 2. Step rows with ultra-long generic verbs (e.g. web search queries emitted as tool names)
+        //    plus sibling long file-read paths must truncate strictly inside the reading column
+        //    without widening `OrbitMacStepTimelineRail` or overflowing into the Overview column.
+        let columnWidth: CGFloat = 660
+        let longWebToolName = "\"windsurf cascade slash commands workflows zed agent panel slash commands open code conductor build slash commands\" on web"
+        let longReadPath = "/Users/jess/.orbit/account_slots/antigravity/slot_2/.gemini/antigravity-cli/builtin/skills/agy-customizations/SKILL.md"
+        let stepItems: [FfiTimelineItem] = [
+            .toolCall(
+                seq: 10,
+                callId: "tc-long-web",
+                status: .completed,
+                summaryTitle: longWebToolName,
+                previewBody: nil,
+                detail: .generic(toolName: longWebToolName, argumentsJson: "{\"query\":\"windsurf cascade\"}"),
+                stepDescriptor: nil,
+                diffFiles: [],
+                timestampMs: 1_700_000_000_000
+            ),
+            .toolCall(
+                seq: 11,
+                callId: "tc-long-read",
+                status: .completed,
+                summaryTitle: "Read SKILL.md",
+                previewBody: nil,
+                detail: .fileRead(path: longReadPath, startLine: nil, endLine: nil),
+                stepDescriptor: nil,
+                diffFiles: [],
+                timestampMs: 1_700_000_001_000
+            ),
+        ]
+        let router = OrbitMacStageActionRouter(
+            onOpenFile: { _ in },
+            onOpenDiff: { _ in },
+            onOpenSubagent: { _, _ in },
+            onOpenLink: { _ in },
+            onOpenMedia: { _, _, _ in }
+        )
+
+        let stepHost = NSHostingController(
+            rootView: VStack(alignment: .leading, spacing: 0) {
+                OrbitMacCollapsibleRegion(isExpanded: true, resetIdentity: "long-step-containment") {
+                    OrbitMacStepTimelineRail(
+                        items: stepItems,
+                        cwd: "/Users/jess/Code/orbit",
+                        density: .macOSPointerDefault,
+                        isLiveActive: false,
+                        autoExpandErrors: false,
+                        foldHint: nil,
+                        highlightQuery: "",
+                        router: router
+                    )
+                }
+            }
+            .environment(\.orbitPalette, .light)
+        )
+        let measuredSteps = stepHost.sizeThatFits(in: CGSize(width: columnWidth, height: 800))
+        XCTAssertLessThanOrEqual(
+            measuredSteps.width,
+            columnWidth + 0.5,
+            "Long step verbs and sibling file-read rows must stay strictly within reading column (\(columnWidth)pt), got \(measuredSteps.width)pt"
+        )
+        XCTAssertGreaterThan(measuredSteps.height, 40)
+
+        // 3. `OrbitMacTopAnchoredDisclosureLayout` must clamp finite width proposals even if
+        //    an inner descendant reports a wider intrinsic width.
+        let clampedHost = NSHostingController(
+            rootView: OrbitMacTopAnchoredDisclosureLayout(progress: 1.0) {
+                Color.clear.frame(width: 920, height: 80)
+            }
+        )
+        let clampedSize = clampedHost.sizeThatFits(in: CGSize(width: columnWidth, height: 400))
+        XCTAssertLessThanOrEqual(
+            clampedSize.width,
+            columnWidth + 0.5,
+            "OrbitMacTopAnchoredDisclosureLayout must clamp width to finite proposal (\(columnWidth)pt), got \(clampedSize.width)pt"
+        )
+        XCTAssertEqual(clampedSize.height, 80, accuracy: 0.5)
     }
 }
 

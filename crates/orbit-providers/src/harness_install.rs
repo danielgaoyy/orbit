@@ -25,13 +25,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use orbit_protocol::{CliHarnessInstallJob, CliInstallMethod, CliInstallStage, ProviderKind};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 use tokio::sync::{Mutex as AsyncMutex, watch};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::acp_registry::{list_acp_agents, resolve_acp_binary_archive};
 use crate::{find_executable, find_executable_in_dirs, invalidate_windows_fresh_path_cache};
+
+mod native;
 
 const MANIFEST_FILENAME: &str = "manifest.json";
 const MAX_METADATA_BYTES: usize = 4 * 1024 * 1024;
@@ -113,6 +115,7 @@ pub struct InstallPlanPreview {
 #[derive(Debug, Clone)]
 enum InstallRecipe {
     ClaudeNative,
+    AntigravityNative(&'static str),
     GitHubBinary {
         owner: &'static str,
         repo: &'static str,
@@ -391,30 +394,6 @@ fn claude_platform_key() -> Option<&'static str> {
     }
 }
 
-fn codex_asset_patterns() -> Vec<String> {
-    match current_os_arch() {
-        ("macos", "aarch64") => vec!["codex-aarch64-apple-darwin.tar.gz".into()],
-        ("macos", "x86_64") => vec!["codex-x86_64-apple-darwin.tar.gz".into()],
-        ("linux", "x86_64") => vec![
-            "codex-x86_64-unknown-linux-musl.tar.gz".into(),
-            "codex-x86_64-unknown-linux-gnu.tar.gz".into(),
-        ],
-        ("linux", "aarch64") => vec![
-            "codex-aarch64-unknown-linux-musl.tar.gz".into(),
-            "codex-aarch64-unknown-linux-gnu.tar.gz".into(),
-        ],
-        ("windows", "x86_64") => vec![
-            "codex-x86_64-pc-windows-msvc.exe.zip".into(),
-            "codex-x86_64-pc-windows-msvc.zip".into(),
-        ],
-        ("windows", "aarch64") => vec![
-            "codex-aarch64-pc-windows-msvc.exe.zip".into(),
-            "codex-aarch64-pc-windows-msvc.zip".into(),
-        ],
-        _ => Vec::new(),
-    }
-}
-
 fn opencode_asset_patterns() -> Vec<String> {
     match current_os_arch() {
         ("macos", "aarch64") => vec![
@@ -526,7 +505,7 @@ fn resolve_install_recipe(orbit_home: &Path, harness_id: &str) -> Option<(String
                 claude_platform_key().map(|_| InstallRecipe::ClaudeNative)?
             }
             ProviderKind::Codex => {
-                let patterns = codex_asset_patterns();
+                let patterns = native::codex_asset_patterns(current_os_arch());
                 if !patterns.is_empty() {
                     InstallRecipe::GitHubBinary {
                         owner: "openai",
@@ -613,7 +592,10 @@ fn resolve_install_recipe(orbit_home: &Path, harness_id: &str) -> Option<(String
                 package: "mistral-vibe".into(),
                 binary_name: "vibe-acp".into(),
             },
-            ProviderKind::Antigravity | ProviderKind::CursorAgent | ProviderKind::Acp => {
+            ProviderKind::Antigravity => {
+                InstallRecipe::AntigravityNative(native::agy_platform(current_os_arch())?)
+            }
+            ProviderKind::CursorAgent | ProviderKind::Acp => {
                 return None;
             }
         };
@@ -729,6 +711,14 @@ pub fn inspect_install_plan(orbit_home: &Path, harness_id: &str) -> InstallPlanP
     let bin_dir = orbit_managed_tools_root(Some(orbit_home)).join("bin");
     let target_display = bin_dir.display();
     match recipe {
+        InstallRecipe::AntigravityNative(_) => InstallPlanPreview {
+            method: CliInstallMethod::NativeBinary,
+            can_install: true,
+            preview: Some(format!(
+                "Download agy from Google (SHA-512 verified) -> {target_display}"
+            )),
+            requires_runtime_bootstrap: None,
+        },
         InstallRecipe::ClaudeNative => InstallPlanPreview {
             method: CliInstallMethod::NativeBinary,
             can_install: true,
@@ -830,6 +820,19 @@ pub async fn install_cli_harness(
         .map_err(|e| format!("failed to create install staging dir: {e}"))?;
 
     let result = match recipe {
+        InstallRecipe::AntigravityNative(platform) => {
+            native::install_agy(
+                orbit_home,
+                &tools_root,
+                &staging_dir,
+                platform,
+                expose_in_local_bin,
+                &cancel_rx,
+                &on_progress,
+                &mut job,
+            )
+            .await
+        }
         InstallRecipe::ClaudeNative => {
             install_claude_native(
                 orbit_home,
@@ -866,7 +869,11 @@ pub async fn install_cli_harness(
             if gh_res.is_err() && !*cancel_rx.borrow() {
                 let fallback_pkg = match norm_id.as_str() {
                     "copilot" => Some(("@github/copilot", "copilot")),
-                    "codex" => Some(("@openai/codex", "codex")),
+                    // Never hide a checksum or package-layout failure by installing
+                    // something else. Keep the existing npm fallback for unavailable releases.
+                    "codex" if job.stage == CliInstallStage::Resolving => {
+                        Some(("@openai/codex", "codex"))
+                    }
                     "opencode" => Some(("opencode-ai", "opencode")),
                     _ => None,
                 };
@@ -1291,11 +1298,16 @@ async fn fetch_text_limited(
     String::from_utf8(bytes).map_err(|e| format!("metadata response is not valid UTF-8: {e}"))
 }
 
+enum DownloadChecksum<'a> {
+    Sha256(Option<&'a str>),
+    AntigravitySha512(&'a str),
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn download_verified_file(
     raw_url: &str,
     dest_path: &Path,
-    expected_sha256: Option<&str>,
+    checksum: DownloadChecksum<'_>,
     cancel_rx: &watch::Receiver<bool>,
     on_progress: &InstallProgressCallback,
     job: &mut CliHarnessInstallJob,
@@ -1325,6 +1337,13 @@ async fn download_verified_file(
         )
     })?;
     let mut hasher = Sha256::new();
+    let mut sha512 = matches!(checksum, DownloadChecksum::AntigravitySha512(_)).then(Sha512::new);
+    // Google's Windows asset is a raw executable, not a compressed archive.
+    let byte_limit = if cfg!(windows) && sha512.is_some() {
+        MAX_EXTRACTED_BYTES
+    } else {
+        MAX_ARCHIVE_BYTES as u64
+    };
     let mut downloaded: u64 = 0;
     let mut last_reported_pct = pct_range.0;
 
@@ -1335,10 +1354,16 @@ async fn download_verified_file(
     {
         check_cancelled(cancel_rx)?;
         downloaded = downloaded.saturating_add(chunk.len() as u64);
-        if downloaded > MAX_ARCHIVE_BYTES as u64 {
-            return Err("download exceeded 256 MiB safety cap".to_string());
+        if downloaded > byte_limit {
+            return Err(format!(
+                "download exceeded {} MiB safety cap",
+                byte_limit >> 20
+            ));
         }
         hasher.update(&chunk);
+        if let Some(h) = &mut sha512 {
+            h.update(&chunk);
+        }
         file.write_all(&chunk)
             .map_err(|e| format!("failed writing downloaded bytes: {e}"))?;
 
@@ -1363,19 +1388,31 @@ async fn download_verified_file(
     job.stage = CliInstallStage::Verifying;
     job.bytes_downloaded = downloaded;
     job.progress_pct = Some(pct_range.1);
-    job.stage_detail = Some("Verifying SHA-256 checksum…".to_string());
+    let algorithm = if sha512.is_some() {
+        "SHA-512"
+    } else {
+        "SHA-256"
+    };
+    job.stage_detail = Some(format!("Verifying {algorithm} checksum…"));
     on_progress(job.clone());
 
     let actual_hex = hex_encode(&hasher.finalize());
-    if let Some(expected_raw) = expected_sha256.map(str::trim).filter(|s| !s.is_empty()) {
-        let expected = expected_raw
-            .strip_prefix("sha256:")
-            .unwrap_or(expected_raw)
-            .to_ascii_lowercase();
-        if actual_hex != expected {
+    let expected = match checksum {
+        DownloadChecksum::Sha256(hash) => hash
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(|v| v.strip_prefix("sha256:").unwrap_or(v)),
+        DownloadChecksum::AntigravitySha512(hash) => Some(hash),
+    };
+    if let Some(expected) = expected {
+        let actual = sha512
+            .map(|h| hex_encode(&h.finalize()))
+            .unwrap_or_else(|| actual_hex.clone());
+        if !actual.eq_ignore_ascii_case(expected) {
+            drop(file);
             let _ = fs::remove_file(dest_path);
             return Err(format!(
-                "SHA-256 checksum mismatch (expected {expected}, got {actual_hex})"
+                "{algorithm} checksum mismatch (expected {expected}, got {actual})"
             ));
         }
     }
@@ -1431,7 +1468,7 @@ pub(crate) fn extract_archive_safe(archive_path: &Path, dest_dir: &Path) -> Resu
     if name.ends_with(".zip") {
         extract_zip_safe(archive_path, dest_dir)
     } else if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
-        extract_targz_safe(archive_path, dest_dir)
+        extract_targz_safe(archive_path, dest_dir, MAX_EXTRACTED_BYTES)
     } else {
         Err(format!(
             "unsupported archive format for `{}` (expected .tar.gz, .tgz, or .zip)",
@@ -1440,7 +1477,7 @@ pub(crate) fn extract_archive_safe(archive_path: &Path, dest_dir: &Path) -> Resu
     }
 }
 
-fn extract_targz_safe(archive_path: &Path, dest_dir: &Path) -> Result<(), String> {
+fn extract_targz_safe(archive_path: &Path, dest_dir: &Path, byte_limit: u64) -> Result<(), String> {
     let file = File::open(archive_path)
         .map_err(|e| format!("failed opening archive {}: {e}", archive_path.display()))?;
     let decoder = flate2::read::GzDecoder::new(file);
@@ -1478,7 +1515,7 @@ fn extract_targz_safe(archive_path: &Path, dest_dir: &Path) -> Result<(), String
             }
             let mut out = File::create(&out_path)
                 .map_err(|e| format!("failed creating file {}: {e}", out_path.display()))?;
-            let copied = copy_bounded(&mut entry, &mut out, &mut total_bytes)?;
+            let copied = copy_bounded(&mut entry, &mut out, &mut total_bytes, byte_limit)?;
             debug!(path = %rel.display(), bytes = copied, "extracted tar file");
             #[cfg(unix)]
             if let Ok(mode) = entry.header().mode() {
@@ -1557,7 +1594,7 @@ fn extract_zip_safe(archive_path: &Path, dest_dir: &Path) -> Result<(), String> 
         }
         let mut out = File::create(&out_path)
             .map_err(|e| format!("failed creating file {}: {e}", out_path.display()))?;
-        copy_bounded(&mut entry, &mut out, &mut total_bytes)?;
+        copy_bounded(&mut entry, &mut out, &mut total_bytes, MAX_EXTRACTED_BYTES)?;
         #[cfg(unix)]
         if let Some(mode) = entry.unix_mode() {
             use std::os::unix::fs::PermissionsExt;
@@ -1572,6 +1609,7 @@ fn copy_bounded(
     reader: &mut impl Read,
     writer: &mut impl Write,
     total_bytes: &mut u64,
+    byte_limit: u64,
 ) -> Result<u64, String> {
     let mut buf = [0u8; 32 * 1024];
     let mut copied: u64 = 0;
@@ -1583,8 +1621,11 @@ fn copy_bounded(
             break;
         }
         *total_bytes = total_bytes.saturating_add(n as u64);
-        if *total_bytes > MAX_EXTRACTED_BYTES {
-            return Err("extracted archive exceeded 512 MiB decompression safety cap".to_string());
+        if *total_bytes > byte_limit {
+            return Err(format!(
+                "extracted archive exceeded {} MiB decompression safety cap",
+                byte_limit >> 20
+            ));
         }
         writer
             .write_all(&buf[..n])
@@ -1700,6 +1741,8 @@ fn publish_binary_links(
     fs::create_dir_all(&bin_dir)
         .map_err(|e| format!("failed creating tools bin dir {}: {e}", bin_dir.display()))?;
 
+    #[cfg(windows)]
+    let previous = get_managed_harness_record(orbit_home, binary_name);
     let bin_link = create_atomic_bin_link(&bin_dir, binary_name, target_exe, true)?;
 
     let user_link = if expose_in_local_bin {
@@ -1728,12 +1771,41 @@ fn publish_binary_links(
         None
     };
 
+    #[cfg(windows)]
+    if binary_name == "codex"
+        && bin_link.ends_with("codex.cmd")
+        && let Some(record) = previous
+    {
+        // A legacy .exe takes precedence over .cmd in PATHEXT. Retire only
+        // confirmed hardlinks to the recorded legacy executable.
+        for new_link in std::iter::once(&bin_link).chain(user_link.iter()) {
+            let old = new_link.with_extension("exe");
+            if (old == Path::new(&record.bin_link)
+                || record
+                    .user_bin_link
+                    .as_deref()
+                    .is_some_and(|p| old == Path::new(p)))
+                && same_file::is_same_file(&old, &record.executable_path).unwrap_or(false)
+            {
+                fs::remove_file(&old)
+                    .map_err(|e| format!("Failed to retire old Codex link: {e}"))?;
+            }
+        }
+    }
     Ok((bin_link, user_link))
 }
 
 fn link_path_for_binary(dir: &Path, binary_name: &str, target_exe: &Path) -> PathBuf {
     #[cfg(windows)]
     {
+        // A hardlinked codex.exe would look for its helpers next to the
+        // link, outside the package. Use managed wrappers for both CLIs so
+        // user links also follow the current version after an upgrade.
+        if (binary_name == "codex" && target_exe.ends_with("bin/codex.exe"))
+            || (binary_name == "agy" && target_exe.ends_with("agy.exe"))
+        {
+            return dir.join(format!("{binary_name}.cmd"));
+        }
         let ext = target_exe
             .extension()
             .and_then(|e| e.to_str())
@@ -1858,7 +1930,7 @@ async fn install_claude_native(
     let sha = download_verified_file(
         &binary_url,
         &staged_bin,
-        Some(&expected_sha),
+        DownloadChecksum::Sha256(Some(&expected_sha)),
         cancel_rx,
         on_progress,
         job,
@@ -1951,12 +2023,22 @@ async fn install_github_binary(
         .and_then(serde_json::Value::as_str)
         .map(ToOwned::to_owned);
 
+    let codex_package = owner == "openai" && repo == "codex";
+    if codex_package
+        && !digest
+            .as_deref()
+            .and_then(|d| d.strip_prefix("sha256:"))
+            .is_some_and(|d| native::valid_digest(d, 64))
+    {
+        job.stage = CliInstallStage::Verifying;
+        return Err("Missing SHA-256 for the official Codex package".into());
+    }
     let archive_path = staging_dir.join(asset_name);
     job.stage_detail = Some(format!("Downloading {} v{tag}…", job.display_name));
     let sha = download_verified_file(
         download_url,
         &archive_path,
-        digest.as_deref(),
+        DownloadChecksum::Sha256(digest.as_deref()),
         cancel_rx,
         on_progress,
         job,
@@ -1973,13 +2055,23 @@ async fn install_github_binary(
     let extract_dir = staging_dir.join("extracted");
     let archive_clone = archive_path.clone();
     let extract_clone = extract_dir.clone();
-    tokio::task::spawn_blocking(move || extract_archive_safe(&archive_clone, &extract_clone))
+    let located = if codex_package {
+        let asset = asset_name.to_owned();
+        let version = tag.clone();
+        tokio::task::spawn_blocking(move || {
+            native::extract_codex_package(&archive_clone, &extract_clone, &asset, &version)
+        })
         .await
-        .map_err(|e| format!("extraction task failed: {e}"))??;
-
-    let located = locate_extracted_binary(&extract_dir, binary_name).ok_or_else(|| {
-        format!("extracted archive `{asset_name}` did not contain `{binary_name}`")
-    })?;
+        .map_err(|e| format!("Codex extraction task failed: {e}"))??
+    } else {
+        tokio::task::spawn_blocking(move || extract_archive_safe(&archive_clone, &extract_clone))
+            .await
+            .map_err(|e| format!("extraction task failed: {e}"))??;
+        locate_extracted_binary(&extract_dir, binary_name).ok_or_else(|| {
+            format!("extracted archive `{asset_name}` did not contain `{binary_name}`")
+        })?
+    };
+    check_cancelled(cancel_rx)?;
     ensure_executable_permissions(&located)?;
 
     commit_standalone_binary(
@@ -2029,7 +2121,7 @@ async fn install_acp_archive(
     let sha = download_verified_file(
         archive_url,
         &archive_path,
-        expected_sha,
+        DownloadChecksum::Sha256(expected_sha),
         cancel_rx,
         on_progress,
         job,
@@ -2107,24 +2199,49 @@ async fn commit_standalone_binary(
     let pkg_parent = tools_root.join("packages").join(&safe_id);
     fs::create_dir_all(&pkg_parent)
         .map_err(|e| format!("failed creating package dir {}: {e}", pkg_parent.display()))?;
-    let pkg_dir = pkg_parent.join(if safe_ver.is_empty() {
-        "current"
+    if matches!(safe_ver.as_str(), "." | "..") {
+        return Err("invalid package version".into());
+    }
+    // Keep the old single-file directory alive for existing shims during
+    // same-version migration. Only publish a verified, runnable package.
+    let pkg_dir = if harness_id == "codex" {
+        pkg_parent.join(format!("{safe_ver}-package"))
     } else {
-        &safe_ver
-    });
-    if pkg_dir.exists() {
-        let _ = fs::remove_dir_all(&pkg_dir);
+        pkg_parent.join(if safe_ver.is_empty() {
+            "current"
+        } else {
+            &safe_ver
+        })
+    };
+    if matches!(harness_id, "codex" | "antigravity") {
+        let expected = version.trim_start_matches("rust-v");
+        let actual = crate::harness_update::probe_cli_version_public(staged_binary).await;
+        if actual.as_deref() != Some(expected) {
+            return Err(format!(
+                "Could not verify {binary_name} version {expected} before installation"
+            ));
+        }
     }
 
     let final_exe = if let Some(ext_dir) = extracted_dir {
         let rel_exe = staged_binary
             .strip_prefix(ext_dir)
             .map_err(|_| "staged binary outside extract root".to_string())?;
-        fs::rename(ext_dir, &pkg_dir)
-            .or_else(|_| copy_dir_recursive(ext_dir, &pkg_dir))
-            .map_err(|e| format!("failed moving extracted package: {e}"))?;
+        if harness_id == "codex" {
+            native::publish_codex_directory(ext_dir, &pkg_dir)?;
+        } else {
+            if pkg_dir.exists() {
+                let _ = fs::remove_dir_all(&pkg_dir);
+            }
+            fs::rename(ext_dir, &pkg_dir)
+                .or_else(|_| copy_dir_recursive(ext_dir, &pkg_dir))
+                .map_err(|e| format!("failed moving extracted package: {e}"))?;
+        }
         pkg_dir.join(rel_exe)
     } else {
+        if pkg_dir.exists() && harness_id != "antigravity" {
+            let _ = fs::remove_dir_all(&pkg_dir);
+        }
         fs::create_dir_all(&pkg_dir)
             .map_err(|e| format!("failed creating version dir {}: {e}", pkg_dir.display()))?;
         let bin_fname = if cfg!(windows) && !binary_name.to_ascii_lowercase().ends_with(".exe") {
@@ -2285,7 +2402,7 @@ async fn ensure_managed_node_runtime(
     let _sha = download_verified_file(
         &format!("{NODE_DIST_BASE}/{lts_ver}/{archive_name}"),
         &archive_path,
-        Some(&expected_sha),
+        DownloadChecksum::Sha256(Some(&expected_sha)),
         cancel_rx,
         on_progress,
         job,
@@ -2408,7 +2525,7 @@ async fn ensure_managed_uv_runtime(
     let _sha = download_verified_file(
         download_url,
         &archive_path,
-        expected_sha.as_deref(),
+        DownloadChecksum::Sha256(expected_sha.as_deref()),
         cancel_rx,
         on_progress,
         job,
@@ -2847,7 +2964,7 @@ mod tests {
         let addr = listener.local_addr().expect("addr");
         let payload_copy = payload.to_vec();
         let server = tokio::spawn(async move {
-            for _ in 0..2 {
+            for _ in 0..4 {
                 let (mut sock, _) = listener.accept().await.expect("accept");
                 let mut req_buf = [0u8; 1024];
                 let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut req_buf).await;
@@ -2893,7 +3010,7 @@ mod tests {
         let actual = download_verified_file(
             &url,
             &dest_ok,
-            Some(&expected_sha),
+            DownloadChecksum::Sha256(Some(&expected_sha)),
             &cancel_rx,
             &cb,
             &mut job,
@@ -2916,7 +3033,9 @@ mod tests {
         let err = download_verified_file(
             &url,
             &dest_bad,
-            Some("0000000000000000000000000000000000000000000000000000000000000000"),
+            DownloadChecksum::Sha256(Some(
+                "0000000000000000000000000000000000000000000000000000000000000000",
+            )),
             &cancel_rx,
             &cb,
             &mut job,
@@ -2927,6 +3046,37 @@ mod tests {
         .expect_err("wrong checksum must fail");
         assert!(err.contains("checksum mismatch"), "unexpected err: {err}");
         assert!(!dest_bad.exists(), "corrupt file must be deleted");
+
+        // Google publishes SHA-512. The installed manifest retains SHA-256.
+        let expected_sha512 = hex_encode(&Sha512::digest(payload));
+        let actual = download_verified_file(
+            &url,
+            &dest_ok,
+            DownloadChecksum::AntigravitySha512(&expected_sha512),
+            &cancel_rx,
+            &cb,
+            &mut job,
+            (10, 90),
+            true,
+        )
+        .await
+        .expect("verified agy");
+        assert_eq!(actual, expected_sha);
+        let bad_hash = "0".repeat(128);
+        let err = download_verified_file(
+            &url,
+            &dest_bad,
+            DownloadChecksum::AntigravitySha512(&bad_hash),
+            &cancel_rx,
+            &cb,
+            &mut job,
+            (10, 90),
+            true,
+        )
+        .await
+        .expect_err("reject bad SHA-512");
+        assert!(err.contains("SHA-512 checksum mismatch"));
+        assert!(!dest_bad.exists());
 
         let _ = server.await;
         let _ = fs::remove_dir_all(&tmp);

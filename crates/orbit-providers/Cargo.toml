@@ -26,3 +26,6 @@ tracing.workspace = true
 similar.workspace = true
 notify.workspace = true
 rusqlite.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+same-file = "1"

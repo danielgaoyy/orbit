@@ -22582,6 +22582,12 @@ data class FfiSessionTelemetryStats (
     , 
     val `cacheWriteTokens`: kotlin.ULong
     , 
+    val `cacheHitPct`: kotlin.UByte?
+    , 
+    val `latestCacheHitPct`: kotlin.UByte?
+    , 
+    val `cacheResetCount`: kotlin.ULong
+    , 
     val `costUsd`: kotlin.Double
     , 
     val `cacheSavingsUsd`: kotlin.Double
@@ -22615,6 +22621,9 @@ public object FfiConverterTypeFfiSessionTelemetryStats: FfiConverterRustBuffer<F
             FfiConverterULong.read(buf),
             FfiConverterULong.read(buf),
             FfiConverterULong.read(buf),
+            FfiConverterOptionalUByte.read(buf),
+            FfiConverterOptionalUByte.read(buf),
+            FfiConverterULong.read(buf),
             FfiConverterDouble.read(buf),
             FfiConverterDouble.read(buf),
             FfiConverterBoolean.read(buf),
@@ -22634,6 +22643,9 @@ public object FfiConverterTypeFfiSessionTelemetryStats: FfiConverterRustBuffer<F
             FfiConverterULong.allocationSize(value.`outputTokens`) +
             FfiConverterULong.allocationSize(value.`cacheReadTokens`) +
             FfiConverterULong.allocationSize(value.`cacheWriteTokens`) +
+            FfiConverterOptionalUByte.allocationSize(value.`cacheHitPct`) +
+            FfiConverterOptionalUByte.allocationSize(value.`latestCacheHitPct`) +
+            FfiConverterULong.allocationSize(value.`cacheResetCount`) +
             FfiConverterDouble.allocationSize(value.`costUsd`) +
             FfiConverterDouble.allocationSize(value.`cacheSavingsUsd`) +
             FfiConverterBoolean.allocationSize(value.`costIsOfficial`)
@@ -22652,6 +22664,9 @@ public object FfiConverterTypeFfiSessionTelemetryStats: FfiConverterRustBuffer<F
             FfiConverterULong.write(value.`outputTokens`, buf)
             FfiConverterULong.write(value.`cacheReadTokens`, buf)
             FfiConverterULong.write(value.`cacheWriteTokens`, buf)
+            FfiConverterOptionalUByte.write(value.`cacheHitPct`, buf)
+            FfiConverterOptionalUByte.write(value.`latestCacheHitPct`, buf)
+            FfiConverterULong.write(value.`cacheResetCount`, buf)
             FfiConverterDouble.write(value.`costUsd`, buf)
             FfiConverterDouble.write(value.`cacheSavingsUsd`, buf)
             FfiConverterBoolean.write(value.`costIsOfficial`, buf)
@@ -24709,6 +24724,10 @@ data class FfiTurnTelemetry (
     , 
     val `cacheWriteTokens`: kotlin.ULong
     , 
+    val `lastCallCacheHitPct`: kotlin.UByte?
+    , 
+    val `cacheResetCount`: kotlin.UInt
+    , 
     val `estimatedCostUsd`: kotlin.Double
     , 
     val `costIsOfficial`: kotlin.Boolean
@@ -24750,6 +24769,8 @@ public object FfiConverterTypeFfiTurnTelemetry: FfiConverterRustBuffer<FfiTurnTe
             FfiConverterULong.read(buf),
             FfiConverterULong.read(buf),
             FfiConverterULong.read(buf),
+            FfiConverterOptionalUByte.read(buf),
+            FfiConverterUInt.read(buf),
             FfiConverterDouble.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterBoolean.read(buf),
@@ -24774,6 +24795,8 @@ public object FfiConverterTypeFfiTurnTelemetry: FfiConverterRustBuffer<FfiTurnTe
             FfiConverterULong.allocationSize(value.`timedOutputTokens`) +
             FfiConverterULong.allocationSize(value.`cacheReadTokens`) +
             FfiConverterULong.allocationSize(value.`cacheWriteTokens`) +
+            FfiConverterOptionalUByte.allocationSize(value.`lastCallCacheHitPct`) +
+            FfiConverterUInt.allocationSize(value.`cacheResetCount`) +
             FfiConverterDouble.allocationSize(value.`estimatedCostUsd`) +
             FfiConverterBoolean.allocationSize(value.`costIsOfficial`) +
             FfiConverterBoolean.allocationSize(value.`isStreaming`) +
@@ -24797,6 +24820,8 @@ public object FfiConverterTypeFfiTurnTelemetry: FfiConverterRustBuffer<FfiTurnTe
             FfiConverterULong.write(value.`timedOutputTokens`, buf)
             FfiConverterULong.write(value.`cacheReadTokens`, buf)
             FfiConverterULong.write(value.`cacheWriteTokens`, buf)
+            FfiConverterOptionalUByte.write(value.`lastCallCacheHitPct`, buf)
+            FfiConverterUInt.write(value.`cacheResetCount`, buf)
             FfiConverterDouble.write(value.`estimatedCostUsd`, buf)
             FfiConverterBoolean.write(value.`costIsOfficial`, buf)
             FfiConverterBoolean.write(value.`isStreaming`, buf)
@@ -36942,6 +36967,38 @@ public object FfiConverterTypeTimerCondition : FfiConverterRustBuffer<TimerCondi
 }
 
 
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalUByte: FfiConverterRustBuffer<kotlin.UByte?> {
+    override fun read(buf: ByteBuffer): kotlin.UByte? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterUByte.read(buf)
+    }
+
+    override fun allocationSize(value: kotlin.UByte?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterUByte.allocationSize(value)
+        }
+    }
+
+    override fun write(value: kotlin.UByte?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterUByte.write(value, buf)
+        }
+    }
+}
 
 
 

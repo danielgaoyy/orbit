@@ -438,6 +438,8 @@ export const ja: MessageDictionary = {
   "composer.telemetryTotalTime": "合計時間",
   "composer.telemetryTokens": "トークン",
   "composer.telemetryCacheHit": "キャッシュ率",
+  "composer.telemetryLatestCacheHit": "直近ステップ",
+  "composer.telemetryCacheResets": "キャッシュリセット",
   "composer.telemetryEstCost": "推定コスト",
   "composer.telemetryTurns": "ターン数",
   "composer.telemetryCacheSavings": "キャッシュ節約",

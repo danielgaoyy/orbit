@@ -830,6 +830,12 @@ pub enum DriverEvent {
         /// Authoritative count of completed LLM inference steps observed so far in this turn.
         #[serde(default)]
         inference_steps: Option<u32>,
+        /// Single-call cache hit percentage (`0..=100`) of the latest inference step.
+        #[serde(default)]
+        last_call_cache_hit_pct: Option<u8>,
+        /// Genuine prefix cache resets observed so far in this turn.
+        #[serde(default)]
+        cache_reset_count: u32,
         #[serde(default)]
         reported_cost_usd: Option<f64>,
         model: Option<String>,
@@ -848,6 +854,12 @@ pub enum DriverEvent {
         /// Authoritative count of LLM inference steps in this completed turn, when known.
         #[serde(default)]
         inference_steps: Option<u32>,
+        /// Single-call cache hit percentage (`0..=100`) of the latest inference step.
+        #[serde(default)]
+        last_call_cache_hit_pct: Option<u8>,
+        /// Genuine prefix cache resets observed during this turn.
+        #[serde(default)]
+        cache_reset_count: u32,
         #[serde(default)]
         reported_cost_usd: Option<f64>,
         model: Option<String>,
@@ -877,6 +889,80 @@ pub enum DriverEvent {
     Exited {
         code: Option<i32>,
     },
+}
+
+/// Minimum previous-step prompt size before a >50% `cache_read` drop counts as a prefix cache
+/// reset (avoids false positives on tiny warmups or Gemini's ~2,048-token cache block alignment).
+pub const CACHE_RESET_MIN_PRIOR_PROMPT_TOKENS: u64 = 8_192;
+
+/// Provider-agnostic per-step prefix cache tracker.
+///
+/// Tracks the latest single LLM inference call's cache hit percentage (`0..=100`) and counts
+/// genuine prefix cache resets (compaction, model switch, backend eviction) across steps and
+/// turns without falsely flagging cold start step 1, large new tool reads, or block-alignment tails.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct StepCacheTracker {
+    prev_step_prompt_tokens: Option<u64>,
+    last_call_cache_hit_pct: Option<u8>,
+    turn_cache_reset_count: u32,
+}
+
+impl StepCacheTracker {
+    /// Record one completed LLM inference call's uncached input, cache read, and cache write tokens.
+    pub fn record_step(&mut self, uncached_input: u64, cache_read: u64, cache_write: u64) {
+        let call_prompt = uncached_input
+            .saturating_add(cache_read)
+            .saturating_add(cache_write);
+        if call_prompt == 0 {
+            return;
+        }
+        let had_warm_prior = self
+            .prev_step_prompt_tokens
+            .is_some_and(|prev| prev >= CACHE_RESET_MIN_PRIOR_PROMPT_TOKENS);
+        if let Some(prev_prompt) = self.prev_step_prompt_tokens
+            && prev_prompt >= CACHE_RESET_MIN_PRIOR_PROMPT_TOKENS
+            && cache_read < prev_prompt / 2
+        {
+            self.turn_cache_reset_count = self.turn_cache_reset_count.saturating_add(1);
+        }
+        self.last_call_cache_hit_pct =
+            orbit_protocol::compute_step_cache_hit_pct(call_prompt, cache_read, had_warm_prior);
+        self.prev_step_prompt_tokens = Some(call_prompt);
+    }
+
+    /// Record an explicit context compaction event. Counts as a cache reset when a warm prefix
+    /// existed and clears `prev_step_prompt_tokens` so the first post-compaction step is not
+    /// double-counted as a second reset.
+    pub fn record_compaction(&mut self) {
+        if self
+            .prev_step_prompt_tokens
+            .is_some_and(|prev| prev >= CACHE_RESET_MIN_PRIOR_PROMPT_TOKENS)
+        {
+            self.turn_cache_reset_count = self.turn_cache_reset_count.saturating_add(1);
+        }
+        self.prev_step_prompt_tokens = None;
+        self.last_call_cache_hit_pct = None;
+    }
+
+    /// Peek current turn's `(last_call_cache_hit_pct, turn_cache_reset_count)` for live progress.
+    pub fn peek_turn_cache(&self) -> (Option<u8>, u32) {
+        (self.last_call_cache_hit_pct, self.turn_cache_reset_count)
+    }
+
+    /// Consume current turn's `(last_call_cache_hit_pct, turn_cache_reset_count)` on turn end,
+    /// preserving `prev_step_prompt_tokens` across turns so cross-turn evictions/model switches
+    /// are detected accurately.
+    pub fn take_turn_cache(&mut self) -> (Option<u8>, u32) {
+        let pct = self.last_call_cache_hit_pct.take();
+        let resets = std::mem::take(&mut self.turn_cache_reset_count);
+        (pct, resets)
+    }
+
+    /// Clear historical turn counters after reattach replay while keeping the warm prefix baseline.
+    pub fn discard_historical_turn(&mut self) {
+        self.last_call_cache_hit_pct = None;
+        self.turn_cache_reset_count = 0;
+    }
 }
 
 /// Emit `DriverEvent::TurnActivated` into `evt_tx` right when a deferred/queued/replacement

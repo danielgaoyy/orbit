@@ -762,6 +762,8 @@ fn typed_account_slots_and_telemetry_records_roundtrip_without_json() {
             timed_output_tokens: 256,
             cache_read_tokens: 2048,
             cache_write_tokens: 128,
+            last_call_cache_hit_pct: Some(95),
+            cache_reset_count: 1,
             estimated_cost_usd: 0.012,
             cost_is_official: true,
             is_streaming: false,
@@ -792,6 +794,9 @@ fn typed_account_slots_and_telemetry_records_roundtrip_without_json() {
             output_tokens: 512,
             cache_read_tokens: 4000,
             cache_write_tokens: 256,
+            cache_hit_pct: Some(33),
+            latest_cache_hit_pct: Some(95),
+            cache_reset_count: 1,
             cost_usd: 0.024,
             cache_savings_usd: 0.008,
             cost_is_official: true,
@@ -804,6 +809,20 @@ fn typed_account_slots_and_telemetry_records_roundtrip_without_json() {
         Some(72.5)
     );
     assert_eq!(ffi_tel.session_stats.cost_usd, 0.024);
+    assert_eq!(ffi_tel.session_stats.cache_hit_pct, Some(33));
+    assert_eq!(ffi_tel.session_stats.latest_cache_hit_pct, Some(95));
+    assert_eq!(ffi_tel.session_stats.cache_reset_count, 1);
+    assert_eq!(
+        ffi_tel
+            .last_turn
+            .as_ref()
+            .and_then(|t| t.last_call_cache_hit_pct),
+        Some(95)
+    );
+    assert_eq!(
+        ffi_tel.last_turn.as_ref().map(|t| t.cache_reset_count),
+        Some(1)
+    );
 }
 
 #[test]

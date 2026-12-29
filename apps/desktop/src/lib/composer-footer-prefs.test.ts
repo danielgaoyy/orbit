@@ -136,6 +136,9 @@ describe("composer-footer-prefs", () => {
         output_tokens: 19_713,
         cache_read_tokens: 2_702_592,
         cache_write_tokens: 0,
+        cache_hit_pct: 97,
+        latest_cache_hit_pct: 99,
+        cache_reset_count: 1,
         cost_usd: 0.18,
         cache_savings_usd: 0.09,
         cost_is_official: true,
@@ -144,9 +147,61 @@ describe("composer-footer-prefs", () => {
     assert.equal(modern?.steps, 42);
     assert.equal(modern?.output_tps, 248);
     assert.equal(modern?.cost_is_official, true);
+    assert.equal(modern?.cache_hit_pct, 97);
+    assert.equal(modern?.latest_cache_hit_pct, 99);
+    assert.equal(modern?.cache_reset_count, 1);
+
+    // Authoritative Rust `cache_hit_pct` takes precedence over raw totals that include estimated fallbacks.
+    const estimatedExcluded = resolveEffectiveSessionStats({
+      last_turn: {
+        input_tokens: 5_793,
+        cache_read_tokens: 0,
+        is_estimated: true,
+      },
+      session_usage: {
+        turns: 3,
+        input_tokens: 111_284,
+        output_tokens: 11_950,
+        cache_read_tokens: 557_934,
+        cache_write_tokens: 0,
+        estimated_cost_usd: 0.47,
+        cache_savings_usd: 1.0,
+      },
+      session_stats: {
+        turns: 3,
+        steps: 9,
+        model_duration_ms: 72_000,
+        tool_duration_ms: 21_000,
+        active_generation_ms: 28_000,
+        ttft_sum_ms: 37_000,
+        ttft_samples: 8,
+        output_tps: 110,
+        input_tokens: 111_284,
+        output_tokens: 11_950,
+        cache_read_tokens: 557_934,
+        cache_write_tokens: 0,
+        cache_hit_pct: 84,
+        latest_cache_hit_pct: 94,
+        cache_reset_count: 0,
+        cost_usd: 0.47,
+        cache_savings_usd: 1.0,
+        cost_is_official: false,
+      },
+    });
+    assert.equal(estimatedExcluded?.cache_hit_pct, 84);
+    assert.equal(estimatedExcluded?.latest_cache_hit_pct, 94);
+    assert.equal(estimatedExcluded?.cache_reset_count, 0);
 
     const legacy = resolveEffectiveSessionStats({
-      last_turn: { output_tps: 68.4, ttft_ms: 820, active_generation_ms: 4200, cost_is_official: false },
+      last_turn: {
+        output_tps: 68.4,
+        ttft_ms: 820,
+        active_generation_ms: 4200,
+        input_tokens: 1_000,
+        cache_read_tokens: 9_000,
+        cost_is_official: false,
+        is_estimated: false,
+      },
       session_usage: {
         turns: 3,
         input_tokens: 12_000,
@@ -162,6 +217,9 @@ describe("composer-footer-prefs", () => {
     assert.equal(legacy?.output_tps, 68.4);
     assert.equal(legacy?.ttft_sum_ms, 820);
     assert.equal(legacy?.ttft_samples, 1);
+    assert.equal(legacy?.cache_hit_pct, 42);
+    assert.equal(legacy?.latest_cache_hit_pct, 90);
+    assert.equal(legacy?.cache_reset_count, 0);
   });
 
   it("resolves footer width density breakpoints cleanly", () => {

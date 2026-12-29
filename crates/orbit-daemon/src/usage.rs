@@ -936,6 +936,37 @@ fn latest_compaction_notice(events: &[TimelineEvent]) -> Option<(usize, i64)> {
         })
 }
 
+/// Returns `true` when the latest post-compaction turn in `events` produced at least one model
+/// output event (`AssistantMessage`, `AssistantThinking`, or `ToolCall`) after its originating
+/// `UserPrompt` / `AgentMessage`. Prevents empty aborted/restarted turns from persisting synthetic
+/// zero-cache fallback usage rows that pollute session cache hit telemetry.
+pub fn slice_has_latest_turn_model_activity(events: &[TimelineEvent]) -> bool {
+    let compaction_idx = latest_compaction_notice(events)
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let events = &events[compaction_idx..];
+    if events.is_empty() {
+        return false;
+    }
+    let last_prompt_idx = events
+        .iter()
+        .rposition(|ev| {
+            matches!(
+                ev.payload,
+                TimelinePayload::UserPrompt { .. } | TimelinePayload::AgentMessage { .. }
+            )
+        })
+        .unwrap_or(0);
+    events[last_prompt_idx..].iter().any(|ev| {
+        matches!(
+            ev.payload,
+            TimelinePayload::AssistantMessage { .. }
+                | TimelinePayload::AssistantThinking { .. }
+                | TimelinePayload::ToolCall { .. }
+        )
+    })
+}
+
 /// Estimate the just-completed turn's `(input_tokens, output_tokens)` from recent timeline events
 /// as a fallback when a provider CLI does not report native token usage telemetry.
 pub fn estimate_fallback_turn_tokens(events: &[TimelineEvent]) -> (u64, u64) {
@@ -2394,5 +2425,25 @@ mod tests {
             out > 0,
             "AssistantMessage after AgentMessage must count as output"
         );
+        assert!(slice_has_latest_turn_model_activity(&events));
+
+        // Empty aborted/restarted turn (user prompt with zero subsequent assistant/thinking/tool events)
+        // must NOT be treated as having model activity.
+        let empty_turn = vec![
+            events[0].clone(),
+            TimelineEvent {
+                seq: 5,
+                epoch: 1,
+                agent_id: "ag_fb".into(),
+                turn_id: Some("t3".into()),
+                timestamp: now,
+                payload: TimelinePayload::UserPrompt {
+                    message_id: "m_empty".into(),
+                    text: "Follow-up prompt interrupted by server restart".into(),
+                    badges: Vec::new(),
+                },
+            },
+        ];
+        assert!(!slice_has_latest_turn_model_activity(&empty_turn));
     }
 }

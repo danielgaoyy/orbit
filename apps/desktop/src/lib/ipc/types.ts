@@ -4145,6 +4145,8 @@ export interface TurnTelemetry {
   output_tokens: number;
   cache_read_tokens: number;
   cache_write_tokens: number;
+  last_call_cache_hit_pct?: number | null;
+  cache_reset_count?: number;
   estimated_cost_usd: number;
   cost_is_official?: boolean;
   is_streaming: boolean;
@@ -4166,6 +4168,9 @@ export interface SessionTelemetryStats {
   output_tokens: number;
   cache_read_tokens: number;
   cache_write_tokens: number;
+  cache_hit_pct?: number | null;
+  latest_cache_hit_pct?: number | null;
+  cache_reset_count?: number;
   cost_usd: number;
   cache_savings_usd: number;
   cost_is_official: boolean;

@@ -216,6 +216,8 @@ impl ClaudeActorState {
                 .clone()
                 .or_else(|| self.session_model.clone())
                 .or_else(|| self.cfg.model.clone());
+            let (last_call_cache_hit_pct, cache_reset_count) =
+                self.turn_step_usage.peek_cache_telemetry();
             let _ = self
                 .evt_tx
                 .send(DriverEvent::TurnUsageProgress {
@@ -226,6 +228,8 @@ impl ClaudeActorState {
                     last_call_prompt_tokens: self.last_call_prompt_tokens,
                     inference_steps: (self.turn_step_usage.step_count() > 0)
                         .then_some(self.turn_step_usage.step_count()),
+                    last_call_cache_hit_pct,
+                    cache_reset_count,
                     reported_cost_usd: None,
                     model: progress_model,
                 })

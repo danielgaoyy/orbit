@@ -1283,6 +1283,12 @@ pub(crate) async fn handle_acp_usage_session_update(
                     cache_write_tokens: turn_usage.cache_write_tokens,
                     last_call_prompt_tokens: turn_usage.last_call_prompt_tokens,
                     inference_steps: None,
+                    last_call_cache_hit_pct: orbit_protocol::compute_cache_hit_pct(
+                        turn_usage.input_tokens,
+                        turn_usage.cache_read_tokens,
+                        turn_usage.cache_write_tokens,
+                    ),
+                    cache_reset_count: 0,
                     reported_cost_usd: turn_usage.reported_cost_usd,
                     model: turn_usage.model.clone(),
                 })

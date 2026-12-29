@@ -430,6 +430,8 @@ export const zhCN: MessageDictionary = {
   "composer.telemetryTotalTime": "总耗时",
   "composer.telemetryTokens": "Token 用量",
   "composer.telemetryCacheHit": "缓存命中",
+  "composer.telemetryLatestCacheHit": "最新一步命中",
+  "composer.telemetryCacheResets": "缓存重置",
   "composer.telemetryEstCost": "估算费用",
   "composer.telemetryTurns": "对话轮数",
   "composer.telemetryCacheSavings": "缓存节省",

@@ -21970,13 +21970,16 @@ public struct FfiSessionTelemetryStats: Equatable, Hashable {
     public var outputTokens: UInt64
     public var cacheReadTokens: UInt64
     public var cacheWriteTokens: UInt64
+    public var cacheHitPct: UInt8?
+    public var latestCacheHitPct: UInt8?
+    public var cacheResetCount: UInt64
     public var costUsd: Double
     public var cacheSavingsUsd: Double
     public var costIsOfficial: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(turns: UInt64, steps: UInt64, modelDurationMs: UInt64, toolDurationMs: UInt64, activeGenerationMs: UInt64, ttftSumMs: UInt64, ttftSamples: UInt64, outputTps: Double?, inputTokens: UInt64, outputTokens: UInt64, cacheReadTokens: UInt64, cacheWriteTokens: UInt64, costUsd: Double, cacheSavingsUsd: Double, costIsOfficial: Bool) {
+    public init(turns: UInt64, steps: UInt64, modelDurationMs: UInt64, toolDurationMs: UInt64, activeGenerationMs: UInt64, ttftSumMs: UInt64, ttftSamples: UInt64, outputTps: Double?, inputTokens: UInt64, outputTokens: UInt64, cacheReadTokens: UInt64, cacheWriteTokens: UInt64, cacheHitPct: UInt8?, latestCacheHitPct: UInt8?, cacheResetCount: UInt64, costUsd: Double, cacheSavingsUsd: Double, costIsOfficial: Bool) {
         self.turns = turns
         self.steps = steps
         self.modelDurationMs = modelDurationMs
@@ -21989,6 +21992,9 @@ public struct FfiSessionTelemetryStats: Equatable, Hashable {
         self.outputTokens = outputTokens
         self.cacheReadTokens = cacheReadTokens
         self.cacheWriteTokens = cacheWriteTokens
+        self.cacheHitPct = cacheHitPct
+        self.latestCacheHitPct = latestCacheHitPct
+        self.cacheResetCount = cacheResetCount
         self.costUsd = costUsd
         self.cacheSavingsUsd = cacheSavingsUsd
         self.costIsOfficial = costIsOfficial
@@ -22022,6 +22028,9 @@ public struct FfiConverterTypeFfiSessionTelemetryStats: FfiConverterRustBuffer {
                 outputTokens: FfiConverterUInt64.read(from: &buf), 
                 cacheReadTokens: FfiConverterUInt64.read(from: &buf), 
                 cacheWriteTokens: FfiConverterUInt64.read(from: &buf), 
+                cacheHitPct: FfiConverterOptionUInt8.read(from: &buf), 
+                latestCacheHitPct: FfiConverterOptionUInt8.read(from: &buf), 
+                cacheResetCount: FfiConverterUInt64.read(from: &buf), 
                 costUsd: FfiConverterDouble.read(from: &buf), 
                 cacheSavingsUsd: FfiConverterDouble.read(from: &buf), 
                 costIsOfficial: FfiConverterBool.read(from: &buf)
@@ -22041,6 +22050,9 @@ public struct FfiConverterTypeFfiSessionTelemetryStats: FfiConverterRustBuffer {
         FfiConverterUInt64.write(value.outputTokens, into: &buf)
         FfiConverterUInt64.write(value.cacheReadTokens, into: &buf)
         FfiConverterUInt64.write(value.cacheWriteTokens, into: &buf)
+        FfiConverterOptionUInt8.write(value.cacheHitPct, into: &buf)
+        FfiConverterOptionUInt8.write(value.latestCacheHitPct, into: &buf)
+        FfiConverterUInt64.write(value.cacheResetCount, into: &buf)
         FfiConverterDouble.write(value.costUsd, into: &buf)
         FfiConverterDouble.write(value.cacheSavingsUsd, into: &buf)
         FfiConverterBool.write(value.costIsOfficial, into: &buf)
@@ -24736,6 +24748,8 @@ public struct FfiTurnTelemetry: Equatable, Hashable {
     public var timedOutputTokens: UInt64
     public var cacheReadTokens: UInt64
     public var cacheWriteTokens: UInt64
+    public var lastCallCacheHitPct: UInt8?
+    public var cacheResetCount: UInt32
     public var estimatedCostUsd: Double
     public var costIsOfficial: Bool
     public var isStreaming: Bool
@@ -24745,7 +24759,7 @@ public struct FfiTurnTelemetry: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(outputTps: Double?, ttftMs: UInt64?, activeGenerationMs: UInt64, totalDurationMs: UInt64, steps: UInt32, modelDurationMs: UInt64, toolDurationMs: UInt64, ttftSumMs: UInt64, ttftSamples: UInt32, inputTokens: UInt64, outputTokens: UInt64, timedOutputTokens: UInt64, cacheReadTokens: UInt64, cacheWriteTokens: UInt64, estimatedCostUsd: Double, costIsOfficial: Bool, isStreaming: Bool, isEstimated: Bool, model: String?, updatedAtMs: Int64) {
+    public init(outputTps: Double?, ttftMs: UInt64?, activeGenerationMs: UInt64, totalDurationMs: UInt64, steps: UInt32, modelDurationMs: UInt64, toolDurationMs: UInt64, ttftSumMs: UInt64, ttftSamples: UInt32, inputTokens: UInt64, outputTokens: UInt64, timedOutputTokens: UInt64, cacheReadTokens: UInt64, cacheWriteTokens: UInt64, lastCallCacheHitPct: UInt8?, cacheResetCount: UInt32, estimatedCostUsd: Double, costIsOfficial: Bool, isStreaming: Bool, isEstimated: Bool, model: String?, updatedAtMs: Int64) {
         self.outputTps = outputTps
         self.ttftMs = ttftMs
         self.activeGenerationMs = activeGenerationMs
@@ -24760,6 +24774,8 @@ public struct FfiTurnTelemetry: Equatable, Hashable {
         self.timedOutputTokens = timedOutputTokens
         self.cacheReadTokens = cacheReadTokens
         self.cacheWriteTokens = cacheWriteTokens
+        self.lastCallCacheHitPct = lastCallCacheHitPct
+        self.cacheResetCount = cacheResetCount
         self.estimatedCostUsd = estimatedCostUsd
         self.costIsOfficial = costIsOfficial
         self.isStreaming = isStreaming
@@ -24798,6 +24814,8 @@ public struct FfiConverterTypeFfiTurnTelemetry: FfiConverterRustBuffer {
                 timedOutputTokens: FfiConverterUInt64.read(from: &buf), 
                 cacheReadTokens: FfiConverterUInt64.read(from: &buf), 
                 cacheWriteTokens: FfiConverterUInt64.read(from: &buf), 
+                lastCallCacheHitPct: FfiConverterOptionUInt8.read(from: &buf), 
+                cacheResetCount: FfiConverterUInt32.read(from: &buf), 
                 estimatedCostUsd: FfiConverterDouble.read(from: &buf), 
                 costIsOfficial: FfiConverterBool.read(from: &buf), 
                 isStreaming: FfiConverterBool.read(from: &buf), 
@@ -24822,6 +24840,8 @@ public struct FfiConverterTypeFfiTurnTelemetry: FfiConverterRustBuffer {
         FfiConverterUInt64.write(value.timedOutputTokens, into: &buf)
         FfiConverterUInt64.write(value.cacheReadTokens, into: &buf)
         FfiConverterUInt64.write(value.cacheWriteTokens, into: &buf)
+        FfiConverterOptionUInt8.write(value.lastCallCacheHitPct, into: &buf)
+        FfiConverterUInt32.write(value.cacheResetCount, into: &buf)
         FfiConverterDouble.write(value.estimatedCostUsd, into: &buf)
         FfiConverterBool.write(value.costIsOfficial, into: &buf)
         FfiConverterBool.write(value.isStreaming, into: &buf)

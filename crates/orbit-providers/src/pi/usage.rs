@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 
-use crate::driver::DriverEvent;
+use crate::driver::{DriverEvent, StepCacheTracker};
 
 #[derive(Debug, Default, Clone, PartialEq)]
 struct PiStepUsage {
@@ -21,6 +21,7 @@ pub(super) struct PiTurnUsageAccumulator {
     cache_read_tokens: u64,
     cache_write_tokens: u64,
     pub(super) last_call_prompt_tokens: Option<u64>,
+    step_cache: StepCacheTracker,
     model: Option<String>,
     total_steps: u32,
     official_cost_steps: u32,
@@ -58,6 +59,11 @@ impl PiTurnUsageAccumulator {
             .saturating_add(step.cache_write_tokens);
         if call_prompt > 0 {
             self.last_call_prompt_tokens = Some(call_prompt);
+            self.step_cache.record_step(
+                step.input_tokens,
+                step.cache_read_tokens,
+                step.cache_write_tokens,
+            );
         }
         if step.model.is_some() {
             self.model = step.model;
@@ -85,6 +91,7 @@ impl PiTurnUsageAccumulator {
     }
 
     pub(super) fn to_progress_event(&self) -> Option<DriverEvent> {
+        let (last_call_cache_hit_pct, cache_reset_count) = self.step_cache.peek_turn_cache();
         self.is_non_zero().then(|| DriverEvent::TurnUsageProgress {
             input_tokens: self.input_tokens,
             output_tokens: self.output_tokens,
@@ -92,12 +99,15 @@ impl PiTurnUsageAccumulator {
             cache_write_tokens: self.cache_write_tokens,
             last_call_prompt_tokens: self.last_call_prompt_tokens,
             inference_steps: (self.total_steps > 0).then_some(self.total_steps),
+            last_call_cache_hit_pct,
+            cache_reset_count,
             reported_cost_usd: self.reported_cost_usd(),
             model: self.model.clone(),
         })
     }
 
-    pub(super) fn into_turn_usage(self) -> Option<DriverEvent> {
+    pub(super) fn into_turn_usage(mut self) -> Option<DriverEvent> {
+        let (last_call_cache_hit_pct, cache_reset_count) = self.step_cache.take_turn_cache();
         self.is_non_zero().then(|| {
             let reported_cost_usd = self.reported_cost_usd();
             DriverEvent::TurnUsage {
@@ -108,6 +118,8 @@ impl PiTurnUsageAccumulator {
                 last_call_prompt_tokens: self.last_call_prompt_tokens,
                 context_window_tokens: None,
                 inference_steps: (self.total_steps > 0).then_some(self.total_steps),
+                last_call_cache_hit_pct,
+                cache_reset_count,
                 reported_cost_usd,
                 model: self.model,
             }
@@ -211,6 +223,8 @@ mod tests {
                 cache_write_tokens,
                 last_call_prompt_tokens,
                 inference_steps,
+                last_call_cache_hit_pct,
+                cache_reset_count,
                 reported_cost_usd,
                 model,
             } => {
@@ -220,6 +234,8 @@ mod tests {
                 assert_eq!(cache_write_tokens, 300);
                 assert_eq!(last_call_prompt_tokens, Some(12_500));
                 assert_eq!(inference_steps, Some(2));
+                assert_eq!(last_call_cache_hit_pct, Some(99));
+                assert_eq!(cache_reset_count, 0);
                 assert!((reported_cost_usd.expect("official cost") - 0.026).abs() < 1e-9);
                 assert_eq!(model.as_deref(), Some("claude-opus-4-6"));
             }

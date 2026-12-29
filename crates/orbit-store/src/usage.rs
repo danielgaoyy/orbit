@@ -78,6 +78,13 @@ pub struct TurnTimingMetrics {
     pub ttft_sum_ms: u64,
     pub ttft_samples: u32,
     pub cost_is_official: bool,
+    /// True when token counts came from Orbit's character-based fallback estimator rather than
+    /// authoritative provider usage telemetry (must not dilute measured cache hit rates).
+    pub is_estimated: bool,
+    /// Cache hit percentage (`0..=100`) for the latest single LLM inference call in this turn.
+    pub last_call_cache_hit_pct: Option<u8>,
+    /// Number of genuine prefix cache resets observed during this turn.
+    pub cache_reset_count: u32,
     pub entry_kind: UsageEntryKind,
     /// Optional logical turn identifier for idempotent primary-turn deduplication.
     pub turn_id: Option<String>,
@@ -96,6 +103,16 @@ pub struct SessionTelemetryTotals {
     /// Output token sum limited to rows with `active_generation_ms > 0` so legacy untimed rows never skew TPS.
     pub timed_output_tokens: u64,
     pub cost_is_official: bool,
+    /// Uncached input token sum strictly over measured (`!is_estimated`, non-empty-abort) rows.
+    pub cache_measured_input_tokens: u64,
+    /// Cache read token sum strictly over measured rows.
+    pub cache_measured_read_tokens: u64,
+    /// Cache write token sum strictly over measured rows.
+    pub cache_measured_write_tokens: u64,
+    /// Cumulative genuine prefix cache resets observed across the session.
+    pub cache_reset_count: u64,
+    /// Latest measured primary turn's single-call (or turn-level) cache hit percentage (`0..=100`).
+    pub latest_measured_cache_hit_pct: Option<u8>,
 }
 
 /// Idempotent schema bootstrap for `usage_ledger` and `quota_samples`.
@@ -126,6 +143,9 @@ pub(crate) fn migrate_usage_schema(conn: &Connection) -> Result<(), StoreError> 
             ttft_sum_ms          INTEGER NOT NULL DEFAULT 0,
             ttft_samples         INTEGER NOT NULL DEFAULT 0,
             cost_is_official     INTEGER NOT NULL DEFAULT 0,
+            is_estimated         INTEGER NOT NULL DEFAULT 0,
+            last_call_cache_hit_pct INTEGER,
+            cache_reset_count    INTEGER NOT NULL DEFAULT 0,
             entry_kind           TEXT NOT NULL DEFAULT 'primary',
             turn_id              TEXT
         );
@@ -200,6 +220,19 @@ pub(crate) fn migrate_usage_schema(conn: &Connection) -> Result<(), StoreError> 
         conn,
         "usage_ledger",
         "cost_is_official",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column_exists(
+        conn,
+        "usage_ledger",
+        "is_estimated",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column_exists(conn, "usage_ledger", "last_call_cache_hit_pct", "INTEGER")?;
+    ensure_column_exists(
+        conn,
+        "usage_ledger",
+        "cache_reset_count",
         "INTEGER NOT NULL DEFAULT 0",
     )?;
     ensure_column_exists(
@@ -348,8 +381,9 @@ impl OrbitStore {
                 estimated_cost_usd, cache_savings_usd, recorded_at_ms,
                 steps, model_duration_ms, tool_duration_ms, active_generation_ms,
                 timed_output_tokens, ttft_sum_ms, ttft_samples, cost_is_official,
+                is_estimated, last_call_cache_hit_pct, cache_reset_count,
                 entry_kind, turn_id
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
             params![
                 entry.id,
                 entry.agent_id,
@@ -372,6 +406,9 @@ impl OrbitStore {
                 m.ttft_sum_ms.min(i64::MAX as u64) as i64,
                 i64::from(m.ttft_samples),
                 i64::from(u8::from(m.cost_is_official)),
+                i64::from(u8::from(m.is_estimated)),
+                m.last_call_cache_hit_pct.map(|p| i64::from(p.min(100))),
+                i64::from(m.cache_reset_count),
                 entry_kind_str,
                 normalized_turn_id,
             ],
@@ -439,7 +476,10 @@ impl OrbitStore {
             .usage_write_rev
             .load(std::sync::atomic::Ordering::Acquire);
         let conn = self.read_conn()?;
-        let totals = conn.query_row(
+        // SQL predicate identifying rows with authoritative provider token telemetry (excluding
+        // explicit `is_estimated = 1` fallbacks and pre-migration zero-output empty-abort rows).
+        const MEASURED_PRED: &str = "is_estimated = 0 AND NOT (output_tokens = 0 AND cache_read_tokens = 0 AND cache_write_tokens = 0 AND model_duration_ms = 0 AND tool_duration_ms = 0 AND ttft_samples = 0)";
+        let query = format!(
             "SELECT COALESCE(SUM(CASE WHEN COALESCE(entry_kind, 'primary') = 'primary' THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(input_tokens),0),
                     COALESCE(SUM(output_tokens),0),
@@ -455,35 +495,63 @@ impl OrbitStore {
                     COALESCE(SUM(ttft_samples),0),
                     COALESCE(SUM(CASE WHEN active_generation_ms >= 250 AND timed_output_tokens > 0 THEN timed_output_tokens ELSE 0 END),0),
                     COALESCE(SUM(CASE WHEN estimated_cost_usd > 0 AND cost_is_official = 1 THEN 1 ELSE 0 END),0),
-                    COALESCE(SUM(CASE WHEN estimated_cost_usd > 0 AND cost_is_official = 0 THEN 1 ELSE 0 END),0)
+                    COALESCE(SUM(CASE WHEN estimated_cost_usd > 0 AND cost_is_official = 0 THEN 1 ELSE 0 END),0),
+                    COALESCE(SUM(CASE WHEN {MEASURED_PRED} THEN input_tokens ELSE 0 END),0),
+                    COALESCE(SUM(CASE WHEN {MEASURED_PRED} THEN cache_read_tokens ELSE 0 END),0),
+                    COALESCE(SUM(CASE WHEN {MEASURED_PRED} THEN cache_write_tokens ELSE 0 END),0),
+                    COALESCE(SUM(cache_reset_count),0)
              FROM usage_ledger
-             WHERE agent_id = ?1",
-            [agent_id],
-            |r| {
-                let official_paid: i64 = r.get(14)?;
-                let estimated_paid: i64 = r.get(15)?;
-                Ok(SessionTelemetryTotals {
-                    usage: orbit_protocol::SessionUsage {
-                        agent_id: agent_id.into(),
-                        turns: r.get::<_, i64>(0)?.max(0) as u64,
-                        input_tokens: r.get::<_, i64>(1)?.max(0) as u64,
-                        output_tokens: r.get::<_, i64>(2)?.max(0) as u64,
-                        cache_read_tokens: r.get::<_, i64>(3)?.max(0) as u64,
-                        cache_write_tokens: r.get::<_, i64>(4)?.max(0) as u64,
-                        estimated_cost_usd: r.get(5)?,
-                        cache_savings_usd: r.get(6)?,
-                    },
-                    steps: r.get::<_, i64>(7)?.max(0) as u64,
-                    model_duration_ms: r.get::<_, i64>(8)?.max(0) as u64,
-                    tool_duration_ms: r.get::<_, i64>(9)?.max(0) as u64,
-                    active_generation_ms: r.get::<_, i64>(10)?.max(0) as u64,
-                    ttft_sum_ms: r.get::<_, i64>(11)?.max(0) as u64,
-                    ttft_samples: r.get::<_, i64>(12)?.max(0) as u64,
-                    timed_output_tokens: r.get::<_, i64>(13)?.max(0) as u64,
-                    cost_is_official: official_paid > 0 && estimated_paid == 0,
-                })
-            },
-        )?;
+             WHERE agent_id = ?1"
+        );
+        let mut totals = conn.query_row(&query, [agent_id], |r| {
+            let official_paid: i64 = r.get(14)?;
+            let estimated_paid: i64 = r.get(15)?;
+            Ok(SessionTelemetryTotals {
+                usage: orbit_protocol::SessionUsage {
+                    agent_id: agent_id.into(),
+                    turns: r.get::<_, i64>(0)?.max(0) as u64,
+                    input_tokens: r.get::<_, i64>(1)?.max(0) as u64,
+                    output_tokens: r.get::<_, i64>(2)?.max(0) as u64,
+                    cache_read_tokens: r.get::<_, i64>(3)?.max(0) as u64,
+                    cache_write_tokens: r.get::<_, i64>(4)?.max(0) as u64,
+                    estimated_cost_usd: r.get(5)?,
+                    cache_savings_usd: r.get(6)?,
+                },
+                steps: r.get::<_, i64>(7)?.max(0) as u64,
+                model_duration_ms: r.get::<_, i64>(8)?.max(0) as u64,
+                tool_duration_ms: r.get::<_, i64>(9)?.max(0) as u64,
+                active_generation_ms: r.get::<_, i64>(10)?.max(0) as u64,
+                ttft_sum_ms: r.get::<_, i64>(11)?.max(0) as u64,
+                ttft_samples: r.get::<_, i64>(12)?.max(0) as u64,
+                timed_output_tokens: r.get::<_, i64>(13)?.max(0) as u64,
+                cost_is_official: official_paid > 0 && estimated_paid == 0,
+                cache_measured_input_tokens: r.get::<_, i64>(16)?.max(0) as u64,
+                cache_measured_read_tokens: r.get::<_, i64>(17)?.max(0) as u64,
+                cache_measured_write_tokens: r.get::<_, i64>(18)?.max(0) as u64,
+                cache_reset_count: r.get::<_, i64>(19)?.max(0) as u64,
+                latest_measured_cache_hit_pct: None,
+            })
+        })?;
+        let latest_query = format!(
+            "SELECT last_call_cache_hit_pct, input_tokens, cache_read_tokens, cache_write_tokens
+             FROM usage_ledger
+             WHERE agent_id = ?1 AND {MEASURED_PRED}
+             ORDER BY CASE WHEN COALESCE(entry_kind, 'primary') = 'primary' THEN 0 ELSE 1 END ASC,
+                      recorded_at_ms DESC, id DESC
+             LIMIT 1"
+        );
+        totals.latest_measured_cache_hit_pct = conn
+            .query_row(&latest_query, [agent_id], |r| {
+                let explicit: Option<i64> = r.get(0)?;
+                let inp = r.get::<_, i64>(1)?.max(0) as u64;
+                let cr = r.get::<_, i64>(2)?.max(0) as u64;
+                let cw = r.get::<_, i64>(3)?.max(0) as u64;
+                Ok(explicit
+                    .map(|p| p.clamp(0, 100) as u8)
+                    .or_else(|| orbit_protocol::compute_cache_hit_pct(inp, cr, cw)))
+            })
+            .optional()?
+            .flatten();
         Ok((totals, rev))
     }
 
@@ -518,6 +586,7 @@ impl OrbitStore {
                     estimated_cost_usd, cache_savings_usd, recorded_at_ms,
                     steps, model_duration_ms, tool_duration_ms, active_generation_ms,
                     timed_output_tokens, ttft_sum_ms, ttft_samples, cost_is_official,
+                    is_estimated, last_call_cache_hit_pct, cache_reset_count,
                     entry_kind, turn_id
              FROM usage_ledger
              WHERE agent_id = ?1
@@ -535,8 +604,11 @@ impl OrbitStore {
                 let ttft_sum_i64: i64 = row.get(18)?;
                 let ttft_samples_i64: i64 = row.get(19)?;
                 let cost_is_official_i64: i64 = row.get(20)?;
-                let entry_kind_raw: Option<String> = row.get(21)?;
-                let turn_id: Option<String> = row.get(22)?;
+                let is_estimated_i64: i64 = row.get(21)?;
+                let last_call_cache_hit_opt: Option<i64> = row.get(22)?;
+                let cache_reset_i64: i64 = row.get(23)?;
+                let entry_kind_raw: Option<String> = row.get(24)?;
+                let turn_id: Option<String> = row.get(25)?;
                 Ok((
                     entry,
                     TurnTimingMetrics {
@@ -548,6 +620,10 @@ impl OrbitStore {
                         ttft_sum_ms: ttft_sum_i64.max(0) as u64,
                         ttft_samples: ttft_samples_i64.max(0).min(i64::from(u32::MAX)) as u32,
                         cost_is_official: cost_is_official_i64 != 0,
+                        is_estimated: is_estimated_i64 != 0,
+                        last_call_cache_hit_pct: last_call_cache_hit_opt
+                            .map(|p| p.clamp(0, 100) as u8),
+                        cache_reset_count: cache_reset_i64.max(0).min(i64::from(u32::MAX)) as u32,
                         entry_kind: UsageEntryKind::from_db_str(entry_kind_raw.as_deref()),
                         turn_id,
                     },
@@ -901,6 +977,7 @@ mod tests {
             cost_is_official: true,
             entry_kind: UsageEntryKind::Primary,
             turn_id: Some("turn_1".into()),
+            ..Default::default()
         };
         store
             .record_usage_entry_with_metrics(
@@ -965,6 +1042,7 @@ mod tests {
                     cost_is_official: false,
                     entry_kind: UsageEntryKind::Primary,
                     turn_id: Some("turn_2".into()),
+                    ..Default::default()
                 }),
             )
             .expect("record est");
@@ -1020,8 +1098,10 @@ mod tests {
                     ttft_sum_ms: 200,
                     ttft_samples: 1,
                     cost_is_official: false,
+                    is_estimated: true,
                     entry_kind: UsageEntryKind::Primary,
                     turn_id: Some("turn_1".into()),
+                    ..Default::default()
                 }),
             )
             .expect("record fallback");
@@ -1055,6 +1135,7 @@ mod tests {
                     cost_is_official: true,
                     entry_kind: UsageEntryKind::Primary,
                     turn_id: Some("turn_1".into()),
+                    ..Default::default()
                 }),
             )
             .expect("record auth primary");
@@ -1140,6 +1221,7 @@ mod tests {
                     cost_is_official: true,
                     entry_kind: UsageEntryKind::Primary,
                     turn_id: Some("turn_2".into()),
+                    ..Default::default()
                 }),
             )
             .expect("record sub-threshold");
@@ -1192,5 +1274,161 @@ mod tests {
             .expect("some");
         assert_eq!(latest_entry.id, "u_short_2");
         assert_eq!(latest_metrics.entry_kind, UsageEntryKind::Primary);
+    }
+
+    #[test]
+    fn cache_measured_totals_exclude_estimated_and_empty_abort_rows() {
+        let store = OrbitStore::open_in_memory().expect("open store");
+        let now_ms: i64 = 1_760_000_000_000;
+
+        // 1. Authoritative Turn 1 (real cold-start + 7 warm steps)
+        store
+            .record_usage_entry_with_metrics(
+                &UsageLedgerEntry {
+                    id: "u_t1".into(),
+                    agent_id: "ag_cache".into(),
+                    workspace_cwd: "/repo/a".into(),
+                    provider: "antigravity".into(),
+                    account_slot_id: None,
+                    model: "gemini-4-neon-xhigh".into(),
+                    input_tokens: 100_000,
+                    output_tokens: 9_000,
+                    cache_read_tokens: 450_000,
+                    cache_write_tokens: 0,
+                    estimated_cost_usd: 0.40,
+                    cache_savings_usd: 0.80,
+                    recorded_at_ms: now_ms,
+                },
+                Some(&TurnTimingMetrics {
+                    steps: 8,
+                    model_duration_ms: 60_000,
+                    tool_duration_ms: 20_000,
+                    active_generation_ms: 20_000,
+                    timed_output_tokens: 2_300,
+                    ttft_sum_ms: 30_000,
+                    ttft_samples: 7,
+                    cost_is_official: false,
+                    is_estimated: false,
+                    last_call_cache_hit_pct: Some(97),
+                    cache_reset_count: 1,
+                    entry_kind: UsageEntryKind::Primary,
+                    turn_id: Some("t1".into()),
+                }),
+            )
+            .expect("record t1");
+
+        // 2. Authoritative Turn 2 (warm single-step turn)
+        store
+            .record_usage_entry_with_metrics(
+                &UsageLedgerEntry {
+                    id: "u_t2".into(),
+                    agent_id: "ag_cache".into(),
+                    workspace_cwd: "/repo/a".into(),
+                    provider: "antigravity".into(),
+                    account_slot_id: None,
+                    model: "gemini-4-neon-xhigh".into(),
+                    input_tokens: 6_000,
+                    output_tokens: 2_600,
+                    cache_read_tokens: 100_000,
+                    cache_write_tokens: 0,
+                    estimated_cost_usd: 0.06,
+                    cache_savings_usd: 0.18,
+                    recorded_at_ms: now_ms + 1_000,
+                },
+                Some(&TurnTimingMetrics {
+                    steps: 1,
+                    model_duration_ms: 12_000,
+                    tool_duration_ms: 0,
+                    active_generation_ms: 7_500,
+                    timed_output_tokens: 800,
+                    ttft_sum_ms: 4_500,
+                    ttft_samples: 1,
+                    cost_is_official: false,
+                    is_estimated: false,
+                    last_call_cache_hit_pct: Some(94),
+                    cache_reset_count: 0,
+                    entry_kind: UsageEntryKind::Primary,
+                    turn_id: Some("t2".into()),
+                }),
+            )
+            .expect("record t2");
+
+        // 3. Explicit estimated fallback row (`is_estimated = true`, `cache_read_tokens = 0`)
+        store
+            .record_usage_entry_with_metrics(
+                &UsageLedgerEntry {
+                    id: "u_est".into(),
+                    agent_id: "ag_cache".into(),
+                    workspace_cwd: "/repo/a".into(),
+                    provider: "antigravity".into(),
+                    account_slot_id: None,
+                    model: "gemini-4-neon".into(),
+                    input_tokens: 50_000,
+                    output_tokens: 1_000,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    estimated_cost_usd: 0.10,
+                    cache_savings_usd: 0.0,
+                    recorded_at_ms: now_ms + 2_000,
+                },
+                Some(&TurnTimingMetrics {
+                    steps: 1,
+                    model_duration_ms: 1_000,
+                    is_estimated: true,
+                    entry_kind: UsageEntryKind::Primary,
+                    turn_id: Some("t3".into()),
+                    ..Default::default()
+                }),
+            )
+            .expect("record est");
+
+        // 4. Legacy pre-migration empty-abort fallback row (`is_estimated = 0`, all output/cache/timing = 0)
+        store
+            .record_usage_entry_with_metrics(
+                &UsageLedgerEntry {
+                    id: "u_legacy_abort".into(),
+                    agent_id: "ag_cache".into(),
+                    workspace_cwd: "/repo/a".into(),
+                    provider: "antigravity".into(),
+                    account_slot_id: None,
+                    model: "gemini-4-neon".into(),
+                    input_tokens: 5_793,
+                    output_tokens: 0,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    estimated_cost_usd: 0.011,
+                    cache_savings_usd: 0.0,
+                    recorded_at_ms: now_ms + 3_000,
+                },
+                Some(&TurnTimingMetrics {
+                    steps: 1,
+                    is_estimated: false,
+                    entry_kind: UsageEntryKind::Primary,
+                    turn_id: Some("t4".into()),
+                    ..Default::default()
+                }),
+            )
+            .expect("record legacy abort");
+
+        let totals = store.session_telemetry_totals("ag_cache").expect("totals");
+        // Raw usage still sums everything for billing/transparency
+        assert_eq!(totals.usage.input_tokens, 161_793);
+        assert_eq!(totals.usage.cache_read_tokens, 550_000);
+        // Measured cache totals strictly exclude BOTH `u_est` (is_estimated=true) AND `u_legacy_abort`!
+        assert_eq!(totals.cache_measured_input_tokens, 106_000);
+        assert_eq!(totals.cache_measured_read_tokens, 550_000);
+        assert_eq!(totals.cache_measured_write_tokens, 0);
+        assert_eq!(totals.cache_reset_count, 1);
+        // Latest measured cache hit ignores u_est & u_legacy_abort and resolves Turn 2 (94%)!
+        assert_eq!(totals.latest_measured_cache_hit_pct, Some(94));
+
+        // Verify roundtrip of new columns on latest entry
+        let (latest_entry, latest_metrics) = store
+            .latest_usage_entry_with_metrics_for_agent("ag_cache")
+            .expect("latest")
+            .expect("present");
+        assert_eq!(latest_entry.id, "u_legacy_abort");
+        assert!(!latest_metrics.is_estimated);
+        assert_eq!(latest_metrics.last_call_cache_hit_pct, None);
     }
 }

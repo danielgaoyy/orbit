@@ -236,6 +236,51 @@ pub struct SessionUsage {
     pub cache_savings_usd: f64,
 }
 
+/// Compute rounded cache hit percentage (`cache_read / (uncached_input + cache_write + cache_read)`),
+/// returning `None` when no cache read occurred.
+pub fn compute_cache_hit_pct(
+    input_tokens: u64,
+    cache_read_tokens: u64,
+    cache_write_tokens: u64,
+) -> Option<u8> {
+    if cache_read_tokens == 0 {
+        return None;
+    }
+    let denom = input_tokens
+        .saturating_add(cache_read_tokens)
+        .saturating_add(cache_write_tokens);
+    if denom == 0 {
+        return None;
+    }
+    let pct = ((cache_read_tokens as f64) / (denom as f64) * 100.0)
+        .round()
+        .clamp(0.0, 100.0) as u8;
+    Some(pct)
+}
+
+/// Compute rounded single-call cache hit percentage (`cache_read / prompt_tokens`).
+///
+/// Returns `Some(0)` when `cache_read_tokens == 0` after warm prior context (`had_warm_prior`),
+/// so genuine cache resets surface as `0%` instead of silently disappearing, while cold step 1
+/// (`!had_warm_prior` and `cache_read_tokens == 0`) returns `None`.
+pub fn compute_step_cache_hit_pct(
+    prompt_tokens: u64,
+    cache_read_tokens: u64,
+    had_warm_prior: bool,
+) -> Option<u8> {
+    if prompt_tokens == 0 {
+        return None;
+    }
+    if cache_read_tokens == 0 {
+        return had_warm_prior.then_some(0);
+    }
+    let effective_read = cache_read_tokens.min(prompt_tokens);
+    let pct = ((effective_read as f64) / (prompt_tokens as f64) * 100.0)
+        .round()
+        .clamp(0.0, 100.0) as u8;
+    Some(pct)
+}
+
 /// Live or settled runtime performance & token telemetry for a single turn.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TurnTelemetry {
@@ -270,6 +315,12 @@ pub struct TurnTelemetry {
     pub cache_read_tokens: u64,
     #[serde(default)]
     pub cache_write_tokens: u64,
+    /// Cache hit percentage (`0..=100`) for the latest single LLM inference call in this turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_call_cache_hit_pct: Option<u8>,
+    /// Number of genuine prefix cache resets (compaction, model switch, eviction) observed in this turn.
+    #[serde(default)]
+    pub cache_reset_count: u32,
     #[serde(default)]
     pub estimated_cost_usd: f64,
     #[serde(default)]
@@ -312,6 +363,17 @@ pub struct SessionTelemetryStats {
     pub cache_read_tokens: u64,
     #[serde(default)]
     pub cache_write_tokens: u64,
+    /// Authoritative cumulative session cache hit percentage (`0..=100`), computed strictly
+    /// over measured (non-estimated) turns so interrupted fallback estimates never dilute cache %.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_hit_pct: Option<u8>,
+    /// Most recent measured inference call (or turn) cache hit percentage (`0..=100`),
+    /// distinguishing steady-state cache health from cold-start/large-read cumulative dilution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_cache_hit_pct: Option<u8>,
+    /// Cumulative number of genuine prefix cache resets observed across the session.
+    #[serde(default)]
+    pub cache_reset_count: u64,
     #[serde(default)]
     pub cost_usd: f64,
     #[serde(default)]
@@ -440,7 +502,12 @@ mod tests {
         assert_eq!(lt.model_duration_ms, 0);
         assert_eq!(lt.tool_duration_ms, 0);
         assert!(!lt.cost_is_official);
+        assert_eq!(lt.last_call_cache_hit_pct, None);
+        assert_eq!(lt.cache_reset_count, 0);
         assert_eq!(parsed_legacy.session_stats.turns, 0);
+        assert_eq!(parsed_legacy.session_stats.cache_hit_pct, None);
+        assert_eq!(parsed_legacy.session_stats.latest_cache_hit_pct, None);
+        assert_eq!(parsed_legacy.session_stats.cache_reset_count, 0);
 
         let full = SessionTelemetrySnapshot {
             agent_id: "ag_tel_1".into(),
@@ -459,6 +526,8 @@ mod tests {
                 timed_output_tokens: 288,
                 cache_read_tokens: 11_000,
                 cache_write_tokens: 500,
+                last_call_cache_hit_pct: Some(96),
+                cache_reset_count: 1,
                 estimated_cost_usd: 0.042,
                 cost_is_official: true,
                 is_streaming: false,
@@ -489,6 +558,9 @@ mod tests {
                 output_tokens: 1_200,
                 cache_read_tokens: 30_000,
                 cache_write_tokens: 1_500,
+                cache_hit_pct: Some(41),
+                latest_cache_hit_pct: Some(96),
+                cache_reset_count: 1,
                 cost_usd: 0.145,
                 cache_savings_usd: 0.09,
                 cost_is_official: true,
@@ -498,5 +570,18 @@ mod tests {
         let decoded: SessionTelemetrySnapshot =
             serde_json::from_value(json).expect("deserialize full snapshot");
         assert_eq!(decoded, full);
+    }
+
+    #[test]
+    fn cache_hit_percent_helpers_handle_cold_warm_and_reset_cases() {
+        assert_eq!(compute_cache_hit_pct(10_000, 0, 0), None);
+        assert_eq!(compute_cache_hit_pct(2_500, 7_500, 0), Some(75));
+        assert_eq!(compute_cache_hit_pct(1_000, 8_000, 1_000), Some(80));
+        assert_eq!(compute_cache_hit_pct(0, 1_000, 0), Some(100));
+
+        assert_eq!(compute_step_cache_hit_pct(0, 0, false), None);
+        assert_eq!(compute_step_cache_hit_pct(18_000, 0, false), None);
+        assert_eq!(compute_step_cache_hit_pct(18_000, 0, true), Some(0));
+        assert_eq!(compute_step_cache_hit_pct(99_394, 96_019, true), Some(97));
     }
 }

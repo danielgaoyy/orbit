@@ -21,6 +21,7 @@ export interface SelectProps<T extends string | number> {
   onOpenChange?: (open: boolean) => void;
   placeholder?: string;
   disabled?: boolean;
+  modal?: boolean;
   size?: "default" | "sm" | "compact";
   align?: "start" | "center" | "end";
   ariaLabel?: string;
@@ -116,6 +117,7 @@ export function Select<T extends string | number>({
   onOpenChange,
   placeholder = "Select…",
   disabled = false,
+  modal = true,
   size = "default",
   align = "start",
   ariaLabel,
@@ -154,7 +156,7 @@ export function Select<T extends string | number>({
     <BaseSelect.Root<T>
       value={value}
       disabled={disabled}
-      modal={false}
+      modal={modal}
       onOpenChange={(open) => {
         if (!disabled) onOpenChange?.(open);
       }}

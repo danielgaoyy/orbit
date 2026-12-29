@@ -288,6 +288,49 @@ html.orbit-windows {
     -webkit-user-select: none;
   }
 
+  body {
+    position: relative;
+  }
+
+  /*
+   * Isolate the application layout root into its own stacking context (Base UI Portal contract)
+   * so internal pane/toolbar/modal z-indices (Sidebar z-20, Side Panel z-20, Composer z-20,
+   * Titlebar toggles z-30, Settings z-40) never leak above portaled overlays or backdrops.
+   */
+  #root {
+    isolation: isolate;
+  }
+
+  /*
+   * Align Base UI's portaled `<InternalBackdrop>` (`role="presentation"[data-base-ui-inert]`)
+   * with Orbit's `z-50` modal/menu tier and ensure active popups/backdrops remain hit-testable
+   * even when portaled inside a `pointer-events-none` host (e.g. `SettingDrawer` dialogHost).
+   * Note: `markOthers()` also tags `#root` with `[data-base-ui-inert]`, so scope strictly to
+   * `[data-base-ui-portal]` + `[role="presentation"]`.
+   */
+  [data-base-ui-portal] [role="presentation"][data-base-ui-inert] {
+    z-index: 50;
+    pointer-events: auto;
+  }
+
+  [data-base-ui-portal] [role="presentation"][data-base-ui-inert][inert] {
+    pointer-events: none;
+  }
+
+  [data-base-ui-portal] :is(
+    [data-slot="select-content"],
+    [data-slot="dropdown-menu-content"],
+    [data-slot="dropdown-menu-sub-content"],
+    [data-slot="context-menu-content"],
+    [data-slot="confirm-dialog"],
+    [data-slot="dialog-content"],
+    .orbit-dialog-content,
+    .orbit-dialog-overlay,
+    [data-slot="popover-content"]:not([data-surface="none"])
+  ) {
+    pointer-events: auto;
+  }
+
   /* Opt-in natural text selection strictly for reading prose, code/diff bodies, diagnostics, and inputs */
   .selectable-text,
   textarea,

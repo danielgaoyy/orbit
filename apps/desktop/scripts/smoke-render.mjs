@@ -1790,6 +1790,134 @@ async function exerciseWorkspaceArchiveDialog(cdp) {
     });
   }
 
+  // Regression: Sidebar right-click context menu must NOT click through to `z-20` sidebar controls.
+  // 1) Right-click the expanded project header -> menu opens, backdrop covers the sidebar header.
+  // 2) First left-click on the project header outside the menu ONLY dismisses the menu (project stays expanded).
+  // 3) Second left-click on the project header collapses the project directory.
+  // 4) Re-expand, then verify clicking the project `⋯` button twice opens and cleanly closes without re-open bounce.
+  const projPoint = await waitFor(
+    "expanded project header row in sidebar",
+    `(() => {
+      const wsBtn = [...document.querySelectorAll("button")].find((b) =>
+        b.textContent?.includes("Smoke Workspace")
+      );
+      const collapseGrid = wsBtn?.closest(".orbit-collapse-grid");
+      const projSection = collapseGrid?.parentElement;
+      const projBtn = projSection?.querySelector("button");
+      if (!projBtn || collapseGrid?.getAttribute("data-open") !== "true") return null;
+      const r = projBtn.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 ? { x: r.left + 28, y: r.top + r.height / 2 } : null;
+    })()`,
+  );
+  await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", ...projPoint });
+  await evalVal(`(() => {
+    const wsBtn = [...document.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("Smoke Workspace")
+    );
+    const projBtn = wsBtn.closest(".orbit-collapse-grid").parentElement.querySelector("button");
+    const r = projBtn.getBoundingClientRect();
+    projBtn.dispatchEvent(new MouseEvent("contextmenu", {
+      bubbles: true,
+      cancelable: true,
+      clientX: r.left + 80,
+      clientY: r.top + r.height,
+    }));
+    return true;
+  })()`);
+
+  await waitFor(
+    "project context menu open with InternalBackdrop shielding sidebar",
+    `(() => {
+      const menu = document.querySelector('[data-slot="dropdown-menu-content"]');
+      if (!menu) return false;
+      const hit = document.elementFromPoint(${projPoint.x}, ${projPoint.y});
+      return Boolean(hit && hit.getAttribute("role") === "presentation" && hit.hasAttribute("data-base-ui-inert"));
+    })()`,
+  );
+
+  // First click on project header outside menu: closes menu, keeps project expanded!
+  await clickPoint(projPoint);
+  await waitFor(
+    "first outside click closes project menu without collapsing project",
+    `(() => {
+      if (document.querySelector('[data-slot="dropdown-menu-content"]')) return false;
+      const wsBtn = [...document.querySelectorAll("button")].find((b) =>
+        b.textContent?.includes("Smoke Workspace")
+      );
+      const collapseGrid = wsBtn?.closest(".orbit-collapse-grid");
+      if (collapseGrid?.getAttribute("data-open") !== "true") {
+        throw new Error("First click outside context menu unexpectedly collapsed the project directory");
+      }
+      return true;
+    })()`,
+  );
+
+  // Second click on project header: collapses project directory!
+  await clickPoint(projPoint);
+  await waitFor(
+    "second click collapses project directory",
+    `(() => {
+      const wsBtn = [...document.querySelectorAll("button")].find((b) =>
+        b.textContent?.includes("Smoke Workspace")
+      );
+      const collapseGrid = wsBtn?.closest(".orbit-collapse-grid");
+      return collapseGrid?.getAttribute("data-open") === "false";
+    })()`,
+  );
+
+  // Re-expand project directory for subsequent checks (wait until collapse grid finishes expanding).
+  await clickPoint(projPoint);
+  await waitFor(
+    "third click re-expands project directory",
+    `(() => {
+      const wsBtn = [...document.querySelectorAll("button")].find((b) =>
+        b.textContent?.includes("Smoke Workspace")
+      );
+      const grid = wsBtn?.closest(".orbit-collapse-grid");
+      const inner = wsBtn?.closest(".orbit-collapse-inner");
+      return (
+        grid?.getAttribute("data-open") === "true" &&
+        (inner?.getBoundingClientRect().height ?? 0) >= 28 &&
+        (wsBtn?.getBoundingClientRect().height ?? 0) >= 24
+      );
+    })()`,
+  );
+
+  // Hover project header, click `⋯` options button to open menu, then click `⋯` again to close cleanly.
+  await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", ...projPoint });
+  const projMorePoint = await waitFor(
+    "project options ellipsis button",
+    `(() => {
+      const wsBtn = [...document.querySelectorAll("button")].find((b) =>
+        b.textContent?.includes("Smoke Workspace")
+      );
+      const projSection = wsBtn?.closest(".orbit-collapse-grid")?.parentElement;
+      const btn = projSection?.querySelector('button[data-proj-action="true"][aria-label*="project options" i]');
+      if (!btn || !btn.parentElement) return null;
+      if (getComputedStyle(btn.parentElement).pointerEvents === "none") return null;
+      const r = btn.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 ? { x: r.left + r.width / 2, y: r.top + r.height / 2 } : null;
+    })()`,
+  );
+  await clickPoint(projMorePoint);
+  await waitFor(
+    "project menu opened via ellipsis button",
+    `Boolean(document.querySelector('[data-slot="dropdown-menu-content"]'))`,
+  );
+  await clickPoint(projMorePoint);
+  await waitFor(
+    "second click on ellipsis button closes project menu without re-open bounce",
+    `!document.querySelector('[data-slot="dropdown-menu-content"]')`,
+  );
+  const stayedClosed = await evalVal(
+    `new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => {
+      resolve(!document.querySelector('[data-slot="dropdown-menu-content"]'));
+    })))`,
+  );
+  if (!stayedClosed) {
+    throw new Error("Project options menu bounced back open after second click on ellipsis button");
+  }
+
   // Right-click the curated workspace row in the sidebar to open LazySharedWorkspaceMenu.
   const wsPoint = await waitFor(
     "curated workspace row in sidebar",

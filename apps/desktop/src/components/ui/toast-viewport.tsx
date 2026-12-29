@@ -1,4 +1,5 @@
 import { memo } from "react";
+import { createPortal } from "react-dom";
 import { ExternalLink } from "lucide-react";
 import { orbitIpc } from "@/lib/orbit-ipc";
 import type { ToastAction, UndoArchiveEntry } from "@/state/orbit-store";
@@ -21,12 +22,13 @@ export const ToastViewport = memo(function ToastViewport({
 
   const isInteractive = Boolean(undoEntry || action);
 
-  return (
+  const toast = (
     <div
       role="status"
       aria-live="polite"
+      data-slot="toast-viewport"
       className={cn(
-        "floating-surface text-ink-primary fixed right-4 bottom-4 z-50 flex items-center gap-2.5 rounded-[12px] border px-3.5 py-2 text-[13px]",
+        "floating-surface text-ink-primary fixed right-4 bottom-4 z-[70] flex items-center gap-2.5 rounded-[12px] border px-3.5 py-2 text-[13px]",
         isInteractive ? "pointer-events-auto" : "pointer-events-none",
         exiting && "pointer-events-none",
         exiting ? "orbit-toast-exit" : "orbit-toast-enter",
@@ -59,4 +61,8 @@ export const ToastViewport = memo(function ToastViewport({
       )}
     </div>
   );
+
+  return typeof document !== "undefined" && document.body
+    ? createPortal(toast, document.body)
+    : toast;
 });

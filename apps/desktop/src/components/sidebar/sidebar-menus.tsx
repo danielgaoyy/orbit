@@ -31,7 +31,7 @@ import {
   UserPlus,
   type LucideIcon,
 } from "lucide-react";
-import type { ReactNode } from "react";
+import { useMemo, type ReactNode } from "react";
 import {
   MULTI_ACCOUNT_PROVIDERS,
   countSignedInAccounts,
@@ -68,7 +68,6 @@ import {
   DropdownMenuSub,
   DropdownMenuSubContent,
   DropdownMenuSubTrigger,
-  DropdownMenuTrigger,
 } from "@/components/ui/overlays";
 import {
   type ArchivedThreadEntry,
@@ -119,6 +118,22 @@ export interface DeleteConversationTarget {
   title: string;
 }
 
+export function createVirtualMenuAnchor(anchor: MenuAnchorBox) {
+  const { left, top, width, height } = anchor;
+  return {
+    getBoundingClientRect: () => ({
+      x: left,
+      y: top,
+      left,
+      top,
+      right: left + width,
+      bottom: top + height,
+      width,
+      height,
+    }),
+  };
+}
+
 function AnchoredMenu({
   menuKey,
   anchor,
@@ -130,6 +145,11 @@ function AnchoredMenu({
   onClose: () => void;
   children: ReactNode;
 }) {
+  const virtualAnchor = useMemo(
+    () => createVirtualMenuAnchor(anchor),
+    [anchor.left, anchor.top, anchor.width, anchor.height],
+  );
+
   return (
     <DropdownMenu
       key={`${menuKey}:${anchor.left}:${anchor.top}`}
@@ -138,20 +158,14 @@ function AnchoredMenu({
         if (!open) onClose();
       }}
     >
-      <DropdownMenuTrigger asChild>
-        <span
-          aria-hidden="true"
-          style={{
-            position: "fixed",
-            left: `${anchor.left}px`,
-            top: `${anchor.top}px`,
-            width: `${anchor.width}px`,
-            height: `${anchor.height}px`,
-            pointerEvents: "none",
-          }}
-        />
-      </DropdownMenuTrigger>
-      <DropdownMenuContent align="start" sideOffset={4} finalFocus={false}>
+      <DropdownMenuContent
+        anchor={virtualAnchor}
+        positionMethod="fixed"
+        disableAnchorTracking
+        align="start"
+        sideOffset={4}
+        finalFocus={false}
+      >
         {children}
       </DropdownMenuContent>
     </DropdownMenu>

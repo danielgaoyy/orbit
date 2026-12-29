@@ -202,19 +202,27 @@ export function DropdownMenuTrigger({
 
 export interface DropdownMenuContentProps
   extends Omit<React.ComponentProps<typeof BaseMenu.Popup>, "finalFocus"> {
+  anchor?: React.ComponentProps<typeof BaseMenu.Positioner>["anchor"];
+  positionMethod?: React.ComponentProps<typeof BaseMenu.Positioner>["positionMethod"];
+  disableAnchorTracking?: React.ComponentProps<typeof BaseMenu.Positioner>["disableAnchorTracking"];
   side?: React.ComponentProps<typeof BaseMenu.Positioner>["side"];
   align?: React.ComponentProps<typeof BaseMenu.Positioner>["align"];
   sideOffset?: number;
   alignOffset?: number;
+  collisionPadding?: React.ComponentProps<typeof BaseMenu.Positioner>["collisionPadding"];
   finalFocus?: React.ComponentProps<typeof BaseMenu.Popup>["finalFocus"];
 }
 
 export function DropdownMenuContent({
   className,
+  anchor,
+  positionMethod,
+  disableAnchorTracking,
   side = "bottom",
   align = "end",
   sideOffset = 6,
   alignOffset = 0,
+  collisionPadding,
   finalFocus,
   ...props
 }: DropdownMenuContentProps) {
@@ -222,10 +230,14 @@ export function DropdownMenuContent({
     <BaseMenu.Portal>
       <FocusGuardSiblingFix />
       <BaseMenu.Positioner
+        anchor={anchor}
+        positionMethod={positionMethod}
+        disableAnchorTracking={disableAnchorTracking}
         side={side}
         align={align}
         sideOffset={sideOffset}
         alignOffset={alignOffset}
+        collisionPadding={collisionPadding}
         className="z-50 outline-none"
       >
         <BaseMenu.Popup

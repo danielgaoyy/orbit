@@ -1323,7 +1323,10 @@ export function XtermPane({
         <ContextMenu.Trigger ref={containerRef} className="block h-full w-full overflow-hidden" />
         <ContextMenu.Portal>
           <ContextMenu.Positioner className="z-50">
-            <ContextMenu.Popup className="bg-popover text-popover-foreground border-border min-w-32 rounded-lg border p-1 shadow-lg">
+            <ContextMenu.Popup
+              data-slot="context-menu-content"
+              className="bg-popover text-popover-foreground border-border min-w-32 rounded-lg border p-1 shadow-lg"
+            >
               {(["copy", "paste", "clear"] as const).map(action => (
                 <ContextMenu.Item key={action}
                   disabled={action === "paste" && streamState.status !== "ready"}

@@ -161,7 +161,7 @@ export function ConfirmDialog({
 
   return (
     <BaseDialog.Root open={open} onOpenChange={handleOpenChange} disablePointerDismissal={busy}>
-      <BaseDialog.Portal>
+      <BaseDialog.Portal container={typeof document !== "undefined" ? document.body : undefined}>
         <BaseDialog.Backdrop className="orbit-dialog-overlay fixed inset-0 z-50 bg-black/40 backdrop-blur-[2px]" />
         <BaseDialog.Popup
           role="alertdialog"

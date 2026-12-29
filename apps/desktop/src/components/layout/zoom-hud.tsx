@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Minus, Plus } from "lucide-react";
 import { useI18n } from "@/lib/i18n";
 import { noteExternalZoomEvent } from "@/lib/keybindings";
@@ -42,7 +43,7 @@ export const ZoomHud = memo(function ZoomHud({
   const atMax = state.zoom_percent >= (state.max_percent || ZOOM_MAX_PERCENT);
   const isDefault = state.zoom_percent === ZOOM_DEFAULT_PERCENT;
 
-  return (
+  const hud = (
     <div
       role="status"
       aria-live="polite"
@@ -58,7 +59,7 @@ export const ZoomHud = memo(function ZoomHud({
         }
       }}
       className={cn(
-        "floating-surface border-border-default bg-surface-overlay text-ink-primary fixed right-[12px] z-50 flex items-center gap-1 rounded-xl border px-1.5 py-1 text-[13px] select-none",
+        "floating-surface border-border-default bg-surface-overlay text-ink-primary fixed right-[12px] z-[70] flex items-center gap-1 rounded-xl border px-1.5 py-1 text-[13px] select-none",
         exiting ? "orbit-zoom-hud-exit" : "orbit-zoom-hud-enter",
       )}
     >
@@ -102,6 +103,10 @@ export const ZoomHud = memo(function ZoomHud({
       )}
     </div>
   );
+
+  return typeof document !== "undefined" && document.body
+    ? createPortal(hud, document.body)
+    : hud;
 });
 
 /**

@@ -20,7 +20,7 @@ use super::subagents::{
     extract_system_message_content, extract_uuids_from_text, is_manage_subagents_tool_name,
     is_send_message_tool_name,
 };
-use crate::driver::DriverEvent;
+use crate::driver::{DriverEvent, StepCacheTracker};
 
 pub(super) enum ReplayBufferMatch {
     MatchedAll,
@@ -3812,6 +3812,7 @@ pub(super) struct AgyTranscriptMonitor {
     pub(super) last_user_input_was_compact: bool,
     pub(super) observed_model: Option<String>,
     pub(super) pending_usage: AgyTurnUsageAccumulator,
+    pub(super) step_cache: StepCacheTracker,
     pub(super) pending_live_context_update: Option<Option<u64>>,
     pub(super) pending_live_usage_dirty: bool,
     pub(super) notified_live_checkpoint_steps: HashSet<u64>,
@@ -3865,6 +3866,7 @@ impl AgyTranscriptMonitor {
             last_user_input_was_compact: false,
             observed_model: None,
             pending_usage: AgyTurnUsageAccumulator::default(),
+            step_cache: StepCacheTracker::default(),
             pending_live_context_update: None,
             pending_live_usage_dirty: false,
             notified_live_checkpoint_steps: HashSet::new(),
@@ -3991,6 +3993,7 @@ impl AgyTranscriptMonitor {
 
     pub(super) fn discard_historical_usage(&mut self) {
         self.pending_usage = AgyTurnUsageAccumulator::default();
+        self.step_cache.discard_historical_turn();
         self.pending_live_usage_dirty = false;
     }
 
@@ -4025,6 +4028,7 @@ impl AgyTranscriptMonitor {
                 .model
                 .clone()
                 .or_else(|| eff_model.map(ToOwned::to_owned));
+            let (last_call_cache_hit_pct, cache_reset_count) = self.step_cache.peek_turn_cache();
             let _ = evt_tx
                 .send(DriverEvent::TurnUsageProgress {
                     input_tokens: self.pending_usage.input_tokens,
@@ -4034,6 +4038,8 @@ impl AgyTranscriptMonitor {
                     last_call_prompt_tokens: self.pending_usage.last_call_prompt_tokens,
                     inference_steps: (self.pending_usage.inference_steps > 0)
                         .then_some(self.pending_usage.inference_steps),
+                    last_call_cache_hit_pct,
+                    cache_reset_count,
                     reported_cost_usd: None,
                     model,
                 })
@@ -4044,6 +4050,7 @@ impl AgyTranscriptMonitor {
     pub(super) fn take_turn_usage(&mut self) -> Option<DriverEvent> {
         self.pending_live_usage_dirty = false;
         let usage = std::mem::take(&mut self.pending_usage);
+        let (last_call_cache_hit_pct, cache_reset_count) = self.step_cache.take_turn_cache();
         if usage.input_tokens == 0
             && usage.output_tokens == 0
             && usage.cache_read_tokens == 0
@@ -4061,6 +4068,8 @@ impl AgyTranscriptMonitor {
             last_call_prompt_tokens: usage.last_call_prompt_tokens,
             context_window_tokens,
             inference_steps: (usage.inference_steps > 0).then_some(usage.inference_steps),
+            last_call_cache_hit_pct,
+            cache_reset_count,
             reported_cost_usd: None,
             model,
         })
@@ -4988,6 +4997,8 @@ impl AgyTranscriptMonitor {
                     if call_prompt > 0 {
                         self.pending_usage.last_call_prompt_tokens = Some(call_prompt);
                         self.pending_live_context_update = Some(Some(call_prompt));
+                        self.step_cache
+                            .record_step(in_toks, cache_read, cache_write);
                     }
                     if let Some(ref m) = self.observed_model {
                         self.pending_usage.model = Some(m.clone());
@@ -5501,6 +5512,7 @@ impl AgyTranscriptMonitor {
                     self.pending_live_usage_dirty = true;
                 }
             }
+            self.step_cache.record_compaction();
             self.pending_usage.last_call_prompt_tokens = None;
             self.pending_live_context_update = Some(None);
             let manual = std::mem::take(&mut self.last_user_input_was_compact);

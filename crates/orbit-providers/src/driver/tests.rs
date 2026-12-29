@@ -1896,3 +1896,33 @@ async fn jsonrpc_control_error_includes_data_details_and_receipt_tracks_live_wai
     drop(handle_dropped);
     assert!(!receipt_dropped.has_live_waiter());
 }
+
+#[test]
+fn step_cache_tracker_distinguishes_healthy_prefix_reuse_from_resets() {
+    let mut tracker = super::StepCacheTracker::default();
+
+    // Step 1: cold start (17.9k uncached, 0 cached) -> None hit %, 0 resets
+    tracker.record_step(17_907, 0, 0);
+    assert_eq!(tracker.peek_turn_cache(), (None, 0));
+
+    // Step 2: huge new tool reads (25k uncached) while 100% of prior 17.9k prefix cached -> 0 resets!
+    tracker.record_step(25_097, 17_908, 0);
+    assert_eq!(tracker.peek_turn_cache(), (Some(42), 0));
+
+    // Step 3: Gemini ~2,048-token cache block alignment tail (prev=43,005, cr=40,956) -> 0 resets!
+    tracker.record_step(4_500, 40_956, 0);
+    assert_eq!(tracker.peek_turn_cache(), (Some(90), 0));
+
+    // Step 4: steady-state step -> 97% hit, 0 resets
+    tracker.record_step(1_400, 45_456, 0);
+    assert_eq!(tracker.take_turn_cache(), (Some(97), 0));
+
+    // Cross-turn compaction -> counts exactly 1 reset and avoids double-counting first post-compaction step
+    tracker.record_compaction();
+    tracker.record_step(28_000, 0, 0);
+    assert_eq!(tracker.take_turn_cache(), (None, 1));
+
+    // Cross-turn model switch / server cache eviction (prev=28,000 -> cr=0) -> 1 reset, 0% hit
+    tracker.record_step(32_000, 0, 0);
+    assert_eq!(tracker.take_turn_cache(), (Some(0), 1));
+}

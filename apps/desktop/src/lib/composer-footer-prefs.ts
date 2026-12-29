@@ -201,6 +201,9 @@ export interface NormalizedSessionTelemetryStats {
   output_tokens: number;
   cache_read_tokens: number;
   cache_write_tokens: number;
+  cache_hit_pct: number | null;
+  latest_cache_hit_pct: number | null;
+  cache_reset_count: number;
   cost_usd: number;
   cache_savings_usd: number;
   cost_is_official: boolean;
@@ -221,8 +224,11 @@ export interface SessionTelemetrySnapshotLike {
     output_tokens?: number;
     cache_read_tokens?: number;
     cache_write_tokens?: number;
+    last_call_cache_hit_pct?: number | null;
+    cache_reset_count?: number;
     estimated_cost_usd?: number;
     cost_is_official?: boolean;
+    is_estimated?: boolean;
   } | null;
   session_usage: {
     turns: number;
@@ -250,6 +256,21 @@ export function resolveEffectiveSessionStats(
 
   const num = (v: unknown): number =>
     typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0;
+  const pctOpt = (v: unknown): number | null =>
+    typeof v === "number" && Number.isFinite(v)
+      ? Math.min(100, Math.max(0, Math.round(v)))
+      : null;
+
+  const fallbackLatestPct = (): number | null => {
+    if (!turn || turn.is_estimated) return null;
+    const explicit = pctOpt(turn.last_call_cache_hit_pct);
+    if (explicit !== null) return explicit;
+    return computeCacheHitPercent(
+      num(turn.input_tokens),
+      num(turn.cache_read_tokens),
+      num(turn.cache_write_tokens),
+    );
+  };
 
   if (raw) {
     const turns = num(raw.turns);
@@ -280,6 +301,11 @@ export function resolveEffectiveSessionStats(
               turn.output_tps > 0
             ? turn.output_tps
             : null;
+      const cache_hit_pct =
+        pctOpt(raw.cache_hit_pct) ??
+        computeCacheHitPercent(input_tokens, cache_read_tokens, cache_write_tokens);
+      const latest_cache_hit_pct =
+        pctOpt(raw.latest_cache_hit_pct) ?? fallbackLatestPct();
       return {
         turns,
         steps,
@@ -293,6 +319,9 @@ export function resolveEffectiveSessionStats(
         output_tokens,
         cache_read_tokens,
         cache_write_tokens,
+        cache_hit_pct,
+        latest_cache_hit_pct,
+        cache_reset_count: num(raw.cache_reset_count),
         cost_usd,
         cache_savings_usd: num(raw.cache_savings_usd),
         cost_is_official: Boolean(raw.cost_is_official),
@@ -336,6 +365,9 @@ export function resolveEffectiveSessionStats(
     output_tokens,
     cache_read_tokens,
     cache_write_tokens,
+    cache_hit_pct: computeCacheHitPercent(input_tokens, cache_read_tokens, cache_write_tokens),
+    latest_cache_hit_pct: fallbackLatestPct(),
+    cache_reset_count: num(turn?.cache_reset_count),
     cost_usd,
     cache_savings_usd: num(usage.cache_savings_usd),
     cost_is_official: Boolean(turn?.cost_is_official),

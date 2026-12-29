@@ -54,7 +54,8 @@ impl ClaudeActorState {
         }
         let single_call_prompt = self.last_call_prompt_tokens.take();
         let turn_root_model = self.root_turn_model.take();
-        let (step_usage_sum, claude_step_count) = self.turn_step_usage.reset();
+        let (step_usage_sum, claude_step_count, last_call_cache_hit_pct, cache_reset_count) =
+            self.turn_step_usage.reset();
         if self.core.active_turn_is_historical_recovery {
             self.result_usage_tracker.observe_historical_result(val);
         } else {
@@ -76,6 +77,8 @@ impl ClaudeActorState {
                         last_call_prompt_tokens: single_call_prompt,
                         context_window_tokens: primary.context_window,
                         inference_steps: (claude_step_count > 0).then_some(claude_step_count),
+                        last_call_cache_hit_pct,
+                        cache_reset_count,
                         reported_cost_usd: primary.reported_cost_usd,
                         model: primary.model,
                     })

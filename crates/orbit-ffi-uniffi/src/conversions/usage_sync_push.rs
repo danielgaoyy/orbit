@@ -80,12 +80,14 @@ ffi_from_struct!(orbit_protocol::TurnTelemetry => FfiTurnTelemetry {
     output_tps, ttft_ms, active_generation_ms, total_duration_ms, steps,
     model_duration_ms, tool_duration_ms, ttft_sum_ms, ttft_samples, input_tokens,
     output_tokens, timed_output_tokens, cache_read_tokens, cache_write_tokens,
+    last_call_cache_hit_pct, cache_reset_count,
     estimated_cost_usd, cost_is_official, is_streaming, is_estimated, model, updated_at_ms
 });
 ffi_from_struct!(orbit_protocol::SessionTelemetryStats => FfiSessionTelemetryStats {
     turns, steps, model_duration_ms, tool_duration_ms, active_generation_ms,
     ttft_sum_ms, ttft_samples, output_tps, input_tokens, output_tokens,
-    cache_read_tokens, cache_write_tokens, cost_usd, cache_savings_usd, cost_is_official
+    cache_read_tokens, cache_write_tokens, cache_hit_pct, latest_cache_hit_pct,
+    cache_reset_count, cost_usd, cache_savings_usd, cost_is_official
 });
 ffi_from_struct!(orbit_protocol::SessionTelemetrySnapshot => FfiSessionTelemetrySnapshot {
     agent_id, opt last_turn, session_usage, session_stats

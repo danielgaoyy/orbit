@@ -33,6 +33,8 @@ pub(super) struct SettledTurnUsage {
     pub(super) cache_read_tokens: u64,
     pub(super) cache_write_tokens: u64,
     pub(super) inference_steps: Option<u32>,
+    pub(super) last_call_cache_hit_pct: Option<u8>,
+    pub(super) cache_reset_count: u32,
     pub(super) estimated_cost_usd: f64,
     pub(super) cost_is_official: bool,
     pub(super) is_estimated: bool,
@@ -49,6 +51,8 @@ pub(super) struct LiveUsageProgressInput<'a> {
     pub(super) cache_write_tokens: u64,
     pub(super) last_call_prompt_tokens: Option<u64>,
     pub(super) inference_steps: Option<u32>,
+    pub(super) last_call_cache_hit_pct: Option<u8>,
+    pub(super) cache_reset_count: u32,
     pub(super) reported_cost_usd: Option<f64>,
     pub(super) model: Option<String>,
 }
@@ -59,6 +63,8 @@ struct LiveTurnUsage {
     output_tokens: u64,
     cache_read_tokens: u64,
     cache_write_tokens: u64,
+    last_call_cache_hit_pct: Option<u8>,
+    cache_reset_count: u32,
     estimated_cost_usd: f64,
     cache_savings_usd: f64,
     cost_is_official: bool,
@@ -439,6 +445,8 @@ impl TurnTelemetryTracker {
             output_tokens: input.output_tokens,
             cache_read_tokens: input.cache_read_tokens,
             cache_write_tokens: input.cache_write_tokens,
+            last_call_cache_hit_pct: input.last_call_cache_hit_pct,
+            cache_reset_count: input.cache_reset_count,
             estimated_cost_usd,
             cache_savings_usd: table_savings,
             cost_is_official,
@@ -617,6 +625,8 @@ impl TurnTelemetryTracker {
             output_tokens: input.output_tokens,
             cache_read_tokens: input.cache_read_tokens,
             cache_write_tokens: input.cache_write_tokens,
+            last_call_cache_hit_pct: input.last_call_cache_hit_pct,
+            cache_reset_count: input.cache_reset_count,
             estimated_cost_usd: input.estimated_cost_usd,
             cost_is_official: input.cost_is_official,
             is_streaming: false,
@@ -718,17 +728,26 @@ impl TurnTelemetryTracker {
                 } else {
                     (0, 0, None)
                 };
-            let (input_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_usd, official) =
-                match self.live_usage.as_ref() {
-                    Some(lu) => (
-                        lu.input_tokens,
-                        lu.cache_read_tokens,
-                        lu.cache_write_tokens,
-                        lu.estimated_cost_usd,
-                        lu.cost_is_official,
-                    ),
-                    None => (0, 0, 0, 0.0, false),
-                };
+            let (
+                input_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                last_call_cache_hit_pct,
+                cache_reset_count,
+                estimated_cost_usd,
+                official,
+            ) = match self.live_usage.as_ref() {
+                Some(lu) => (
+                    lu.input_tokens,
+                    lu.cache_read_tokens,
+                    lu.cache_write_tokens,
+                    lu.last_call_cache_hit_pct,
+                    lu.cache_reset_count,
+                    lu.estimated_cost_usd,
+                    lu.cost_is_official,
+                ),
+                None => (0, 0, 0, None, 0, 0.0, false),
+            };
             let resolved_steps = self
                 .authoritative_steps
                 .filter(|&s| s > 0)
@@ -748,6 +767,8 @@ impl TurnTelemetryTracker {
                 output_tokens: live_out,
                 cache_read_tokens,
                 cache_write_tokens,
+                last_call_cache_hit_pct,
+                cache_reset_count,
                 estimated_cost_usd,
                 cost_is_official: official,
                 is_streaming: false,
@@ -781,19 +802,30 @@ impl TurnTelemetryTracker {
                 .map(|ft| ft.saturating_sub(self.turn_started_at_ms).max(0) as u64);
             let total_duration_ms = now_ms.saturating_sub(self.turn_started_at_ms).max(0) as u64;
             let output_tps = self.live_tps(now_ms);
-            let (in_toks, out_toks, cr_toks, cw_toks, cost_usd, cost_official, lu_model) =
-                match self.live_usage.as_ref() {
-                    Some(lu) => (
-                        lu.input_tokens,
-                        lu.output_tokens.max(self.est_output_tokens),
-                        lu.cache_read_tokens,
-                        lu.cache_write_tokens,
-                        lu.estimated_cost_usd,
-                        lu.cost_is_official,
-                        lu.model.clone(),
-                    ),
-                    None => (0, self.est_output_tokens, 0, 0, 0.0, false, None),
-                };
+            let (
+                in_toks,
+                out_toks,
+                cr_toks,
+                cw_toks,
+                last_call_pct,
+                resets,
+                cost_usd,
+                cost_official,
+                lu_model,
+            ) = match self.live_usage.as_ref() {
+                Some(lu) => (
+                    lu.input_tokens,
+                    lu.output_tokens.max(self.est_output_tokens),
+                    lu.cache_read_tokens,
+                    lu.cache_write_tokens,
+                    lu.last_call_cache_hit_pct,
+                    lu.cache_reset_count,
+                    lu.estimated_cost_usd,
+                    lu.cost_is_official,
+                    lu.model.clone(),
+                ),
+                None => (0, self.est_output_tokens, 0, 0, None, 0, 0.0, false, None),
+            };
             return Some(TurnTelemetry {
                 output_tps,
                 ttft_ms,
@@ -812,6 +844,8 @@ impl TurnTelemetryTracker {
                 output_tokens: out_toks,
                 cache_read_tokens: cr_toks,
                 cache_write_tokens: cw_toks,
+                last_call_cache_hit_pct: last_call_pct,
+                cache_reset_count: resets,
                 estimated_cost_usd: cost_usd,
                 cost_is_official: cost_official,
                 is_streaming: true,
@@ -921,6 +955,9 @@ pub(super) fn timing_metrics_from_turn_telemetry(
         ttft_sum_ms: t.ttft_sum_ms,
         ttft_samples: t.ttft_samples,
         cost_is_official: t.cost_is_official,
+        is_estimated: t.is_estimated,
+        last_call_cache_hit_pct: t.last_call_cache_hit_pct,
+        cache_reset_count: t.cache_reset_count,
         entry_kind,
         turn_id,
     }
@@ -1006,6 +1043,41 @@ pub(super) fn assemble_telemetry_snapshot(
         } else {
             base.cost_is_official
         };
+        let (measured_in, measured_cr, measured_cw) = if !live_turn.is_estimated {
+            (
+                base.cache_measured_input_tokens
+                    .saturating_add(live_turn.input_tokens),
+                base.cache_measured_read_tokens
+                    .saturating_add(live_turn.cache_read_tokens),
+                base.cache_measured_write_tokens
+                    .saturating_add(live_turn.cache_write_tokens),
+            )
+        } else {
+            (
+                base.cache_measured_input_tokens,
+                base.cache_measured_read_tokens,
+                base.cache_measured_write_tokens,
+            )
+        };
+        let cache_hit_pct =
+            orbit_protocol::compute_cache_hit_pct(measured_in, measured_cr, measured_cw);
+        let latest_cache_hit_pct = if !live_turn.is_estimated {
+            live_turn
+                .last_call_cache_hit_pct
+                .or_else(|| {
+                    orbit_protocol::compute_cache_hit_pct(
+                        live_turn.input_tokens,
+                        live_turn.cache_read_tokens,
+                        live_turn.cache_write_tokens,
+                    )
+                })
+                .or(base.latest_measured_cache_hit_pct)
+        } else {
+            base.latest_measured_cache_hit_pct
+        };
+        let cache_reset_count = base
+            .cache_reset_count
+            .saturating_add(u64::from(live_turn.cache_reset_count));
         SessionTelemetryStats {
             turns: base
                 .usage
@@ -1040,6 +1112,9 @@ pub(super) fn assemble_telemetry_snapshot(
                 .usage
                 .cache_write_tokens
                 .saturating_add(live_turn.cache_write_tokens),
+            cache_hit_pct,
+            latest_cache_hit_pct,
+            cache_reset_count,
             cost_usd: combined_cost,
             cache_savings_usd: base.usage.cache_savings_usd + live_savings,
             cost_is_official,
@@ -1054,6 +1129,24 @@ pub(super) fn assemble_telemetry_snapshot(
         } else {
             last_turn.as_ref().and_then(|t| t.output_tps)
         };
+        let cache_hit_pct = orbit_protocol::compute_cache_hit_pct(
+            base.cache_measured_input_tokens,
+            base.cache_measured_read_tokens,
+            base.cache_measured_write_tokens,
+        );
+        let latest_cache_hit_pct = last_turn
+            .as_ref()
+            .filter(|t| !t.is_estimated)
+            .and_then(|t| {
+                t.last_call_cache_hit_pct.or_else(|| {
+                    orbit_protocol::compute_cache_hit_pct(
+                        t.input_tokens,
+                        t.cache_read_tokens,
+                        t.cache_write_tokens,
+                    )
+                })
+            })
+            .or(base.latest_measured_cache_hit_pct);
         SessionTelemetryStats {
             turns: base.usage.turns,
             steps: base.steps,
@@ -1067,6 +1160,9 @@ pub(super) fn assemble_telemetry_snapshot(
             output_tokens: base.usage.output_tokens,
             cache_read_tokens: base.usage.cache_read_tokens,
             cache_write_tokens: base.usage.cache_write_tokens,
+            cache_hit_pct,
+            latest_cache_hit_pct,
+            cache_reset_count: base.cache_reset_count,
             cost_usd: base.usage.estimated_cost_usd,
             cache_savings_usd: base.usage.cache_savings_usd,
             cost_is_official: base.cost_is_official,
@@ -1115,10 +1211,12 @@ fn fallback_turn_telemetry_from_ledger(
         output_tokens: entry.output_tokens,
         cache_read_tokens: entry.cache_read_tokens,
         cache_write_tokens: entry.cache_write_tokens,
+        last_call_cache_hit_pct: metrics.last_call_cache_hit_pct,
+        cache_reset_count: metrics.cache_reset_count,
         estimated_cost_usd: entry.estimated_cost_usd,
         cost_is_official: metrics.cost_is_official,
         is_streaming: false,
-        is_estimated: false,
+        is_estimated: metrics.is_estimated,
         model: Some(entry.model),
         updated_at_ms: entry.recorded_at_ms,
     }
@@ -1278,6 +1376,8 @@ mod tests {
                 cache_read_tokens: 800,
                 cache_write_tokens: 0,
                 inference_steps: None,
+                last_call_cache_hit_pct: None,
+                cache_reset_count: 0,
                 estimated_cost_usd: 0.015,
                 cost_is_official: false,
                 is_estimated: false,
@@ -1336,6 +1436,8 @@ mod tests {
                 cache_read_tokens: 2_500,
                 cache_write_tokens: 100,
                 inference_steps: Some(2),
+                last_call_cache_hit_pct: None,
+                cache_reset_count: 0,
                 estimated_cost_usd: 0.02,
                 cost_is_official: true,
                 is_estimated: false,
@@ -1394,6 +1496,8 @@ mod tests {
                 cache_read_tokens: 1_000,
                 cache_write_tokens: 0,
                 inference_steps: None,
+                last_call_cache_hit_pct: None,
+                cache_reset_count: 0,
                 estimated_cost_usd: 0.01,
                 cost_is_official: false,
                 is_estimated: false,
@@ -1429,6 +1533,11 @@ mod tests {
             ttft_samples: 8,
             timed_output_tokens: 1_000,
             cost_is_official: true,
+            cache_measured_input_tokens: 10_000,
+            cache_measured_read_tokens: 40_000,
+            cache_measured_write_tokens: 500,
+            cache_reset_count: 1,
+            latest_measured_cache_hit_pct: Some(85),
         };
         let mut slot = AgentSlotState {
             cached_telemetry_totals: Some(persisted.clone()),
@@ -1448,6 +1557,8 @@ mod tests {
                 cache_write_tokens: 0,
                 last_call_prompt_tokens: Some(22_000),
                 inference_steps: Some(1),
+                last_call_cache_hit_pct: Some(91),
+                cache_reset_count: 1,
                 reported_cost_usd: Some(0.05),
                 model: Some("claude-opus-4-6".into()),
             },
@@ -1460,6 +1571,9 @@ mod tests {
         assert_eq!(mid_snap.session_stats.input_tokens, 12_000);
         assert_eq!(mid_snap.session_stats.output_tokens, 1_400);
         assert_eq!(mid_snap.session_stats.cache_read_tokens, 60_000);
+        assert_eq!(mid_snap.session_stats.cache_hit_pct, Some(83));
+        assert_eq!(mid_snap.session_stats.latest_cache_hit_pct, Some(91));
+        assert_eq!(mid_snap.session_stats.cache_reset_count, 2);
         // Zero-duration live overlay must NOT add untimed `output_tokens` into session TPS!
         assert!(
             (mid_snap.session_stats.output_tps.expect("persisted tps") - 200.0).abs() < 0.01,
@@ -1476,6 +1590,8 @@ mod tests {
                 cache_read_tokens: 20_000,
                 cache_write_tokens: 0,
                 inference_steps: Some(1),
+                last_call_cache_hit_pct: Some(91),
+                cache_reset_count: 1,
                 estimated_cost_usd: 0.05,
                 cost_is_official: true,
                 is_estimated: false,
@@ -1503,6 +1619,11 @@ mod tests {
             ttft_samples: 9,
             timed_output_tokens: 1_400,
             cost_is_official: true,
+            cache_measured_input_tokens: 12_000,
+            cache_measured_read_tokens: 60_000,
+            cache_measured_write_tokens: 500,
+            cache_reset_count: 2,
+            latest_measured_cache_hit_pct: Some(91),
         };
         slot.cached_telemetry_totals = Some(persisted_after.clone());
         let final_snap = assemble_telemetry_snapshot(
@@ -1570,6 +1691,8 @@ mod tests {
                     cache_read_tokens: 0,
                     cache_write_tokens: 0,
                     inference_steps: None,
+                    last_call_cache_hit_pct: None,
+                    cache_reset_count: 0,
                     estimated_cost_usd: 0.01,
                     cost_is_official: false,
                     is_estimated: true,
@@ -1692,6 +1815,7 @@ mod tests {
                     cost_is_official: true,
                     entry_kind: UsageEntryKind::Primary,
                     turn_id: None,
+                    ..Default::default()
                 }),
             )
             .expect("record partial metrics entry");
@@ -1736,6 +1860,7 @@ mod tests {
                     cost_is_official: true,
                     entry_kind: UsageEntryKind::Primary,
                     turn_id: Some("turn_valid".into()),
+                    ..Default::default()
                 }),
             )
             .expect("record valid metrics entry");
@@ -1828,6 +1953,8 @@ mod tests {
                 cache_write_tokens: 0,
                 last_call_prompt_tokens: Some(120_000),
                 inference_steps: Some(82),
+                last_call_cache_hit_pct: Some(97),
+                cache_reset_count: 0,
                 reported_cost_usd: None,
                 model: Some("gemini-4-neon-xhigh".into()),
             },
@@ -1855,6 +1982,8 @@ mod tests {
                 cache_read_tokens: 2_650_000,
                 cache_write_tokens: 0,
                 inference_steps: Some(83),
+                last_call_cache_hit_pct: Some(98),
+                cache_reset_count: 0,
                 estimated_cost_usd: 1.66,
                 cost_is_official: false,
                 is_estimated: false,
@@ -1888,6 +2017,8 @@ mod tests {
                 cache_read_tokens: 0,
                 cache_write_tokens: 0,
                 inference_steps: Some(1),
+                last_call_cache_hit_pct: None,
+                cache_reset_count: 0,
                 estimated_cost_usd: 0.02,
                 cost_is_official: false,
                 is_estimated: false,
@@ -1918,6 +2049,8 @@ mod tests {
                 cache_read_tokens: 0,
                 cache_write_tokens: 0,
                 inference_steps: None,
+                last_call_cache_hit_pct: None,
+                cache_reset_count: 0,
                 estimated_cost_usd: 0.01,
                 cost_is_official: false,
                 is_estimated: false,

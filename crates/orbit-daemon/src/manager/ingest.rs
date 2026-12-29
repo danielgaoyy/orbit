@@ -1719,6 +1719,8 @@ impl AgentOrchestrator {
                 cache_write_tokens,
                 last_call_prompt_tokens,
                 inference_steps,
+                last_call_cache_hit_pct,
+                cache_reset_count,
                 reported_cost_usd,
                 model,
             } => {
@@ -1778,6 +1780,8 @@ impl AgentOrchestrator {
                             cache_write_tokens,
                             last_call_prompt_tokens,
                             inference_steps,
+                            last_call_cache_hit_pct,
+                            cache_reset_count,
                             reported_cost_usd,
                             model: eff_model,
                         },
@@ -1797,6 +1801,8 @@ impl AgentOrchestrator {
                 last_call_prompt_tokens,
                 context_window_tokens,
                 inference_steps,
+                last_call_cache_hit_pct,
+                cache_reset_count,
                 reported_cost_usd,
                 model,
             } => {
@@ -1812,6 +1818,8 @@ impl AgentOrchestrator {
                             cache_read_tokens,
                             cache_write_tokens,
                             inference_steps,
+                            last_call_cache_hit_pct,
+                            cache_reset_count,
                             estimated_cost_usd: reported_cost_usd.unwrap_or(0.0),
                             cost_is_official,
                             is_estimated: false,
@@ -3424,9 +3432,14 @@ impl AgentOrchestrator {
                             } else {
                                 &events[..]
                             };
-                            let (input_tokens, output_tokens) =
-                                crate::usage::estimate_fallback_turn_tokens(slice);
-                            if input_tokens > 0 || output_tokens > 0 {
+                            let has_model_activity =
+                                crate::usage::slice_has_latest_turn_model_activity(slice);
+                            let (input_tokens, output_tokens) = if has_model_activity {
+                                crate::usage::estimate_fallback_turn_tokens(slice)
+                            } else {
+                                (0, 0)
+                            };
+                            if has_model_activity && (input_tokens > 0 || output_tokens > 0) {
                                 let (estimated_cost_usd, cache_savings_usd) =
                                     crate::usage::estimate_at(
                                         Some(&home),
@@ -3447,6 +3460,8 @@ impl AgentOrchestrator {
                                                         cache_read_tokens: 0,
                                                         cache_write_tokens: 0,
                                                         inference_steps: None,
+                                                        last_call_cache_hit_pct: None,
+                                                        cache_reset_count: 0,
                                                         estimated_cost_usd,
                                                         cost_is_official: false,
                                                         is_estimated: true,
@@ -3468,13 +3483,20 @@ impl AgentOrchestrator {
                                                 })
                                         })
                                         .flatten()
+                                        .or_else(|| {
+                                            Some(orbit_store::TurnTimingMetrics {
+                                                is_estimated: true,
+                                                entry_kind: orbit_store::UsageEntryKind::Primary,
+                                                turn_id: fallback_turn_id.clone(),
+                                                ..Default::default()
+                                            })
+                                        })
                                 } else {
-                                    fallback_turn_id.clone().map(|tid| {
-                                        orbit_store::TurnTimingMetrics {
-                                            entry_kind: orbit_store::UsageEntryKind::Primary,
-                                            turn_id: Some(tid),
-                                            ..Default::default()
-                                        }
+                                    Some(orbit_store::TurnTimingMetrics {
+                                        is_estimated: true,
+                                        entry_kind: orbit_store::UsageEntryKind::Primary,
+                                        turn_id: fallback_turn_id.clone(),
+                                        ..Default::default()
                                     })
                                 };
                                 let entry = orbit_protocol::UsageLedgerEntry {

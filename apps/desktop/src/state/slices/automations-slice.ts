@@ -50,6 +50,8 @@ function turnTelemetryEqual(a: T.TurnTelemetry | null | undefined, b: T.TurnTele
     a.output_tokens === b.output_tokens &&
     a.cache_read_tokens === b.cache_read_tokens &&
     a.cache_write_tokens === b.cache_write_tokens &&
+    (a.last_call_cache_hit_pct ?? null) === (b.last_call_cache_hit_pct ?? null) &&
+    (a.cache_reset_count ?? 0) === (b.cache_reset_count ?? 0) &&
     a.estimated_cost_usd === b.estimated_cost_usd &&
     Boolean(a.cost_is_official) === Boolean(b.cost_is_official) &&
     a.is_streaming === b.is_streaming &&
@@ -78,6 +80,9 @@ function sessionStatsEqual(
     a.output_tokens === b.output_tokens &&
     a.cache_read_tokens === b.cache_read_tokens &&
     a.cache_write_tokens === b.cache_write_tokens &&
+    (a.cache_hit_pct ?? null) === (b.cache_hit_pct ?? null) &&
+    (a.latest_cache_hit_pct ?? null) === (b.latest_cache_hit_pct ?? null) &&
+    (a.cache_reset_count ?? 0) === (b.cache_reset_count ?? 0) &&
     a.cost_usd === b.cost_usd &&
     a.cache_savings_usd === b.cache_savings_usd &&
     a.cost_is_official === b.cost_is_official

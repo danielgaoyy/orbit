@@ -437,6 +437,8 @@ export const en = {
   "composer.telemetryTotalTime": "Total duration",
   "composer.telemetryTokens": "Tokens",
   "composer.telemetryCacheHit": "Cache hit",
+  "composer.telemetryLatestCacheHit": "Latest call",
+  "composer.telemetryCacheResets": "Cache resets",
   "composer.telemetryEstCost": "Est. cost",
   "composer.telemetryTurns": "Turns",
   "composer.telemetryCacheSavings": "Cache savings",

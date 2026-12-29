@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 
-use crate::driver::DriverEvent;
+use crate::driver::{DriverEvent, StepCacheTracker};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct CodexUsageBreakdown {
@@ -84,12 +84,14 @@ pub(super) struct CodexTurnUsageTracker {
     last_call_prompt_tokens: Option<u64>,
     context_window_tokens: Option<u64>,
     inference_steps: u32,
+    step_cache: StepCacheTracker,
     model: Option<String>,
 }
 
 impl CodexTurnUsageTracker {
     pub(super) fn reset_context(&mut self) -> DriverEvent {
         self.last_call_prompt_tokens = None;
+        self.step_cache.record_compaction();
         self.context_telemetry_with_prompt(0)
     }
 
@@ -141,9 +143,14 @@ impl CodexTurnUsageTracker {
         {
             self.prev_total = Some(t.delta_since(l));
         }
+        let total_changed = total.is_some_and(|t| self.latest_total != Some(t));
         if let Some(l) = last {
             if l.raw_input_tokens > 0 {
                 self.last_call_prompt_tokens = Some(l.raw_input_tokens);
+            }
+            if total.is_none() || total_changed {
+                self.step_cache
+                    .record_step(l.uncached_input_tokens(), l.cache_read_tokens, 0);
             }
             if total.is_none() {
                 self.accum_last = self.accum_last.saturating_add(l);
@@ -151,7 +158,7 @@ impl CodexTurnUsageTracker {
             }
         }
         if let Some(t) = total {
-            if self.latest_total != Some(t) {
+            if total_changed {
                 self.inference_steps = self.inference_steps.saturating_add(1);
             }
             self.latest_total = Some(t);
@@ -175,6 +182,7 @@ impl CodexTurnUsageTracker {
         let last_call_prompt_tokens = self.last_call_prompt_tokens.take();
         let context_window_tokens = self.context_window_tokens;
         let inference_steps = std::mem::take(&mut self.inference_steps);
+        let (last_call_cache_hit_pct, cache_reset_count) = self.step_cache.take_turn_cache();
 
         let breakdown = if let Some(u) = completed_usage {
             if let Some(t) = latest_total {
@@ -202,6 +210,8 @@ impl CodexTurnUsageTracker {
             last_call_prompt_tokens,
             context_window_tokens,
             inference_steps: (inference_steps > 0).then_some(inference_steps),
+            last_call_cache_hit_pct,
+            cache_reset_count,
             reported_cost_usd: None,
             model,
         })
@@ -219,6 +229,7 @@ impl CodexTurnUsageTracker {
         } else {
             return None;
         };
+        let (last_call_cache_hit_pct, cache_reset_count) = self.step_cache.peek_turn_cache();
         Some(DriverEvent::TurnUsageProgress {
             input_tokens: breakdown.uncached_input_tokens(),
             output_tokens: breakdown.output_tokens,
@@ -226,6 +237,8 @@ impl CodexTurnUsageTracker {
             cache_write_tokens: 0,
             last_call_prompt_tokens: self.last_call_prompt_tokens,
             inference_steps: (self.inference_steps > 0).then_some(self.inference_steps),
+            last_call_cache_hit_pct,
+            cache_reset_count,
             reported_cost_usd: None,
             model: self.model.clone(),
         })
@@ -277,6 +290,8 @@ mod tests {
                 last_call_prompt_tokens,
                 context_window_tokens,
                 inference_steps,
+                last_call_cache_hit_pct,
+                cache_reset_count,
                 reported_cost_usd,
                 model,
             } => {
@@ -291,6 +306,8 @@ mod tests {
                 assert_eq!(last_call_prompt_tokens, Some(35_000));
                 assert_eq!(context_window_tokens, Some(272_000));
                 assert_eq!(inference_steps, Some(3));
+                assert_eq!(last_call_cache_hit_pct, Some(86));
+                assert_eq!(cache_reset_count, 0);
                 assert_eq!(model.as_deref(), Some("gpt-5.4"));
             }
             other => panic!("expected TurnUsage, got {other:?}"),

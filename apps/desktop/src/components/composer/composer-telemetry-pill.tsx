@@ -70,14 +70,21 @@ function formatRoundsSteps(turns: number, steps: number, t: TranslateFn): string
 function TelemetryKvRow({
   label,
   value,
+  valueClassName,
 }: {
   label: string;
   value: string;
+  valueClassName?: string;
 }) {
   return (
     <div className="flex items-baseline justify-between gap-3 text-[12px] leading-[22px]">
       <span className="text-ink-muted truncate">{label}</span>
-      <span className="text-ink-primary shrink-0 font-mono text-[11.5px] tabular-nums">
+      <span
+        className={cn(
+          "text-ink-primary shrink-0 font-mono text-[11.5px] tabular-nums",
+          valueClassName,
+        )}
+      >
         {value}
       </span>
     </div>
@@ -244,12 +251,19 @@ export const ComposerTelemetryPill = memo(function ComposerTelemetryPill({
       )
     : 0;
   const cacheHitPct = stats
-    ? computeCacheHitPercent(
+    ? (stats.cache_hit_pct ??
+      computeCacheHitPercent(
         stats.input_tokens,
         stats.cache_read_tokens,
         stats.cache_write_tokens,
-      )
+      ))
     : null;
+  const latestCacheHitPct = stats?.latest_cache_hit_pct ?? null;
+  const showLatestCacheHit =
+    stats !== null &&
+    latestCacheHitPct !== null &&
+    (stats.steps > 1 || stats.turns > 1 || latestCacheHitPct !== cacheHitPct);
+  const cacheResetCount = stats?.cache_reset_count ?? 0;
   const costStr = stats ? formatCostUsd(stats.cost_usd) : null;
   const savingsStr = stats ? formatCostUsd(stats.cache_savings_usd) : null;
 
@@ -475,6 +489,19 @@ export const ComposerTelemetryPill = memo(function ComposerTelemetryPill({
                   <TelemetryKvRow
                     label={t("composer.telemetryCacheHit")}
                     value={`${cacheHitPct}%`}
+                  />
+                )}
+                {showLatestCacheHit && (
+                  <TelemetryKvRow
+                    label={t("composer.telemetryLatestCacheHit")}
+                    value={`${latestCacheHitPct}%`}
+                  />
+                )}
+                {cacheResetCount > 0 && (
+                  <TelemetryKvRow
+                    label={t("composer.telemetryCacheResets")}
+                    value={String(cacheResetCount)}
+                    valueClassName="text-signal-warning"
                   />
                 )}
                 <TelemetryKvRow

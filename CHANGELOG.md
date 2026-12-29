@@ -10,6 +10,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.17.1] - 2026-12-29
+
+### Fixed
+- **Accurate Cache Hit Telemetry, Estimated Fallback Isolation & Prefix Reset Visibility (`orbit-protocol`, `orbit-store`, `orbit-providers`, `orbit-daemon`, `orbit-ffi-uniffi`, `apps/desktop`, `apps/apple`, `apps/android`)**: ([#391](https://github.com/danielgaoyy/orbit/pull/391))
+  - **Empty-Abort Guard & Measured Cache Isolation**: stopped aborted/restarted turns with zero assistant/thinking/tool activity from writing synthetic zero-cache fallback rows into `usage_ledger`, tagged genuine fallback estimates with `is_estimated = 1`, and isolated measured session `cache_hit_pct` / `latest_cache_hit_pct` from both estimated fallback rows and pre-migration empty-abort rows (keeping `PRAGMA user_version = 6` backward-compatible).
+  - **Step-Level Latest Call Hit % & Cache Reset Detection**: added a shared `StepCacheTracker` across Antigravity, Codex, Claude, Pi, and ACP providers to track steady-state latest-call cache hit rates (`last_call_cache_hit_pct`) and count real prefix cache drops/resets (`cache_reset_count`) without false positives on cold starts, large tool reads, or Gemini block-alignment tails.
+  - **Composer Telemetry Popover & Cross-Client Bindings**: surfaced **Latest call** cache hit % and **Cache resets** count in Desktop's `ComposerTelemetryPill` popover with synced `en`/`zh-CN`/`ja` i18n keys and regenerated UniFFI Swift & Kotlin bindings.
+
+### Changed
+- **macOS UI Polish, Thin-UI Rust-Core Convergence (Waves 0–4) & Repo-Wide Dead-Code Slimming (Wave 5) (`crates/*`, `apps/desktop`, `apps/apple`, `apps/macos`, `apps/ios`, `apps/android`, `apps/harmony`)**: ([#389](https://github.com/danielgaoyy/orbit/pull/389))
+  - **Native macOS Display Polish**: added top stage scroll dissolve veil, contained long single-line step rows, and filled 15 trilingual (`en`/`zh-CN`/`ja`) composer placeholder strings.
+  - **3-Bridge Rust-Core Convergence & Thin-UI Guardrails**: converged safety/shell-risk/notification rules, status-shelf formatting, account quota projections, stage activity waves & `/btw` reducers, WHATWG link/SSRF security classifiers, composer draft dispatch, workbench diff/hunk/BOARD/cron kernels, and Unicode math fallbacks into `orbit-client-core` across Tauri, UniFFI, and HarmonyOS N-API bridges, enforced by `scripts/check-thin-ui-guards.mjs`.
+  - **Dead-Code Slimming**: removed 10,769 lines of verified zero-reference dead code across 173 files spanning Rust, Desktop, Apple, Android, and HarmonyOS.
+
+---
+
 ## [0.17.0] - 2026-12-28
 
 ### Added

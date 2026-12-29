@@ -2,8 +2,8 @@
   "app": {
     "bundleName": "dev.orbit.harmony",
     "vendor": "orbit",
-    "versionCode": 17000,
-    "versionName": "0.17.0",
+    "versionCode": 17001,
+    "versionName": "0.17.1",
     "icon": "$media:layered_image",
     "label": "$string:app_name",
     "bundleType": "app",

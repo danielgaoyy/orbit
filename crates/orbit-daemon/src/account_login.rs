@@ -398,7 +398,7 @@ impl AccountLoginManager {
                         )
                         .await;
                         if let Some(updated) = changed {
-                            ready_bg.notify_waiters();
+                            ready_bg.notify_one();
                             let _ = broadcast_tx.send(DaemonBroadcast::AccountLoginSessionUpdated(updated));
                         }
                     }
@@ -458,7 +458,7 @@ impl AccountLoginManager {
                         )
                         .await
                     };
-                    ready_bg.notify_waiters();
+                    ready_bg.notify_one();
                     if let Some(sess) = final_session {
                         let _ =
                             broadcast_tx.send(DaemonBroadcast::AccountLoginSessionUpdated(sess));
@@ -484,7 +484,7 @@ impl AccountLoginManager {
                         s.detail = Some("Sign-in cancelled".to_string());
                     })
                     .await;
-                    ready_bg.notify_waiters();
+                    ready_bg.notify_one();
                     if let Some(s) = sess {
                         let _ = broadcast_tx.send(DaemonBroadcast::AccountLoginSessionUpdated(s));
                     }
@@ -509,7 +509,7 @@ impl AccountLoginManager {
                         s.detail = Some(err_msg);
                     })
                     .await;
-                    ready_bg.notify_waiters();
+                    ready_bg.notify_one();
                     if let Some(s) = sess {
                         let _ = broadcast_tx.send(DaemonBroadcast::AccountLoginSessionUpdated(s));
                     }
@@ -522,11 +522,18 @@ impl AccountLoginManager {
         }
         // Wait briefly for the CLI to print its OAuth URL or device code so the client gets it on
         // the very first RPC response and can open the browser instantaneously.
-        let deadline = tokio::time::Instant::now() + INITIAL_URL_WAIT;
+        // A remote device flow needs both fields. Some clients only use the
+        // initial RPC to launch the browser. Leave headroom in the 20s client timeout.
+        let device_login = remote_mode && provider == ProviderKind::Codex;
+        let deadline = tokio::time::Instant::now()
+            + if device_login {
+                Duration::from_secs(12)
+            } else {
+                INITIAL_URL_WAIT
+            };
         loop {
             if let Some(curr) = self.get_session(&session_id).await
-                && (curr.auth_url.is_some()
-                    || curr.device_code.is_some()
+                && (login_instructions_ready(&curr, device_login)
                     || matches!(
                         curr.status,
                         AccountLoginSessionStatus::Completed
@@ -847,6 +854,34 @@ async fn update_session(
     Some(handle.session.clone())
 }
 
+fn login_instructions_ready(session: &AccountLoginSession, device_login: bool) -> bool {
+    if device_login {
+        session.auth_url.is_some() && session.device_code.is_some()
+    } else {
+        session.auth_url.is_some() || session.device_code.is_some()
+    }
+}
+
+fn strip_ansi_escapes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if matches!(chars.peek(), Some('[')) {
+                chars.next();
+                for ch in chars.by_ref() {
+                    if ch.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
 async fn apply_login_output_line(
     active: &Arc<RwLock<HashMap<String, ActiveLoginHandle>>>,
     session_id: &str,
@@ -872,6 +907,10 @@ async fn apply_login_output_line(
             parsed.loopback_callback,
         )
     } else {
+        // Even with NO_COLOR, Codex wraps both the verification URL and device
+        // code in SGR sequences. Keep terminal formatting out of RPC payloads.
+        let plain = strip_ansi_escapes(trimmed);
+        let trimmed = plain.trim();
         let lower = trimmed.to_ascii_lowercase();
         if lower.starts_with("error:") || lower.contains("failed to") {
             *last_error_line = Some(trimmed.to_string());
@@ -887,9 +926,10 @@ async fn apply_login_output_line(
         (
             auth_url,
             parse_device_code_from_line(trimmed),
-            lower.contains("paste the authorization code")
-                || lower.contains("enter the code")
-                || lower.contains("authorization code"),
+            !(handle.remote_mode && handle.provider == ProviderKind::Codex)
+                && (lower.contains("paste the authorization code")
+                    || lower.contains("enter the code")
+                    || lower.contains("authorization code")),
             loopback_cb,
         )
     };
@@ -1463,6 +1503,146 @@ fi
         );
     }
 
+    async fn insert_remote_login(manager: &AccountLoginManager, sid: &str, provider: ProviderKind) {
+        let mut map = manager.active.write().await;
+        map.insert(
+            sid.to_string(),
+            ActiveLoginHandle {
+                session: AccountLoginSession {
+                    session_id: sid.to_string(),
+                    provider,
+                    slot_id: "slot_1".to_string(),
+                    status: AccountLoginSessionStatus::Starting,
+                    auth_url: None,
+                    device_code: None,
+                    needs_code_input: false,
+                    account_email: None,
+                    duplicate_of_slot_id: None,
+                    detail: None,
+                    error: None,
+                    updated_at: Utc::now(),
+                },
+                stdin_tx: None,
+                cancel_tx: None,
+                cleanup_slot_on_abort: false,
+                provider,
+                slot_id: "slot_1".to_string(),
+                isolation_kind: AccountIsolationKind::EnvDir,
+                remote_mode: true,
+                loopback_callback: None,
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_codex_captures_colored_url_and_device_code_together() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let manager = AccountLoginManager::new(root.path());
+        let sid = "alogin_codex_remote";
+        insert_remote_login(&manager, sid, ProviderKind::Codex).await;
+        let mut err = None;
+        let url = apply_login_output_line(
+            &manager.active,
+            sid,
+            "   \x1b[94mhttps://auth.openai.com/codex/device\x1b[0m",
+            &mut err,
+        )
+        .await
+        .expect("URL event");
+        assert_eq!(
+            url.auth_url.as_deref(),
+            Some("https://auth.openai.com/codex/device")
+        );
+        assert!(!login_instructions_ready(&url, true));
+        assert!(login_instructions_ready(&url, false));
+        assert!(
+            apply_login_output_line(
+                &manager.active,
+                sid,
+                "Enter the code in your browser",
+                &mut err
+            )
+            .await
+            .is_none()
+        );
+        let ready = apply_login_output_line(
+            &manager.active,
+            sid,
+            "   \x1b[94mV74I-OQZMY\x1b[0m  ",
+            &mut err,
+        )
+        .await
+        .expect("device event");
+        assert!(login_instructions_ready(&ready, true));
+        assert_eq!(ready.device_code.as_deref(), Some("V74I-OQZMY"));
+        assert_eq!(ready.auth_url, url.auth_url);
+        assert_eq!(ready.status, AccountLoginSessionStatus::WaitingForBrowser);
+        assert!(!ready.needs_code_input);
+        assert!(err.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remote_agy_delivers_authorization_to_isolated_cli() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().expect("tempdir");
+        let exe = root.path().join("agy");
+        std::fs::write(
+            &exe,
+            r#"#!/bin/sh
+set -eu
+test "$1" = login
+test "$2" = --no-browser
+test "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = 1
+echo 'Open this URL in a browser to sign in with Google:'
+echo '  https://accounts.google.com/o/oauth2/auth?client_id=test'
+echo 'Paste the authorization code (or full callback URL) and press Enter:'
+read -r answer
+test "$answer" = 'test-answer'
+touch "$HOME/accepted"
+read -r stop
+"#,
+        )
+        .expect("write login fixture");
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        let slots = AccountSlotsManager::open_with_agy_override(root.path(), exe.clone());
+        let manager = AccountLoginManager::new_with_agy_override(root.path(), exe);
+        let (tx, _) = broadcast::channel(32);
+        let session = manager
+            .start_login(
+                Arc::clone(&slots),
+                tx.clone(),
+                ProviderKind::Antigravity,
+                None,
+                None,
+                None,
+                true,
+            )
+            .await
+            .expect("start");
+        assert_eq!(
+            session.auth_url.as_deref(),
+            Some("https://accounts.google.com/o/oauth2/auth?client_id=test")
+        );
+        assert!(session.needs_code_input);
+        let dir = slots.slot_dir(session.provider, &session.slot_id);
+        manager
+            .submit_code(&session.session_id, "test-answer")
+            .await
+            .expect("submit");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !dir.join("accepted").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("code delivered over stdin");
+        manager
+            .cancel_login(&slots, &tx, &session.session_id)
+            .await
+            .expect("cancel");
+    }
+
     #[tokio::test]
     async fn claude_remote_loopback_callback_is_captured_and_relayed() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1485,37 +1665,7 @@ fi
         let root = tempfile::tempdir().expect("tempdir");
         let manager = AccountLoginManager::new(root.path());
         let sid = "alogin_claude_remote";
-        {
-            let mut map = manager.active.write().await;
-            map.insert(
-                sid.to_string(),
-                ActiveLoginHandle {
-                    session: AccountLoginSession {
-                        session_id: sid.to_string(),
-                        provider: ProviderKind::ClaudeCode,
-                        slot_id: "slot_1".to_string(),
-                        status: AccountLoginSessionStatus::Starting,
-                        auth_url: None,
-                        device_code: None,
-                        needs_code_input: false,
-                        account_email: None,
-                        duplicate_of_slot_id: None,
-                        detail: None,
-                        error: None,
-                        updated_at: Utc::now(),
-                    },
-                    stdin_tx: None,
-                    cancel_tx: None,
-                    cleanup_slot_on_abort: false,
-                    provider: ProviderKind::ClaudeCode,
-                    slot_id: "slot_1".to_string(),
-                    isolation_kind: AccountIsolationKind::EnvDir,
-                    remote_mode: true,
-                    loopback_callback: None,
-                },
-            );
-        }
-
+        insert_remote_login(&manager, sid, ProviderKind::ClaudeCode).await;
         let mut last_err = None;
         let line = format!(
             "ORBIT_AUTH_URL=https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A{port}%2Fcallback&state=st_claude"

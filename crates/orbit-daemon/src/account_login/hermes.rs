@@ -22,6 +22,8 @@ use orbit_protocol::{
 };
 use serde::Deserialize;
 
+use super::strip_ansi_escapes;
+
 const HERMES_AUTH_CMD_TIMEOUT: StdDuration = StdDuration::from_secs(25);
 const HERMES_CATALOG_DISCOVERY_TIMEOUT: StdDuration = StdDuration::from_secs(30);
 const HERMES_RUNTIME_CMD_TIMEOUT: StdDuration = StdDuration::from_secs(6);
@@ -286,26 +288,6 @@ fn parse_hermes_slot_target(slot_id: &str) -> anyhow::Result<(String, Option<Str
         anyhow::bail!("Invalid Hermes credential id `{cid}`");
     }
     Ok((provider, cred_id))
-}
-
-fn strip_ansi_escapes(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            if matches!(chars.peek(), Some('[')) {
-                chars.next();
-                for ch in chars.by_ref() {
-                    if ch.is_ascii_alphabetic() {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        out.push(c);
-    }
-    out
 }
 
 async fn run_hermes_command(

@@ -102,19 +102,33 @@ echo "[build-ghostty-xcframework] Installed: $OUT_XCFRAMEWORK"
 GHOSTTY_LIB="$(find "$OUT_XCFRAMEWORK" -path '*macos*' -name '*.a' | head -n 1 || true)"
 ORBIT_LIB="$(find "$ORBIT_CORE_XCFRAMEWORK" -path '*macos*' -name '*.a' | head -n 1 || true)"
 
-if [ -n "$GHOSTTY_LIB" ] && [ -n "$ORBIT_LIB" ]; then
-  echo "[build-ghostty-xcframework] Running nm duplicate-symbol audit against OrbitCoreFFI..."
-  TMP_G="$(mktemp)"
-  TMP_O="$(mktemp)"
-  trap 'rm -f "$TMP_G" "$TMP_O"' EXIT
-  nm -gUj "$GHOSTTY_LIB" 2>/dev/null | sort -u > "$TMP_G"
-  nm -gUj "$ORBIT_LIB" 2>/dev/null | sort -u > "$TMP_O"
-  COLLISIONS="$(comm -12 "$TMP_G" "$TMP_O" | grep -E '(_ZSTD_|_deflate|_inflate|_crc32|_adler32|_zError)' || true)"
-  if [ -n "$COLLISIONS" ]; then
-    echo "[build-ghostty-xcframework] ERROR: detected shared C symbols between GhosttyKit and OrbitCoreFFI:" >&2
-    printf '%s\n' "$COLLISIONS" | head -n 40 >&2
-    exit 1
-  else
-    echo "[build-ghostty-xcframework] PASS: zero zlib/zstd symbol collisions between GhosttyKit and OrbitCoreFFI."
-  fi
+if [ -z "$GHOSTTY_LIB" ] || [ ! -f "$GHOSTTY_LIB" ]; then
+  echo "[build-ghostty-xcframework] ERROR: missing macOS static archive inside $OUT_XCFRAMEWORK" >&2
+  exit 1
+fi
+if [ -z "$ORBIT_LIB" ] || [ ! -f "$ORBIT_LIB" ]; then
+  echo "[build-ghostty-xcframework] ERROR: missing macOS static archive inside $ORBIT_CORE_XCFRAMEWORK (build Orbit XCFramework first)" >&2
+  exit 1
+fi
+
+echo "[build-ghostty-xcframework] Running defined external symbol-collision audit against Orbit engine..."
+TMP_G="$(mktemp)"
+TMP_O="$(mktemp)"
+trap 'rm -f "$TMP_G" "$TMP_O"' EXIT
+extract_strong_defined_globals() {
+  nm -gUm "$1" 2>/dev/null \
+    | grep -v 'weak external' \
+    | awk '{print $NF}' \
+    | grep -Ev '^___(u?(div|mod|mul)|extend|trunc|fix|float)' \
+    | sort -u
+}
+extract_strong_defined_globals "$GHOSTTY_LIB" > "$TMP_G"
+extract_strong_defined_globals "$ORBIT_LIB" > "$TMP_O"
+COLLISIONS="$(comm -12 "$TMP_G" "$TMP_O" || true)"
+if [ -n "$COLLISIONS" ]; then
+  echo "[build-ghostty-xcframework] ERROR: detected colliding strong global C symbols between GhosttyKit and Orbit engine:" >&2
+  printf '%s\n' "$COLLISIONS" | head -n 40 >&2
+  exit 1
+else
+  echo "[build-ghostty-xcframework] PASS: zero strong global symbol collisions between GhosttyKit and Orbit engine."
 fi

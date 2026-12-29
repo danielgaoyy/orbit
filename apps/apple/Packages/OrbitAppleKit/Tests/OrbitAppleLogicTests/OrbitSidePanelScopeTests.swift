@@ -1,4 +1,7 @@
+#if canImport(os)
 import os
+#endif
+import Observation
 import OrbitAppleLogic
 import XCTest
 

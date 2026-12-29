@@ -12,12 +12,6 @@
 .env
 .DS_Store
 
-# Desktop (Tauri v2 + Vite)
-apps/desktop/node_modules/
-apps/desktop/dist/
-apps/desktop/src-tauri/target/
-apps/desktop/src-tauri/gen/
-
 # Docs & Showcase Site (Astro + Starlight)
 apps/docs/node_modules/
 apps/docs/dist/

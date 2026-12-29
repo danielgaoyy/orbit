@@ -1,0 +1,54 @@
+[package]
+name = "orbit-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Headless zero-AST client system & protocol engine for Orbit Native v3 (multi-host transport, local binary IPC, compact Turn/StepGroup structural index, unified Vector Display List, and C-ABI batch projection)"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "deny"
+
+[features]
+default = ["native", "diagram-renderer"]
+native = [
+    "orbit-client-core/native",
+    "dep:orbit-crypto",
+    "dep:orbit-os-ipc",
+    "dep:orbit-store",
+    "dep:tokio",
+]
+diagram-renderer = [
+    "orbit-client-core/diagram-renderer",
+]
+app-core = [
+    "native",
+    "orbit-client-core/app-core",
+]
+
+[dependencies]
+chrono.workspace = true
+orbit-client-core = { workspace = true, default-features = false }
+orbit-crypto = { workspace = true, optional = true }
+orbit-ffi-c.workspace = true
+orbit-os-ipc = { workspace = true, optional = true }
+orbit-protocol.workspace = true
+orbit-store = { workspace = true, optional = true }
+orbit-syntax.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, optional = true }
+uuid.workspace = true
+
+[dev-dependencies]
+orbit-crypto.workspace = true
+orbit-os-ipc.workspace = true
+orbit-store.workspace = true
+tempfile = "3"
+tokio.workspace = true
+zstd.workspace = true

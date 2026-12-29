@@ -16,11 +16,10 @@ const copy = getLandingCopy(lang, base, prefix);
 
 const releaseBase = "https://github.com/danielgaoyy/orbit/releases/latest/download";
 const macUrl = `${releaseBase}/Orbit-macOS-AppleSilicon.dmg`;
-const winUrl = `${releaseBase}/Orbit-Windows-x64-setup.exe`;
-const linuxUrl = `${releaseBase}/Orbit-Linux-x64.deb`;
 const allReleasesUrl = "https://github.com/danielgaoyy/orbit/releases";
 const repoUrl = "https://github.com/danielgaoyy/orbit";
 const downloadPageUrl = `${prefix}/download/`;
+const linuxCliUrl = `${prefix}/download/#cli-downloads`;
 const quickstartUrl = `${prefix}/getting-started/quickstart/`;
 const desktopEmbedUrl = `${base}/desktop-demo/index.html?lang=${isZh ? "zh" : "en"}`;
 
@@ -71,11 +70,9 @@ const faqJsonLd = JSON.stringify({
             href={downloadPageUrl}
             data-os-download
             data-href-mac={macUrl}
-            data-href-win={winUrl}
-            data-href-linux={linuxUrl}
+            data-href-linux={linuxCliUrl}
             data-href-mobile={downloadPageUrl}
             data-label-mac={copy.hero.dlMac}
-            data-label-win={copy.hero.dlWin}
             data-label-linux={copy.hero.dlLinux}
             data-label-mobile={copy.hero.dlMobile}
           >
@@ -626,11 +623,9 @@ const faqJsonLd = JSON.stringify({
           href={downloadPageUrl}
           data-os-download
           data-href-mac={macUrl}
-          data-href-win={winUrl}
-          data-href-linux={linuxUrl}
+          data-href-linux={linuxCliUrl}
           data-href-mobile={downloadPageUrl}
           data-label-mac={copy.hero.dlMac}
-          data-label-win={copy.hero.dlWin}
           data-label-linux={copy.hero.dlLinux}
           data-label-mobile={copy.hero.dlMobile}
         >

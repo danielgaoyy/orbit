@@ -85,42 +85,7 @@ fn share_antigravity_non_credential_entries(src_gemini: &Path, dst_gemini: &Path
             }
         }
     }
-    #[cfg(windows)]
-    {
-        // Use NTFS junctions for non-credential directories (zero admin privileges required!).
-        for rel in ANTIGRAVITY_SHARED_DIRS {
-            let src = src_gemini.join(rel);
-            let dst = dst_gemini.join(rel);
-            if src.is_dir() && !dst.exists() && dst.symlink_metadata().is_err() {
-                let _ = crate::fast_copy::create_windows_dir_link(&src, &dst);
-            }
-        }
-        // Safely copy non-credential config files (or junction if `config` is a directory).
-        for rel in ANTIGRAVITY_SHARED_CONFIG_ENTRIES {
-            let src = src_gemini.join(rel);
-            let dst = dst_gemini.join(rel);
-            if !src.exists() || dst.exists() || dst.symlink_metadata().is_ok() {
-                continue;
-            }
-            let Ok(meta) = std::fs::symlink_metadata(&src) else {
-                continue;
-            };
-            if crate::platform::metadata_is_link_or_reparse_point(&meta) {
-                continue;
-            }
-            if meta.is_dir() {
-                let _ = crate::fast_copy::create_windows_dir_link(&src, &dst);
-            } else if meta.is_file() {
-                if let Some(parent) = dst.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                if std::fs::copy(&src, &dst).is_ok() {
-                    let _ = crate::platform::harden_private_file_logged(&dst);
-                }
-            }
-        }
-    }
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(not(unix))]
     {
         let _ = (src_gemini, dst_gemini);
     }
@@ -134,7 +99,7 @@ fn share_antigravity_non_credential_entries(src_gemini: &Path, dst_gemini: &Path
 /// isolated file token storage (`antigravity-oauth-token-unified` or legacy
 /// `antigravity-oauth-token`) without touching OS Keyring, while sharing non-auth user
 /// customizations (`config`, `settings.json`, `skills`, `builtin`, `mcp`, `bin`) from the host's
-/// `~/.gemini` directory (symlinks on Unix; NTFS junctions + safe config copies on Windows).
+/// `~/.gemini` directory via symlinks.
 pub fn prepare_antigravity_oauth_slot_dir(slot_dir: &Path) -> std::io::Result<()> {
     ensure_private_dir(slot_dir)?;
     let gemini_dir = slot_dir.join(".gemini");
@@ -2987,8 +2952,6 @@ fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
     }
-    #[cfg(windows)]
-    crate::platform::harden_private_dir(dir)?;
     Ok(())
 }
 

@@ -3780,8 +3780,7 @@ fn configure_isolated_child(cmd: &mut tokio::process::Command, authorized_cwd: &
     crate::platform::configure_isolated_process_group(cmd);
 }
 
-/// Async, portable, zero-`unsafe` process-group / process-tree termination
-/// (`kill -9 -<pgid>` on Unix, `taskkill /PID <pid> /T /F` on Windows).
+/// Async, portable, zero-`unsafe` process-group termination (`kill -9 -<pgid>`).
 async fn terminate_process_group(pgid: Option<u32>) {
     if let Some(pid) = pgid {
         crate::platform::terminate_process_tree_async(pid).await;
@@ -4747,14 +4746,7 @@ mod tests {
                 agent_id: "ag_goal_2".into(),
                 objective: "Fix persistent error".into(),
                 criteria: Vec::new(),
-                verify_command: Some(
-                    if cfg!(windows) {
-                        "echo same compile error 1>&2 & exit /b 2"
-                    } else {
-                        "echo 'same compile error' >&2; exit 2"
-                    }
-                    .into(),
-                ),
+                verify_command: Some("echo 'same compile error' >&2; exit 2".into()),
                 max_iterations: Some(10),
                 max_duration_secs: Some(300),
                 dispatch_initial_prompt: false,

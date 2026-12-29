@@ -8,6 +8,7 @@ import Observation
 public enum OrbitGlobalHotkeyPreset: String, CaseIterable, Identifiable, Sendable {
     case controlOptionSpace
     case optionSpace
+    case commandShiftSpace
     case controlShiftSpace
     case disabled
 
@@ -17,6 +18,7 @@ public enum OrbitGlobalHotkeyPreset: String, CaseIterable, Identifiable, Sendabl
         switch self {
         case .controlOptionSpace: return "⌃⌥Space"
         case .optionSpace: return "⌥Space"
+        case .commandShiftSpace: return "⌘⇧Space"
         case .controlShiftSpace: return "⌃⇧Space"
         case .disabled: return OrbitL10n.tr("Disabled")
         }
@@ -32,6 +34,8 @@ public enum OrbitGlobalHotkeyPreset: String, CaseIterable, Identifiable, Sendabl
             return UInt32(controlKey | optionKey)
         case .optionSpace:
             return UInt32(optionKey)
+        case .commandShiftSpace:
+            return UInt32(cmdKey | shiftKey)
         case .controlShiftSpace:
             return UInt32(controlKey | shiftKey)
         case .disabled:
@@ -44,7 +48,7 @@ public enum OrbitGlobalHotkeyPreset: String, CaseIterable, Identifiable, Sendabl
         case .disabled, .optionSpace:
             // Never bind plain `⌥Space` as an NSMenu keyEquivalent where it hijacks non-breaking space typing.
             return ""
-        case .controlOptionSpace, .controlShiftSpace:
+        case .controlOptionSpace, .commandShiftSpace, .controlShiftSpace:
             return " "
         }
     }
@@ -53,6 +57,8 @@ public enum OrbitGlobalHotkeyPreset: String, CaseIterable, Identifiable, Sendabl
         switch self {
         case .controlOptionSpace:
             return [.control, .option]
+        case .commandShiftSpace:
+            return [.command, .shift]
         case .controlShiftSpace:
             return [.control, .shift]
         case .optionSpace, .disabled:
@@ -198,6 +204,71 @@ public final class OrbitMacGlobalHotkeyController {
             eventHandlerRef = nil
         }
         status = .disabled
+    }
+
+    /// Returns `true` when the user has 2 or more keyboard / CJK IME input sources enabled in macOS.
+    public static func hasMultipleEnabledKeyboardInputSources() -> Bool {
+        let filter: [CFString: Any] = [
+            kTISPropertyInputSourceCategory: kTISCategoryKeyboardInputSource as Any,
+            kTISPropertyInputSourceIsEnabled: kCFBooleanTrue as Any,
+            kTISPropertyInputSourceIsSelectCapable: kCFBooleanTrue as Any,
+        ]
+        guard let list = TISCreateInputSourceList(filter as CFDictionary, false)?.takeRetainedValue() as? [TISInputSource] else {
+            return false
+        }
+        return list.count > 1
+    }
+
+    /// Returns `true` when macOS `com.apple.symbolichotkeys` enables input-source switching (`60` / `61`)
+    /// alongside multiple active keyboard/IME input sources (`⌃Space` / `⌃⌥Space`).
+    public static func systemCapturesControlSpaceInputSwitch() -> Bool {
+        guard hasMultipleEnabledKeyboardInputSources() else { return false }
+        guard let symDomain = UserDefaults.standard.persistentDomain(forName: "com.apple.symbolichotkeys"),
+              let hotkeys = symDomain["AppleSymbolicHotKeys"] as? [String: Any] else {
+            // macOS enables 60/61 by default once a second CJK input source is added.
+            return true
+        }
+        for key in ["60", "61"] {
+            if let entry = hotkeys[key] as? [String: Any],
+               let enabled = entry["enabled"] as? Bool,
+               enabled {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Registers `preset`, automatically guiding first-launch CJK multi-IME setups (or `-9868` Carbon
+    /// conflicts on `.controlOptionSpace`) to conflict-free `.optionSpace` or `.commandShiftSpace`.
+    @discardableResult
+    public func registerWithInputMethodFallback(
+        preset: OrbitGlobalHotkeyPreset,
+        hasUserCustomizedPreset: Bool,
+        onTrigger: @escaping () -> Void
+    ) -> OrbitGlobalHotkeyPreset {
+        if !hasUserCustomizedPreset,
+           preset == .controlOptionSpace,
+           Self.systemCapturesControlSpaceInputSwitch() {
+            for candidate in [OrbitGlobalHotkeyPreset.optionSpace, .commandShiftSpace] {
+                register(preset: candidate, onTrigger: onTrigger)
+                if case .registered = status {
+                    return candidate
+                }
+            }
+        }
+
+        register(preset: preset, onTrigger: onTrigger)
+        if !hasUserCustomizedPreset,
+           preset == .controlOptionSpace,
+           case .conflict = status {
+            for candidate in [OrbitGlobalHotkeyPreset.optionSpace, .commandShiftSpace] {
+                register(preset: candidate, onTrigger: onTrigger)
+                if case .registered = status {
+                    return candidate
+                }
+            }
+        }
+        return activePreset
     }
 
     fileprivate func handleCarbonTrigger() {

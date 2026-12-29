@@ -1,12 +1,12 @@
 # Release Signing & Distribution Guide
 
-Orbit's GitHub Actions pipelines (`.github/workflows/release.yml` and `.github/workflows/testflight.yml`) support automated signing, notarization, and distribution for macOS, Windows, iOS (TestFlight), and HarmonyOS. All signing secrets are optional: when omitted, CI falls back cleanly to unsigned or ad-hoc signed artifacts so pull requests and forks continue to build without credentials.
+Orbit's GitHub Actions pipelines (`.github/workflows/release.yml` and `.github/workflows/testflight.yml`) support automated signing, notarization, and distribution for macOS, iOS (TestFlight), Android, and HarmonyOS NEXT. All signing secrets are optional: when omitted, CI falls back cleanly to unsigned or ad-hoc signed artifacts so pull requests and forks continue to build without credentials.
 
 ---
 
 ## 1. macOS Developer ID Signing & Apple Notarization
 
-The Tauri macOS phase of `build-apple-release` in [`.github/workflows/release.yml`](../../.github/workflows/release.yml) integrates Tauri v2 signing with Hardened Runtime, Apple Notarization, and `.app` / `.dmg` stapling (`apps/desktop/src-tauri/tauri.conf.json`).
+The `build-apple-release` job in [`.github/workflows/release.yml`](../../.github/workflows/release.yml) packages and signs the native macOS 14+ (`arm64` Apple Silicon) client (`apps/macos`) via [`scripts/package-macos-native.sh`](../../scripts/package-macos-native.sh) (`--channel ga`, producing `Orbit-macOS-AppleSilicon.dmg`, compatibility alias `Orbit-macOS-Native-AppleSilicon.dmg`, and standalone `orbit-cli-macos-arm64`).
 
 ### Required Certificate Secrets
 
@@ -25,43 +25,26 @@ gh secret set APPLE_CERTIFICATE_PASSWORD --repo <OWNER>/orbit
 gh secret set APPLE_SIGNING_IDENTITY --repo <OWNER>/orbit
 ```
 
-### Notarization Credentials (Choose One)
+### Notarization Credentials
 
-- **Option A — App Store Connect API Key (recommended)**:
-  If you already configured `APP_STORE_CONNECT_KEY_IDENTIFIER`, `APP_STORE_CONNECT_ISSUER_ID`, and `APP_STORE_CONNECT_PRIVATE_KEY` for TestFlight below, `release.yml` reuses them automatically. To configure a dedicated desktop key instead, create a `.p8` key (Admin / Developer / App Manager role) in App Store Connect and set:
+If you already configured `APP_STORE_CONNECT_KEY_IDENTIFIER`, `APP_STORE_CONNECT_ISSUER_ID`, and `APP_STORE_CONNECT_PRIVATE_KEY` for TestFlight below, `release.yml` reuses them automatically. To configure a dedicated desktop App Store Connect API `.p8` key instead, set:
 
-  ```bash
-  gh secret set APPLE_API_KEY --repo <OWNER>/orbit
-  gh secret set APPLE_API_ISSUER --repo <OWNER>/orbit
-  gh secret set APPLE_API_PRIVATE_KEY --repo <OWNER>/orbit < ~/Downloads/AuthKey_XXXXXX.p8
-  ```
+```bash
+gh secret set APPLE_API_KEY --repo <OWNER>/orbit
+gh secret set APPLE_API_ISSUER --repo <OWNER>/orbit
+gh secret set APPLE_API_PRIVATE_KEY --repo <OWNER>/orbit < ~/Downloads/AuthKey_XXXXXX.p8
+```
 
-- **Option B — Apple ID + App-Specific Password**:
+### Packaging, Verification & Fallback Behavior
 
-  ```bash
-  gh secret set APPLE_ID --repo <OWNER>/orbit
-  gh secret set APPLE_PASSWORD --repo <OWNER>/orbit
-  gh secret set APPLE_TEAM_ID --repo <OWNER>/orbit
-  ```
-
-### Verification & Fallback Behavior
-
-- When credentials are present, CI verifies `codesign --verify --deep --strict`, `spctl --assess --type execute`, and `xcrun notarytool submit --wait` + `xcrun stapler staple/validate` before uploading assets.
-- When `APPLE_CERTIFICATE` is unset, CI performs an ad-hoc bundle seal (`APPLE_SIGNING_IDENTITY="-"`). Users installing an unnotarized `.app` locally can clear the browser quarantine attribute with:
+- **Nested-First Signing**: [`scripts/package-macos-native.sh`](../../scripts/package-macos-native.sh) signs `Contents/MacOS/orbit` (`dev.orbit.cli`), embedded frameworks/XPC helpers deepest-first, and `Orbit.app` with Hardened Runtime (`apps/macos/Resources/OrbitMac.entitlements`) before creating the DMG.
+- **Verification**: When credentials are present, CI verifies `codesign --verify --deep --strict` and submits to `xcrun notarytool` + `xcrun stapler` before uploading assets.
+- **Sparkle 2 EdDSA Updates**: Pass `--appcast-dir <dir>` with `SPARKLE_EDDSA_KEY_FILE=/path/to/eddsa.key` (read strictly from file, never process `argv`) and configure `SUPublicEDKey` in `apps/macos/Resources/Info.plist` once the EdDSA keypair is provisioned in CI secrets.
+- **Ad-Hoc Fallback**: When `APPLE_CERTIFICATE` is unset, CI performs an ad-hoc bundle seal (`APPLE_SIGNING_IDENTITY="-"`). Users installing an unnotarized `.app` locally can clear the browser quarantine attribute with:
 
 ```bash
 xattr -dr com.apple.quarantine /Applications/Orbit.app
 ```
-
-### Native macOS (`apps/macos`) Dual-Track Packaging & Sparkle 2 EdDSA
-
-[`.github/workflows/release.yml`](../../.github/workflows/release.yml) builds both macOS tracks sequentially inside `build-apple-release`, publishing **both** `Orbit-macOS-AppleSilicon.dmg` (`dev.orbit.desktop`, macOS 11+ Tauri) and `Orbit-macOS-Native-AppleSilicon.dmg` (`dev.orbit.desktop.beta`, macOS 14+ Native AppKit/SwiftUI) in every `v*` release with shared optional Developer ID / notarization secrets and ad-hoc fallback.
-
-[`scripts/package-macos-native.sh`](../../scripts/package-macos-native.sh) packages the native macOS 14+ (`arm64`) client (`OrbitApp` GUI executable + bundled `Contents/MacOS/orbit` CLI sidecar) for `--channel beta` (`dev.orbit.desktop.beta`, default `Orbit-macOS-Native-AppleSilicon.dmg`) or `--channel ga` (`dev.orbit.desktop`, `Orbit-macOS-AppleSilicon.dmg`):
-
-- **Nested-First Signing**: Signs `Contents/MacOS/orbit` (`dev.orbit.cli`), embedded frameworks/XPC helpers deepest-first, and `Orbit.app` with Hardened Runtime (`apps/macos/Resources/OrbitMac.entitlements`) before creating the DMG, verifying `codesign --verify --deep --strict` and optional `xcrun notarytool` + `xcrun stapler`.
-- **Sparkle 2 EdDSA Updates**: Pass `--appcast-dir <dir>` with `SPARKLE_EDDSA_KEY_FILE=/path/to/eddsa.key` (read strictly from file, never process `argv`) and configure `SUPublicEDKey` in `apps/macos/Resources/Info.plist` once the EdDSA keypair is provisioned in CI secrets.
-- **Zero-Regression Dual-Track & Cutover**: Both `Orbit-macOS-AppleSilicon.dmg` (carrying the Bridge `LSMinimumSystemVersion >= 14.0` + Apple Team-ID pin gate in `apps/desktop/src-tauri/src/updater.rs`) and `Orbit-macOS-Native-AppleSilicon.dmg` (`dev.orbit.desktop.beta`, isolated `~/.orbit/macos-client.sqlite`) ship side-by-side until GA cutover.
 
 ---
 
@@ -91,9 +74,18 @@ Subsequent `v*` release tags trigger TestFlight uploads automatically inside `re
 
 ---
 
-## 3. HarmonyOS HAP Signing
+## 3. Android APK Signing
 
-The `build-harmony` job in [`.github/workflows/release.yml`](../../.github/workflows/release.yml) builds dual-ABI `.so` libraries and `Orbit-HarmonyOS.hap` for HarmonyOS 7+ (API 26):
+The `build-android-apk` job in [`.github/workflows/release.yml`](../../.github/workflows/release.yml) builds `arm64-v8a` JNI libraries (verified for 16 KB ELF alignment) and assembles the Jetpack Compose release APK:
+
+- When `ORBIT_ANDROID_KEYSTORE_B64`, `ORBIT_ANDROID_KEYSTORE_PASSWORD`, `ORBIT_ANDROID_KEY_ALIAS`, and `ORBIT_ANDROID_KEY_PASSWORD` are configured, CI signs and verifies `Orbit-Android-arm64.apk` with `apksigner verify`.
+- When absent, CI publishes `Orbit-Android-unsigned.apk` with a sideload signing note.
+
+---
+
+## 4. HarmonyOS HAP Signing
+
+The `build-harmony` job in [`.github/workflows/release.yml`](../../.github/workflows/release.yml) builds dual-ABI `.so` libraries and `Orbit-HarmonyOS.hap` for HarmonyOS NEXT 7+ (API 26):
 
 1. Before building, CI runs [`apps/harmony/scripts/strip-signing.py`](../../apps/harmony/scripts/strip-signing.py) to strip any local machine signing paths from `build-profile.json5`.
 2. When signing secrets are absent, CI publishes an unsigned `Orbit-HarmonyOS.hap`.
@@ -123,47 +115,3 @@ java -jar "$HOS_SDK_HOME/default/openharmony/toolchains/lib/hap-sign-tool.jar" s
   -inFile Orbit-HarmonyOS.hap -outFile Orbit-HarmonyOS-signed.hap -signCode 1
 hdc install Orbit-HarmonyOS-signed.hap
 ```
-
----
-
-## 4. Windows Authenticode & Azure Trusted Signing
-
-The `build-windows` job in [`.github/workflows/release.yml`](../../.github/workflows/release.yml) integrates optional Authenticode code signing and RFC 3161 timestamping for both `x64` (`x86_64-pc-windows-msvc`) and `arm64` (`aarch64-pc-windows-msvc`) artifacts via [`scripts/windows-sign.ps1`](../../scripts/windows-sign.ps1) and Tauri v2's `bundle.windows.signCommand`.
-
-When enabled, CI signs and verifies (`signtool verify /pa /v` + `Get-AuthenticodeSignature` timestamp validation):
-- Standalone CLI binaries: `orbit-windows-x86_64.exe`, `orbit-windows-aarch64.exe`
-- Desktop executables & sidecars: `orbit-desktop.exe`, bundled `orbit.exe` sidecar, NSIS uninstaller
-- Desktop installers: `Orbit-Windows-x64-setup.exe`, `Orbit-Windows-arm64-setup.exe`, `Orbit-Windows-x64.msi`, `Orbit-Windows-arm64.msi`
-
-### Option A — Azure Trusted Signing (Recommended)
-
-Azure Trusted Signing eliminates SmartScreen reputation cold-start warnings without exporting a static `.pfx` private key:
-
-```bash
-# Enter values interactively (or pipe via stdin) so credentials never appear in shell history or process argv:
-gh secret set AZURE_TENANT_ID --repo <OWNER>/orbit
-gh secret set AZURE_CLIENT_ID --repo <OWNER>/orbit
-gh secret set AZURE_CLIENT_SECRET --repo <OWNER>/orbit
-gh secret set AZURE_TRUSTED_SIGNING_ENDPOINT --repo <OWNER>/orbit
-gh secret set AZURE_TRUSTED_SIGNING_ACCOUNT --repo <OWNER>/orbit
-gh secret set AZURE_TRUSTED_SIGNING_PROFILE --repo <OWNER>/orbit
-
-# Optional RFC 3161 timestamp override (defaults to http://timestamp.acs.microsoft.com)
-printf '%s' "http://timestamp.acs.microsoft.com" | gh secret set WINDOWS_TIMESTAMP_URL --repo <OWNER>/orbit
-```
-
-### Option B — OV / EV Code-Signing Certificate (`.pfx`)
-
-```bash
-base64 -i OrbitCodeSigning.pfx | tr -d '\n' | gh secret set WINDOWS_CERTIFICATE_BASE64 --repo <OWNER>/orbit
-# Prompt interactively so the .pfx password never enters shell history or process argv:
-gh secret set WINDOWS_CERTIFICATE_PASSWORD --repo <OWNER>/orbit
-
-# Optional RFC 3161 timestamp override (defaults to http://timestamp.digicert.com)
-printf '%s' "http://timestamp.digicert.com" | gh secret set WINDOWS_TIMESTAMP_URL --repo <OWNER>/orbit
-```
-
-### Credential Hygiene & SmartScreen Fallback
-
-- **Zero `argv` secret exposure**: `scripts/windows-sign.ps1` imports `.pfx` bytes directly into `CurrentUser\My` via the in-process .NET `X509Certificate2Collection` API, signs by `/sha1` thumbprint, and removes the certificate in the `if: always()` cleanup step. Azure Trusted Signing reads service-principal variables via `EnvironmentCredential`.
-- **Unsigned fallback**: When neither secret set is configured, `release.yml` publishes unsigned Windows artifacts and automatically appends a **Windows SmartScreen Note** to the GitHub Release body instructing users to verify `SHA256SUMS.txt` (`Get-FileHash .\Orbit-Windows-x64-setup.exe -Algorithm SHA256`) before clicking **More info → Run anyway**, or to install the CLI via `irm https://raw.githubusercontent.com/danielgaoyy/orbit/main/deploy/install.ps1 | iex`.

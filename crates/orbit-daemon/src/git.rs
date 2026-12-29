@@ -434,23 +434,23 @@ fn collect_shallow_files_sync(
     if depth > 3 || out.len() >= limit {
         return;
     }
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    let Ok(entries) = orbit_os_ipc::fast_enumerate_dir_entries(dir) else {
         return;
     };
-    for entry in entries.flatten() {
+    for (name, is_dir) in entries {
         if out.len() >= limit {
             break;
         }
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
         if name.starts_with('.')
-            || matches!(name, "node_modules" | "target" | "dist" | "build" | ".git")
+            || matches!(
+                name.as_str(),
+                "node_modules" | "target" | "dist" | "build" | ".git"
+            )
         {
             continue;
         }
-        if path.is_dir() {
+        let path = dir.join(&name);
+        if is_dir {
             collect_shallow_files_sync(root, &path, depth + 1, limit, out);
         } else if let Ok(rel) = path.strip_prefix(root) {
             out.push(rel.to_string_lossy().replace('\\', "/"));
@@ -1547,20 +1547,11 @@ fn is_valid_git_oid(s: &str) -> bool {
     (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Strip ONLY the single trailing record terminator emitted by `git rev-parse --show-toplevel`
-/// (`\n` on Unix, `\r\n` or `\n` on Windows), preserving any literal trailing space, `\r`, or
-/// `\n` that is part of the POSIX directory name itself (R15-P1-1 / R16-N1).
+/// Strip ONLY the single trailing `\n` record terminator emitted by `git rev-parse --show-toplevel`,
+/// preserving any literal trailing space, `\r`, or `\n` that is part of the POSIX directory name
+/// itself (R15-P1-1 / R16-N1).
 pub(crate) fn strip_single_line_ending(raw: &str) -> &str {
-    #[cfg(windows)]
-    {
-        raw.strip_suffix("\r\n")
-            .or_else(|| raw.strip_suffix('\n'))
-            .unwrap_or(raw)
-    }
-    #[cfg(not(windows))]
-    {
-        raw.strip_suffix('\n').unwrap_or(raw)
-    }
+    raw.strip_suffix('\n').unwrap_or(raw)
 }
 
 /// Resolve Git repo root and optional relative subdir scope when `cwd` is nested inside a monorepo.

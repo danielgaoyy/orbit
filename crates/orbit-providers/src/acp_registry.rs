@@ -805,27 +805,12 @@ fn save_persisted_acp_registry_unlocked(
     let payload = serde_json::to_vec_pretty(reg)
         .map_err(|e| format!("failed to serialize acp_registry.json: {e}"))?;
 
-    #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         let mut f = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(&tmp)
-            .map_err(|e| format!("failed to create temp registry file: {e}"))?;
-        f.write_all(&payload)
-            .and_then(|_| f.sync_all())
-            .map_err(|e| {
-                let _ = std::fs::remove_file(&tmp);
-                format!("failed to write temp registry file: {e}")
-            })?;
-    }
-    #[cfg(not(unix))]
-    {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
             .open(&tmp)
             .map_err(|e| format!("failed to create temp registry file: {e}"))?;
         f.write_all(&payload)
@@ -911,9 +896,7 @@ pub fn resolve_acp_agent_command(command: &str) -> Option<PathBuf> {
         if command.trim() != "hermes" {
             return None;
         }
-        let home = std::env::var_os("HOME")
-            .filter(|h| !h.is_empty())
-            .or_else(|| std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()))?;
+        let home = std::env::var_os("HOME").filter(|h| !h.is_empty())?;
         hermes_fallback(&PathBuf::from(home))
     })
 }
@@ -1544,18 +1527,6 @@ async fn kill_process_group_and_reap(child: &mut tokio::process::Child) {
             .status()
             .await;
     }
-    #[cfg(windows)]
-    if let Some(pid) = child.id() {
-        let pid_str = pid.to_string();
-        let mut kill_cmd = Command::new("taskkill");
-        kill_cmd
-            .args(["/PID", &pid_str, "/T", "/F"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(0x0800_0000);
-        let _ = kill_cmd.status().await;
-    }
     let _ = child.kill().await;
     let _ = child.wait().await;
 }
@@ -1573,7 +1544,6 @@ async fn terminate_process_group_gracefully(
     if tokio::time::timeout(eof_grace, child.wait()).await.is_ok() {
         return;
     }
-    #[cfg(unix)]
     if let Some(pid) = child.id()
         && pid > 1
     {
@@ -1585,21 +1555,6 @@ async fn terminate_process_group_gracefully(
             .stderr(Stdio::null())
             .status()
             .await;
-        if tokio::time::timeout(term_grace, child.wait()).await.is_ok() {
-            return;
-        }
-    }
-    #[cfg(windows)]
-    if let Some(pid) = child.id() {
-        let pid_str = pid.to_string();
-        let mut term_cmd = Command::new("taskkill");
-        term_cmd
-            .args(["/PID", &pid_str, "/T"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(0x0800_0000);
-        let _ = term_cmd.status().await;
         if tokio::time::timeout(term_grace, child.wait()).await.is_ok() {
             return;
         }
@@ -1683,15 +1638,8 @@ pub async fn probe_acp_agent(spec: &AcpAgentSpec, cwd: Option<&Path>) -> AcpProb
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(unix)]
-    {
-        cmd.process_group(0);
-    }
-    #[cfg(windows)]
-    {
-        cmd.creation_flags(0x0000_0200 | 0x0800_0000);
-    }
+        .kill_on_drop(true)
+        .process_group(0);
     crate::shell_snapshot::apply_login_shell_env_async(&mut cmd).await;
     cmd.env("NO_COLOR", "1");
     if spec.source != AcpAgentSource::RemoteRegistry {
@@ -1955,15 +1903,8 @@ pub async fn probe_acp_agent_models(
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .kill_on_drop(true);
-    #[cfg(unix)]
-    {
-        cmd.process_group(0);
-    }
-    #[cfg(windows)]
-    {
-        cmd.creation_flags(0x0000_0200 | 0x0800_0000);
-    }
+        .kill_on_drop(true)
+        .process_group(0);
     crate::shell_snapshot::apply_login_shell_env_async(&mut cmd).await;
     cmd.env("NO_COLOR", "1");
     if spec.source != AcpAgentSource::RemoteRegistry {

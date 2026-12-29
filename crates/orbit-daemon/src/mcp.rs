@@ -216,32 +216,15 @@ pub(crate) fn load_or_create_mcp_token_with_hardened(
     file_hardened: bool,
 ) -> anyhow::Result<String> {
     let token_path = home_dir.join("mcp-token");
-    let dir_hardened = if !dir_hardened {
-        #[cfg(not(windows))]
-        {
-            orbit_shim::ensure_private_dir(home_dir)?;
-            true
-        }
-        #[cfg(windows)]
-        {
-            crate::platform::reject_link_or_reparse_point(home_dir)?;
-            std::fs::create_dir_all(home_dir)?;
-            false
-        }
-    } else {
-        true
-    };
+    if !dir_hardened {
+        orbit_shim::ensure_private_dir(home_dir)?;
+    }
     crate::platform::reject_link_or_reparse_point(&token_path)?;
     let mut existed = false;
     if token_path.try_exists()? {
         existed = true;
-        match (dir_hardened, file_hardened) {
-            (false, false) => {
-                orbit_shim::harden_private_paths(&[(home_dir, true), (&token_path, false)])?;
-            }
-            (false, true) => crate::platform::harden_private_dir(home_dir)?,
-            (true, false) => crate::platform::harden_private_file(&token_path)?,
-            (true, true) => {}
+        if !file_hardened {
+            crate::platform::harden_private_file(&token_path)?;
         }
         let existing = std::fs::read_to_string(&token_path)?;
         let trimmed = existing.trim().to_string();

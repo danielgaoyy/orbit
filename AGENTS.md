@@ -6,7 +6,7 @@ This file defines Orbit's **non-negotiable architectural invariants, universal e
 
 ## 1. Architectural Invariants
 
-1. **Single Static Binary**: `orbit` (`crates/orbit-cli`) must stay free of external runtime dependencies (no Node.js / Python) and bundle `daemon`, `shim`, `relay`, `pair`, `doctor`, and all CLI subcommands into one portable executable for Linux (`x86_64`/`aarch64`), macOS (`Apple Silicon`), and Windows.
+1. **Single Static Binary**: `orbit` (`crates/orbit-cli`) must stay free of external runtime dependencies (no Node.js / Python) and bundle `daemon`, `shim`, `relay`, `pair`, `doctor`, and all CLI subcommands into one portable executable for Linux (`x86_64`/`aarch64`) and macOS (`Apple Silicon`).
 2. **Zero-Downtime Shim Isolation**: All stateful AI CLI sessions (`agy`, `codex`, `claude`, `pi`, ACP agents) and interactive user PTYs must run inside detached (`setsid`) `orbit shim` processes over `$ORBIT_HOME/shims/*.sock`. Upgrading or restarting `orbit daemon` must never kill running agents.
 3. **Multi-Host Fleet First**: Protocol types, `(HostId, CursorSeq)` cursors, connection pools, and UI state in `orbit-client-core` must treat multiple online hosts as first-class. Never hardcode single-host assumptions.
 4. **Zero-Knowledge & Loopback-by-Default Security**: The daemon defaults to `127.0.0.1:6868` with persisted `pairing_secret` and strict `Origin` checks. Remote traffic uses `Noise_NKpsk0_25519_ChaChaPoly_SHA256` (`orbit-relay-e2ee/2`); `orbit relay` enforces `--allow-pubkey` / optional `fleet_token` and never handles plaintext. Never pass credentials via process `argv`.
@@ -41,7 +41,7 @@ Before editing code or configuration, read the matching authoritative document a
 | --- | --- |
 | Commits, PRs, version bumps, or release tagging | [`docs/engineering/release-workflow.md`](docs/engineering/release-workflow.md) |
 | Any UI, layout, token, motion, or interaction change (`apps/`) | [`docs/design/README.md`](docs/design/README.md) + [`docs/design/desktop-design-system.md`](docs/design/desktop-design-system.md) |
-| Cross-client FFI / Tauri IPC / WASM / Stage / Sidebar bridge | [`docs/architecture/client-bridge.md`](docs/architecture/client-bridge.md) |
+| Cross-client FFI / Stage / Sidebar bridge | [`docs/architecture/client-bridge.md`](docs/architecture/client-bridge.md) |
 | Daemon, Shim, state SSOT, pagination, or fleet transport | [`docs/architecture/daemon-and-shim.md`](docs/architecture/daemon-and-shim.md) |
 | Provider drivers, turn steer, `/btw` engine, task routing, or account slots | [`docs/architecture/providers-and-routing.md`](docs/architecture/providers-and-routing.md) |
 | Mission Workspace collaboration, `BOARD.md`, Worktrees, timers | [`docs/architecture/workspace-collab.md`](docs/architecture/workspace-collab.md) |

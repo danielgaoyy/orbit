@@ -438,7 +438,7 @@ impl AcpCallbackHost {
             .kill_on_drop(true);
         configure_isolated_process_group(&mut cmd);
 
-        apply_terminal_env(&mut cmd, &target_program, user_env, cfg!(windows));
+        apply_terminal_env(&mut cmd, &target_program, user_env);
 
         let (sandbox_profile_bg, side_guard_bg) = if let Some(side_plan) = side_plan_for_env {
             side_plan.apply_env(&mut cmd);
@@ -502,13 +502,8 @@ impl AcpCallbackHost {
 
             let exit_status = match status_res {
                 Ok(st) => {
-                    #[cfg(unix)]
-                    let signal = {
-                        use std::os::unix::process::ExitStatusExt;
-                        st.signal().map(unix_signal_name)
-                    };
-                    #[cfg(not(unix))]
-                    let signal = None;
+                    use std::os::unix::process::ExitStatusExt;
+                    let signal = st.signal().map(unix_signal_name);
                     TerminalExitStatus {
                         exit_code: st.code(),
                         signal,
@@ -820,71 +815,34 @@ pub fn is_blocked_terminal_env_key(key: &str) -> bool {
     )
 }
 
-fn build_terminal_command_for_os(
-    is_windows: bool,
+fn build_terminal_command(
     command: &str,
     explicit_args: Option<&[String]>,
-    search_dirs: Option<&[PathBuf]>,
-    pathext: Option<&str>,
 ) -> Result<Command, (i64, String)> {
-    let resolve_win = |cmd_str: &str| -> Option<crate::ResolvedExecutable> {
-        if let Some(dirs) = search_dirs {
-            crate::resolve_provider_executable_for_windows_in_dirs(cmd_str, dirs, pathext)
-        } else {
-            crate::resolve_provider_executable(cmd_str)
-        }
-    };
-
     if let Some(args) = explicit_args {
-        if is_windows && let Some(resolved) = resolve_win(command) {
-            return resolved
-                .to_checked_tokio_command(args)
-                .map_err(|err| (JSONRPC_INVALID_PARAMS, err));
-        }
         let mut cmd = Command::new(command);
         cmd.args(args);
         return Ok(cmd);
     }
     // If `args` was omitted and `command` looks like a shell pipeline/command string (not a bare
-    // executable path), run it via the platform shell so agents sending `command: "echo hi"` work.
+    // executable path), run it via `/bin/sh -c` so agents sending `command: "echo hi"` work.
     let looks_like_shell = command.chars().any(|c| {
         c.is_whitespace() || matches!(c, '|' | '&' | ';' | '>' | '<' | '$' | '`' | '*' | '?')
     }) && !Path::new(command).is_file();
 
     if looks_like_shell {
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            let comspec = std::env::var("COMSPEC")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "cmd.exe".to_string());
-            let mut std_cmd = std::process::Command::new(comspec);
-            std_cmd
-                .arg("/C")
-                .raw_arg(format!("\"{command}\""))
-                .creation_flags(0x0800_0000);
-            Ok(Command::from(std_cmd))
-        }
-        #[cfg(not(windows))]
-        {
-            let mut cmd = Command::new("/bin/sh");
-            cmd.args(["-c", command]);
-            Ok(cmd)
-        }
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", command]);
+        Ok(cmd)
     } else {
-        if is_windows && let Some(resolved) = resolve_win(command) {
-            return Ok(resolved.to_tokio_command(&[]));
-        }
         Ok(Command::new(command))
     }
 }
 
 fn apply_terminal_env(
     cmd: &mut Command,
-    target_program: &std::ffi::OsStr,
+    _target_program: &std::ffi::OsStr,
     user_env: Vec<(String, String)>,
-    is_windows: bool,
 ) {
     // Strip Orbit internal secret env vars and dynamic-linker/shell-hook injection vectors
     // from inherited environment BEFORE applying caller-supplied environment overrides.
@@ -895,22 +853,12 @@ fn apply_terminal_env(
             cmd.env_remove(&k_os);
         }
     }
-    // Re-apply Windows PowerShell 5.1 PSModulePath isolation on the final command (even after
-    // `side_plan.command()` / `plan.command()` reconstruction) before explicit `user_env`.
-    crate::apply_windows_ps5_env_isolation(cmd, target_program, is_windows);
     cmd.env("NO_COLOR", "1");
     for (k, v) in user_env {
         if !is_blocked_terminal_env_key(&k) {
             cmd.env(k, v);
         }
     }
-}
-
-fn build_terminal_command(
-    command: &str,
-    explicit_args: Option<&[String]>,
-) -> Result<Command, (i64, String)> {
-    build_terminal_command_for_os(cfg!(windows), command, explicit_args, None, None)
 }
 
 async fn drain_pipe_into_ring<R: tokio::io::AsyncRead + Unpin>(
@@ -2231,170 +2179,5 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&ws);
-    }
-
-    #[test]
-    fn windows_terminal_command_resolves_pathext_npm_and_pytest_with_explicit_args() {
-        let dir = std::env::temp_dir().join(format!(
-            "orbit_acp_win_term_{}",
-            &Uuid::new_v4().simple().to_string()[..8]
-        ));
-        fs::create_dir_all(dir.join("node_modules/npm/bin")).expect("mkdir");
-
-        // Extensionless POSIX shim should be skipped in favor of `npm.cmd` -> `node.exe`
-        fs::write(dir.join("npm"), "#!/bin/sh\n").expect("write posix npm");
-        let node_exe = dir.join("node.exe");
-        let npm_cli_js = dir
-            .join("node_modules")
-            .join("npm")
-            .join("bin")
-            .join("npm-cli.js");
-        fs::write(&node_exe, "MZ").expect("write node.exe");
-        fs::write(&npm_cli_js, "console.log('npm');").expect("write npm-cli.js");
-        fs::write(
-            dir.join("npm.cmd"),
-            "@ECHO off\r\n\"%~dp0\\node.exe\" \"%~dp0\\node_modules\\npm\\bin\\npm-cli.js\" %*\r\n",
-        )
-        .expect("write npm.cmd");
-
-        let pytest_exe = dir.join("pytest.exe");
-        fs::write(&pytest_exe, "MZ").expect("write pytest.exe");
-
-        let pnpm_cmd = dir.join("pnpm.cmd");
-        fs::write(&pnpm_cmd, "@echo off\r\necho custom %*\r\n").expect("write pnpm.cmd");
-
-        let pathext = Some(".EXE;.CMD;.BAT");
-        let search = vec![dir.clone()];
-
-        // 1. Bare `npm` + explicit `["test"]` unwraps `npm.cmd` directly to `node.exe` + `npm-cli.js` + `test`
-        let npm_built = build_terminal_command_for_os(
-            true,
-            "npm",
-            Some(&["test".to_string()]),
-            Some(&search),
-            pathext,
-        )
-        .expect("npm command built");
-        assert_eq!(npm_built.as_std().get_program(), node_exe.as_os_str());
-        let npm_args: Vec<String> = npm_built
-            .as_std()
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(
-            npm_args,
-            vec![npm_cli_js.to_string_lossy().to_string(), "test".to_string()]
-        );
-
-        // 2. Bare `pytest` + explicit `["-q"]` resolves `pytest.exe`
-        let pytest_built = build_terminal_command_for_os(
-            true,
-            "pytest",
-            Some(&["-q".to_string()]),
-            Some(&search),
-            pathext,
-        )
-        .expect("pytest command built");
-        assert_eq!(pytest_built.as_std().get_program(), pytest_exe.as_os_str());
-        let pytest_args: Vec<String> = pytest_built
-            .as_std()
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(pytest_args, vec!["-q".to_string()]);
-
-        // 3. Raw non-Node `.cmd` rejects multiline args cleanly with JSONRPC_INVALID_PARAMS
-        let err = build_terminal_command_for_os(
-            true,
-            "pnpm",
-            Some(&["run\nmultiline".to_string()]),
-            Some(&search),
-            pathext,
-        )
-        .expect_err("raw batch wrapper must reject multiline args");
-        assert_eq!(err.0, JSONRPC_INVALID_PARAMS);
-        assert!(err.1.contains("cmd.exe"));
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn acp_terminal_reconstructed_command_isolates_ps5_and_honors_user_env_override() {
-        struct CleanupDir(PathBuf);
-        impl Drop for CleanupDir {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let ps_entry = |cmd: &Command| -> Option<Option<String>> {
-            cmd.as_std()
-                .get_envs()
-                .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case("PSModulePath"))
-                .map(|(_, v)| v.map(|val| val.to_string_lossy().into_owned()))
-        };
-
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir =
-            std::env::temp_dir().join(format!("orbit-acp-ps5-{}-{nonce}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        let _cleanup = CleanupDir(dir.clone());
-        let ps5 =
-            std::ffi::OsStr::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
-        let pwsh = std::ffi::OsStr::new(r"C:\Program Files\PowerShell\7\pwsh.exe");
-
-        // Reconstructed via SideSandboxCommand::command() (simulating sandboxed ACP terminal).
-        let spec = orbit_shim::sandbox::SideSandboxSpec {
-            provider: orbit_protocol::ProviderKind::ClaudeCode,
-            cwd: dir.clone(),
-            extra_dirs: Vec::new(),
-            orbit_home: dir.clone(),
-            active_account_slot_dir: None,
-            ro_expose_files: Vec::new(),
-            allow_network: true,
-            extra_denied_read_paths: Vec::new(),
-            proxy_url: None,
-            bridge_socket: None,
-            bridge_exe: None,
-        };
-        let side_plan = orbit_shim::sandbox::SideSandboxCommand::prepare_with_tier(
-            ps5,
-            vec![],
-            &spec,
-            orbit_shim::sandbox::SideSandboxTier::None,
-        )
-        .expect("side plan");
-        let mut rebuilt = side_plan.command();
-        apply_terminal_env(&mut rebuilt, ps5, vec![], true);
-        side_plan.apply_env(&mut rebuilt);
-        assert_eq!(ps_entry(&rebuilt), Some(None));
-
-        // Explicit user_env PSModulePath override wins on reconstructed command.
-        let side_plan_override = orbit_shim::sandbox::SideSandboxCommand::prepare_with_tier(
-            ps5,
-            vec![],
-            &spec,
-            orbit_shim::sandbox::SideSandboxTier::None,
-        )
-        .expect("side plan override");
-        let mut rebuilt_override = side_plan_override.command();
-        apply_terminal_env(
-            &mut rebuilt_override,
-            ps5,
-            vec![("PSModulePath".to_string(), r"D:\AcpOverride".to_string())],
-            true,
-        );
-        side_plan_override.apply_env(&mut rebuilt_override);
-        assert_eq!(
-            ps_entry(&rebuilt_override),
-            Some(Some(r"D:\AcpOverride".to_string()))
-        );
-
-        // PowerShell 7 (pwsh.exe) keeps inherited PSModulePath untouched.
-        let mut rebuilt_pwsh = Command::new(pwsh);
-        apply_terminal_env(&mut rebuilt_pwsh, pwsh, vec![], true);
-        assert_eq!(ps_entry(&rebuilt_pwsh), None);
     }
 }

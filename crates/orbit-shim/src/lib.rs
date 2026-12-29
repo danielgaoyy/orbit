@@ -1,9 +1,7 @@
 //! Detached process & PTY supervisor (`orbit shim`).
 //!
 //! Keeps `agy`, `codex`, `claude`, and interactive PTY shells alive across `orbit daemon`
-//! restarts or binary hot-upgrades via Unix Domain Sockets on Unix and authenticated
-//! loopback TCP endpoints (`127.0.0.1` + per-shim 256-bit token descriptor) on Windows
-//! (`$ORBIT_HOME/shims/<id>.sock`).
+//! restarts or binary hot-upgrades via Unix Domain Sockets (`$ORBIT_HOME/shims/<id>.sock`).
 
 pub mod process;
 pub mod sandbox;
@@ -45,20 +43,13 @@ pub use ledger::{
 };
 pub use private::{
     atomic_replace_file, harden_private_dir, harden_private_file, harden_private_paths,
-    is_windows_powershell5_program, reject_if_symlink, strip_windows_verbatim_prefix,
-    windows_powershell5_modules_dir,
+    reject_if_symlink,
 };
-pub use process::{
-    is_pid_alive, matches_windows_executable_name, pid_file_path, set_test_parent_pid_watchdog,
-};
-#[cfg(windows)]
-pub use process::{windows_pid_confirmed_absent, windows_process_start};
+pub use process::{is_pid_alive, pid_file_path, set_test_parent_pid_watchdog};
 pub use sandbox::{SandboxProbeStatus, probe_sandbox_support};
-#[cfg(unix)]
-pub use transport::{MAX_UNIX_SOCKET_PATH_BYTES, validate_unix_socket_path_len};
 pub use transport::{
-    ShimListener, ShimReadHalf, ShimStream, ShimTcpEndpoint, ShimWriteHalf, ensure_private_dir,
-    resolve_private_shim_socket_path,
+    MAX_UNIX_SOCKET_PATH_BYTES, ShimListener, ShimReadHalf, ShimStream, ShimWriteHalf,
+    ensure_private_dir, resolve_private_shim_socket_path, validate_unix_socket_path_len,
 };
 
 use frame::validate_spawn_spec;
@@ -106,19 +97,6 @@ pub async fn run_shim_with_bridge(
                 .map_err(|_| ShimError::InvalidSpec("non-UTF8 argument".into()))
         })
         .collect::<Result<_, _>>()?;
-    #[cfg(windows)]
-    spec.env
-        .retain(|key, value| sandbox::trusted_session_value(key, value));
-    #[cfg(windows)]
-    if spec
-        .sandbox
-        .as_ref()
-        .is_some_and(|p| p.mode != orbit_protocol::SandboxMode::Off)
-    {
-        // Explicit Orbit session variables come from the daemon. Keep filtering
-        // unrelated inherited secrets in the stdio and PTY command builders.
-        spec.env.retain(|key, _| sandbox::allowed_session_env(key));
-    }
     spec.env.extend(plan.env);
     if let Some(path) = plan.profile {
         spec.cleanup_paths.push(path.keep().map_err(|e| e.error)?);

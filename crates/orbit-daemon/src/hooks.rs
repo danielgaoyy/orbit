@@ -1123,12 +1123,6 @@ fn write_json_atomic<T: Serialize>(
         fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))
             .map_err(|e| format!("Failed to set 0600 permissions on hooks file: {e}"))?;
     }
-    // Windows: protected DACL (current user + SYSTEM + Administrators) for private hooks.json.
-    #[cfg(windows)]
-    if private_mode {
-        crate::platform::harden_private_file_logged(&tmp_path)
-            .map_err(|e| format!("Failed to harden hooks file permissions: {e}"))?;
-    }
     if private_mode {
         crate::platform::reject_link_or_reparse_point(path)
             .map_err(|e| format!("Refusing to persist `{}`: {e}", path.display()))?;
@@ -1607,12 +1601,12 @@ pub fn extract_paths_from_unified_diff(
         {
             s = stripped;
         }
-        let dedup_key = orbit_protocol::conflict_file_path_key(s, cfg!(windows));
+        let dedup_key = orbit_protocol::conflict_file_path_key(s, false);
         if !s.is_empty()
             && s != "/dev/null"
             && !out
                 .iter()
-                .any(|p| orbit_protocol::conflict_file_path_key(p, cfg!(windows)) == dedup_key)
+                .any(|p| orbit_protocol::conflict_file_path_key(p, false) == dedup_key)
         {
             out.push(s.to_string());
         }
@@ -1626,7 +1620,7 @@ pub fn extract_paths_from_unified_diff(
             } else if let Some(rest) = line.strip_prefix("--- ") {
                 push_clean(rest);
             } else if let Some(rest) = line.strip_prefix("diff --git ") {
-                // Handle unquoted `a/<old> b/<new>` (or Windows `a\<old> b\<new>`) segments cleanly.
+                // Handle unquoted `a/<old> b/<new>` segments cleanly.
                 if let Some((lhs, rhs)) = rest.split_once(" b/").or_else(|| rest.split_once(r" b\"))
                 {
                     push_clean(lhs);
@@ -1811,24 +1805,6 @@ async fn execute_hook_rule(
     }
 }
 
-/// File extensions Windows can actually launch for a hook (`CreateProcessW` natives, batch files
-/// via `cmd.exe`, and PowerShell scripts via `pwsh`/`powershell -File`). Anything else (`.sh`,
-/// `.py`, extensionless POSIX scripts) fails with `os error 193` and would lock out fail-closed
-/// `PreToolUse` hooks, so it is reported as "not executable" up front instead.
-#[cfg_attr(not(windows), allow(dead_code))]
-const WINDOWS_HOOK_EXECUTABLE_EXTENSIONS: &[&str] = &["exe", "com", "cmd", "bat", "ps1"];
-
-#[cfg_attr(not(windows), allow(dead_code))]
-fn has_windows_hook_executable_extension(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| {
-            WINDOWS_HOOK_EXECUTABLE_EXTENSIONS
-                .iter()
-                .any(|allowed| ext.eq_ignore_ascii_case(allowed))
-        })
-}
-
 fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
@@ -1841,43 +1817,10 @@ fn is_executable_file(path: &Path) -> bool {
         use std::os::unix::fs::PermissionsExt;
         (meta.permissions().mode() & 0o111) != 0
     }
-    #[cfg(windows)]
-    {
-        meta.is_file() && has_windows_hook_executable_extension(path)
-    }
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(not(unix))]
     {
         meta.is_file()
     }
-}
-
-/// Build the `(program, leading args)` used to launch a resolved hook executable. PowerShell
-/// scripts (`.ps1`) on Windows run via `pwsh`/`powershell -NoProfile -ExecutionPolicy Bypass
-/// -File <script>`; everything else launches directly.
-fn hook_launch_program(
-    resolved: &Path,
-    windows: bool,
-    powershell: &Path,
-) -> (PathBuf, Vec<std::ffi::OsString>) {
-    let is_ps1 = resolved
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("ps1"));
-    if windows && is_ps1 {
-        return (
-            powershell.to_path_buf(),
-            vec![
-                "-NoLogo".into(),
-                "-NoProfile".into(),
-                "-NonInteractive".into(),
-                "-ExecutionPolicy".into(),
-                "Bypass".into(),
-                "-File".into(),
-                crate::platform::strip_windows_verbatim_prefix(resolved).into_os_string(),
-            ],
-        );
-    }
-    (resolved.to_path_buf(), Vec::new())
 }
 
 fn resolve_executable_path(cmd: &str, cwd: Option<&Path>) -> Option<PathBuf> {
@@ -1894,17 +1837,6 @@ fn resolve_executable_path(cmd: &str, cwd: Option<&Path>) -> Option<PathBuf> {
         } else {
             p.to_path_buf()
         };
-        // Windows: path-qualified commands honor `PATHEXT` too (`.\hooks\guard` ->
-        // `guard.exe` / `guard.cmd`), exactly like bare names resolved from `PATH`.
-        #[cfg(windows)]
-        {
-            if let (Some(parent), Some(name)) = (
-                candidate.parent(),
-                candidate.file_name().and_then(|n| n.to_str()),
-            ) {
-                return crate::platform::find_executable_in_dir(parent, name, is_executable_file);
-            }
-        }
         return is_executable_file(&candidate).then_some(candidate);
     }
 
@@ -1922,17 +1854,6 @@ fn resolve_executable_path(cmd: &str, cwd: Option<&Path>) -> Option<PathBuf> {
         }
         if let Some(home) = crate::platform::resolve_user_home_dir() {
             for rel in [".local/bin", ".cargo/bin", ".npm-global/bin"] {
-                let ep = home.join(rel);
-                if !search_dirs.contains(&ep) {
-                    search_dirs.push(ep);
-                }
-            }
-        }
-    }
-    #[cfg(windows)]
-    {
-        if let Some(home) = crate::platform::resolve_user_home_dir() {
-            for rel in [".local\\bin", ".cargo\\bin", "AppData\\Roaming\\npm"] {
                 let ep = home.join(rel);
                 if !search_dirs.contains(&ep) {
                     search_dirs.push(ep);
@@ -2068,13 +1989,8 @@ async fn execute_command_hook(
         );
     };
 
-    #[cfg(windows)]
-    let powershell = crate::platform::resolve_windows_powershell();
-    #[cfg(not(windows))]
-    let powershell = PathBuf::from("pwsh");
-    let (program, leading_args) = hook_launch_program(&resolved, cfg!(windows), &powershell);
-    let mut original = Command::new(&program);
-    original.args(&leading_args).args(args);
+    let mut original = Command::new(&resolved);
+    original.args(args);
     let boundary = match crate::sandbox::Boundary::load(home_dir, None).await {
         Ok(b) => b,
         Err(e) => return on_error(e.to_string(), String::new(), None),
@@ -2100,17 +2016,10 @@ async fn execute_command_hook(
     crate::platform::configure_isolated_process_group(&mut cmd);
 
     // Scrub dangerous environment variables from inherited environment + hook config.
-    // Also omit inherited PSModulePath when falling back to Windows PowerShell 5.1 so a parent
-    // PowerShell 7 (`pwsh`) process cannot poison module auto-loading (explicit hook_env wins).
-    let strip_inherited_ps_module_path =
-        cfg!(windows) && orbit_shim::is_windows_powershell5_program(&program.to_string_lossy());
     cmd.env_clear();
     for (k, v) in std::env::vars_os() {
         let key_lossy = k.to_string_lossy();
         if is_dangerous_env_key(&key_lossy) {
-            continue;
-        }
-        if strip_inherited_ps_module_path && key_lossy.eq_ignore_ascii_case("PSModulePath") {
             continue;
         }
         cmd.env(k, v);
@@ -2497,53 +2406,6 @@ async fn execute_webhook_hook(
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn windows_hook_executable_extensions_reject_posix_scripts() {
-        use super::has_windows_hook_executable_extension as ok;
-        use std::path::Path;
-        for good in ["a.exe", "B.CMD", "c.bat", "d.Com", "guard.ps1"] {
-            assert!(ok(Path::new(good)), "{good} should be launchable");
-        }
-        for bad in ["guard.sh", "guard.py", "guard", "guard.js", "guard.exe.txt"] {
-            assert!(
-                !ok(Path::new(bad)),
-                "{bad} must not be treated as executable"
-            );
-        }
-    }
-
-    #[test]
-    fn hook_launch_program_routes_ps1_through_powershell_file_on_windows() {
-        use super::hook_launch_program;
-        use std::path::{Path, PathBuf};
-        let ps = Path::new(r"C:\Program Files\PowerShell\7\pwsh.exe");
-        let (prog, lead) = hook_launch_program(Path::new(r"\\?\C:\hooks\guard.PS1"), true, ps);
-        assert_eq!(prog, ps.to_path_buf());
-        let lead: Vec<String> = lead
-            .into_iter()
-            .map(|a| a.to_string_lossy().to_string())
-            .collect();
-        assert_eq!(
-            lead,
-            vec![
-                "-NoLogo",
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                r"C:\hooks\guard.PS1",
-            ]
-        );
-        let (prog, lead) = hook_launch_program(Path::new(r"C:\hooks\guard.cmd"), true, ps);
-        assert_eq!(prog, PathBuf::from(r"C:\hooks\guard.cmd"));
-        assert!(lead.is_empty());
-        // Non-Windows never rewrites `.ps1`.
-        let (prog, lead) = hook_launch_program(Path::new("/hooks/guard.ps1"), false, ps);
-        assert_eq!(prog, PathBuf::from("/hooks/guard.ps1"));
-        assert!(lead.is_empty());
-    }
-
     #[cfg(unix)]
     #[test]
     fn resolve_executable_path_keeps_unix_path_qualified_semantics() {

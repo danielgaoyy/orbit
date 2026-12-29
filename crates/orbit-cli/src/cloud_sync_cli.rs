@@ -56,6 +56,22 @@ fn hosts_to_cli_json_views(hosts: &[SyncedHostEntry]) -> Vec<serde_json::Value> 
         .collect()
 }
 
+fn open_cli_accessible_client_store(
+    home_dir: &Path,
+) -> Result<OrbitStore, orbit_store::StoreError> {
+    let preferred = orbit_engine::resolve_client_db_path(home_dir);
+    match OrbitStore::open(&preferred) {
+        Ok(store) => Ok(store),
+        Err(err) if err.is_master_key_required() => {
+            // Keyed native GUI database (`macos-client.sqlite`) requires the app bundle's
+            // Keychain master key; fall back cleanly to CLI-accessible `client-state.sqlite`
+            // so headless `orbit login` / `orbit sync` keep working.
+            OrbitStore::open(home_dir.join(orbit_engine::CLI_CLIENT_DB_FILENAME))
+        }
+        Err(err) => Err(err),
+    }
+}
+
 #[derive(clap::Args)]
 pub struct LoginArgs {
     /// Sign-in provider (`github` or `google`).
@@ -238,7 +254,7 @@ pub async fn cmd_login(home_dir: &Path, opts: LoginOptions) -> anyhow::Result<()
 
         if let Some(ref relay_url) = payload.relay_url
             && let Ok(normalized) = orbit_relay_transport::normalize_relay_url(relay_url)
-            && let Ok(store) = OrbitStore::open(home_dir.join("desktop-client.sqlite"))
+            && let Ok(store) = open_cli_accessible_client_store(home_dir)
         {
             let mut net = load_fleet_network_from_store(&store).unwrap_or_default();
             if !net.is_primary_relay_explicitly_cleared()
@@ -594,7 +610,7 @@ pub async fn cmd_sync(home_dir: &Path, opts: SyncOptions) -> anyhow::Result<()> 
     .await?;
 
     let device_link_uri = if opts.export_device_link {
-        let primary_relay_url = OrbitStore::open(home_dir.join("desktop-client.sqlite"))
+        let primary_relay_url = open_cli_accessible_client_store(home_dir)
             .ok()
             .and_then(|s| load_fleet_network_from_store(&s))
             .and_then(|n| n.primary_relay_url);
@@ -664,7 +680,7 @@ pub async fn cmd_logout(
     }
     delete_cli_sync_config(home_dir)?;
 
-    let desktop_db = home_dir.join("desktop-client.sqlite");
+    let desktop_db = orbit_engine::resolve_client_db_path(home_dir);
     if desktop_db.is_file() {
         match orbit_store::OrbitStore::open(&desktop_db) {
             Ok(store) => {
@@ -774,19 +790,10 @@ async fn execute_cli_sync(
         .ok_or_else(|| anyhow::anyhow!("missing Orbit Cloud session token"))?;
     let now_ms = now_unix_ms();
 
-    // Load or create desktop client SQLite store if present (or initialize cleanly in `~/.orbit/desktop-client.sqlite`).
-    // Keyed GUI databases reject unkeyed opens fail-closed before any schema mutation.
-    let desktop_db_path = home_dir.join("desktop-client.sqlite");
-    let store = OrbitStore::open(&desktop_db_path).map_err(|err| {
-        if err.is_master_key_required() {
-            anyhow::anyhow!(
-                "cannot open keyed GUI database {} without its platform master key; run Cloud Sync from the Orbit app instead",
-                desktop_db_path.display()
-            )
-        } else {
-            anyhow::Error::from(err)
-        }
-    })?;
+    // Load or create active CLI-accessible client SQLite store (`client-state.sqlite` or unkeyed
+    // GUI store, falling back seamlessly to `client-state.sqlite` when `macos-client.sqlite` is
+    // protected by a GUI-only Keychain master key).
+    let store = open_cli_accessible_client_store(home_dir).map_err(anyhow::Error::from)?;
 
     let mut local_hosts_map: std::collections::HashMap<String, LocalHostSyncRecord> =
         std::collections::HashMap::new();
@@ -1258,7 +1265,6 @@ async fn run_interactive_browser_auth_flow(
     eprintln!("  {}\n", started.authorize_url);
 
     let has_gui = cfg!(target_os = "macos")
-        || cfg!(target_os = "windows")
         || std::env::var_os("DISPLAY").is_some()
         || std::env::var_os("WAYLAND_DISPLAY").is_some();
     if has_gui {
@@ -1338,7 +1344,7 @@ async fn try_reuse_local_cloud_session(
     {
         candidates.push(tok.to_string());
     }
-    let desktop_db = home_dir.join("desktop-client.sqlite");
+    let desktop_db = orbit_engine::resolve_client_db_path(home_dir);
     if desktop_db.is_file()
         && let Ok(store) = OrbitStore::open(&desktop_db)
     {
@@ -1366,7 +1372,7 @@ fn load_combined_sync_config(home_dir: &Path) -> PersistedCloudSyncConfig {
     if cli_cfg.is_signed_in() {
         return cli_cfg;
     }
-    let desktop_db = home_dir.join("desktop-client.sqlite");
+    let desktop_db = orbit_engine::resolve_client_db_path(home_dir);
     if desktop_db.is_file()
         && let Ok(store) = OrbitStore::open(&desktop_db)
     {

@@ -446,20 +446,12 @@ fn path_to_unix_string(path: &Path) -> String {
 }
 
 /// Convert a canonical filesystem path into a standards-compliant `file://` URI.
-/// Handles Unix paths (`/tmp/a.rs`), Windows drive paths (`C:\Users\me\a.rs`, `\\?\C:\...`),
-/// and Windows UNC paths (`\\server\share\a.rs`, `\\?\UNC\server\share\a.rs`).
 pub fn path_to_file_uri(path: &Path) -> String {
-    let stripped = crate::platform::strip_windows_verbatim_prefix_str(&path.to_string_lossy());
-    let raw = stripped.replace('\\', "/");
+    let raw = path.to_string_lossy().replace('\\', "/");
     let mut encoded = String::with_capacity(raw.len() + 8);
-    if raw.starts_with("//") {
-        // RFC 8089 UNC authority form: `\\server\share\a.rs` -> `file://server/share/a.rs`
-        encoded.push_str("file:");
-    } else {
-        encoded.push_str("file://");
-        if !raw.starts_with('/') {
-            encoded.push('/');
-        }
+    encoded.push_str("file://");
+    if !raw.starts_with('/') {
+        encoded.push('/');
     }
     for &b in raw.as_bytes() {
         let keep =
@@ -475,8 +467,7 @@ pub fn path_to_file_uri(path: &Path) -> String {
 
 /// Convert a local `file:///` or `file://localhost/` URI back into a `PathBuf`.
 /// Rejects remote authorities (e.g. `file://evil.host/etc/passwd`), relative file URIs,
-/// drive-relative Windows URIs (`file:///C:foo.rs`), and NUL bytes.
-/// Supports both Unix (`/tmp/a.rs`) and Windows absolute drive-letter URIs (`file:///C:/Users/me/a.rs`).
+/// and NUL bytes.
 pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
     let without_suffix = uri.find(['?', '#']).map(|idx| &uri[..idx]).unwrap_or(uri);
 
@@ -509,10 +500,6 @@ pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
     let s = String::from_utf8(decoded).ok()?;
     let sb = s.as_bytes();
     if sb.len() >= 2 && sb[0].is_ascii_alphabetic() && sb[1] == b':' {
-        if sb.len() == 2 || sb[2] == b'/' || sb[2] == b'\\' {
-            return Some(PathBuf::from(s));
-        }
-        // Reject ambiguous drive-relative Windows paths like `file:///C:foo.rs`
         return None;
     }
     Some(PathBuf::from(format!("/{s}")))
@@ -572,8 +559,6 @@ pub fn resolve_binary(command: &str) -> Option<PathBuf> {
         search_dirs.push(home.join(".local").join("bin"));
         #[cfg(unix)]
         search_dirs.push(home.join(".nvm/current/bin"));
-        #[cfg(windows)]
-        search_dirs.push(home.join("AppData").join("Roaming").join("npm"));
     }
     #[cfg(unix)]
     for sys_dir in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
@@ -4582,21 +4567,6 @@ mod tests {
             file_uri_to_path("file://localhost/tmp/demo.rs"),
             Some(PathBuf::from("/tmp/demo.rs"))
         );
-        // Windows drive-letter and verbatim `\\?\` file URI round-tripping
-        assert_eq!(
-            path_to_file_uri(Path::new(r"\\?\C:\Users\me\my file.rs")),
-            "file:///C:/Users/me/my%20file.rs"
-        );
-        assert_eq!(
-            path_to_file_uri(Path::new(r"\\?\UNC\server\share\my file.rs")),
-            "file://server/share/my%20file.rs"
-        );
-        assert_eq!(
-            file_uri_to_path("file:///C:/Users/me/my%20file.rs"),
-            Some(PathBuf::from("C:/Users/me/my file.rs"))
-        );
-        // Drive-relative Windows URI rejected
-        assert!(file_uri_to_path("file:///C:foo.rs").is_none());
         // Remote authority, relative URI, and NUL byte rejected
         assert!(file_uri_to_path("file://evil.host/etc/passwd").is_none());
         assert!(file_uri_to_path("file://relative/path.rs").is_none());

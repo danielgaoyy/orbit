@@ -1,0 +1,1705 @@
+[
+  {
+    "id": "sidebar_order_01",
+    "threads": [
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_alpha_1",
+        "created_at_ms": 1000,
+        "updated_at_ms": 999999,
+        "last_human_prompt_at_ms": 2000,
+        "needs_attention": false,
+        "is_pinned": false,
+        "pinned_order": 2,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_remote",
+        "agent_id": "ag_beta_1",
+        "created_at_ms": 1500,
+        "updated_at_ms": 5000,
+        "last_human_prompt_at_ms": 4000,
+        "needs_attention": true,
+        "is_pinned": true,
+        "pinned_order": 1,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_sub_1",
+        "created_at_ms": 8000,
+        "updated_at_ms": 9000,
+        "last_human_prompt_at_ms": 8500,
+        "needs_attention": true,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": true
+      },
+      {
+        "host_id": "host_mesh",
+        "agent_id": "ag_gamma_1",
+        "created_at_ms": 3500,
+        "updated_at_ms": 3600,
+        "last_human_prompt_at_ms": null,
+        "needs_attention": false,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": false
+      }
+    ],
+    "expected_pinned_keys": [
+      "host_remote:ag_beta_1"
+    ],
+    "expected_attention_keys": [
+      "host_remote:ag_beta_1"
+    ],
+    "expected_recent_keys": [
+      "host_remote:ag_beta_1",
+      "host_mesh:ag_gamma_1",
+      "host_local:ag_alpha_1"
+    ]
+  },
+  {
+    "id": "sidebar_order_02",
+    "threads": [
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_alpha_2",
+        "created_at_ms": 2000,
+        "updated_at_ms": 1999998,
+        "last_human_prompt_at_ms": 4000,
+        "needs_attention": true,
+        "is_pinned": false,
+        "pinned_order": 2,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_remote",
+        "agent_id": "ag_beta_2",
+        "created_at_ms": 3000,
+        "updated_at_ms": 10000,
+        "last_human_prompt_at_ms": 8000,
+        "needs_attention": true,
+        "is_pinned": true,
+        "pinned_order": 1,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_sub_2",
+        "created_at_ms": 16000,
+        "updated_at_ms": 18000,
+        "last_human_prompt_at_ms": 17000,
+        "needs_attention": true,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": true
+      },
+      {
+        "host_id": "host_mesh",
+        "agent_id": "ag_gamma_2",
+        "created_at_ms": 7000,
+        "updated_at_ms": 7200,
+        "last_human_prompt_at_ms": null,
+        "needs_attention": false,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": false
+      }
+    ],
+    "expected_pinned_keys": [
+      "host_remote:ag_beta_2"
+    ],
+    "expected_attention_keys": [
+      "host_local:ag_alpha_2",
+      "host_remote:ag_beta_2"
+    ],
+    "expected_recent_keys": [
+      "host_remote:ag_beta_2",
+      "host_mesh:ag_gamma_2",
+      "host_local:ag_alpha_2"
+    ]
+  },
+  {
+    "id": "sidebar_order_03",
+    "threads": [
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_alpha_3",
+        "created_at_ms": 3000,
+        "updated_at_ms": 2999997,
+        "last_human_prompt_at_ms": 6000,
+        "needs_attention": false,
+        "is_pinned": true,
+        "pinned_order": 2,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_remote",
+        "agent_id": "ag_beta_3",
+        "created_at_ms": 4500,
+        "updated_at_ms": 15000,
+        "last_human_prompt_at_ms": 12000,
+        "needs_attention": true,
+        "is_pinned": true,
+        "pinned_order": 1,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_sub_3",
+        "created_at_ms": 24000,
+        "updated_at_ms": 27000,
+        "last_human_prompt_at_ms": 25500,
+        "needs_attention": true,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": true
+      },
+      {
+        "host_id": "host_mesh",
+        "agent_id": "ag_gamma_3",
+        "created_at_ms": 10500,
+        "updated_at_ms": 10800,
+        "last_human_prompt_at_ms": null,
+        "needs_attention": false,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": false
+      }
+    ],
+    "expected_pinned_keys": [
+      "host_remote:ag_beta_3",
+      "host_local:ag_alpha_3"
+    ],
+    "expected_attention_keys": [
+      "host_remote:ag_beta_3"
+    ],
+    "expected_recent_keys": [
+      "host_remote:ag_beta_3",
+      "host_mesh:ag_gamma_3",
+      "host_local:ag_alpha_3"
+    ]
+  },
+  {
+    "id": "sidebar_order_04",
+    "threads": [
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_alpha_4",
+        "created_at_ms": 4000,
+        "updated_at_ms": 3999996,
+        "last_human_prompt_at_ms": 8000,
+        "needs_attention": true,
+        "is_pinned": false,
+        "pinned_order": 2,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_remote",
+        "agent_id": "ag_beta_4",
+        "created_at_ms": 6000,
+        "updated_at_ms": 20000,
+        "last_human_prompt_at_ms": 16000,
+        "needs_attention": true,
+        "is_pinned": true,
+        "pinned_order": 1,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_sub_4",
+        "created_at_ms": 32000,
+        "updated_at_ms": 36000,
+        "last_human_prompt_at_ms": 34000,
+        "needs_attention": true,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": true
+      },
+      {
+        "host_id": "host_mesh",
+        "agent_id": "ag_gamma_4",
+        "created_at_ms": 14000,
+        "updated_at_ms": 14400,
+        "last_human_prompt_at_ms": null,
+        "needs_attention": false,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": false
+      }
+    ],
+    "expected_pinned_keys": [
+      "host_remote:ag_beta_4"
+    ],
+    "expected_attention_keys": [
+      "host_local:ag_alpha_4",
+      "host_remote:ag_beta_4"
+    ],
+    "expected_recent_keys": [
+      "host_remote:ag_beta_4",
+      "host_mesh:ag_gamma_4",
+      "host_local:ag_alpha_4"
+    ]
+  },
+  {
+    "id": "sidebar_order_05",
+    "threads": [
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_alpha_5",
+        "created_at_ms": 5000,
+        "updated_at_ms": 4999995,
+        "last_human_prompt_at_ms": 10000,
+        "needs_attention": false,
+        "is_pinned": false,
+        "pinned_order": 2,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_remote",
+        "agent_id": "ag_beta_5",
+        "created_at_ms": 7500,
+        "updated_at_ms": 25000,
+        "last_human_prompt_at_ms": 20000,
+        "needs_attention": true,
+        "is_pinned": true,
+        "pinned_order": 1,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_sub_5",
+        "created_at_ms": 40000,
+        "updated_at_ms": 45000,
+        "last_human_prompt_at_ms": 42500,
+        "needs_attention": true,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": true
+      },
+      {
+        "host_id": "host_mesh",
+        "agent_id": "ag_gamma_5",
+        "created_at_ms": 17500,
+        "updated_at_ms": 18000,
+        "last_human_prompt_at_ms": null,
+        "needs_attention": false,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": false
+      }
+    ],
+    "expected_pinned_keys": [
+      "host_remote:ag_beta_5"
+    ],
+    "expected_attention_keys": [
+      "host_remote:ag_beta_5"
+    ],
+    "expected_recent_keys": [
+      "host_remote:ag_beta_5",
+      "host_mesh:ag_gamma_5",
+      "host_local:ag_alpha_5"
+    ]
+  },
+  {
+    "id": "sidebar_order_06",
+    "threads": [
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_alpha_6",
+        "created_at_ms": 6000,
+        "updated_at_ms": 5999994,
+        "last_human_prompt_at_ms": 12000,
+        "needs_attention": true,
+        "is_pinned": true,
+        "pinned_order": 2,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_remote",
+        "agent_id": "ag_beta_6",
+        "created_at_ms": 9000,
+        "updated_at_ms": 30000,
+        "last_human_prompt_at_ms": 24000,
+        "needs_attention": true,
+        "is_pinned": true,
+        "pinned_order": 1,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_sub_6",
+        "created_at_ms": 48000,
+        "updated_at_ms": 54000,
+        "last_human_prompt_at_ms": 51000,
+        "needs_attention": true,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": true
+      },
+      {
+        "host_id": "host_mesh",
+        "agent_id": "ag_gamma_6",
+        "created_at_ms": 21000,
+        "updated_at_ms": 21600,
+        "last_human_prompt_at_ms": null,
+        "needs_attention": false,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": false
+      }
+    ],
+    "expected_pinned_keys": [
+      "host_remote:ag_beta_6",
+      "host_local:ag_alpha_6"
+    ],
+    "expected_attention_keys": [
+      "host_local:ag_alpha_6",
+      "host_remote:ag_beta_6"
+    ],
+    "expected_recent_keys": [
+      "host_remote:ag_beta_6",
+      "host_mesh:ag_gamma_6",
+      "host_local:ag_alpha_6"
+    ]
+  },
+  {
+    "id": "sidebar_order_07",
+    "threads": [
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_alpha_7",
+        "created_at_ms": 7000,
+        "updated_at_ms": 6999993,
+        "last_human_prompt_at_ms": 14000,
+        "needs_attention": false,
+        "is_pinned": false,
+        "pinned_order": 2,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_remote",
+        "agent_id": "ag_beta_7",
+        "created_at_ms": 10500,
+        "updated_at_ms": 35000,
+        "last_human_prompt_at_ms": 28000,
+        "needs_attention": true,
+        "is_pinned": true,
+        "pinned_order": 1,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_sub_7",
+        "created_at_ms": 56000,
+        "updated_at_ms": 63000,
+        "last_human_prompt_at_ms": 59500,
+        "needs_attention": true,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": true
+      },
+      {
+        "host_id": "host_mesh",
+        "agent_id": "ag_gamma_7",
+        "created_at_ms": 24500,
+        "updated_at_ms": 25200,
+        "last_human_prompt_at_ms": null,
+        "needs_attention": false,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": false
+      }
+    ],
+    "expected_pinned_keys": [
+      "host_remote:ag_beta_7"
+    ],
+    "expected_attention_keys": [
+      "host_remote:ag_beta_7"
+    ],
+    "expected_recent_keys": [
+      "host_remote:ag_beta_7",
+      "host_mesh:ag_gamma_7",
+      "host_local:ag_alpha_7"
+    ]
+  },
+  {
+    "id": "sidebar_order_08",
+    "threads": [
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_alpha_8",
+        "created_at_ms": 8000,
+        "updated_at_ms": 7999992,
+        "last_human_prompt_at_ms": 16000,
+        "needs_attention": true,
+        "is_pinned": false,
+        "pinned_order": 2,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_remote",
+        "agent_id": "ag_beta_8",
+        "created_at_ms": 12000,
+        "updated_at_ms": 40000,
+        "last_human_prompt_at_ms": 32000,
+        "needs_attention": true,
+        "is_pinned": true,
+        "pinned_order": 1,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_sub_8",
+        "created_at_ms": 64000,
+        "updated_at_ms": 72000,
+        "last_human_prompt_at_ms": 68000,
+        "needs_attention": true,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": true
+      },
+      {
+        "host_id": "host_mesh",
+        "agent_id": "ag_gamma_8",
+        "created_at_ms": 28000,
+        "updated_at_ms": 28800,
+        "last_human_prompt_at_ms": null,
+        "needs_attention": false,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": false
+      }
+    ],
+    "expected_pinned_keys": [
+      "host_remote:ag_beta_8"
+    ],
+    "expected_attention_keys": [
+      "host_local:ag_alpha_8",
+      "host_remote:ag_beta_8"
+    ],
+    "expected_recent_keys": [
+      "host_remote:ag_beta_8",
+      "host_mesh:ag_gamma_8",
+      "host_local:ag_alpha_8"
+    ]
+  },
+  {
+    "id": "sidebar_order_09",
+    "threads": [
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_alpha_9",
+        "created_at_ms": 9000,
+        "updated_at_ms": 8999991,
+        "last_human_prompt_at_ms": 18000,
+        "needs_attention": false,
+        "is_pinned": true,
+        "pinned_order": 2,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_remote",
+        "agent_id": "ag_beta_9",
+        "created_at_ms": 13500,
+        "updated_at_ms": 45000,
+        "last_human_prompt_at_ms": 36000,
+        "needs_attention": true,
+        "is_pinned": true,
+        "pinned_order": 1,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_sub_9",
+        "created_at_ms": 72000,
+        "updated_at_ms": 81000,
+        "last_human_prompt_at_ms": 76500,
+        "needs_attention": true,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": true
+      },
+      {
+        "host_id": "host_mesh",
+        "agent_id": "ag_gamma_9",
+        "created_at_ms": 31500,
+        "updated_at_ms": 32400,
+        "last_human_prompt_at_ms": null,
+        "needs_attention": false,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": false
+      }
+    ],
+    "expected_pinned_keys": [
+      "host_remote:ag_beta_9",
+      "host_local:ag_alpha_9"
+    ],
+    "expected_attention_keys": [
+      "host_remote:ag_beta_9"
+    ],
+    "expected_recent_keys": [
+      "host_remote:ag_beta_9",
+      "host_mesh:ag_gamma_9",
+      "host_local:ag_alpha_9"
+    ]
+  },
+  {
+    "id": "sidebar_order_10",
+    "threads": [
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_alpha_10",
+        "created_at_ms": 10000,
+        "updated_at_ms": 9999990,
+        "last_human_prompt_at_ms": 20000,
+        "needs_attention": true,
+        "is_pinned": false,
+        "pinned_order": 2,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_remote",
+        "agent_id": "ag_beta_10",
+        "created_at_ms": 15000,
+        "updated_at_ms": 50000,
+        "last_human_prompt_at_ms": 40000,
+        "needs_attention": true,
+        "is_pinned": true,
+        "pinned_order": 1,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_sub_10",
+        "created_at_ms": 80000,
+        "updated_at_ms": 90000,
+        "last_human_prompt_at_ms": 85000,
+        "needs_attention": true,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": true
+      },
+      {
+        "host_id": "host_mesh",
+        "agent_id": "ag_gamma_10",
+        "created_at_ms": 35000,
+        "updated_at_ms": 36000,
+        "last_human_prompt_at_ms": null,
+        "needs_attention": false,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": false
+      }
+    ],
+    "expected_pinned_keys": [
+      "host_remote:ag_beta_10"
+    ],
+    "expected_attention_keys": [
+      "host_local:ag_alpha_10",
+      "host_remote:ag_beta_10"
+    ],
+    "expected_recent_keys": [
+      "host_remote:ag_beta_10",
+      "host_mesh:ag_gamma_10",
+      "host_local:ag_alpha_10"
+    ]
+  },
+  {
+    "id": "sidebar_order_11",
+    "threads": [
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_alpha_11",
+        "created_at_ms": 11000,
+        "updated_at_ms": 10999989,
+        "last_human_prompt_at_ms": 22000,
+        "needs_attention": false,
+        "is_pinned": false,
+        "pinned_order": 2,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_remote",
+        "agent_id": "ag_beta_11",
+        "created_at_ms": 16500,
+        "updated_at_ms": 55000,
+        "last_human_prompt_at_ms": 44000,
+        "needs_attention": true,
+        "is_pinned": true,
+        "pinned_order": 1,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_sub_11",
+        "created_at_ms": 88000,
+        "updated_at_ms": 99000,
+        "last_human_prompt_at_ms": 93500,
+        "needs_attention": true,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": true
+      },
+      {
+        "host_id": "host_mesh",
+        "agent_id": "ag_gamma_11",
+        "created_at_ms": 38500,
+        "updated_at_ms": 39600,
+        "last_human_prompt_at_ms": null,
+        "needs_attention": false,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": false
+      }
+    ],
+    "expected_pinned_keys": [
+      "host_remote:ag_beta_11"
+    ],
+    "expected_attention_keys": [
+      "host_remote:ag_beta_11"
+    ],
+    "expected_recent_keys": [
+      "host_remote:ag_beta_11",
+      "host_mesh:ag_gamma_11",
+      "host_local:ag_alpha_11"
+    ]
+  },
+  {
+    "id": "sidebar_order_12",
+    "threads": [
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_alpha_12",
+        "created_at_ms": 12000,
+        "updated_at_ms": 11999988,
+        "last_human_prompt_at_ms": 24000,
+        "needs_attention": true,
+        "is_pinned": true,
+        "pinned_order": 2,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_remote",
+        "agent_id": "ag_beta_12",
+        "created_at_ms": 18000,
+        "updated_at_ms": 60000,
+        "last_human_prompt_at_ms": 48000,
+        "needs_attention": true,
+        "is_pinned": true,
+        "pinned_order": 1,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_sub_12",
+        "created_at_ms": 96000,
+        "updated_at_ms": 108000,
+        "last_human_prompt_at_ms": 102000,
+        "needs_attention": true,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": true
+      },
+      {
+        "host_id": "host_mesh",
+        "agent_id": "ag_gamma_12",
+        "created_at_ms": 42000,
+        "updated_at_ms": 43200,
+        "last_human_prompt_at_ms": null,
+        "needs_attention": false,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": false
+      }
+    ],
+    "expected_pinned_keys": [
+      "host_remote:ag_beta_12",
+      "host_local:ag_alpha_12"
+    ],
+    "expected_attention_keys": [
+      "host_local:ag_alpha_12",
+      "host_remote:ag_beta_12"
+    ],
+    "expected_recent_keys": [
+      "host_remote:ag_beta_12",
+      "host_mesh:ag_gamma_12",
+      "host_local:ag_alpha_12"
+    ]
+  },
+  {
+    "id": "sidebar_order_13",
+    "threads": [
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_alpha_13",
+        "created_at_ms": 13000,
+        "updated_at_ms": 12999987,
+        "last_human_prompt_at_ms": 26000,
+        "needs_attention": false,
+        "is_pinned": false,
+        "pinned_order": 2,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_remote",
+        "agent_id": "ag_beta_13",
+        "created_at_ms": 19500,
+        "updated_at_ms": 65000,
+        "last_human_prompt_at_ms": 52000,
+        "needs_attention": true,
+        "is_pinned": true,
+        "pinned_order": 1,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_sub_13",
+        "created_at_ms": 104000,
+        "updated_at_ms": 117000,
+        "last_human_prompt_at_ms": 110500,
+        "needs_attention": true,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": true
+      },
+      {
+        "host_id": "host_mesh",
+        "agent_id": "ag_gamma_13",
+        "created_at_ms": 45500,
+        "updated_at_ms": 46800,
+        "last_human_prompt_at_ms": null,
+        "needs_attention": false,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": false
+      }
+    ],
+    "expected_pinned_keys": [
+      "host_remote:ag_beta_13"
+    ],
+    "expected_attention_keys": [
+      "host_remote:ag_beta_13"
+    ],
+    "expected_recent_keys": [
+      "host_remote:ag_beta_13",
+      "host_mesh:ag_gamma_13",
+      "host_local:ag_alpha_13"
+    ]
+  },
+  {
+    "id": "sidebar_order_14",
+    "threads": [
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_alpha_14",
+        "created_at_ms": 14000,
+        "updated_at_ms": 13999986,
+        "last_human_prompt_at_ms": 28000,
+        "needs_attention": true,
+        "is_pinned": false,
+        "pinned_order": 2,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_remote",
+        "agent_id": "ag_beta_14",
+        "created_at_ms": 21000,
+        "updated_at_ms": 70000,
+        "last_human_prompt_at_ms": 56000,
+        "needs_attention": true,
+        "is_pinned": true,
+        "pinned_order": 1,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_sub_14",
+        "created_at_ms": 112000,
+        "updated_at_ms": 126000,
+        "last_human_prompt_at_ms": 119000,
+        "needs_attention": true,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": true
+      },
+      {
+        "host_id": "host_mesh",
+        "agent_id": "ag_gamma_14",
+        "created_at_ms": 49000,
+        "updated_at_ms": 50400,
+        "last_human_prompt_at_ms": null,
+        "needs_attention": false,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": false
+      }
+    ],
+    "expected_pinned_keys": [
+      "host_remote:ag_beta_14"
+    ],
+    "expected_attention_keys": [
+      "host_local:ag_alpha_14",
+      "host_remote:ag_beta_14"
+    ],
+    "expected_recent_keys": [
+      "host_remote:ag_beta_14",
+      "host_mesh:ag_gamma_14",
+      "host_local:ag_alpha_14"
+    ]
+  },
+  {
+    "id": "sidebar_order_15",
+    "threads": [
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_alpha_15",
+        "created_at_ms": 15000,
+        "updated_at_ms": 14999985,
+        "last_human_prompt_at_ms": 30000,
+        "needs_attention": false,
+        "is_pinned": true,
+        "pinned_order": 2,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_remote",
+        "agent_id": "ag_beta_15",
+        "created_at_ms": 22500,
+        "updated_at_ms": 75000,
+        "last_human_prompt_at_ms": 60000,
+        "needs_attention": true,
+        "is_pinned": true,
+        "pinned_order": 1,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_sub_15",
+        "created_at_ms": 120000,
+        "updated_at_ms": 135000,
+        "last_human_prompt_at_ms": 127500,
+        "needs_attention": true,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": true
+      },
+      {
+        "host_id": "host_mesh",
+        "agent_id": "ag_gamma_15",
+        "created_at_ms": 52500,
+        "updated_at_ms": 54000,
+        "last_human_prompt_at_ms": null,
+        "needs_attention": false,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": false
+      }
+    ],
+    "expected_pinned_keys": [
+      "host_remote:ag_beta_15",
+      "host_local:ag_alpha_15"
+    ],
+    "expected_attention_keys": [
+      "host_remote:ag_beta_15"
+    ],
+    "expected_recent_keys": [
+      "host_remote:ag_beta_15",
+      "host_mesh:ag_gamma_15",
+      "host_local:ag_alpha_15"
+    ]
+  },
+  {
+    "id": "sidebar_order_16",
+    "threads": [
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_alpha_16",
+        "created_at_ms": 16000,
+        "updated_at_ms": 15999984,
+        "last_human_prompt_at_ms": 32000,
+        "needs_attention": true,
+        "is_pinned": false,
+        "pinned_order": 2,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_remote",
+        "agent_id": "ag_beta_16",
+        "created_at_ms": 24000,
+        "updated_at_ms": 80000,
+        "last_human_prompt_at_ms": 64000,
+        "needs_attention": true,
+        "is_pinned": true,
+        "pinned_order": 1,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_sub_16",
+        "created_at_ms": 128000,
+        "updated_at_ms": 144000,
+        "last_human_prompt_at_ms": 136000,
+        "needs_attention": true,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": true
+      },
+      {
+        "host_id": "host_mesh",
+        "agent_id": "ag_gamma_16",
+        "created_at_ms": 56000,
+        "updated_at_ms": 57600,
+        "last_human_prompt_at_ms": null,
+        "needs_attention": false,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": false
+      }
+    ],
+    "expected_pinned_keys": [
+      "host_remote:ag_beta_16"
+    ],
+    "expected_attention_keys": [
+      "host_local:ag_alpha_16",
+      "host_remote:ag_beta_16"
+    ],
+    "expected_recent_keys": [
+      "host_remote:ag_beta_16",
+      "host_mesh:ag_gamma_16",
+      "host_local:ag_alpha_16"
+    ]
+  },
+  {
+    "id": "sidebar_order_17",
+    "threads": [
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_alpha_17",
+        "created_at_ms": 17000,
+        "updated_at_ms": 16999983,
+        "last_human_prompt_at_ms": 34000,
+        "needs_attention": false,
+        "is_pinned": false,
+        "pinned_order": 2,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_remote",
+        "agent_id": "ag_beta_17",
+        "created_at_ms": 25500,
+        "updated_at_ms": 85000,
+        "last_human_prompt_at_ms": 68000,
+        "needs_attention": true,
+        "is_pinned": true,
+        "pinned_order": 1,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_sub_17",
+        "created_at_ms": 136000,
+        "updated_at_ms": 153000,
+        "last_human_prompt_at_ms": 144500,
+        "needs_attention": true,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": true
+      },
+      {
+        "host_id": "host_mesh",
+        "agent_id": "ag_gamma_17",
+        "created_at_ms": 59500,
+        "updated_at_ms": 61200,
+        "last_human_prompt_at_ms": null,
+        "needs_attention": false,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": false
+      }
+    ],
+    "expected_pinned_keys": [
+      "host_remote:ag_beta_17"
+    ],
+    "expected_attention_keys": [
+      "host_remote:ag_beta_17"
+    ],
+    "expected_recent_keys": [
+      "host_remote:ag_beta_17",
+      "host_mesh:ag_gamma_17",
+      "host_local:ag_alpha_17"
+    ]
+  },
+  {
+    "id": "sidebar_order_18",
+    "threads": [
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_alpha_18",
+        "created_at_ms": 18000,
+        "updated_at_ms": 17999982,
+        "last_human_prompt_at_ms": 36000,
+        "needs_attention": true,
+        "is_pinned": true,
+        "pinned_order": 2,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_remote",
+        "agent_id": "ag_beta_18",
+        "created_at_ms": 27000,
+        "updated_at_ms": 90000,
+        "last_human_prompt_at_ms": 72000,
+        "needs_attention": true,
+        "is_pinned": true,
+        "pinned_order": 1,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_sub_18",
+        "created_at_ms": 144000,
+        "updated_at_ms": 162000,
+        "last_human_prompt_at_ms": 153000,
+        "needs_attention": true,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": true
+      },
+      {
+        "host_id": "host_mesh",
+        "agent_id": "ag_gamma_18",
+        "created_at_ms": 63000,
+        "updated_at_ms": 64800,
+        "last_human_prompt_at_ms": null,
+        "needs_attention": false,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": false
+      }
+    ],
+    "expected_pinned_keys": [
+      "host_remote:ag_beta_18",
+      "host_local:ag_alpha_18"
+    ],
+    "expected_attention_keys": [
+      "host_local:ag_alpha_18",
+      "host_remote:ag_beta_18"
+    ],
+    "expected_recent_keys": [
+      "host_remote:ag_beta_18",
+      "host_mesh:ag_gamma_18",
+      "host_local:ag_alpha_18"
+    ]
+  },
+  {
+    "id": "sidebar_order_19",
+    "threads": [
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_alpha_19",
+        "created_at_ms": 19000,
+        "updated_at_ms": 18999981,
+        "last_human_prompt_at_ms": 38000,
+        "needs_attention": false,
+        "is_pinned": false,
+        "pinned_order": 2,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_remote",
+        "agent_id": "ag_beta_19",
+        "created_at_ms": 28500,
+        "updated_at_ms": 95000,
+        "last_human_prompt_at_ms": 76000,
+        "needs_attention": true,
+        "is_pinned": true,
+        "pinned_order": 1,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_sub_19",
+        "created_at_ms": 152000,
+        "updated_at_ms": 171000,
+        "last_human_prompt_at_ms": 161500,
+        "needs_attention": true,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": true
+      },
+      {
+        "host_id": "host_mesh",
+        "agent_id": "ag_gamma_19",
+        "created_at_ms": 66500,
+        "updated_at_ms": 68400,
+        "last_human_prompt_at_ms": null,
+        "needs_attention": false,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": false
+      }
+    ],
+    "expected_pinned_keys": [
+      "host_remote:ag_beta_19"
+    ],
+    "expected_attention_keys": [
+      "host_remote:ag_beta_19"
+    ],
+    "expected_recent_keys": [
+      "host_remote:ag_beta_19",
+      "host_mesh:ag_gamma_19",
+      "host_local:ag_alpha_19"
+    ]
+  },
+  {
+    "id": "sidebar_order_20",
+    "threads": [
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_alpha_20",
+        "created_at_ms": 20000,
+        "updated_at_ms": 19999980,
+        "last_human_prompt_at_ms": 40000,
+        "needs_attention": true,
+        "is_pinned": false,
+        "pinned_order": 2,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_remote",
+        "agent_id": "ag_beta_20",
+        "created_at_ms": 30000,
+        "updated_at_ms": 100000,
+        "last_human_prompt_at_ms": 80000,
+        "needs_attention": true,
+        "is_pinned": true,
+        "pinned_order": 1,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_sub_20",
+        "created_at_ms": 160000,
+        "updated_at_ms": 180000,
+        "last_human_prompt_at_ms": 170000,
+        "needs_attention": true,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": true
+      },
+      {
+        "host_id": "host_mesh",
+        "agent_id": "ag_gamma_20",
+        "created_at_ms": 70000,
+        "updated_at_ms": 72000,
+        "last_human_prompt_at_ms": null,
+        "needs_attention": false,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": false
+      }
+    ],
+    "expected_pinned_keys": [
+      "host_remote:ag_beta_20"
+    ],
+    "expected_attention_keys": [
+      "host_local:ag_alpha_20",
+      "host_remote:ag_beta_20"
+    ],
+    "expected_recent_keys": [
+      "host_remote:ag_beta_20",
+      "host_mesh:ag_gamma_20",
+      "host_local:ag_alpha_20"
+    ]
+  },
+  {
+    "id": "sidebar_order_21",
+    "threads": [
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_alpha_21",
+        "created_at_ms": 21000,
+        "updated_at_ms": 20999979,
+        "last_human_prompt_at_ms": 42000,
+        "needs_attention": false,
+        "is_pinned": true,
+        "pinned_order": 2,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_remote",
+        "agent_id": "ag_beta_21",
+        "created_at_ms": 31500,
+        "updated_at_ms": 105000,
+        "last_human_prompt_at_ms": 84000,
+        "needs_attention": true,
+        "is_pinned": true,
+        "pinned_order": 1,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_sub_21",
+        "created_at_ms": 168000,
+        "updated_at_ms": 189000,
+        "last_human_prompt_at_ms": 178500,
+        "needs_attention": true,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": true
+      },
+      {
+        "host_id": "host_mesh",
+        "agent_id": "ag_gamma_21",
+        "created_at_ms": 73500,
+        "updated_at_ms": 75600,
+        "last_human_prompt_at_ms": null,
+        "needs_attention": false,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": false
+      }
+    ],
+    "expected_pinned_keys": [
+      "host_remote:ag_beta_21",
+      "host_local:ag_alpha_21"
+    ],
+    "expected_attention_keys": [
+      "host_remote:ag_beta_21"
+    ],
+    "expected_recent_keys": [
+      "host_remote:ag_beta_21",
+      "host_mesh:ag_gamma_21",
+      "host_local:ag_alpha_21"
+    ]
+  },
+  {
+    "id": "sidebar_order_22",
+    "threads": [
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_alpha_22",
+        "created_at_ms": 22000,
+        "updated_at_ms": 21999978,
+        "last_human_prompt_at_ms": 44000,
+        "needs_attention": true,
+        "is_pinned": false,
+        "pinned_order": 2,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_remote",
+        "agent_id": "ag_beta_22",
+        "created_at_ms": 33000,
+        "updated_at_ms": 110000,
+        "last_human_prompt_at_ms": 88000,
+        "needs_attention": true,
+        "is_pinned": true,
+        "pinned_order": 1,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_sub_22",
+        "created_at_ms": 176000,
+        "updated_at_ms": 198000,
+        "last_human_prompt_at_ms": 187000,
+        "needs_attention": true,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": true
+      },
+      {
+        "host_id": "host_mesh",
+        "agent_id": "ag_gamma_22",
+        "created_at_ms": 77000,
+        "updated_at_ms": 79200,
+        "last_human_prompt_at_ms": null,
+        "needs_attention": false,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": false
+      }
+    ],
+    "expected_pinned_keys": [
+      "host_remote:ag_beta_22"
+    ],
+    "expected_attention_keys": [
+      "host_local:ag_alpha_22",
+      "host_remote:ag_beta_22"
+    ],
+    "expected_recent_keys": [
+      "host_remote:ag_beta_22",
+      "host_mesh:ag_gamma_22",
+      "host_local:ag_alpha_22"
+    ]
+  },
+  {
+    "id": "sidebar_order_23",
+    "threads": [
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_alpha_23",
+        "created_at_ms": 23000,
+        "updated_at_ms": 22999977,
+        "last_human_prompt_at_ms": 46000,
+        "needs_attention": false,
+        "is_pinned": false,
+        "pinned_order": 2,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_remote",
+        "agent_id": "ag_beta_23",
+        "created_at_ms": 34500,
+        "updated_at_ms": 115000,
+        "last_human_prompt_at_ms": 92000,
+        "needs_attention": true,
+        "is_pinned": true,
+        "pinned_order": 1,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_sub_23",
+        "created_at_ms": 184000,
+        "updated_at_ms": 207000,
+        "last_human_prompt_at_ms": 195500,
+        "needs_attention": true,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": true
+      },
+      {
+        "host_id": "host_mesh",
+        "agent_id": "ag_gamma_23",
+        "created_at_ms": 80500,
+        "updated_at_ms": 82800,
+        "last_human_prompt_at_ms": null,
+        "needs_attention": false,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": false
+      }
+    ],
+    "expected_pinned_keys": [
+      "host_remote:ag_beta_23"
+    ],
+    "expected_attention_keys": [
+      "host_remote:ag_beta_23"
+    ],
+    "expected_recent_keys": [
+      "host_remote:ag_beta_23",
+      "host_mesh:ag_gamma_23",
+      "host_local:ag_alpha_23"
+    ]
+  },
+  {
+    "id": "sidebar_order_24",
+    "threads": [
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_alpha_24",
+        "created_at_ms": 24000,
+        "updated_at_ms": 23999976,
+        "last_human_prompt_at_ms": 48000,
+        "needs_attention": true,
+        "is_pinned": true,
+        "pinned_order": 2,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_remote",
+        "agent_id": "ag_beta_24",
+        "created_at_ms": 36000,
+        "updated_at_ms": 120000,
+        "last_human_prompt_at_ms": 96000,
+        "needs_attention": true,
+        "is_pinned": true,
+        "pinned_order": 1,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_sub_24",
+        "created_at_ms": 192000,
+        "updated_at_ms": 216000,
+        "last_human_prompt_at_ms": 204000,
+        "needs_attention": true,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": true
+      },
+      {
+        "host_id": "host_mesh",
+        "agent_id": "ag_gamma_24",
+        "created_at_ms": 84000,
+        "updated_at_ms": 86400,
+        "last_human_prompt_at_ms": null,
+        "needs_attention": false,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": false
+      }
+    ],
+    "expected_pinned_keys": [
+      "host_remote:ag_beta_24",
+      "host_local:ag_alpha_24"
+    ],
+    "expected_attention_keys": [
+      "host_local:ag_alpha_24",
+      "host_remote:ag_beta_24"
+    ],
+    "expected_recent_keys": [
+      "host_remote:ag_beta_24",
+      "host_mesh:ag_gamma_24",
+      "host_local:ag_alpha_24"
+    ]
+  },
+  {
+    "id": "sidebar_order_25",
+    "threads": [
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_alpha_25",
+        "created_at_ms": 25000,
+        "updated_at_ms": 24999975,
+        "last_human_prompt_at_ms": 50000,
+        "needs_attention": false,
+        "is_pinned": false,
+        "pinned_order": 2,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_remote",
+        "agent_id": "ag_beta_25",
+        "created_at_ms": 37500,
+        "updated_at_ms": 125000,
+        "last_human_prompt_at_ms": 100000,
+        "needs_attention": true,
+        "is_pinned": true,
+        "pinned_order": 1,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_sub_25",
+        "created_at_ms": 200000,
+        "updated_at_ms": 225000,
+        "last_human_prompt_at_ms": 212500,
+        "needs_attention": true,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": true
+      },
+      {
+        "host_id": "host_mesh",
+        "agent_id": "ag_gamma_25",
+        "created_at_ms": 87500,
+        "updated_at_ms": 90000,
+        "last_human_prompt_at_ms": null,
+        "needs_attention": false,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": false
+      }
+    ],
+    "expected_pinned_keys": [
+      "host_remote:ag_beta_25"
+    ],
+    "expected_attention_keys": [
+      "host_remote:ag_beta_25"
+    ],
+    "expected_recent_keys": [
+      "host_remote:ag_beta_25",
+      "host_mesh:ag_gamma_25",
+      "host_local:ag_alpha_25"
+    ]
+  },
+  {
+    "id": "sidebar_order_26",
+    "threads": [
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_alpha_26",
+        "created_at_ms": 26000,
+        "updated_at_ms": 25999974,
+        "last_human_prompt_at_ms": 52000,
+        "needs_attention": true,
+        "is_pinned": false,
+        "pinned_order": 2,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_remote",
+        "agent_id": "ag_beta_26",
+        "created_at_ms": 39000,
+        "updated_at_ms": 130000,
+        "last_human_prompt_at_ms": 104000,
+        "needs_attention": true,
+        "is_pinned": true,
+        "pinned_order": 1,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_sub_26",
+        "created_at_ms": 208000,
+        "updated_at_ms": 234000,
+        "last_human_prompt_at_ms": 221000,
+        "needs_attention": true,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": true
+      },
+      {
+        "host_id": "host_mesh",
+        "agent_id": "ag_gamma_26",
+        "created_at_ms": 91000,
+        "updated_at_ms": 93600,
+        "last_human_prompt_at_ms": null,
+        "needs_attention": false,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": false
+      }
+    ],
+    "expected_pinned_keys": [
+      "host_remote:ag_beta_26"
+    ],
+    "expected_attention_keys": [
+      "host_local:ag_alpha_26",
+      "host_remote:ag_beta_26"
+    ],
+    "expected_recent_keys": [
+      "host_remote:ag_beta_26",
+      "host_mesh:ag_gamma_26",
+      "host_local:ag_alpha_26"
+    ]
+  },
+  {
+    "id": "sidebar_order_27",
+    "threads": [
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_alpha_27",
+        "created_at_ms": 27000,
+        "updated_at_ms": 26999973,
+        "last_human_prompt_at_ms": 54000,
+        "needs_attention": false,
+        "is_pinned": true,
+        "pinned_order": 2,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_remote",
+        "agent_id": "ag_beta_27",
+        "created_at_ms": 40500,
+        "updated_at_ms": 135000,
+        "last_human_prompt_at_ms": 108000,
+        "needs_attention": true,
+        "is_pinned": true,
+        "pinned_order": 1,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_sub_27",
+        "created_at_ms": 216000,
+        "updated_at_ms": 243000,
+        "last_human_prompt_at_ms": 229500,
+        "needs_attention": true,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": true
+      },
+      {
+        "host_id": "host_mesh",
+        "agent_id": "ag_gamma_27",
+        "created_at_ms": 94500,
+        "updated_at_ms": 97200,
+        "last_human_prompt_at_ms": null,
+        "needs_attention": false,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": false
+      }
+    ],
+    "expected_pinned_keys": [
+      "host_remote:ag_beta_27",
+      "host_local:ag_alpha_27"
+    ],
+    "expected_attention_keys": [
+      "host_remote:ag_beta_27"
+    ],
+    "expected_recent_keys": [
+      "host_remote:ag_beta_27",
+      "host_mesh:ag_gamma_27",
+      "host_local:ag_alpha_27"
+    ]
+  },
+  {
+    "id": "sidebar_order_28",
+    "threads": [
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_alpha_28",
+        "created_at_ms": 28000,
+        "updated_at_ms": 27999972,
+        "last_human_prompt_at_ms": 56000,
+        "needs_attention": true,
+        "is_pinned": false,
+        "pinned_order": 2,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_remote",
+        "agent_id": "ag_beta_28",
+        "created_at_ms": 42000,
+        "updated_at_ms": 140000,
+        "last_human_prompt_at_ms": 112000,
+        "needs_attention": true,
+        "is_pinned": true,
+        "pinned_order": 1,
+        "is_subagent": false
+      },
+      {
+        "host_id": "host_local",
+        "agent_id": "ag_sub_28",
+        "created_at_ms": 224000,
+        "updated_at_ms": 252000,
+        "last_human_prompt_at_ms": 238000,
+        "needs_attention": true,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": true
+      },
+      {
+        "host_id": "host_mesh",
+        "agent_id": "ag_gamma_28",
+        "created_at_ms": 98000,
+        "updated_at_ms": 100800,
+        "last_human_prompt_at_ms": null,
+        "needs_attention": false,
+        "is_pinned": false,
+        "pinned_order": 0,
+        "is_subagent": false
+      }
+    ],
+    "expected_pinned_keys": [
+      "host_remote:ag_beta_28"
+    ],
+    "expected_attention_keys": [
+      "host_local:ag_alpha_28",
+      "host_remote:ag_beta_28"
+    ],
+    "expected_recent_keys": [
+      "host_remote:ag_beta_28",
+      "host_mesh:ag_gamma_28",
+      "host_local:ag_alpha_28"
+    ]
+  }
+]

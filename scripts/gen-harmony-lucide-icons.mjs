@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * Generate HarmonyOS filled-outline SVG icon resources (`ic_lucide_*.svg`) directly from
- * the desktop app's canonical `lucide-react` (shadcn/ui `iconLibrary: "lucide"`) package.
+ * Generate canonical filled-outline SVG icon resources (`assets/icons/lucide/ic_lucide_*.svg`)
+ * from `lucide-react` ESM icon definitions (override source directory via `ORBIT_LUCIDE_REACT_ICONS_DIR`).
  *
  * Why filled-outline SVGs?
  * HarmonyOS ArkUI `Image($r('app.media.ic_lucide_*')).fillColor(color)` tints `fill`
@@ -9,11 +9,11 @@
  * SVGs (`fill="none" stroke="currentColor"`) turn into solid blobs when `.fillColor()`
  * overrides `fill`. Expanding each Lucide stroke with macOS CoreGraphics
  * (`CGPath.copy(strokingWithWidth:lineCap:lineJoin:)`) produces crisp, exact, single-path
- * outlined vector icons matching Desktop's Lucide visual language 1:1.
+ * outlined vector icons in `assets/icons/lucide`.
  *
  * Usage:
- *   node scripts/gen-harmony-lucide-icons.mjs
- *   node scripts/gen-harmony-lucide-icons.mjs --contact-sheet /tmp/lucide_sheet.png
+ *   ORBIT_LUCIDE_REACT_ICONS_DIR=/path/to/lucide-react/dist/esm/icons node scripts/gen-harmony-lucide-icons.mjs
+ *   ORBIT_LUCIDE_REACT_ICONS_DIR=/path/to/lucide-react/dist/esm/icons node scripts/gen-harmony-lucide-icons.mjs --contact-sheet /tmp/lucide_sheet.png
  */
 
 import fs from 'node:fs';
@@ -25,14 +25,10 @@ import { fileURLToPath } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..');
-const LUCIDE_DIR = path.join(
-  REPO_ROOT,
-  'apps/desktop/node_modules/lucide-react/dist/esm/icons'
-);
-const HARMONY_MEDIA_DIR = path.join(
-  REPO_ROOT,
-  'apps/harmony/entry/src/main/resources/base/media'
-);
+const LUCIDE_DIR =
+  process.env.ORBIT_LUCIDE_REACT_ICONS_DIR ||
+  path.join(REPO_ROOT, 'node_modules/lucide-react/dist/esm/icons');
+const HARMONY_MEDIA_DIR = path.join(REPO_ROOT, 'assets/icons/lucide');
 
 // Canonical Lucide icon manifest (output snake_case key -> lucide-react ESM filename)
 export const LUCIDE_ICON_MANIFEST = {
@@ -897,7 +893,9 @@ function main() {
   }
 
   if (!fs.existsSync(LUCIDE_DIR)) {
-    throw new Error(`Desktop lucide-react not found at ${LUCIDE_DIR}. Run npm install in apps/desktop first.`);
+    throw new Error(
+      `lucide-react ESM icons not found at ${LUCIDE_DIR}. Canonical filled-outline SVGs are already checked into assets/icons/lucide; set ORBIT_LUCIDE_REACT_ICONS_DIR=/path/to/lucide-react/dist/esm/icons to regenerate.`
+    );
   }
 
   const iconEntries = Object.entries(LUCIDE_ICON_MANIFEST)

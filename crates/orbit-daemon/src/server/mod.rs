@@ -69,8 +69,7 @@ pub(crate) const PAIRING_SECRET_HEADER: &str = "x-orbit-pairing-secret";
 
 /// Per-runtime latch fired by the authenticated `POST /internal/shutdown` RPC. Awaited by
 /// [`run_daemon_until_with_web`] alongside the caller-provided shutdown future so the full
-/// graceful sequence (cursor flush, browser/LSP/keep-awake teardown) runs even on Windows,
-/// where service managers cannot deliver `SIGTERM`.
+/// graceful sequence (cursor flush, browser/LSP/keep-awake teardown) runs cleanly.
 #[derive(Clone)]
 pub(crate) struct GracefulShutdownTrigger {
     tx: Arc<tokio::sync::watch::Sender<bool>>,
@@ -205,15 +204,7 @@ impl DaemonInstanceLockGuard {
         let _ = writeln!(file, "{}", std::process::id());
         let _ = file.flush();
         let pid_path = home_dir.join(DAEMON_PID_FILENAME);
-        let pid = std::process::id();
-        #[cfg(windows)]
-        let record = format!(
-            "{pid}:{}",
-            orbit_shim::windows_process_start(pid)
-                .ok_or_else(|| anyhow::anyhow!("cannot determine daemon start time"))?
-        );
-        #[cfg(not(windows))]
-        let record = pid.to_string();
+        let record = std::process::id().to_string();
         let mut tmp = tempfile::NamedTempFile::new_in(home_dir)?;
         writeln!(tmp, "{record}")?;
         tmp.persist(pid_path)?;
@@ -541,6 +532,35 @@ where
     let bound_addr = listener.local_addr()?;
     runtime.activate_server(bound_addr).await;
 
+    let (ipc_shutdown_tx, ipc_shutdown_rx) = tokio::sync::watch::channel(false);
+    let ipc_accept_task = match orbit_os_ipc::OsIpcListener::bind(&config.home_dir) {
+        Ok(ipc_listener) => {
+            info!(
+                ipc = %ipc_listener.endpoint_display(),
+                "Orbit local binary IPC fast-path ready"
+            );
+            Some(tokio::spawn(serve_local_os_ipc_listener(
+                ipc_listener,
+                Arc::clone(&runtime),
+                ipc_shutdown_rx,
+            )))
+        }
+        Err(orbit_os_ipc::IpcError::PathTooLong(path)) => {
+            tracing::debug!(
+                path = %path,
+                "Skipping local Unix Domain Socket fast-path (ORBIT_HOME path exceeds OS sun_path limit); loopback WS remains active"
+            );
+            None
+        }
+        Err(err) => {
+            warn!(
+                error = %err,
+                "Failed to bind local binary IPC fast-path; loopback WS remains active"
+            );
+            None
+        }
+    };
+
     let redacted_relay = effective_relay.as_deref().map(redact_relay_url);
 
     info!(
@@ -577,6 +597,10 @@ where
                 info!("Graceful daemon shutdown requested via loopback /internal/shutdown RPC");
             }
         }
+        let _ = ipc_shutdown_tx.send(true);
+        if let Some(handle) = ipc_accept_task {
+            let _ = tokio::time::timeout(Duration::from_millis(500), handle).await;
+        }
         runtime_shutdown.shutdown_outbound_relay().await;
         runtime_shutdown.orchestrator.flush_all_shim_cursors().await;
         runtime_shutdown.orchestrator.shutdown_worktree_pool().await;
@@ -598,11 +622,8 @@ where
     Ok(())
 }
 
-/// Resolve on the first OS shutdown signal OR an internal graceful-shutdown RPC.
-///
-/// Unix: `SIGTERM` / `SIGINT`. Windows: `Ctrl+C`, `Ctrl+Break`, console close, system
-/// shutdown/logoff (`CTRL_SHUTDOWN_EVENT`) and the authenticated `POST /internal/shutdown`
-/// trigger (the only graceful path available to Task Scheduler / SCM, which cannot send signals).
+/// Resolve on the first OS shutdown signal (`SIGTERM` / `SIGINT`) OR an internal
+/// graceful-shutdown RPC (`POST /internal/shutdown`).
 pub async fn wait_daemon_shutdown_signal() {
     #[cfg(unix)]
     let os_signals = async {
@@ -627,49 +648,7 @@ pub async fn wait_daemon_shutdown_signal() {
             }
         }
     };
-    #[cfg(windows)]
-    let os_signals = async {
-        use tokio::signal::windows::{ctrl_break, ctrl_close, ctrl_shutdown};
-        let mut brk = ctrl_break().ok();
-        let mut close = ctrl_close().ok();
-        let mut shutdown = ctrl_shutdown().ok();
-        let ctrl_c_fut = async {
-            if tokio::signal::ctrl_c().await.is_err() {
-                std::future::pending::<()>().await;
-            }
-        };
-        let brk_fut = async {
-            match brk.as_mut() {
-                Some(s) => {
-                    let _ = s.recv().await;
-                }
-                None => std::future::pending::<()>().await,
-            }
-        };
-        let close_fut = async {
-            match close.as_mut() {
-                Some(s) => {
-                    let _ = s.recv().await;
-                }
-                None => std::future::pending::<()>().await,
-            }
-        };
-        let shutdown_fut = async {
-            match shutdown.as_mut() {
-                Some(s) => {
-                    let _ = s.recv().await;
-                }
-                None => std::future::pending::<()>().await,
-            }
-        };
-        tokio::select! {
-            () = ctrl_c_fut => info!("Received Ctrl+C; shutting down daemon gracefully"),
-            () = brk_fut => info!("Received Ctrl+Break; shutting down daemon gracefully"),
-            () = close_fut => info!("Received console close; shutting down daemon gracefully"),
-            () = shutdown_fut => info!("Received system shutdown; shutting down daemon gracefully"),
-        }
-    };
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(not(unix))]
     let os_signals = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -688,6 +667,27 @@ pub async fn spawn_embedded_daemon(
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     runtime.activate_server(addr).await;
+
+    if let Ok(ipc_listener) = orbit_os_ipc::OsIpcListener::bind(&home_dir) {
+        let (ipc_tx, ipc_rx) = tokio::sync::watch::channel(false);
+        let rt_weak = Arc::downgrade(&runtime);
+        let rt_ipc = Arc::clone(&runtime);
+        // Shut down the embedded IPC listener automatically once all external `Arc<DaemonRuntime>`
+        // owners drop (keep only a `Weak` inside the watchdog so `serve_local_os_ipc_listener`
+        // doesn't keep itself alive forever).
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                if rt_weak.strong_count() <= 1 {
+                    let _ = ipc_tx.send(true);
+                    break;
+                }
+            }
+        });
+        tokio::spawn(async move {
+            serve_local_os_ipc_listener(ipc_listener, rt_ipc, ipc_rx).await;
+        });
+    }
 
     if let Some(r_url) = relay_url {
         let _ = runtime.set_outbound_relay(Some(r_url), false).await;
@@ -747,7 +747,7 @@ async fn internal_pre_tool_use_handler(
 }
 
 /// `POST /internal/shutdown`: loopback-only, authenticated graceful shutdown RPC used by the
-/// local CLI / Windows service wrapper instead of `taskkill /F` (which skips cursor flushing).
+/// local CLI / service supervisor.
 async fn internal_shutdown_handler(
     State(rt): State<Arc<DaemonRuntime>>,
     axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<SocketAddr>,
@@ -1181,6 +1181,226 @@ async fn handle_direct_socket(socket: WebSocket, runtime: Arc<DaemonRuntime>, au
                 }
                 AxumWsMsg::Close(_) => break,
                 _ => {}
+            }
+        }
+    });
+
+    let exit_reason = run_supervised_client_session_with_media(
+        runtime,
+        in_rx,
+        out_tx,
+        Some(media_channels),
+        auth,
+        None,
+    )
+    .await;
+    reader_task.abort();
+    match exit_reason {
+        SessionExitReason::Revoked => {
+            writer_task.abort();
+        }
+        SessionExitReason::Normal => {
+            let writer_abort = writer_task.abort_handle();
+            if tokio::time::timeout(Duration::from_millis(300), writer_task)
+                .await
+                .is_err()
+            {
+                writer_abort.abort();
+            }
+        }
+    }
+}
+
+// --- Local OS IPC Binary Fast-Path (`$ORBIT_HOME/run/daemon.sock` / Named Pipe) ---
+
+async fn serve_local_os_ipc_listener(
+    listener: orbit_os_ipc::OsIpcListener,
+    runtime: Arc<DaemonRuntime>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    let listener = Arc::new(listener);
+    let handshake_sem = Arc::new(tokio::sync::Semaphore::new(64));
+    loop {
+        tokio::select! {
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            permit_res = Arc::clone(&handshake_sem).acquire_owned() => {
+                let Ok(hs_permit) = permit_res else { break; };
+                let raw_res = tokio::select! {
+                    res = shutdown_rx.changed() => {
+                        if res.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                    accepted = listener.accept_raw() => accepted,
+                };
+                let mut raw_stream = match raw_res {
+                    Ok(s) => s,
+                    Err(err) => {
+                        tracing::debug!(error = %err, "local IPC accept failed");
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        continue;
+                    }
+                };
+                let rt = Arc::clone(&runtime);
+                tokio::spawn(async move {
+                    let Some(expected_secret) = rt.active_pairing_secret() else {
+                        return;
+                    };
+                    if orbit_os_ipc::server_handshake(&mut raw_stream, &expected_secret)
+                        .await
+                        .is_err()
+                    {
+                        warn!("Rejected unauthenticated local OS IPC connection");
+                        return;
+                    }
+                    drop(hs_permit);
+                    if !rt.pairing_secret_cache.is_current_cached(&expected_secret) {
+                        return;
+                    }
+                    let (r, w) = tokio::io::split(raw_stream);
+                    let reader = orbit_os_ipc::IpcFrameReader::new(r);
+                    let writer = orbit_os_ipc::IpcFrameWriter::new(w);
+                    handle_local_os_ipc_session(
+                        reader,
+                        writer,
+                        rt,
+                        SessionAuth::Master {
+                            secret: expected_secret,
+                        },
+                    )
+                    .await;
+                });
+            }
+        }
+    }
+}
+
+async fn handle_local_os_ipc_session<R, W>(
+    mut reader: orbit_os_ipc::IpcFrameReader<R>,
+    mut writer: orbit_os_ipc::IpcFrameWriter<W>,
+    runtime: Arc<DaemonRuntime>,
+    auth: SessionAuth,
+) where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (in_tx, in_rx) = mpsc::channel::<SessionFrame>(256);
+    let (out_tx, mut out_rx) = mpsc::channel::<SessionFrame>(256);
+    let (media_fast_tx, mut media_fast_rx) = mpsc::channel::<MediaOutboundFrame>(64);
+    let (media_bulk_tx, mut media_bulk_rx) = mpsc::channel::<MediaOutboundFrame>(64);
+    let media_streams = Arc::new(MediaStreamRegistry::default());
+    let media_channels = SessionMediaChannels {
+        fast_tx: media_fast_tx,
+        bulk_tx: media_bulk_tx,
+        streams: Arc::clone(&media_streams),
+    };
+
+    let writer_streams = Arc::clone(&media_streams);
+    let writer_task = tokio::spawn(async move {
+        let mut fast_closed = false;
+        let mut bulk_closed = false;
+        loop {
+            let write_res = tokio::select! {
+                biased;
+                maybe_ctrl = out_rx.recv() => {
+                    let Some(frame) = maybe_ctrl else { break; };
+                    match frame {
+                        SessionFrame::Wire { msg, .. } => {
+                            writer.write_frame(&orbit_os_ipc::IpcFrame::Wire(Box::new(msg))).await
+                        }
+                        SessionFrame::SharedTimelineLive { shared, .. } => {
+                            let tlv = shared.encode_ipc_tlv_with(orbit_protocol::TimelineBinaryFrame::encode_timeline_live_ref);
+                            writer.write_raw_tagged(orbit_os_ipc::IPC_TAG_TIMELINE_BINARY, &tlv).await
+                        }
+                        SessionFrame::SharedSubagentTimelineLive { shared, .. } => {
+                            let tlv = shared.encode_ipc_tlv_with(orbit_protocol::TimelineBinaryFrame::encode_subagent_live_ref);
+                            writer.write_raw_tagged(orbit_os_ipc::IPC_TAG_TIMELINE_BINARY, &tlv).await
+                        }
+                        SessionFrame::Terminal(t) => {
+                            writer.write_frame(&orbit_os_ipc::IpcFrame::Terminal(t)).await
+                        }
+                        SessionFrame::Media(m) => {
+                            writer.write_frame(&orbit_os_ipc::IpcFrame::Media(m)).await
+                        }
+                    }
+                }
+                maybe_fast = media_fast_rx.recv(), if !fast_closed => {
+                    let Some(m) = maybe_fast else {
+                        fast_closed = true;
+                        continue;
+                    };
+                    if writer_streams.is_cancelled(m.stream_id) {
+                        continue;
+                    }
+                    writer.write_frame(&orbit_os_ipc::IpcFrame::Media(m.frame)).await
+                }
+                maybe_bulk = media_bulk_rx.recv(), if !bulk_closed => {
+                    let Some(m) = maybe_bulk else {
+                        bulk_closed = true;
+                        continue;
+                    };
+                    if writer_streams.is_cancelled(m.stream_id) {
+                        continue;
+                    }
+                    writer.write_frame(&orbit_os_ipc::IpcFrame::Media(m.frame)).await
+                }
+            };
+            if write_res.is_err() {
+                break;
+            }
+        }
+    });
+
+    let pong_tx = out_tx.clone();
+    let reader_task = tokio::spawn(async move {
+        loop {
+            match reader.read_frame().await {
+                Ok(Some(orbit_os_ipc::IpcFrame::Wire(wire))) => {
+                    if in_tx
+                        .send(SessionFrame::Wire {
+                            msg: *wire,
+                            zstd: false,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok(Some(orbit_os_ipc::IpcFrame::TimelineBinary(tb))) => {
+                    if let Some(wire) = tb.into_wire_message()
+                        && in_tx
+                            .send(SessionFrame::Wire {
+                                msg: wire,
+                                zstd: false,
+                            })
+                            .await
+                            .is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok(Some(orbit_os_ipc::IpcFrame::Terminal(term))) => {
+                    if in_tx.send(SessionFrame::Terminal(term)).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(Some(orbit_os_ipc::IpcFrame::Ping(ts_ms))) => {
+                    let _ = pong_tx
+                        .send(SessionFrame::Wire {
+                            msg: WireMessage::Pong { ts_ms },
+                            zstd: false,
+                        })
+                        .await;
+                }
+                Ok(Some(orbit_os_ipc::IpcFrame::Media(_)))
+                | Ok(Some(orbit_os_ipc::IpcFrame::Pong(_))) => {}
+                Ok(None) | Err(_) => break,
             }
         }
     });

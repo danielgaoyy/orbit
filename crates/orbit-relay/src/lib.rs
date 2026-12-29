@@ -163,12 +163,8 @@ impl RelayPersistedConfig {
                 "refusing to overwrite corrupt relay.json loaded in fail-closed state",
             ));
         }
-        #[cfg(windows)]
-        relay_acl(home_dir, "registered-orbit-daemon", true)?;
         std::fs::create_dir_all(home_dir)?;
         let path = home_dir.join("relay.json");
-        #[cfg(windows)]
-        let role = "registered-orbit-relay";
         let tmp_path = home_dir.join(format!(
             "relay.json.tmp.{}.{}",
             std::process::id(),
@@ -186,8 +182,6 @@ impl RelayPersistedConfig {
                 opts.mode(0o600);
             }
             let mut file = opts.open(&tmp_path)?;
-            #[cfg(windows)]
-            relay_acl(&tmp_path, role, false)?;
             file.write_all(raw.as_bytes())?;
             file.sync_all()?;
             drop(file);
@@ -197,8 +191,6 @@ impl RelayPersistedConfig {
                 std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))?;
             }
             std::fs::rename(&tmp_path, &path)?;
-            #[cfg(windows)]
-            relay_acl(&path, role, false)?;
             Ok(())
         })();
 
@@ -422,11 +414,9 @@ fn default_orbit_home() -> Option<PathBuf> {
     }
     std::env::var_os("HOME")
         .filter(|v| !v.is_empty())
-        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
         .map(|h| PathBuf::from(h).join(".orbit"))
 }
 
-#[cfg(unix)]
 fn spawn_sighup_reloader(policy: RelayPolicyHandle, home_dir: PathBuf) -> Option<AbortOnDrop> {
     match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
         Ok(mut sig) => Some(AbortOnDrop(tokio::spawn(async move {
@@ -447,11 +437,6 @@ fn spawn_sighup_reloader(policy: RelayPolicyHandle, home_dir: PathBuf) -> Option
     }
 }
 
-#[cfg(not(unix))]
-fn spawn_sighup_reloader(_policy: RelayPolicyHandle, _home_dir: PathBuf) -> Option<AbortOnDrop> {
-    None
-}
-
 async fn shutdown_signal() {
     let ctrl_c = async {
         if let Err(err) = tokio::signal::ctrl_c().await {
@@ -460,7 +445,6 @@ async fn shutdown_signal() {
         }
     };
 
-    #[cfg(unix)]
     let terminate = async {
         match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
             Ok(mut sig) => {
@@ -472,9 +456,6 @@ async fn shutdown_signal() {
             }
         }
     };
-
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
 
     tokio::select! {
         _ = ctrl_c => {
@@ -1182,160 +1163,6 @@ fn rand_hex_256() -> String {
         out.push(HEX_LUT[(b & 0x0f) as usize] as char);
     }
     out
-}
-
-#[cfg(windows)]
-fn relay_acl(path: &Path, role: &str, directory: bool) -> std::io::Result<()> {
-    use std::{
-        io,
-        os::windows::{fs::MetadataExt, process::CommandExt},
-    };
-    let path = std::path::absolute(path)?;
-    for part in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
-        match part.symlink_metadata() {
-            Err(e) if directory && e.kind() == io::ErrorKind::NotFound => {
-                std::fs::create_dir(part)?
-            }
-            result => {
-                result?;
-            }
-        }
-        if part.symlink_metadata()?.file_attributes() & 0x400 != 0 {
-            return Err(io::Error::other("unsafe relay path"));
-        }
-    }
-    let root = std::env::var_os("SystemRoot")
-        .map(std::path::PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .ok_or_else(|| io::Error::other("missing SystemRoot"))?;
-    let out =
-        std::process::Command::new(root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
-            .creation_flags(0x08000000)
-            .env(
-                "PSModulePath",
-                root.join(r"System32\WindowsPowerShell\v1.0\Modules"),
-            )
-            .env_remove("ORBIT_ACL_PATHS_B64")
-            .env("ORBIT_ACL_PATH", path)
-            .env("ORBIT_ACL_SERVICE", role)
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                include_str!("../../orbit-shim/src/private_acl.ps1"),
-            ])
-            .output()?;
-    if !out.status.success() {
-        return Err(io::Error::other(
-            String::from_utf8_lossy(&out.stderr).into_owned(),
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-#[test]
-fn relay_save_protects_parent_and_replacement() -> std::io::Result<()> {
-    let dir = std::env::temp_dir().join(rand_hex_256());
-    for _ in 0..2 {
-        RelayPersistedConfig::default().save(&dir)?;
-        for path in [&dir, &dir.join("relay.json")] {
-            let out = std::process::Command::new("icacls.exe")
-                .arg(path)
-                .output()?;
-            assert!(out.status.success() && !String::from_utf8_lossy(&out.stdout).contains("(I)"));
-        }
-    }
-    std::fs::remove_dir_all(dir)
-}
-
-#[cfg(windows)]
-#[test]
-fn relay_save_succeeds_with_poisoned_pwsh7_psmodulepath() -> std::io::Result<()> {
-    const STAGE_ENV: &str = "ORBIT_TEST_RELAY_POISONED_PSMODULEPATH_STAGE";
-    const DIR_ENV: &str = "ORBIT_TEST_RELAY_POISONED_DIR";
-    if std::env::var(STAGE_ENV).as_deref() == Ok("child") {
-        let poisoned = std::env::var_os("PSModulePath")
-            .map(|v| v.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        assert!(
-            poisoned.contains("fake_ps7_modules"),
-            "child must inherit poisoned PSModulePath: {poisoned}"
-        );
-        let dir = std::path::PathBuf::from(
-            std::env::var_os(DIR_ENV).ok_or_else(|| std::io::Error::other("missing relay dir"))?,
-        );
-        RelayPersistedConfig::default().save(&dir)?;
-        return Ok(());
-    }
-
-    struct CleanupDir(std::path::PathBuf);
-    impl Drop for CleanupDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let base = std::env::temp_dir().join(rand_hex_256());
-    let _cleanup = CleanupDir(base.clone());
-    let fake_modules = base.join("fake_ps7_modules");
-    let fake_sec = fake_modules.join("Microsoft.PowerShell.Security");
-    let relay_dir = base.join("relay-home");
-    std::fs::create_dir_all(&fake_sec)?;
-    std::fs::write(
-        fake_sec.join("Microsoft.PowerShell.Security.psd1"),
-        "@{ GUID = 'a94c8c7e-9810-47c0-b8af-65d89c14031f'; ModuleVersion = '7.0.0.0'; PowerShellVersion = '7.0'; CompatiblePSEditions = @('Core'); RootModule = 'Microsoft.PowerShell.Security.NonExistent.dll'; CmdletsToExport = @('Get-Acl', 'Set-Acl') }\r\n",
-    )?;
-    let root = std::env::var_os("SystemRoot")
-        .map(std::path::PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .ok_or_else(|| std::io::Error::other("missing SystemRoot"))?;
-    let poisoned = format!(
-        "{};{};{}",
-        fake_modules.display(),
-        r"C:\Program Files\PowerShell\7\Modules",
-        root.join(r"System32\WindowsPowerShell\v1.0\Modules")
-            .display()
-    );
-    let probe = base.join("probe.txt");
-    std::fs::write(&probe, b"ok")?;
-    let raw =
-        std::process::Command::new(root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
-            .env("PSModulePath", &poisoned)
-            .env("ORBIT_TEST_PATH", &probe)
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "$ErrorActionPreference='Stop'; $null = Get-Acl -LiteralPath $env:ORBIT_TEST_PATH",
-            ])
-            .output()?;
-    let raw_stderr = String::from_utf8_lossy(&raw.stderr).to_ascii_lowercase();
-    assert!(
-        !raw.status.success()
-            && (raw_stderr.contains("microsoft.powershell.security")
-                || raw_stderr.contains("couldnotautoloadmatchingmodule")
-                || raw_stderr.contains("powershellversion")),
-        "expected unisolated powershell.exe to fail module auto-load under poisoned PSModulePath; status={:?}, stderr={}",
-        raw.status,
-        String::from_utf8_lossy(&raw.stderr)
-    );
-    let exe = std::env::current_exe()?;
-    let child = std::process::Command::new(exe)
-        .args([
-            "--exact",
-            "relay_save_succeeds_with_poisoned_pwsh7_psmodulepath",
-        ])
-        .env(STAGE_ENV, "child")
-        .env(DIR_ENV, &relay_dir)
-        .env("PSModulePath", &poisoned)
-        .output()?;
-    let stdout = String::from_utf8_lossy(&child.stdout);
-    let stderr = String::from_utf8_lossy(&child.stderr);
-    assert!(
-        child.status.success() && stdout.contains("1 passed"),
-        "isolated relay save child failed under poisoned PSModulePath:\nstdout: {stdout}\nstderr: {stderr}"
-    );
-    Ok(())
 }
 
 #[cfg(test)]

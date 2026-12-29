@@ -1036,6 +1036,64 @@ export class OrbitCoreBridge
     });
   }
 
+  public hasNativeBinaryBridge(): boolean {
+    return this.coreImpl !== null;
+  }
+
+  public drainStageBatchPage(): Uint8Array | null {
+    if (this.coreImpl === null) {
+      return null;
+    }
+    return this.coreImpl.drainStageBatchPage();
+  }
+
+  public async compileDiagramOvdlBinary(
+    kind: string,
+    source: string,
+    isDark: boolean
+  ): Promise<Uint8Array | null> {
+    if (this.coreImpl === null) {
+      return null;
+    }
+    const metric = 'ffi.compileDiagramOvdlBinary';
+    OrbitPerfProbe.begin(metric);
+    try {
+      return await this.coreImpl.compileDiagramOvdlBinary(kind, source, isDark);
+    } finally {
+      OrbitPerfProbe.end(metric);
+    }
+  }
+
+  public compileMathOvdlBinary(
+    latex: string,
+    displayBlock: boolean,
+    baseFontMilliPt: number,
+    rgba: number
+  ): Uint8Array | null {
+    if (this.coreImpl === null) {
+      return null;
+    }
+    try {
+      return this.coreImpl.compileMathOvdlBinary(latex, displayBlock, baseFontMilliPt, rgba);
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  public highlightUtf8Binary(language: string, initialState: number, code: string): Uint8Array | null {
+    if (this.coreImpl === null) {
+      return null;
+    }
+    return this.coreImpl.highlightUtf8Binary(language, initialState, code);
+  }
+
+  public scanMarkdownBinary(markdown: string, isStreamingTail: boolean): Uint8Array | null {
+    if (this.coreImpl === null) {
+      return null;
+    }
+    return this.coreImpl.scanMarkdownBinary(markdown, isStreamingTail);
+  }
+
   // Terminal
 
   public startTerminal(hostId: string, cwd: string, cols: number, rows: number): void {

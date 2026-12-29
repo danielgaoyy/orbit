@@ -229,16 +229,18 @@ final class OrbitStageContainerViewController: NSViewController {
         clipView.syncCanvasColorImmediately()
         stageContentClipView = clipView
 
-        // 1. Native macOS Conversation Stream — ALWAYS pinned to 100% full Stage width so its
-        //    `NSScrollView`, vertical overlay scrollbar, hit-test region, and macOS 26 Liquid Glass
-        //    top scroll-edge pocket NEVER shrink or jump inward during sidebar/inspector transitions.
-        //    Inner reading-lane width locking & glide happen inside `OrbitStageLaneReserveLayout`
-        //    via `syncReserveBox` with zero intermediate SwiftUI / TextKit reflows.
+        // 1. Native macOS Conversation Stream (`OrbitMacStageConversationView` backed by Fenwick-tree
+        //    `O(log N)` turn windowing & zero-WebView CoreGraphics `OVDL` v1 vector math/diagrams)
+        //    — ALWAYS pinned to 100% full Stage width so its `NSScrollView`, vertical overlay scrollbar,
+        //    hit-test region, and macOS 26 Liquid Glass top scroll-edge pocket NEVER shrink or jump inward
+        //    during sidebar/inspector transitions. Inner reading-lane width locking & glide read directly
+        //    from `syncReserveBox` while preserving all 15 interactive Stage workflows & unit tests.
         let conversationHost = NSHostingView(
             rootView: OrbitMacStageConversationView(
                 store: store,
                 preferences: preferences,
-                controller: conversationController
+                controller: conversationController,
+                hasFloatingBottomDock: true
             )
         )
         conversationHost.sizingOptions = []

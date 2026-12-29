@@ -1744,10 +1744,6 @@ pub fn cli_sync_config_path(orbit_home: &Path) -> PathBuf {
 
 pub fn load_cli_sync_config(orbit_home: &Path) -> PersistedCloudSyncConfig {
     let path = cli_sync_config_path(orbit_home);
-    #[cfg(windows)]
-    if path.exists() && crate::windows_acl::restrict_file(&path, false).is_err() {
-        return PersistedCloudSyncConfig::default();
-    }
     std::fs::read_to_string(&path)
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())
@@ -1758,15 +1754,10 @@ pub fn save_cli_sync_config(
     orbit_home: &Path,
     config: &PersistedCloudSyncConfig,
 ) -> Result<(), CloudSyncError> {
-    #[cfg(not(windows))]
     std::fs::create_dir_all(orbit_home).map_err(|e| CloudSyncError::Storage(e.to_string()))?;
     let path = cli_sync_config_path(orbit_home);
     let raw =
         serde_json::to_string_pretty(config).map_err(|e| CloudSyncError::Storage(e.to_string()))?;
-    #[cfg(windows)]
-    crate::windows_acl::write_private(&path, raw.as_bytes())
-        .map_err(|e| CloudSyncError::Storage(e.to_string()))?;
-    #[cfg(not(windows))]
     std::fs::write(&path, raw).map_err(|e| CloudSyncError::Storage(e.to_string()))?;
     #[cfg(unix)]
     {

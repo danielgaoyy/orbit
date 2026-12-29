@@ -1,8 +1,140 @@
 import AppKit
 import Foundation
 import Observation
+import OrbitAppleCore
+import OrbitAppleDesign
 import OrbitAppleLogic
 import SwiftUI
+
+// MARK: - Piece-Table / Rope TextKit 2 Content Storage (`NSTextContentStorage` + Direct C-ABI `orbit-syntax`)
+
+/// TextKit 2 `NSTextContentStorage` backed by `OrbitPieceTableRope` + incremental Direct C-ABI
+/// `OrbitEngineDirectBridge.highlightLine` UTF-16 syntax coloring (RFC §4.1).
+/// Preserves 100% native AppKit CJK `NSTextInputClient` IME marked-text underlines, VoiceOver,
+/// Undo/Redo stack, Find Bar, and system services while delivering viewport-bounded `O(1)` TextKit 2 layout.
+@MainActor
+final class OrbitRopeTextContentStorage: NSTextContentStorage {
+    private(set) var rope = OrbitPieceTableRope()
+    private var lineEndStates: [UInt32] = []
+    private var lastHighlightedLanguage: OrbitDirectSyntaxLanguage = .plainText
+    var syntaxLanguage: OrbitDirectSyntaxLanguage = .plainText
+    var palette: OrbitPalette = .raycastObsidian
+    var codeFont: NSFont = .monospacedSystemFont(ofSize: 13, weight: .regular)
+
+    func syncRopeWithBackingStorage() {
+        let current = attributedString?.string ?? ""
+        if current.utf16.count != rope.totalUtf16Length || current != rope.fullString {
+            rope.replaceAll(with: current)
+            lineEndStates.removeAll(keepingCapacity: true)
+        }
+        if lastHighlightedLanguage != syntaxLanguage {
+            lastHighlightedLanguage = syntaxLanguage
+            lineEndStates.removeAll(keepingCapacity: true)
+        }
+    }
+
+    /// Applies Direct C-ABI `orbit_syntax_highlight_utf8` attributes across `[startLine ... endLine]`
+    /// inside a proper TextKit 2 `performEditingTransaction`, maintaining per-line lexer state
+    /// checkpoints so viewport-windowed highlighting preserves multi-line comments & raw strings.
+    func highlightLinesDirectCABI(in lineRange: ClosedRange<Int>) {
+        guard syntaxLanguage != .plainText, let storage = textStorage, storage.length > 0 else { return }
+        syncRopeWithBackingStorage()
+        let totalLines = rope.lineCount
+        guard totalLines > 0 else { return }
+        let maxLine = totalLines - 1
+        let lo = min(max(0, lineRange.lowerBound), maxLine)
+        let hi = min(max(lo, lineRange.upperBound), maxLine)
+
+        // Advance lexer checkpoints cleanly up to `lo - 1` if unpopulated so multi-line states are exact.
+        if lineEndStates.count < lo {
+            var state: UInt32 = lineEndStates.last ?? 0
+            for idx in lineEndStates.count..<lo {
+                let slice = rope.lineContent(atZeroBasedLine: idx)
+                let (_, nextState) = OrbitEngineDirectBridge.highlightLine(
+                    slice.text,
+                    language: syntaxLanguage,
+                    initialState: state
+                )
+                lineEndStates.append(nextState)
+                state = nextState
+            }
+        }
+
+        let baseFont = codeFont
+        let boldFont = NSFont.monospacedSystemFont(ofSize: codeFont.pointSize, weight: .semibold)
+        let italicDesc = codeFont.fontDescriptor.withSymbolicTraits(.italic)
+        let italicFont = NSFont(descriptor: italicDesc, size: codeFont.pointSize) ?? codeFont
+        let boldItalicDesc = boldFont.fontDescriptor.withSymbolicTraits(.italic)
+        let boldItalicFont = NSFont(descriptor: boldItalicDesc, size: codeFont.pointSize) ?? boldFont
+        let defaultColor = NSColor(palette.fgPrimary)
+        var lexState: UInt32 = (lo > 0 && lo - 1 < lineEndStates.count) ? lineEndStates[lo - 1] : 0
+
+        performEditingTransaction {
+            storage.beginEditing()
+            for lineIdx in lo...hi {
+                let lineSlice = rope.lineContent(atZeroBasedLine: lineIdx)
+                let lineUtf16Len = lineSlice.text.utf16.count
+                let (tokens, nextState) = OrbitEngineDirectBridge.highlightLine(
+                    lineSlice.text,
+                    language: syntaxLanguage,
+                    initialState: lexState
+                )
+                if lineIdx < lineEndStates.count {
+                    lineEndStates[lineIdx] = nextState
+                } else if lineIdx == lineEndStates.count {
+                    lineEndStates.append(nextState)
+                }
+                lexState = nextState
+
+                guard lineUtf16Len > 0, lineSlice.utf16Start + lineUtf16Len <= storage.length else { continue }
+                let fullLineRange = NSRange(location: lineSlice.utf16Start, length: lineUtf16Len)
+                storage.addAttributes(
+                    [.foregroundColor: defaultColor, .font: baseFont],
+                    range: fullLineRange
+                )
+
+                for tok in tokens where tok.tokenKind != 0 {
+                    let start = lineSlice.utf16Start + tok.utf16Start
+                    let len = min(tok.utf16End - tok.utf16Start, storage.length - start)
+                    guard len > 0 else { continue }
+                    let range = NSRange(location: start, length: len)
+                    let tokFont: NSFont
+                    if tok.isBold && tok.isItalic {
+                        tokFont = boldItalicFont
+                    } else if tok.isBold {
+                        tokFont = boldFont
+                    } else if tok.isItalic {
+                        tokFont = italicFont
+                    } else {
+                        tokFont = baseFont
+                    }
+                    storage.addAttributes(
+                        [.foregroundColor: tokenColor(kind: tok.tokenKind), .font: tokFont],
+                        range: range
+                    )
+                }
+            }
+            storage.endEditing()
+        }
+    }
+
+    private func tokenColor(kind: UInt16) -> NSColor {
+        let isDark = palette.isDark
+        switch kind {
+        case 1: return isDark ? .orbitHex("#C084FC") : .orbitHex("#7C3AED") // Keyword
+        case 2: return isDark ? .orbitHex("#38BDF8") : .orbitHex("#0284C7") // Type
+        case 3: return isDark ? .orbitHex("#60A5FA") : .orbitHex("#2563EB") // Function
+        case 4: return isDark ? .orbitHex("#4ADE80") : .orbitHex("#15803D") // String
+        case 5: return isDark ? .orbitHex("#FB923C") : .orbitHex("#C2410C") // Number
+        case 6: return NSColor(palette.fgMuted)                             // Comment
+        case 8: return isDark ? .orbitHex("#FBBF24") : .orbitHex("#B45309") // Attribute/Macro
+        case 9: return isDark ? .orbitHex("#2DD4BF") : .orbitHex("#0F766E") // Constant
+        case 11: return NSColor(palette.added)                              // DiffAdded
+        case 12: return NSColor(palette.removed)                            // DiffRemoved
+        default: return NSColor(palette.fgPrimary)
+        }
+    }
+}
 
 // MARK: - Internal Document & Isolated Cursor State (Zero Keystroke SwiftUI Bloat)
 
@@ -84,16 +216,13 @@ final class OrbitCodeEditorGutterRulerView: NSRulerView {
     }
 
     override func mouseDown(with event: NSEvent) {
-        guard let tv = editorTextView,
-              let lm = tv.layoutManager,
-              let tc = tv.textContainer else {
+        guard let tv = editorTextView else {
             super.mouseDown(with: event)
             return
         }
         let localPt = convert(event.locationInWindow, from: nil)
-        let relativeY = localPt.y + tv.visibleRect.origin.y - tv.textContainerInset.height
-        let glyphIdx = lm.glyphIndex(for: NSPoint(x: 0, y: max(0, relativeY)), in: tc)
-        let charIdx = lm.characterIndexForGlyph(at: glyphIdx)
+        let relativeY = max(0, localPt.y + tv.visibleRect.origin.y - tv.textContainerInset.height)
+        let charIdx = tv.characterOffsetForVerticalPoint(relativeY)
         let clickedLine = OrbitCodeEditorLogic.oneBasedLine(forUtf16Offset: charIdx, lineStarts: lineStartOffsets)
         if let diags = diagnosticsByLine[clickedLine], !diags.isEmpty {
             onDiagnosticDotClicked?(clickedLine, diags)
@@ -120,16 +249,14 @@ final class OrbitCodeEditorGutterRulerView: NSRulerView {
         sep.setFill()
         NSRect(x: bounds.maxX - 0.5, y: clippedRect.minY, width: 0.5, height: clippedRect.height).fill()
 
-        guard let tv = editorTextView,
-              let lm = tv.layoutManager,
-              let tc = tv.textContainer else { return }
+        guard let tv = editorTextView, let tc = tv.textContainer else { return }
 
         let visibleRect = tv.visibleRect
         let textInsetY = tv.textContainerInset.height
         let containerRect = NSRect(
             x: 0,
             y: max(0, visibleRect.origin.y - textInsetY),
-            width: max(1, tc.containerSize.width),
+            width: max(1, tc.size.width),
             height: visibleRect.height + textInsetY * 2
         )
 
@@ -148,7 +275,6 @@ final class OrbitCodeEditorGutterRulerView: NSRulerView {
         let paragraph = NSMutableParagraphStyle()
         paragraph.alignment = .right
 
-        let glyphRange = lm.glyphRange(forBoundingRect: containerRect, in: tc)
         var lastDrawnLine = 0
 
         let drawRow: (Int, NSRect) -> Void = { lineNum, lineRect in
@@ -208,24 +334,61 @@ final class OrbitCodeEditorGutterRulerView: NSRulerView {
             label.draw(in: labelRect, withAttributes: attrs)
         }
 
-        if glyphRange.length > 0 {
-            lm.enumerateLineFragments(forGlyphRange: glyphRange) { lineRect, _, _, fragmentGlyphRange, _ in
-                let charIdx = lm.characterIndexForGlyph(at: fragmentGlyphRange.location)
-                let lineNum = OrbitCodeEditorLogic.oneBasedLine(forUtf16Offset: charIdx, lineStarts: self.lineStartOffsets)
-                if lineNum != lastDrawnLine {
-                    lastDrawnLine = lineNum
-                    drawRow(lineNum, lineRect)
+        // Query TextKit 2 `textLayoutManager` FIRST — NEVER access `.layoutManager` when TextKit 2
+        // is active, otherwise AppKit permanently downgrades the editor back to TextKit 1!
+        if let tlm = tv.textLayoutManager, let tcm = tlm.textContentManager {
+            tlm.ensureLayout(for: containerRect)
+            let startLoc = tlm.textLayoutFragment(for: CGPoint(x: 0, y: containerRect.minY))?.rangeInElement.location
+                ?? tcm.documentRange.location
+            tlm.enumerateTextLayoutFragments(
+                from: startLoc,
+                options: [.ensuresLayout]
+            ) { fragment in
+                let fragFrame = fragment.layoutFragmentFrame
+                if fragFrame.minY > containerRect.maxY {
+                    return false
+                }
+                let charOffset = tcm.offset(from: tcm.documentRange.location, to: fragment.rangeInElement.location)
+                guard charOffset != NSNotFound else { return true }
+                for lineFrag in fragment.textLineFragments {
+                    let utf16Idx = max(0, charOffset + lineFrag.characterRange.location)
+                    let lineNum = OrbitCodeEditorLogic.oneBasedLine(forUtf16Offset: utf16Idx, lineStarts: self.lineStartOffsets)
+                    let lineBounds = lineFrag.typographicBounds
+                    let rect = NSRect(
+                        x: fragFrame.minX + lineBounds.minX,
+                        y: fragFrame.minY + lineBounds.minY,
+                        width: max(1, lineBounds.width),
+                        height: max(14, lineBounds.height)
+                    )
+                    if lineNum != lastDrawnLine {
+                        lastDrawnLine = lineNum
+                        drawRow(lineNum, rect)
+                    }
+                }
+                return true
+            }
+        } else if let lm = tv.layoutManager {
+            let glyphRange = lm.glyphRange(forBoundingRect: containerRect, in: tc)
+            if glyphRange.length > 0 {
+                lm.enumerateLineFragments(forGlyphRange: glyphRange) { lineRect, _, _, fragmentGlyphRange, _ in
+                    let charIdx = lm.characterIndexForGlyph(at: fragmentGlyphRange.location)
+                    let lineNum = OrbitCodeEditorLogic.oneBasedLine(forUtf16Offset: charIdx, lineStarts: self.lineStartOffsets)
+                    if lineNum != lastDrawnLine {
+                        lastDrawnLine = lineNum
+                        drawRow(lineNum, lineRect)
+                    }
+                }
+            }
+            let extraRect = lm.extraLineFragmentRect
+            if extraRect.height > 0 {
+                let extraLine = max(1, lineStartOffsets.count)
+                if extraLine != lastDrawnLine {
+                    drawRow(extraLine, extraRect)
                 }
             }
         }
 
-        let extraRect = lm.extraLineFragmentRect
-        if extraRect.height > 0 {
-            let extraLine = max(1, lineStartOffsets.count)
-            if extraLine != lastDrawnLine {
-                drawRow(extraLine, extraRect)
-            }
-        } else if lastDrawnLine == 0 {
+        if lastDrawnLine == 0 {
             let defaultHeight = ceil(codeFont.ascender - codeFont.descender + codeFont.leading)
             drawRow(1, NSRect(x: 0, y: 0, width: bounds.width, height: max(16, defaultHeight)))
         }
@@ -269,14 +432,17 @@ final class OrbitCodeEditorTextView: NSTextView {
     }
     var ghostAnchorOffset: Int? = nil
 
+    private(set) var ropeContentStorage: OrbitRopeTextContentStorage?
+
     convenience init() {
-        let storage = NSTextStorage()
-        let lm = NSLayoutManager()
+        let contentStorage = OrbitRopeTextContentStorage()
+        let textLayoutManager = NSTextLayoutManager()
         let tc = NSTextContainer(size: NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude))
         tc.widthTracksTextView = false
-        lm.addTextContainer(tc)
-        storage.addLayoutManager(lm)
+        textLayoutManager.textContainer = tc
+        contentStorage.addTextLayoutManager(textLayoutManager)
         self.init(frame: .zero, textContainer: tc)
+        self.ropeContentStorage = contentStorage
     }
 
     override init(frame frameRect: NSRect, textContainer container: NSTextContainer?) {
@@ -302,9 +468,36 @@ final class OrbitCodeEditorTextView: NSTextView {
         onUnmarkText?()
     }
 
+    func characterOffsetForVerticalPoint(_ containerY: CGFloat) -> Int {
+        if let tlm = textLayoutManager, let tcm = tlm.textContentManager {
+            if let frag = tlm.textLayoutFragment(for: CGPoint(x: 0, y: max(0, containerY))) {
+                return max(0, tcm.offset(from: tcm.documentRange.location, to: frag.rangeInElement.location))
+            }
+            return 0
+        }
+        guard let lm = layoutManager, let tc = textContainer else { return 0 }
+        let glyphIdx = lm.glyphIndex(for: NSPoint(x: 0, y: max(0, containerY)), in: tc)
+        return lm.characterIndexForGlyph(at: glyphIdx)
+    }
+
+    private func textKit2BoundingRect(forUtf16Range range: NSRange) -> NSRect? {
+        guard let tlm = textLayoutManager, let tcm = tlm.textContentManager else { return nil }
+        let docStart = tcm.documentRange.location
+        guard let startLoc = tcm.location(docStart, offsetBy: range.location),
+              let endLoc = tcm.location(startLoc, offsetBy: max(0, range.length)),
+              let textRange = NSTextRange(location: startLoc, end: endLoc) else {
+            return nil
+        }
+        var unionRect = NSRect.null
+        tlm.enumerateTextSegments(in: textRange, type: .standard, options: [.rangeNotRequired]) { _, segFrame, _, _ in
+            unionRect = unionRect.isNull ? segFrame : unionRect.union(segFrame)
+            return true
+        }
+        return unionRect.isNull ? nil : unionRect
+    }
+
     override func drawBackground(in rect: NSRect) {
         super.drawBackground(in: rect)
-        guard let lm = layoutManager, let tc = textContainer else { return }
 
         if let focus = focusLineRange {
             let totalLen = textStorage?.length ?? (string as NSString).length
@@ -313,11 +506,15 @@ final class OrbitCodeEditorTextView: NSTextView {
                 ? max(startOff, lineStartOffsets[focus.upperBound] - 1)
                 : totalLen
             let safeRange = NSRange(location: min(startOff, totalLen), length: max(0, min(endOff, totalLen) - min(startOff, totalLen)))
-            let glyphRange = lm.glyphRange(forCharacterRange: safeRange, actualCharacterRange: nil)
-            var bandRect = lm.boundingRect(forGlyphRange: glyphRange, in: tc)
-            if bandRect.height <= 0 {
-                bandRect = lm.extraLineFragmentRect
-            }
+            let bandRect: NSRect = {
+                if let tk2Rect = textKit2BoundingRect(forUtf16Range: safeRange) {
+                    return tk2Rect
+                }
+                guard textLayoutManager == nil, let lm = layoutManager, let tc = textContainer else { return .zero }
+                let glyphRange = lm.glyphRange(forCharacterRange: safeRange, actualCharacterRange: nil)
+                let r = lm.boundingRect(forGlyphRange: glyphRange, in: tc)
+                return r.height > 0 ? r : lm.extraLineFragmentRect
+            }()
             if bandRect.height > 0 {
                 let fillRect = NSRect(
                     x: rect.minX,
@@ -332,7 +529,13 @@ final class OrbitCodeEditorTextView: NSTextView {
         }
 
         if isEditable && selectedRange().length == 0 {
-            let caretLineRect = lineRectForCaret(lm: lm, tc: tc)
+            let caretLineRect: NSRect = {
+                if let tk2Caret = textKit2BoundingRect(forUtf16Range: NSRange(location: selectedRange().location, length: 0)) {
+                    return tk2Caret
+                }
+                guard textLayoutManager == nil, let lm = layoutManager, let tc = textContainer else { return .zero }
+                return lineRectForCaret(lm: lm, tc: tc)
+            }()
             if caretLineRect.height > 0 {
                 let fillRect = NSRect(
                     x: rect.minX,
@@ -379,10 +582,20 @@ final class OrbitCodeEditorTextView: NSTextView {
               selectedRange().length == 0,
               let anchor = ghostAnchorOffset,
               selectedRange().location == anchor,
-              let lm = layoutManager,
               let tc = textContainer else { return }
 
-        let caretOrigin = caretDrawPoint(at: anchor, lm: lm, tc: tc)
+        let caretOrigin: NSPoint = {
+            if let tk2Caret = textKit2BoundingRect(forUtf16Range: NSRange(location: anchor, length: 0)) {
+                return NSPoint(
+                    x: tk2Caret.maxX + textContainerInset.width,
+                    y: tk2Caret.minY + textContainerInset.height
+                )
+            }
+            guard textLayoutManager == nil, let lm = layoutManager else {
+                return NSPoint(x: textContainerInset.width + tc.lineFragmentPadding, y: textContainerInset.height)
+            }
+            return caretDrawPoint(at: anchor, lm: lm, tc: tc)
+        }()
         let baseFont = font ?? .monospacedSystemFont(ofSize: 13, weight: .regular)
         let italicDescriptor = baseFont.fontDescriptor.withSymbolicTraits(.italic)
         let ghostFont = NSFont(descriptor: italicDescriptor, size: baseFont.pointSize) ?? baseFont
@@ -451,15 +664,28 @@ final class OrbitCodeEditorTextView: NSTextView {
     }
 
     private func lineAndColumn(forWindowPoint windowPoint: NSPoint) -> (line: Int, column: Int)? {
-        guard let lm = layoutManager, let tc = textContainer else { return nil }
         let viewPt = convert(windowPoint, from: nil)
         let containerPt = NSPoint(
             x: max(0, viewPt.x - textContainerInset.width),
             y: max(0, viewPt.y - textContainerInset.height)
         )
+        let totalLen = textStorage?.length ?? (string as NSString).length
+        if let tlm = textLayoutManager, let tcm = tlm.textContentManager {
+            let pt = CGPoint(x: containerPt.x, y: containerPt.y)
+            if let frag = tlm.textLayoutFragment(for: pt) {
+                let fragOffset = max(0, tcm.offset(from: tcm.documentRange.location, to: frag.rangeInElement.location))
+                let localPt = CGPoint(x: pt.x - frag.layoutFragmentFrame.minX, y: pt.y - frag.layoutFragmentFrame.minY)
+                for lineFrag in frag.textLineFragments where lineFrag.typographicBounds.insetBy(dx: -4000, dy: -2).contains(localPt) {
+                    let charIdx = fragOffset + lineFrag.characterIndex(for: localPt)
+                    return OrbitCodeEditorLogic.lineAndColumn(utf16Offset: charIdx, lineStarts: lineStartOffsets, textLength: totalLen)
+                }
+                return OrbitCodeEditorLogic.lineAndColumn(utf16Offset: fragOffset, lineStarts: lineStartOffsets, textLength: totalLen)
+            }
+            return nil
+        }
+        guard let lm = layoutManager, let tc = textContainer else { return nil }
         let glyphIdx = lm.glyphIndex(for: containerPt, in: tc)
         let charIdx = lm.characterIndexForGlyph(at: glyphIdx)
-        let totalLen = textStorage?.length ?? (string as NSString).length
         return OrbitCodeEditorLogic.lineAndColumn(utf16Offset: charIdx, lineStarts: lineStartOffsets, textLength: totalLen)
     }
 

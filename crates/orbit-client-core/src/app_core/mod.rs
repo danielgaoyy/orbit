@@ -104,7 +104,8 @@ use crate::desktop_ops::{
     StagedAttachmentInfo, bootstrap_ssh_host_and_pair, discover_local_daemon_pairing_uri,
     discover_local_daemon_pairing_uri_checked, extract_ws_port, normalize_relay_input,
     provision_ssh_tunnel_relay_with_home, read_local_daemon_identity,
-    read_local_daemon_pairing_offer_readonly, read_local_daemon_pairing_secret_in,
+    read_local_daemon_identity_in, read_local_daemon_pairing_offer_readonly,
+    read_local_daemon_pairing_offer_readonly_in, read_local_daemon_pairing_secret_in,
     read_local_daemon_port, read_local_daemon_relay_url, resolve_orbit_home_dir,
     stage_local_attachment,
 };
@@ -693,6 +694,7 @@ pub struct OrbitAppCore {
     usage_insights_cache: UsageInsightsCache,
     local_bootstrap_status: Arc<RwLock<LocalBootstrapStatusView>>,
     local_bootstrap_in_flight: Arc<AtomicBool>,
+    local_orbit_home: Option<std::path::PathBuf>,
     configured_worker_threads: usize,
     /// Handle to the owned Tokio runtime (cheaply cloneable, safe to use from any thread).
     runtime: tokio::runtime::Handle,
@@ -827,6 +829,9 @@ pub struct OrbitCoreOpenOptions {
     /// Optional callback invoked once on each Tokio worker thread startup (e.g., to configure
     /// platform thread QoS in FFI bridges while keeping `orbit-client-core` free of `unsafe`).
     pub on_worker_thread_start: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Optional explicit `$ORBIT_HOME` directory for local daemon discovery and OS IPC dialing
+    /// (avoids mutating process-wide environment variables in custom-home launches and tests).
+    pub local_orbit_home: Option<std::path::PathBuf>,
 }
 
 impl std::fmt::Debug for OrbitCoreOpenOptions {
@@ -845,6 +850,7 @@ impl std::fmt::Debug for OrbitCoreOpenOptions {
                 "has_on_worker_thread_start",
                 &self.on_worker_thread_start.is_some(),
             )
+            .field("local_orbit_home", &self.local_orbit_home)
             .finish()
     }
 }
@@ -866,6 +872,7 @@ impl OrbitCoreOpenOptions {
             backup_seed_from,
             worker_threads: Some(default_desktop_worker_threads()),
             on_worker_thread_start: None,
+            local_orbit_home: None,
         }
     }
 }
@@ -929,6 +936,7 @@ impl OrbitAppCore {
         let auto_discover_local_daemon = opts.auto_discover_local_daemon;
         let worker_threads = opts.worker_threads.unwrap_or(2).clamp(1, 8);
         let on_worker_thread_start = opts.on_worker_thread_start;
+        let local_orbit_home = opts.local_orbit_home;
 
         let open_inner = move || {
             let store = Arc::new(OrbitStore::open_with_options(&path_buf, store_opts)?);
@@ -948,6 +956,7 @@ impl OrbitAppCore {
                 cache_dir,
                 worker_threads,
                 on_worker_thread_start,
+                local_orbit_home,
             )
         };
         #[cfg(any(target_os = "ios", target_os = "android", target_env = "ohos"))]
@@ -990,7 +999,27 @@ impl OrbitAppCore {
         auto_discover_local_daemon: bool,
     ) -> Result<Arc<Self>, ClientCoreError> {
         let store = Arc::new(OrbitStore::open_in_memory()?);
-        Self::from_store(store, auto_discover_local_daemon, true, None, 2, None)
+        Self::from_store(store, auto_discover_local_daemon, true, None, 2, None, None)
+    }
+
+    pub(crate) fn effective_local_orbit_home(&self) -> Option<std::path::PathBuf> {
+        self.local_orbit_home
+            .clone()
+            .or_else(resolve_orbit_home_dir)
+    }
+
+    pub(crate) fn effective_local_daemon_identity(&self) -> Option<(String, String)> {
+        match self.local_orbit_home.as_deref() {
+            Some(dir) => read_local_daemon_identity_in(dir),
+            None => read_local_daemon_identity(),
+        }
+    }
+
+    pub(crate) fn effective_local_daemon_offer(&self) -> Option<orbit_crypto::PairingOffer> {
+        match self.local_orbit_home.as_deref() {
+            Some(dir) => read_local_daemon_pairing_offer_readonly_in(dir),
+            None => read_local_daemon_pairing_offer_readonly(),
+        }
     }
 
     fn from_store(
@@ -1000,6 +1029,7 @@ impl OrbitAppCore {
         media_cache_dir: Option<std::path::PathBuf>,
         worker_threads: usize,
         on_worker_thread_start: Option<Arc<dyn Fn() + Send + Sync>>,
+        local_orbit_home: Option<std::path::PathBuf>,
     ) -> Result<Arc<Self>, ClientCoreError> {
         let worker_threads = worker_threads.clamp(1, 8);
         let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
@@ -1027,7 +1057,10 @@ impl OrbitAppCore {
             }
         }
 
-        let local_identity = read_local_daemon_identity();
+        let local_identity = match local_orbit_home.as_deref() {
+            Some(dir) => read_local_daemon_identity_in(dir),
+            None => read_local_daemon_identity(),
+        };
 
         let mut initial_hosts = HashMap::new();
         if let Ok(saved) = store.list_client_hosts() {
@@ -1112,9 +1145,13 @@ impl OrbitAppCore {
             .flatten()
             .is_some_and(|v| matches!(v.trim(), "1" | "true"));
 
+        let maybe_local_offer = match local_orbit_home.as_deref() {
+            Some(dir) => read_local_daemon_pairing_offer_readonly_in(dir),
+            None => read_local_daemon_pairing_offer_readonly(),
+        };
         if auto_discover_local_daemon
             && !local_host_opted_out
-            && let Some(offer) = read_local_daemon_pairing_offer_readonly()
+            && let Some(offer) = maybe_local_offer
         {
             let local_port = extract_ws_port(&offer.direct_endpoints).unwrap_or(6868);
             let offer_label = offer.normalized_label();
@@ -1316,6 +1353,7 @@ impl OrbitAppCore {
                 opted_out: local_host_opted_out,
             })),
             local_bootstrap_in_flight: Arc::new(AtomicBool::new(false)),
+            local_orbit_home,
             configured_worker_threads: worker_threads,
         });
         {
@@ -1670,7 +1708,6 @@ impl OrbitAppCore {
         let is_desktop = cfg!(any(
             target_os = "macos",
             all(target_os = "linux", not(target_env = "ohos")),
-            target_os = "windows"
         ));
         let is_ios_simulator =
             cfg!(target_os = "ios") && std::env::var_os("SIMULATOR_HOST_HOME").is_some();
@@ -1709,14 +1746,14 @@ impl OrbitAppCore {
             if let Err(err) = daemon_res {
                 // Even if `orbit` binary wasn't found, a manually started daemon might already
                 // have persisted its credentials on disk. Check read-only before failing.
-                if read_local_daemon_pairing_offer_readonly().is_none() {
+                if core.effective_local_daemon_offer().is_none() {
                     tracing::warn!(error = %err, "Local daemon auto-bootstrap failed");
                     core.set_local_bootstrap_status("failed", Some(err));
                     return;
                 }
             }
 
-            let offer = match read_local_daemon_pairing_offer_readonly() {
+            let offer = match core.effective_local_daemon_offer() {
                 Some(offer) => offer,
                 None => match tokio::task::spawn_blocking(discover_local_daemon_pairing_uri_checked)
                     .await
@@ -2987,9 +3024,11 @@ impl OrbitAppCore {
         let offer = PairingOffer::from_qr_uri(pairing_uri)?;
         let detected_port = extract_ws_port(&offer.direct_endpoints);
         let is_local_daemon = ssh_info.is_none()
-            && read_local_daemon_identity().is_some_and(|(id, pubkey)| {
-                id == offer.host_id && pubkey == offer.daemon_pubkey_b64
-            });
+            && self
+                .effective_local_daemon_identity()
+                .is_some_and(|(id, pubkey)| {
+                    id == offer.host_id && pubkey == offer.daemon_pubkey_b64
+                });
         let (card, stored) = {
             let mut guard = self
                 .hosts

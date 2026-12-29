@@ -8,23 +8,23 @@ use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::ops::Deref;
-#[cfg(feature = "app-core")]
+#[cfg(feature = "syntect-highlight")]
 use std::sync::RwLock;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "app-core")]
+#[cfg(feature = "syntect-highlight")]
 use syntect::highlighting::{
     FontStyle, HighlightIterator, HighlightState, Highlighter, Style, Theme, ThemeSet,
 };
-#[cfg(feature = "app-core")]
+#[cfg(feature = "syntect-highlight")]
 use syntect::parsing::{ParseState, ScopeStack, SyntaxSet};
 
 mod diff;
 mod streaming;
 mod terminal;
-#[cfg(all(test, feature = "app-core"))]
+#[cfg(all(test, feature = "syntect-highlight"))]
 mod tests;
 
 pub use diff::*;
@@ -371,13 +371,13 @@ pub enum RichBlockView {
     HorizontalRule,
 }
 
-#[cfg(feature = "app-core")]
+#[cfg(feature = "syntect-highlight")]
 fn syntax_set_slot() -> &'static RwLock<Option<Arc<SyntaxSet>>> {
     static PS: OnceLock<RwLock<Option<Arc<SyntaxSet>>>> = OnceLock::new();
     PS.get_or_init(|| RwLock::new(None))
 }
 
-#[cfg(feature = "app-core")]
+#[cfg(feature = "syntect-highlight")]
 fn syntax_set_arc() -> Arc<SyntaxSet> {
     if let Ok(guard) = syntax_set_slot().read()
         && let Some(existing) = guard.as_ref()
@@ -398,7 +398,7 @@ fn syntax_set_arc() -> Arc<SyntaxSet> {
 /// Releases the lazily-loaded `syntect` `SyntaxSet` and all compiled `fancy-regex` grammar
 /// engines so idle / memory-pressured clients can return 40–90 MiB to the OS and re-load on demand.
 /// Returns `true` if a loaded `SyntaxSet` was evicted.
-#[cfg(feature = "app-core")]
+#[cfg(feature = "syntect-highlight")]
 pub fn clear_syntax_set_cache() -> bool {
     let evicted = if let Ok(mut guard) = syntax_set_slot().write() {
         guard.take()
@@ -418,18 +418,18 @@ pub fn clear_syntax_set_cache() -> bool {
     evicted.is_some()
 }
 
-#[cfg(not(feature = "app-core"))]
+#[cfg(not(feature = "syntect-highlight"))]
 pub fn clear_syntax_set_cache() -> bool {
     false
 }
 
-#[cfg(feature = "app-core")]
+#[cfg(feature = "syntect-highlight")]
 fn bundled_theme_set() -> &'static ThemeSet {
     static TS: OnceLock<ThemeSet> = OnceLock::new();
     TS.get_or_init(ThemeSet::load_defaults)
 }
 
-#[cfg(feature = "app-core")]
+#[cfg(feature = "syntect-highlight")]
 fn default_dark_theme() -> Option<&'static Theme> {
     let ts = bundled_theme_set();
     ts.themes
@@ -437,7 +437,7 @@ fn default_dark_theme() -> Option<&'static Theme> {
         .or_else(|| ts.themes.values().next())
 }
 
-#[cfg(feature = "app-core")]
+#[cfg(feature = "syntect-highlight")]
 fn default_light_theme() -> Option<&'static Theme> {
     let ts = bundled_theme_set();
     ts.themes
@@ -447,7 +447,7 @@ fn default_light_theme() -> Option<&'static Theme> {
 }
 
 /// Resolve the bundled `syntect` theme for the given appearance mode.
-#[cfg(feature = "app-core")]
+#[cfg(feature = "syntect-highlight")]
 pub fn syntax_theme(kind: SyntaxThemeKind) -> Option<&'static Theme> {
     match kind {
         SyntaxThemeKind::Dark => default_dark_theme(),
@@ -1343,7 +1343,7 @@ fn plain_line_tokens(trimmed_line: &str) -> Vec<HighlightedTokenView> {
     }]
 }
 
-#[cfg(feature = "app-core")]
+#[cfg(feature = "syntect-highlight")]
 fn resolve_syntax_for_lang<'a>(
     ps: &'a SyntaxSet,
     lang_token: &str,
@@ -1361,13 +1361,13 @@ fn resolve_syntax_for_lang<'a>(
     }
 }
 
-#[cfg(feature = "app-core")]
+#[cfg(feature = "syntect-highlight")]
 type DualThemeStyleKey = ((u8, u8, u8), (u8, u8, u8), bool, bool);
 
 /// Stream-merge dual-theme `syntect` token iterators into coalesced [`HighlightedTokenView`] spans
 /// with zero intermediate `Vec<(Style, &str)>` allocations. Compares `(dark_rgb, light_rgb, bold, italic)`
 /// tuples BEFORE formatting hex strings so adjacent identical-style runs perform zero hex allocations.
-#[cfg(feature = "app-core")]
+#[cfg(feature = "syntect-highlight")]
 fn merge_dual_theme_iters<'a>(
     mut dark_iter: impl Iterator<Item = (Style, &'a str)>,
     mut light_iter: impl Iterator<Item = (Style, &'a str)>,
@@ -1445,7 +1445,7 @@ fn merge_dual_theme_iters<'a>(
 }
 
 /// Shared single-grammar, dual-theme (`base16-ocean.dark` + `InspiredGitHub`) `syntect` line highlighter.
-#[cfg(feature = "app-core")]
+#[cfg(feature = "syntect-highlight")]
 struct DualThemeLineHighlighter<'a> {
     ps: Arc<SyntaxSet>,
     parse_state: ParseState,
@@ -1455,7 +1455,7 @@ struct DualThemeLineHighlighter<'a> {
     light_state: HighlightState,
 }
 
-#[cfg(feature = "app-core")]
+#[cfg(feature = "syntect-highlight")]
 impl<'a> DualThemeLineHighlighter<'a> {
     fn new(lang_token: &str) -> Option<Self> {
         let (dark_theme, light_theme) = default_dark_theme().zip(default_light_theme())?;
@@ -1489,10 +1489,10 @@ impl<'a> DualThemeLineHighlighter<'a> {
     }
 }
 
-#[cfg(not(feature = "app-core"))]
+#[cfg(not(feature = "syntect-highlight"))]
 struct DualThemeLineHighlighter<'a>(std::marker::PhantomData<&'a ()>);
 
-#[cfg(not(feature = "app-core"))]
+#[cfg(not(feature = "syntect-highlight"))]
 impl<'a> DualThemeLineHighlighter<'a> {
     fn new(_lang_token: &str) -> Option<Self> {
         None
@@ -2787,7 +2787,7 @@ fn parse_html_media_tag_with_context(
     Some((src, alt, kind))
 }
 
-#[cfg(all(test, not(feature = "app-core")))]
+#[cfg(all(test, not(feature = "syntect-highlight")))]
 mod no_app_core_tests {
     use super::*;
 

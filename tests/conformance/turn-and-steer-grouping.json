@@ -1,0 +1,4422 @@
+[
+  {
+    "id": "steer_dispatched_mid_turn",
+    "description": "Confirmed Dispatched steer binds into running turn_1 while preserving both outline anchors",
+    "events": [
+      {
+        "seq": 1,
+        "epoch": 1,
+        "agent_id": "ag_1",
+        "turn_id": "turn_1",
+        "timestamp": "2026-02-02T02:40:01Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "m_1",
+          "text": "Refactor IPC"
+        }
+      },
+      {
+        "seq": 2,
+        "epoch": 1,
+        "agent_id": "ag_1",
+        "turn_id": "turn_1",
+        "timestamp": "2026-02-02T02:40:02Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "c_1",
+          "status": "completed",
+          "detail": {
+            "kind": "file_read",
+            "path": "src/lib.rs",
+            "start_line": 1,
+            "end_line": 50
+          }
+        }
+      },
+      {
+        "seq": 3,
+        "epoch": 1,
+        "agent_id": "ag_1",
+        "turn_id": null,
+        "timestamp": "2026-02-02T02:40:03Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "m_steer",
+          "text": "Also enforce 0600 permissions"
+        }
+      },
+      {
+        "seq": 4,
+        "epoch": 1,
+        "agent_id": "ag_1",
+        "turn_id": "turn_1",
+        "timestamp": "2026-02-02T02:40:03Z",
+        "payload": {
+          "type": "agent_message_delivery_updated",
+          "message_id": "m_steer",
+          "status": "dispatched",
+          "delivery_turn_id": "turn_1",
+          "timestamp_ms": 1770000003000
+        }
+      },
+      {
+        "seq": 5,
+        "epoch": 1,
+        "agent_id": "ag_1",
+        "turn_id": "turn_1",
+        "timestamp": "2026-02-02T02:40:04Z",
+        "payload": {
+          "type": "assistant_message",
+          "item_id": "a_1",
+          "text": "Done with 0600 atomic rename.",
+          "streaming": false
+        }
+      }
+    ],
+    "expected": {
+      "ordered_event_indices": [
+        0,
+        1,
+        2,
+        4
+      ],
+      "turns": [
+        {
+          "first_seq": 1,
+          "last_seq": 5,
+          "start_event_idx": 0,
+          "event_count": 4,
+          "flags": 1
+        }
+      ],
+      "step_groups": [
+        {
+          "first_seq": 2,
+          "last_seq": 2,
+          "turn_index": 0,
+          "start_offset_in_turn": 1,
+          "event_count": 1,
+          "tool_count": 1,
+          "failed_count": 0,
+          "running_count": 0,
+          "reserved": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "outline_prompts": [
+        {
+          "seq": 1,
+          "preview": "Refactor IPC"
+        },
+        {
+          "seq": 3,
+          "preview": "Also enforce 0600 permissions"
+        }
+      ]
+    }
+  },
+  {
+    "id": "turn_case_02",
+    "description": "steer_confirmed=false, has_failure=true, streaming=false, tools=3",
+    "events": [
+      {
+        "seq": 1,
+        "epoch": 1,
+        "agent_id": "ag_2",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:01Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_a",
+          "text": "Execute task #2"
+        }
+      },
+      {
+        "seq": 2,
+        "epoch": 1,
+        "agent_id": "ag_2",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:02Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_0",
+          "status": "failed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 0",
+            "cwd": null,
+            "exit_code": 1,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 3,
+        "epoch": 1,
+        "agent_id": "ag_2",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:03Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_1",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 1",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 4,
+        "epoch": 1,
+        "agent_id": "ag_2",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:04Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_2",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 2",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 5,
+        "epoch": 1,
+        "agent_id": "ag_2",
+        "turn_id": "t_b",
+        "timestamp": "2026-02-02T02:40:05Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_b",
+          "text": "Follow-up #2"
+        }
+      },
+      {
+        "seq": 6,
+        "epoch": 1,
+        "agent_id": "ag_2",
+        "turn_id": "t_b",
+        "timestamp": "2026-02-02T02:40:06Z",
+        "payload": {
+          "type": "assistant_message",
+          "item_id": "ans",
+          "text": "Completed case #2",
+          "streaming": false
+        }
+      }
+    ],
+    "expected": {
+      "ordered_event_indices": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5
+      ],
+      "turns": [
+        {
+          "first_seq": 1,
+          "last_seq": 4,
+          "start_event_idx": 0,
+          "event_count": 4,
+          "flags": 0
+        },
+        {
+          "first_seq": 5,
+          "last_seq": 6,
+          "start_event_idx": 4,
+          "event_count": 2,
+          "flags": 0
+        }
+      ],
+      "step_groups": [
+        {
+          "first_seq": 2,
+          "last_seq": 4,
+          "turn_index": 0,
+          "start_offset_in_turn": 1,
+          "event_count": 3,
+          "tool_count": 3,
+          "failed_count": 1,
+          "running_count": 0,
+          "reserved": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "outline_prompts": [
+        {
+          "seq": 1,
+          "preview": "Execute task #2"
+        },
+        {
+          "seq": 5,
+          "preview": "Follow-up #2"
+        }
+      ]
+    }
+  },
+  {
+    "id": "turn_case_03",
+    "description": "steer_confirmed=true, has_failure=false, streaming=false, tools=4",
+    "events": [
+      {
+        "seq": 1,
+        "epoch": 1,
+        "agent_id": "ag_3",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:01Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_a",
+          "text": "Execute task #3"
+        }
+      },
+      {
+        "seq": 2,
+        "epoch": 1,
+        "agent_id": "ag_3",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:02Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_0",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 0",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 3,
+        "epoch": 1,
+        "agent_id": "ag_3",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:03Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_1",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 1",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 4,
+        "epoch": 1,
+        "agent_id": "ag_3",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:04Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_2",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 2",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 5,
+        "epoch": 1,
+        "agent_id": "ag_3",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:05Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_3",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 3",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 6,
+        "epoch": 1,
+        "agent_id": "ag_3",
+        "turn_id": null,
+        "timestamp": "2026-02-02T02:40:06Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_b",
+          "text": "Follow-up #3"
+        }
+      },
+      {
+        "seq": 7,
+        "epoch": 1,
+        "agent_id": "ag_3",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:07Z",
+        "payload": {
+          "type": "agent_message_delivery_updated",
+          "message_id": "p_b",
+          "status": "settled",
+          "delivery_turn_id": "t_a",
+          "timestamp_ms": 1770000100000
+        }
+      },
+      {
+        "seq": 8,
+        "epoch": 1,
+        "agent_id": "ag_3",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:08Z",
+        "payload": {
+          "type": "assistant_message",
+          "item_id": "ans",
+          "text": "Completed case #3",
+          "streaming": false
+        }
+      }
+    ],
+    "expected": {
+      "ordered_event_indices": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        7
+      ],
+      "turns": [
+        {
+          "first_seq": 1,
+          "last_seq": 8,
+          "start_event_idx": 0,
+          "event_count": 7,
+          "flags": 1
+        }
+      ],
+      "step_groups": [
+        {
+          "first_seq": 2,
+          "last_seq": 5,
+          "turn_index": 0,
+          "start_offset_in_turn": 1,
+          "event_count": 4,
+          "tool_count": 4,
+          "failed_count": 0,
+          "running_count": 0,
+          "reserved": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "outline_prompts": [
+        {
+          "seq": 1,
+          "preview": "Execute task #3"
+        },
+        {
+          "seq": 6,
+          "preview": "Follow-up #3"
+        }
+      ]
+    }
+  },
+  {
+    "id": "turn_case_04",
+    "description": "steer_confirmed=false, has_failure=true, streaming=false, tools=1",
+    "events": [
+      {
+        "seq": 1,
+        "epoch": 1,
+        "agent_id": "ag_4",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:01Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_a",
+          "text": "Execute task #4"
+        }
+      },
+      {
+        "seq": 2,
+        "epoch": 1,
+        "agent_id": "ag_4",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:02Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_0",
+          "status": "failed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 0",
+            "cwd": null,
+            "exit_code": 1,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 3,
+        "epoch": 1,
+        "agent_id": "ag_4",
+        "turn_id": "t_b",
+        "timestamp": "2026-02-02T02:40:03Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_b",
+          "text": "Follow-up #4"
+        }
+      },
+      {
+        "seq": 4,
+        "epoch": 1,
+        "agent_id": "ag_4",
+        "turn_id": "t_b",
+        "timestamp": "2026-02-02T02:40:04Z",
+        "payload": {
+          "type": "assistant_message",
+          "item_id": "ans",
+          "text": "Completed case #4",
+          "streaming": false
+        }
+      }
+    ],
+    "expected": {
+      "ordered_event_indices": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "turns": [
+        {
+          "first_seq": 1,
+          "last_seq": 2,
+          "start_event_idx": 0,
+          "event_count": 2,
+          "flags": 0
+        },
+        {
+          "first_seq": 3,
+          "last_seq": 4,
+          "start_event_idx": 2,
+          "event_count": 2,
+          "flags": 0
+        }
+      ],
+      "step_groups": [
+        {
+          "first_seq": 2,
+          "last_seq": 2,
+          "turn_index": 0,
+          "start_offset_in_turn": 1,
+          "event_count": 1,
+          "tool_count": 1,
+          "failed_count": 1,
+          "running_count": 0,
+          "reserved": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "outline_prompts": [
+        {
+          "seq": 1,
+          "preview": "Execute task #4"
+        },
+        {
+          "seq": 3,
+          "preview": "Follow-up #4"
+        }
+      ]
+    }
+  },
+  {
+    "id": "turn_case_05",
+    "description": "steer_confirmed=false, has_failure=false, streaming=true, tools=2",
+    "events": [
+      {
+        "seq": 1,
+        "epoch": 1,
+        "agent_id": "ag_5",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:01Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_a",
+          "text": "Execute task #5"
+        }
+      },
+      {
+        "seq": 2,
+        "epoch": 1,
+        "agent_id": "ag_5",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:02Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_0",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 0",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 3,
+        "epoch": 1,
+        "agent_id": "ag_5",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:03Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_1",
+          "status": "running",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 1",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 4,
+        "epoch": 1,
+        "agent_id": "ag_5",
+        "turn_id": "t_b",
+        "timestamp": "2026-02-02T02:40:04Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_b",
+          "text": "Follow-up #5"
+        }
+      },
+      {
+        "seq": 5,
+        "epoch": 1,
+        "agent_id": "ag_5",
+        "turn_id": "t_b",
+        "timestamp": "2026-02-02T02:40:05Z",
+        "payload": {
+          "type": "assistant_message",
+          "item_id": "ans",
+          "text": "Completed case #5",
+          "streaming": true
+        }
+      }
+    ],
+    "expected": {
+      "ordered_event_indices": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "turns": [
+        {
+          "first_seq": 1,
+          "last_seq": 3,
+          "start_event_idx": 0,
+          "event_count": 3,
+          "flags": 0
+        },
+        {
+          "first_seq": 4,
+          "last_seq": 5,
+          "start_event_idx": 3,
+          "event_count": 2,
+          "flags": 2
+        }
+      ],
+      "step_groups": [
+        {
+          "first_seq": 2,
+          "last_seq": 3,
+          "turn_index": 0,
+          "start_offset_in_turn": 1,
+          "event_count": 2,
+          "tool_count": 2,
+          "failed_count": 0,
+          "running_count": 1,
+          "reserved": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "outline_prompts": [
+        {
+          "seq": 1,
+          "preview": "Execute task #5"
+        },
+        {
+          "seq": 4,
+          "preview": "Follow-up #5"
+        }
+      ]
+    }
+  },
+  {
+    "id": "turn_case_06",
+    "description": "steer_confirmed=true, has_failure=true, streaming=false, tools=3",
+    "events": [
+      {
+        "seq": 1,
+        "epoch": 1,
+        "agent_id": "ag_6",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:01Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_a",
+          "text": "Execute task #6"
+        }
+      },
+      {
+        "seq": 2,
+        "epoch": 1,
+        "agent_id": "ag_6",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:02Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_0",
+          "status": "failed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 0",
+            "cwd": null,
+            "exit_code": 1,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 3,
+        "epoch": 1,
+        "agent_id": "ag_6",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:03Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_1",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 1",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 4,
+        "epoch": 1,
+        "agent_id": "ag_6",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:04Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_2",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 2",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 5,
+        "epoch": 1,
+        "agent_id": "ag_6",
+        "turn_id": null,
+        "timestamp": "2026-02-02T02:40:05Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_b",
+          "text": "Follow-up #6"
+        }
+      },
+      {
+        "seq": 6,
+        "epoch": 1,
+        "agent_id": "ag_6",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:06Z",
+        "payload": {
+          "type": "agent_message_delivery_updated",
+          "message_id": "p_b",
+          "status": "settled",
+          "delivery_turn_id": "t_a",
+          "timestamp_ms": 1770000100000
+        }
+      },
+      {
+        "seq": 7,
+        "epoch": 1,
+        "agent_id": "ag_6",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:07Z",
+        "payload": {
+          "type": "assistant_message",
+          "item_id": "ans",
+          "text": "Completed case #6",
+          "streaming": false
+        }
+      }
+    ],
+    "expected": {
+      "ordered_event_indices": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        6
+      ],
+      "turns": [
+        {
+          "first_seq": 1,
+          "last_seq": 7,
+          "start_event_idx": 0,
+          "event_count": 6,
+          "flags": 1
+        }
+      ],
+      "step_groups": [
+        {
+          "first_seq": 2,
+          "last_seq": 4,
+          "turn_index": 0,
+          "start_offset_in_turn": 1,
+          "event_count": 3,
+          "tool_count": 3,
+          "failed_count": 1,
+          "running_count": 0,
+          "reserved": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "outline_prompts": [
+        {
+          "seq": 1,
+          "preview": "Execute task #6"
+        },
+        {
+          "seq": 5,
+          "preview": "Follow-up #6"
+        }
+      ]
+    }
+  },
+  {
+    "id": "turn_case_07",
+    "description": "steer_confirmed=false, has_failure=false, streaming=false, tools=4",
+    "events": [
+      {
+        "seq": 1,
+        "epoch": 1,
+        "agent_id": "ag_7",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:01Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_a",
+          "text": "/compact preserve ABI decisions"
+        }
+      },
+      {
+        "seq": 2,
+        "epoch": 1,
+        "agent_id": "ag_7",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:02Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_0",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 0",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 3,
+        "epoch": 1,
+        "agent_id": "ag_7",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:03Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_1",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 1",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 4,
+        "epoch": 1,
+        "agent_id": "ag_7",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:04Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_2",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 2",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 5,
+        "epoch": 1,
+        "agent_id": "ag_7",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:05Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_3",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 3",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 6,
+        "epoch": 1,
+        "agent_id": "ag_7",
+        "turn_id": "t_b",
+        "timestamp": "2026-02-02T02:40:06Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_b",
+          "text": "Follow-up #7"
+        }
+      },
+      {
+        "seq": 7,
+        "epoch": 1,
+        "agent_id": "ag_7",
+        "turn_id": "t_b",
+        "timestamp": "2026-02-02T02:40:07Z",
+        "payload": {
+          "type": "assistant_message",
+          "item_id": "ans",
+          "text": "Completed case #7",
+          "streaming": false
+        }
+      }
+    ],
+    "expected": {
+      "ordered_event_indices": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "turns": [
+        {
+          "first_seq": 1,
+          "last_seq": 5,
+          "start_event_idx": 0,
+          "event_count": 5,
+          "flags": 8
+        },
+        {
+          "first_seq": 6,
+          "last_seq": 7,
+          "start_event_idx": 5,
+          "event_count": 2,
+          "flags": 0
+        }
+      ],
+      "step_groups": [
+        {
+          "first_seq": 2,
+          "last_seq": 5,
+          "turn_index": 0,
+          "start_offset_in_turn": 1,
+          "event_count": 4,
+          "tool_count": 4,
+          "failed_count": 0,
+          "running_count": 0,
+          "reserved": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "outline_prompts": [
+        {
+          "seq": 6,
+          "preview": "Follow-up #7"
+        }
+      ]
+    }
+  },
+  {
+    "id": "turn_case_08",
+    "description": "steer_confirmed=false, has_failure=true, streaming=false, tools=1",
+    "events": [
+      {
+        "seq": 1,
+        "epoch": 1,
+        "agent_id": "ag_8",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:01Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_a",
+          "text": "Execute task #8"
+        }
+      },
+      {
+        "seq": 2,
+        "epoch": 1,
+        "agent_id": "ag_8",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:02Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_0",
+          "status": "failed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 0",
+            "cwd": null,
+            "exit_code": 1,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 3,
+        "epoch": 1,
+        "agent_id": "ag_8",
+        "turn_id": "t_b",
+        "timestamp": "2026-02-02T02:40:03Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_b",
+          "text": "Follow-up #8"
+        }
+      },
+      {
+        "seq": 4,
+        "epoch": 1,
+        "agent_id": "ag_8",
+        "turn_id": "t_b",
+        "timestamp": "2026-02-02T02:40:04Z",
+        "payload": {
+          "type": "assistant_message",
+          "item_id": "ans",
+          "text": "Completed case #8",
+          "streaming": false
+        }
+      }
+    ],
+    "expected": {
+      "ordered_event_indices": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "turns": [
+        {
+          "first_seq": 1,
+          "last_seq": 2,
+          "start_event_idx": 0,
+          "event_count": 2,
+          "flags": 0
+        },
+        {
+          "first_seq": 3,
+          "last_seq": 4,
+          "start_event_idx": 2,
+          "event_count": 2,
+          "flags": 0
+        }
+      ],
+      "step_groups": [
+        {
+          "first_seq": 2,
+          "last_seq": 2,
+          "turn_index": 0,
+          "start_offset_in_turn": 1,
+          "event_count": 1,
+          "tool_count": 1,
+          "failed_count": 1,
+          "running_count": 0,
+          "reserved": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "outline_prompts": [
+        {
+          "seq": 1,
+          "preview": "Execute task #8"
+        },
+        {
+          "seq": 3,
+          "preview": "Follow-up #8"
+        }
+      ]
+    }
+  },
+  {
+    "id": "turn_case_09",
+    "description": "steer_confirmed=true, has_failure=false, streaming=true, tools=2",
+    "events": [
+      {
+        "seq": 1,
+        "epoch": 1,
+        "agent_id": "ag_9",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:01Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_a",
+          "text": "Execute task #9"
+        }
+      },
+      {
+        "seq": 2,
+        "epoch": 1,
+        "agent_id": "ag_9",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:02Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_0",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 0",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 3,
+        "epoch": 1,
+        "agent_id": "ag_9",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:03Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_1",
+          "status": "running",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 1",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 4,
+        "epoch": 1,
+        "agent_id": "ag_9",
+        "turn_id": null,
+        "timestamp": "2026-02-02T02:40:04Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_b",
+          "text": "Follow-up #9"
+        }
+      },
+      {
+        "seq": 5,
+        "epoch": 1,
+        "agent_id": "ag_9",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:05Z",
+        "payload": {
+          "type": "agent_message_delivery_updated",
+          "message_id": "p_b",
+          "status": "settled",
+          "delivery_turn_id": "t_a",
+          "timestamp_ms": 1770000100000
+        }
+      },
+      {
+        "seq": 6,
+        "epoch": 1,
+        "agent_id": "ag_9",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:06Z",
+        "payload": {
+          "type": "assistant_message",
+          "item_id": "ans",
+          "text": "Completed case #9",
+          "streaming": true
+        }
+      }
+    ],
+    "expected": {
+      "ordered_event_indices": [
+        0,
+        1,
+        2,
+        3,
+        5
+      ],
+      "turns": [
+        {
+          "first_seq": 1,
+          "last_seq": 6,
+          "start_event_idx": 0,
+          "event_count": 5,
+          "flags": 3
+        }
+      ],
+      "step_groups": [
+        {
+          "first_seq": 2,
+          "last_seq": 3,
+          "turn_index": 0,
+          "start_offset_in_turn": 1,
+          "event_count": 2,
+          "tool_count": 2,
+          "failed_count": 0,
+          "running_count": 1,
+          "reserved": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "outline_prompts": [
+        {
+          "seq": 1,
+          "preview": "Execute task #9"
+        },
+        {
+          "seq": 4,
+          "preview": "Follow-up #9"
+        }
+      ]
+    }
+  },
+  {
+    "id": "turn_case_10",
+    "description": "steer_confirmed=false, has_failure=true, streaming=false, tools=3",
+    "events": [
+      {
+        "seq": 1,
+        "epoch": 1,
+        "agent_id": "ag_10",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:01Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_a",
+          "text": "Execute task #10"
+        }
+      },
+      {
+        "seq": 2,
+        "epoch": 1,
+        "agent_id": "ag_10",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:02Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_0",
+          "status": "failed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 0",
+            "cwd": null,
+            "exit_code": 1,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 3,
+        "epoch": 1,
+        "agent_id": "ag_10",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:03Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_1",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 1",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 4,
+        "epoch": 1,
+        "agent_id": "ag_10",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:04Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_2",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 2",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 5,
+        "epoch": 1,
+        "agent_id": "ag_10",
+        "turn_id": "t_b",
+        "timestamp": "2026-02-02T02:40:05Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_b",
+          "text": "Follow-up #10"
+        }
+      },
+      {
+        "seq": 6,
+        "epoch": 1,
+        "agent_id": "ag_10",
+        "turn_id": "t_b",
+        "timestamp": "2026-02-02T02:40:06Z",
+        "payload": {
+          "type": "assistant_message",
+          "item_id": "ans",
+          "text": "Completed case #10",
+          "streaming": false
+        }
+      }
+    ],
+    "expected": {
+      "ordered_event_indices": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5
+      ],
+      "turns": [
+        {
+          "first_seq": 1,
+          "last_seq": 4,
+          "start_event_idx": 0,
+          "event_count": 4,
+          "flags": 0
+        },
+        {
+          "first_seq": 5,
+          "last_seq": 6,
+          "start_event_idx": 4,
+          "event_count": 2,
+          "flags": 0
+        }
+      ],
+      "step_groups": [
+        {
+          "first_seq": 2,
+          "last_seq": 4,
+          "turn_index": 0,
+          "start_offset_in_turn": 1,
+          "event_count": 3,
+          "tool_count": 3,
+          "failed_count": 1,
+          "running_count": 0,
+          "reserved": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "outline_prompts": [
+        {
+          "seq": 1,
+          "preview": "Execute task #10"
+        },
+        {
+          "seq": 5,
+          "preview": "Follow-up #10"
+        }
+      ]
+    }
+  },
+  {
+    "id": "turn_case_11",
+    "description": "steer_confirmed=false, has_failure=false, streaming=false, tools=4",
+    "events": [
+      {
+        "seq": 1,
+        "epoch": 1,
+        "agent_id": "ag_11",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:01Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_a",
+          "text": "Execute task #11"
+        }
+      },
+      {
+        "seq": 2,
+        "epoch": 1,
+        "agent_id": "ag_11",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:02Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_0",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 0",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 3,
+        "epoch": 1,
+        "agent_id": "ag_11",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:03Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_1",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 1",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 4,
+        "epoch": 1,
+        "agent_id": "ag_11",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:04Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_2",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 2",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 5,
+        "epoch": 1,
+        "agent_id": "ag_11",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:05Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_3",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 3",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 6,
+        "epoch": 1,
+        "agent_id": "ag_11",
+        "turn_id": "t_b",
+        "timestamp": "2026-02-02T02:40:06Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_b",
+          "text": "Follow-up #11"
+        }
+      },
+      {
+        "seq": 7,
+        "epoch": 1,
+        "agent_id": "ag_11",
+        "turn_id": "t_b",
+        "timestamp": "2026-02-02T02:40:07Z",
+        "payload": {
+          "type": "assistant_message",
+          "item_id": "ans",
+          "text": "Completed case #11",
+          "streaming": false
+        }
+      }
+    ],
+    "expected": {
+      "ordered_event_indices": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "turns": [
+        {
+          "first_seq": 1,
+          "last_seq": 5,
+          "start_event_idx": 0,
+          "event_count": 5,
+          "flags": 0
+        },
+        {
+          "first_seq": 6,
+          "last_seq": 7,
+          "start_event_idx": 5,
+          "event_count": 2,
+          "flags": 0
+        }
+      ],
+      "step_groups": [
+        {
+          "first_seq": 2,
+          "last_seq": 5,
+          "turn_index": 0,
+          "start_offset_in_turn": 1,
+          "event_count": 4,
+          "tool_count": 4,
+          "failed_count": 0,
+          "running_count": 0,
+          "reserved": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "outline_prompts": [
+        {
+          "seq": 1,
+          "preview": "Execute task #11"
+        },
+        {
+          "seq": 6,
+          "preview": "Follow-up #11"
+        }
+      ]
+    }
+  },
+  {
+    "id": "turn_case_12",
+    "description": "steer_confirmed=true, has_failure=true, streaming=false, tools=1",
+    "events": [
+      {
+        "seq": 1,
+        "epoch": 1,
+        "agent_id": "ag_12",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:01Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_a",
+          "text": "Execute task #12"
+        }
+      },
+      {
+        "seq": 2,
+        "epoch": 1,
+        "agent_id": "ag_12",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:02Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_0",
+          "status": "failed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 0",
+            "cwd": null,
+            "exit_code": 1,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 3,
+        "epoch": 1,
+        "agent_id": "ag_12",
+        "turn_id": null,
+        "timestamp": "2026-02-02T02:40:03Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_b",
+          "text": "Follow-up #12"
+        }
+      },
+      {
+        "seq": 4,
+        "epoch": 1,
+        "agent_id": "ag_12",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:04Z",
+        "payload": {
+          "type": "agent_message_delivery_updated",
+          "message_id": "p_b",
+          "status": "settled",
+          "delivery_turn_id": "t_a",
+          "timestamp_ms": 1770000100000
+        }
+      },
+      {
+        "seq": 5,
+        "epoch": 1,
+        "agent_id": "ag_12",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:05Z",
+        "payload": {
+          "type": "assistant_message",
+          "item_id": "ans",
+          "text": "Completed case #12",
+          "streaming": false
+        }
+      }
+    ],
+    "expected": {
+      "ordered_event_indices": [
+        0,
+        1,
+        2,
+        4
+      ],
+      "turns": [
+        {
+          "first_seq": 1,
+          "last_seq": 5,
+          "start_event_idx": 0,
+          "event_count": 4,
+          "flags": 1
+        }
+      ],
+      "step_groups": [
+        {
+          "first_seq": 2,
+          "last_seq": 2,
+          "turn_index": 0,
+          "start_offset_in_turn": 1,
+          "event_count": 1,
+          "tool_count": 1,
+          "failed_count": 1,
+          "running_count": 0,
+          "reserved": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "outline_prompts": [
+        {
+          "seq": 1,
+          "preview": "Execute task #12"
+        },
+        {
+          "seq": 3,
+          "preview": "Follow-up #12"
+        }
+      ]
+    }
+  },
+  {
+    "id": "turn_case_13",
+    "description": "steer_confirmed=false, has_failure=false, streaming=true, tools=2",
+    "events": [
+      {
+        "seq": 1,
+        "epoch": 1,
+        "agent_id": "ag_13",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:01Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_a",
+          "text": "Execute task #13"
+        }
+      },
+      {
+        "seq": 2,
+        "epoch": 1,
+        "agent_id": "ag_13",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:02Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_0",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 0",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 3,
+        "epoch": 1,
+        "agent_id": "ag_13",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:03Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_1",
+          "status": "running",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 1",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 4,
+        "epoch": 1,
+        "agent_id": "ag_13",
+        "turn_id": "t_b",
+        "timestamp": "2026-02-02T02:40:04Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_b",
+          "text": "Follow-up #13"
+        }
+      },
+      {
+        "seq": 5,
+        "epoch": 1,
+        "agent_id": "ag_13",
+        "turn_id": "t_b",
+        "timestamp": "2026-02-02T02:40:05Z",
+        "payload": {
+          "type": "assistant_message",
+          "item_id": "ans",
+          "text": "Completed case #13",
+          "streaming": true
+        }
+      }
+    ],
+    "expected": {
+      "ordered_event_indices": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "turns": [
+        {
+          "first_seq": 1,
+          "last_seq": 3,
+          "start_event_idx": 0,
+          "event_count": 3,
+          "flags": 0
+        },
+        {
+          "first_seq": 4,
+          "last_seq": 5,
+          "start_event_idx": 3,
+          "event_count": 2,
+          "flags": 2
+        }
+      ],
+      "step_groups": [
+        {
+          "first_seq": 2,
+          "last_seq": 3,
+          "turn_index": 0,
+          "start_offset_in_turn": 1,
+          "event_count": 2,
+          "tool_count": 2,
+          "failed_count": 0,
+          "running_count": 1,
+          "reserved": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "outline_prompts": [
+        {
+          "seq": 1,
+          "preview": "Execute task #13"
+        },
+        {
+          "seq": 4,
+          "preview": "Follow-up #13"
+        }
+      ]
+    }
+  },
+  {
+    "id": "turn_case_14",
+    "description": "steer_confirmed=false, has_failure=true, streaming=false, tools=3",
+    "events": [
+      {
+        "seq": 1,
+        "epoch": 1,
+        "agent_id": "ag_14",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:01Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_a",
+          "text": "/compact preserve ABI decisions"
+        }
+      },
+      {
+        "seq": 2,
+        "epoch": 1,
+        "agent_id": "ag_14",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:02Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_0",
+          "status": "failed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 0",
+            "cwd": null,
+            "exit_code": 1,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 3,
+        "epoch": 1,
+        "agent_id": "ag_14",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:03Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_1",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 1",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 4,
+        "epoch": 1,
+        "agent_id": "ag_14",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:04Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_2",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 2",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 5,
+        "epoch": 1,
+        "agent_id": "ag_14",
+        "turn_id": "t_b",
+        "timestamp": "2026-02-02T02:40:05Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_b",
+          "text": "Follow-up #14"
+        }
+      },
+      {
+        "seq": 6,
+        "epoch": 1,
+        "agent_id": "ag_14",
+        "turn_id": "t_b",
+        "timestamp": "2026-02-02T02:40:06Z",
+        "payload": {
+          "type": "assistant_message",
+          "item_id": "ans",
+          "text": "Completed case #14",
+          "streaming": false
+        }
+      }
+    ],
+    "expected": {
+      "ordered_event_indices": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5
+      ],
+      "turns": [
+        {
+          "first_seq": 1,
+          "last_seq": 4,
+          "start_event_idx": 0,
+          "event_count": 4,
+          "flags": 8
+        },
+        {
+          "first_seq": 5,
+          "last_seq": 6,
+          "start_event_idx": 4,
+          "event_count": 2,
+          "flags": 0
+        }
+      ],
+      "step_groups": [
+        {
+          "first_seq": 2,
+          "last_seq": 4,
+          "turn_index": 0,
+          "start_offset_in_turn": 1,
+          "event_count": 3,
+          "tool_count": 3,
+          "failed_count": 1,
+          "running_count": 0,
+          "reserved": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "outline_prompts": [
+        {
+          "seq": 5,
+          "preview": "Follow-up #14"
+        }
+      ]
+    }
+  },
+  {
+    "id": "turn_case_15",
+    "description": "steer_confirmed=true, has_failure=false, streaming=false, tools=4",
+    "events": [
+      {
+        "seq": 1,
+        "epoch": 1,
+        "agent_id": "ag_15",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:01Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_a",
+          "text": "Execute task #15"
+        }
+      },
+      {
+        "seq": 2,
+        "epoch": 1,
+        "agent_id": "ag_15",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:02Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_0",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 0",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 3,
+        "epoch": 1,
+        "agent_id": "ag_15",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:03Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_1",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 1",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 4,
+        "epoch": 1,
+        "agent_id": "ag_15",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:04Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_2",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 2",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 5,
+        "epoch": 1,
+        "agent_id": "ag_15",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:05Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_3",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 3",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 6,
+        "epoch": 1,
+        "agent_id": "ag_15",
+        "turn_id": null,
+        "timestamp": "2026-02-02T02:40:06Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_b",
+          "text": "Follow-up #15"
+        }
+      },
+      {
+        "seq": 7,
+        "epoch": 1,
+        "agent_id": "ag_15",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:07Z",
+        "payload": {
+          "type": "agent_message_delivery_updated",
+          "message_id": "p_b",
+          "status": "settled",
+          "delivery_turn_id": "t_a",
+          "timestamp_ms": 1770000100000
+        }
+      },
+      {
+        "seq": 8,
+        "epoch": 1,
+        "agent_id": "ag_15",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:08Z",
+        "payload": {
+          "type": "assistant_message",
+          "item_id": "ans",
+          "text": "Completed case #15",
+          "streaming": false
+        }
+      }
+    ],
+    "expected": {
+      "ordered_event_indices": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        7
+      ],
+      "turns": [
+        {
+          "first_seq": 1,
+          "last_seq": 8,
+          "start_event_idx": 0,
+          "event_count": 7,
+          "flags": 1
+        }
+      ],
+      "step_groups": [
+        {
+          "first_seq": 2,
+          "last_seq": 5,
+          "turn_index": 0,
+          "start_offset_in_turn": 1,
+          "event_count": 4,
+          "tool_count": 4,
+          "failed_count": 0,
+          "running_count": 0,
+          "reserved": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "outline_prompts": [
+        {
+          "seq": 1,
+          "preview": "Execute task #15"
+        },
+        {
+          "seq": 6,
+          "preview": "Follow-up #15"
+        }
+      ]
+    }
+  },
+  {
+    "id": "turn_case_16",
+    "description": "steer_confirmed=false, has_failure=true, streaming=false, tools=1",
+    "events": [
+      {
+        "seq": 1,
+        "epoch": 1,
+        "agent_id": "ag_16",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:01Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_a",
+          "text": "Execute task #16"
+        }
+      },
+      {
+        "seq": 2,
+        "epoch": 1,
+        "agent_id": "ag_16",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:02Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_0",
+          "status": "failed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 0",
+            "cwd": null,
+            "exit_code": 1,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 3,
+        "epoch": 1,
+        "agent_id": "ag_16",
+        "turn_id": "t_b",
+        "timestamp": "2026-02-02T02:40:03Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_b",
+          "text": "Follow-up #16"
+        }
+      },
+      {
+        "seq": 4,
+        "epoch": 1,
+        "agent_id": "ag_16",
+        "turn_id": "t_b",
+        "timestamp": "2026-02-02T02:40:04Z",
+        "payload": {
+          "type": "assistant_message",
+          "item_id": "ans",
+          "text": "Completed case #16",
+          "streaming": false
+        }
+      }
+    ],
+    "expected": {
+      "ordered_event_indices": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "turns": [
+        {
+          "first_seq": 1,
+          "last_seq": 2,
+          "start_event_idx": 0,
+          "event_count": 2,
+          "flags": 0
+        },
+        {
+          "first_seq": 3,
+          "last_seq": 4,
+          "start_event_idx": 2,
+          "event_count": 2,
+          "flags": 0
+        }
+      ],
+      "step_groups": [
+        {
+          "first_seq": 2,
+          "last_seq": 2,
+          "turn_index": 0,
+          "start_offset_in_turn": 1,
+          "event_count": 1,
+          "tool_count": 1,
+          "failed_count": 1,
+          "running_count": 0,
+          "reserved": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "outline_prompts": [
+        {
+          "seq": 1,
+          "preview": "Execute task #16"
+        },
+        {
+          "seq": 3,
+          "preview": "Follow-up #16"
+        }
+      ]
+    }
+  },
+  {
+    "id": "turn_case_17",
+    "description": "steer_confirmed=false, has_failure=false, streaming=true, tools=2",
+    "events": [
+      {
+        "seq": 1,
+        "epoch": 1,
+        "agent_id": "ag_17",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:01Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_a",
+          "text": "Execute task #17"
+        }
+      },
+      {
+        "seq": 2,
+        "epoch": 1,
+        "agent_id": "ag_17",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:02Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_0",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 0",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 3,
+        "epoch": 1,
+        "agent_id": "ag_17",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:03Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_1",
+          "status": "running",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 1",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 4,
+        "epoch": 1,
+        "agent_id": "ag_17",
+        "turn_id": "t_b",
+        "timestamp": "2026-02-02T02:40:04Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_b",
+          "text": "Follow-up #17"
+        }
+      },
+      {
+        "seq": 5,
+        "epoch": 1,
+        "agent_id": "ag_17",
+        "turn_id": "t_b",
+        "timestamp": "2026-02-02T02:40:05Z",
+        "payload": {
+          "type": "assistant_message",
+          "item_id": "ans",
+          "text": "Completed case #17",
+          "streaming": true
+        }
+      }
+    ],
+    "expected": {
+      "ordered_event_indices": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "turns": [
+        {
+          "first_seq": 1,
+          "last_seq": 3,
+          "start_event_idx": 0,
+          "event_count": 3,
+          "flags": 0
+        },
+        {
+          "first_seq": 4,
+          "last_seq": 5,
+          "start_event_idx": 3,
+          "event_count": 2,
+          "flags": 2
+        }
+      ],
+      "step_groups": [
+        {
+          "first_seq": 2,
+          "last_seq": 3,
+          "turn_index": 0,
+          "start_offset_in_turn": 1,
+          "event_count": 2,
+          "tool_count": 2,
+          "failed_count": 0,
+          "running_count": 1,
+          "reserved": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "outline_prompts": [
+        {
+          "seq": 1,
+          "preview": "Execute task #17"
+        },
+        {
+          "seq": 4,
+          "preview": "Follow-up #17"
+        }
+      ]
+    }
+  },
+  {
+    "id": "turn_case_18",
+    "description": "steer_confirmed=true, has_failure=true, streaming=false, tools=3",
+    "events": [
+      {
+        "seq": 1,
+        "epoch": 1,
+        "agent_id": "ag_18",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:01Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_a",
+          "text": "Execute task #18"
+        }
+      },
+      {
+        "seq": 2,
+        "epoch": 1,
+        "agent_id": "ag_18",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:02Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_0",
+          "status": "failed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 0",
+            "cwd": null,
+            "exit_code": 1,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 3,
+        "epoch": 1,
+        "agent_id": "ag_18",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:03Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_1",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 1",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 4,
+        "epoch": 1,
+        "agent_id": "ag_18",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:04Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_2",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 2",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 5,
+        "epoch": 1,
+        "agent_id": "ag_18",
+        "turn_id": null,
+        "timestamp": "2026-02-02T02:40:05Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_b",
+          "text": "Follow-up #18"
+        }
+      },
+      {
+        "seq": 6,
+        "epoch": 1,
+        "agent_id": "ag_18",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:06Z",
+        "payload": {
+          "type": "agent_message_delivery_updated",
+          "message_id": "p_b",
+          "status": "settled",
+          "delivery_turn_id": "t_a",
+          "timestamp_ms": 1770000100000
+        }
+      },
+      {
+        "seq": 7,
+        "epoch": 1,
+        "agent_id": "ag_18",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:07Z",
+        "payload": {
+          "type": "assistant_message",
+          "item_id": "ans",
+          "text": "Completed case #18",
+          "streaming": false
+        }
+      }
+    ],
+    "expected": {
+      "ordered_event_indices": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        6
+      ],
+      "turns": [
+        {
+          "first_seq": 1,
+          "last_seq": 7,
+          "start_event_idx": 0,
+          "event_count": 6,
+          "flags": 1
+        }
+      ],
+      "step_groups": [
+        {
+          "first_seq": 2,
+          "last_seq": 4,
+          "turn_index": 0,
+          "start_offset_in_turn": 1,
+          "event_count": 3,
+          "tool_count": 3,
+          "failed_count": 1,
+          "running_count": 0,
+          "reserved": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "outline_prompts": [
+        {
+          "seq": 1,
+          "preview": "Execute task #18"
+        },
+        {
+          "seq": 5,
+          "preview": "Follow-up #18"
+        }
+      ]
+    }
+  },
+  {
+    "id": "turn_case_19",
+    "description": "steer_confirmed=false, has_failure=false, streaming=false, tools=4",
+    "events": [
+      {
+        "seq": 1,
+        "epoch": 1,
+        "agent_id": "ag_19",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:01Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_a",
+          "text": "Execute task #19"
+        }
+      },
+      {
+        "seq": 2,
+        "epoch": 1,
+        "agent_id": "ag_19",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:02Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_0",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 0",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 3,
+        "epoch": 1,
+        "agent_id": "ag_19",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:03Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_1",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 1",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 4,
+        "epoch": 1,
+        "agent_id": "ag_19",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:04Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_2",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 2",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 5,
+        "epoch": 1,
+        "agent_id": "ag_19",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:05Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_3",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 3",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 6,
+        "epoch": 1,
+        "agent_id": "ag_19",
+        "turn_id": "t_b",
+        "timestamp": "2026-02-02T02:40:06Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_b",
+          "text": "Follow-up #19"
+        }
+      },
+      {
+        "seq": 7,
+        "epoch": 1,
+        "agent_id": "ag_19",
+        "turn_id": "t_b",
+        "timestamp": "2026-02-02T02:40:07Z",
+        "payload": {
+          "type": "assistant_message",
+          "item_id": "ans",
+          "text": "Completed case #19",
+          "streaming": false
+        }
+      }
+    ],
+    "expected": {
+      "ordered_event_indices": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "turns": [
+        {
+          "first_seq": 1,
+          "last_seq": 5,
+          "start_event_idx": 0,
+          "event_count": 5,
+          "flags": 0
+        },
+        {
+          "first_seq": 6,
+          "last_seq": 7,
+          "start_event_idx": 5,
+          "event_count": 2,
+          "flags": 0
+        }
+      ],
+      "step_groups": [
+        {
+          "first_seq": 2,
+          "last_seq": 5,
+          "turn_index": 0,
+          "start_offset_in_turn": 1,
+          "event_count": 4,
+          "tool_count": 4,
+          "failed_count": 0,
+          "running_count": 0,
+          "reserved": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "outline_prompts": [
+        {
+          "seq": 1,
+          "preview": "Execute task #19"
+        },
+        {
+          "seq": 6,
+          "preview": "Follow-up #19"
+        }
+      ]
+    }
+  },
+  {
+    "id": "turn_case_20",
+    "description": "steer_confirmed=false, has_failure=true, streaming=false, tools=1",
+    "events": [
+      {
+        "seq": 1,
+        "epoch": 1,
+        "agent_id": "ag_20",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:01Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_a",
+          "text": "Execute task #20"
+        }
+      },
+      {
+        "seq": 2,
+        "epoch": 1,
+        "agent_id": "ag_20",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:02Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_0",
+          "status": "failed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 0",
+            "cwd": null,
+            "exit_code": 1,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 3,
+        "epoch": 1,
+        "agent_id": "ag_20",
+        "turn_id": "t_b",
+        "timestamp": "2026-02-02T02:40:03Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_b",
+          "text": "Follow-up #20"
+        }
+      },
+      {
+        "seq": 4,
+        "epoch": 1,
+        "agent_id": "ag_20",
+        "turn_id": "t_b",
+        "timestamp": "2026-02-02T02:40:04Z",
+        "payload": {
+          "type": "assistant_message",
+          "item_id": "ans",
+          "text": "Completed case #20",
+          "streaming": false
+        }
+      }
+    ],
+    "expected": {
+      "ordered_event_indices": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "turns": [
+        {
+          "first_seq": 1,
+          "last_seq": 2,
+          "start_event_idx": 0,
+          "event_count": 2,
+          "flags": 0
+        },
+        {
+          "first_seq": 3,
+          "last_seq": 4,
+          "start_event_idx": 2,
+          "event_count": 2,
+          "flags": 0
+        }
+      ],
+      "step_groups": [
+        {
+          "first_seq": 2,
+          "last_seq": 2,
+          "turn_index": 0,
+          "start_offset_in_turn": 1,
+          "event_count": 1,
+          "tool_count": 1,
+          "failed_count": 1,
+          "running_count": 0,
+          "reserved": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "outline_prompts": [
+        {
+          "seq": 1,
+          "preview": "Execute task #20"
+        },
+        {
+          "seq": 3,
+          "preview": "Follow-up #20"
+        }
+      ]
+    }
+  },
+  {
+    "id": "turn_case_21",
+    "description": "steer_confirmed=true, has_failure=false, streaming=true, tools=2",
+    "events": [
+      {
+        "seq": 1,
+        "epoch": 1,
+        "agent_id": "ag_21",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:01Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_a",
+          "text": "/compact preserve ABI decisions"
+        }
+      },
+      {
+        "seq": 2,
+        "epoch": 1,
+        "agent_id": "ag_21",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:02Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_0",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 0",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 3,
+        "epoch": 1,
+        "agent_id": "ag_21",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:03Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_1",
+          "status": "running",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 1",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 4,
+        "epoch": 1,
+        "agent_id": "ag_21",
+        "turn_id": null,
+        "timestamp": "2026-02-02T02:40:04Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_b",
+          "text": "Follow-up #21"
+        }
+      },
+      {
+        "seq": 5,
+        "epoch": 1,
+        "agent_id": "ag_21",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:05Z",
+        "payload": {
+          "type": "agent_message_delivery_updated",
+          "message_id": "p_b",
+          "status": "settled",
+          "delivery_turn_id": "t_a",
+          "timestamp_ms": 1770000100000
+        }
+      },
+      {
+        "seq": 6,
+        "epoch": 1,
+        "agent_id": "ag_21",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:06Z",
+        "payload": {
+          "type": "assistant_message",
+          "item_id": "ans",
+          "text": "Completed case #21",
+          "streaming": true
+        }
+      }
+    ],
+    "expected": {
+      "ordered_event_indices": [
+        0,
+        1,
+        2,
+        3,
+        5
+      ],
+      "turns": [
+        {
+          "first_seq": 1,
+          "last_seq": 6,
+          "start_event_idx": 0,
+          "event_count": 5,
+          "flags": 11
+        }
+      ],
+      "step_groups": [
+        {
+          "first_seq": 2,
+          "last_seq": 3,
+          "turn_index": 0,
+          "start_offset_in_turn": 1,
+          "event_count": 2,
+          "tool_count": 2,
+          "failed_count": 0,
+          "running_count": 1,
+          "reserved": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "outline_prompts": [
+        {
+          "seq": 4,
+          "preview": "Follow-up #21"
+        }
+      ]
+    }
+  },
+  {
+    "id": "turn_case_22",
+    "description": "steer_confirmed=false, has_failure=true, streaming=false, tools=3",
+    "events": [
+      {
+        "seq": 1,
+        "epoch": 1,
+        "agent_id": "ag_22",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:01Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_a",
+          "text": "Execute task #22"
+        }
+      },
+      {
+        "seq": 2,
+        "epoch": 1,
+        "agent_id": "ag_22",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:02Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_0",
+          "status": "failed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 0",
+            "cwd": null,
+            "exit_code": 1,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 3,
+        "epoch": 1,
+        "agent_id": "ag_22",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:03Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_1",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 1",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 4,
+        "epoch": 1,
+        "agent_id": "ag_22",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:04Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_2",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 2",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 5,
+        "epoch": 1,
+        "agent_id": "ag_22",
+        "turn_id": "t_b",
+        "timestamp": "2026-02-02T02:40:05Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_b",
+          "text": "Follow-up #22"
+        }
+      },
+      {
+        "seq": 6,
+        "epoch": 1,
+        "agent_id": "ag_22",
+        "turn_id": "t_b",
+        "timestamp": "2026-02-02T02:40:06Z",
+        "payload": {
+          "type": "assistant_message",
+          "item_id": "ans",
+          "text": "Completed case #22",
+          "streaming": false
+        }
+      }
+    ],
+    "expected": {
+      "ordered_event_indices": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5
+      ],
+      "turns": [
+        {
+          "first_seq": 1,
+          "last_seq": 4,
+          "start_event_idx": 0,
+          "event_count": 4,
+          "flags": 0
+        },
+        {
+          "first_seq": 5,
+          "last_seq": 6,
+          "start_event_idx": 4,
+          "event_count": 2,
+          "flags": 0
+        }
+      ],
+      "step_groups": [
+        {
+          "first_seq": 2,
+          "last_seq": 4,
+          "turn_index": 0,
+          "start_offset_in_turn": 1,
+          "event_count": 3,
+          "tool_count": 3,
+          "failed_count": 1,
+          "running_count": 0,
+          "reserved": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "outline_prompts": [
+        {
+          "seq": 1,
+          "preview": "Execute task #22"
+        },
+        {
+          "seq": 5,
+          "preview": "Follow-up #22"
+        }
+      ]
+    }
+  },
+  {
+    "id": "turn_case_23",
+    "description": "steer_confirmed=false, has_failure=false, streaming=false, tools=4",
+    "events": [
+      {
+        "seq": 1,
+        "epoch": 1,
+        "agent_id": "ag_23",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:01Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_a",
+          "text": "Execute task #23"
+        }
+      },
+      {
+        "seq": 2,
+        "epoch": 1,
+        "agent_id": "ag_23",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:02Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_0",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 0",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 3,
+        "epoch": 1,
+        "agent_id": "ag_23",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:03Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_1",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 1",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 4,
+        "epoch": 1,
+        "agent_id": "ag_23",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:04Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_2",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 2",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 5,
+        "epoch": 1,
+        "agent_id": "ag_23",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:05Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_3",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 3",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 6,
+        "epoch": 1,
+        "agent_id": "ag_23",
+        "turn_id": "t_b",
+        "timestamp": "2026-02-02T02:40:06Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_b",
+          "text": "Follow-up #23"
+        }
+      },
+      {
+        "seq": 7,
+        "epoch": 1,
+        "agent_id": "ag_23",
+        "turn_id": "t_b",
+        "timestamp": "2026-02-02T02:40:07Z",
+        "payload": {
+          "type": "assistant_message",
+          "item_id": "ans",
+          "text": "Completed case #23",
+          "streaming": false
+        }
+      }
+    ],
+    "expected": {
+      "ordered_event_indices": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "turns": [
+        {
+          "first_seq": 1,
+          "last_seq": 5,
+          "start_event_idx": 0,
+          "event_count": 5,
+          "flags": 0
+        },
+        {
+          "first_seq": 6,
+          "last_seq": 7,
+          "start_event_idx": 5,
+          "event_count": 2,
+          "flags": 0
+        }
+      ],
+      "step_groups": [
+        {
+          "first_seq": 2,
+          "last_seq": 5,
+          "turn_index": 0,
+          "start_offset_in_turn": 1,
+          "event_count": 4,
+          "tool_count": 4,
+          "failed_count": 0,
+          "running_count": 0,
+          "reserved": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "outline_prompts": [
+        {
+          "seq": 1,
+          "preview": "Execute task #23"
+        },
+        {
+          "seq": 6,
+          "preview": "Follow-up #23"
+        }
+      ]
+    }
+  },
+  {
+    "id": "turn_case_24",
+    "description": "steer_confirmed=true, has_failure=true, streaming=false, tools=1",
+    "events": [
+      {
+        "seq": 1,
+        "epoch": 1,
+        "agent_id": "ag_24",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:01Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_a",
+          "text": "Execute task #24"
+        }
+      },
+      {
+        "seq": 2,
+        "epoch": 1,
+        "agent_id": "ag_24",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:02Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_0",
+          "status": "failed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 0",
+            "cwd": null,
+            "exit_code": 1,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 3,
+        "epoch": 1,
+        "agent_id": "ag_24",
+        "turn_id": null,
+        "timestamp": "2026-02-02T02:40:03Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_b",
+          "text": "Follow-up #24"
+        }
+      },
+      {
+        "seq": 4,
+        "epoch": 1,
+        "agent_id": "ag_24",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:04Z",
+        "payload": {
+          "type": "agent_message_delivery_updated",
+          "message_id": "p_b",
+          "status": "settled",
+          "delivery_turn_id": "t_a",
+          "timestamp_ms": 1770000100000
+        }
+      },
+      {
+        "seq": 5,
+        "epoch": 1,
+        "agent_id": "ag_24",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:05Z",
+        "payload": {
+          "type": "assistant_message",
+          "item_id": "ans",
+          "text": "Completed case #24",
+          "streaming": false
+        }
+      }
+    ],
+    "expected": {
+      "ordered_event_indices": [
+        0,
+        1,
+        2,
+        4
+      ],
+      "turns": [
+        {
+          "first_seq": 1,
+          "last_seq": 5,
+          "start_event_idx": 0,
+          "event_count": 4,
+          "flags": 1
+        }
+      ],
+      "step_groups": [
+        {
+          "first_seq": 2,
+          "last_seq": 2,
+          "turn_index": 0,
+          "start_offset_in_turn": 1,
+          "event_count": 1,
+          "tool_count": 1,
+          "failed_count": 1,
+          "running_count": 0,
+          "reserved": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "outline_prompts": [
+        {
+          "seq": 1,
+          "preview": "Execute task #24"
+        },
+        {
+          "seq": 3,
+          "preview": "Follow-up #24"
+        }
+      ]
+    }
+  },
+  {
+    "id": "turn_case_25",
+    "description": "steer_confirmed=false, has_failure=false, streaming=true, tools=2",
+    "events": [
+      {
+        "seq": 1,
+        "epoch": 1,
+        "agent_id": "ag_25",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:01Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_a",
+          "text": "Execute task #25"
+        }
+      },
+      {
+        "seq": 2,
+        "epoch": 1,
+        "agent_id": "ag_25",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:02Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_0",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 0",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 3,
+        "epoch": 1,
+        "agent_id": "ag_25",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:03Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_1",
+          "status": "running",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 1",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 4,
+        "epoch": 1,
+        "agent_id": "ag_25",
+        "turn_id": "t_b",
+        "timestamp": "2026-02-02T02:40:04Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_b",
+          "text": "Follow-up #25"
+        }
+      },
+      {
+        "seq": 5,
+        "epoch": 1,
+        "agent_id": "ag_25",
+        "turn_id": "t_b",
+        "timestamp": "2026-02-02T02:40:05Z",
+        "payload": {
+          "type": "assistant_message",
+          "item_id": "ans",
+          "text": "Completed case #25",
+          "streaming": true
+        }
+      }
+    ],
+    "expected": {
+      "ordered_event_indices": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "turns": [
+        {
+          "first_seq": 1,
+          "last_seq": 3,
+          "start_event_idx": 0,
+          "event_count": 3,
+          "flags": 0
+        },
+        {
+          "first_seq": 4,
+          "last_seq": 5,
+          "start_event_idx": 3,
+          "event_count": 2,
+          "flags": 2
+        }
+      ],
+      "step_groups": [
+        {
+          "first_seq": 2,
+          "last_seq": 3,
+          "turn_index": 0,
+          "start_offset_in_turn": 1,
+          "event_count": 2,
+          "tool_count": 2,
+          "failed_count": 0,
+          "running_count": 1,
+          "reserved": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "outline_prompts": [
+        {
+          "seq": 1,
+          "preview": "Execute task #25"
+        },
+        {
+          "seq": 4,
+          "preview": "Follow-up #25"
+        }
+      ]
+    }
+  },
+  {
+    "id": "turn_case_26",
+    "description": "steer_confirmed=false, has_failure=true, streaming=false, tools=3",
+    "events": [
+      {
+        "seq": 1,
+        "epoch": 1,
+        "agent_id": "ag_26",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:01Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_a",
+          "text": "Execute task #26"
+        }
+      },
+      {
+        "seq": 2,
+        "epoch": 1,
+        "agent_id": "ag_26",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:02Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_0",
+          "status": "failed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 0",
+            "cwd": null,
+            "exit_code": 1,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 3,
+        "epoch": 1,
+        "agent_id": "ag_26",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:03Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_1",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 1",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 4,
+        "epoch": 1,
+        "agent_id": "ag_26",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:04Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_2",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 2",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 5,
+        "epoch": 1,
+        "agent_id": "ag_26",
+        "turn_id": "t_b",
+        "timestamp": "2026-02-02T02:40:05Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_b",
+          "text": "Follow-up #26"
+        }
+      },
+      {
+        "seq": 6,
+        "epoch": 1,
+        "agent_id": "ag_26",
+        "turn_id": "t_b",
+        "timestamp": "2026-02-02T02:40:06Z",
+        "payload": {
+          "type": "assistant_message",
+          "item_id": "ans",
+          "text": "Completed case #26",
+          "streaming": false
+        }
+      }
+    ],
+    "expected": {
+      "ordered_event_indices": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5
+      ],
+      "turns": [
+        {
+          "first_seq": 1,
+          "last_seq": 4,
+          "start_event_idx": 0,
+          "event_count": 4,
+          "flags": 0
+        },
+        {
+          "first_seq": 5,
+          "last_seq": 6,
+          "start_event_idx": 4,
+          "event_count": 2,
+          "flags": 0
+        }
+      ],
+      "step_groups": [
+        {
+          "first_seq": 2,
+          "last_seq": 4,
+          "turn_index": 0,
+          "start_offset_in_turn": 1,
+          "event_count": 3,
+          "tool_count": 3,
+          "failed_count": 1,
+          "running_count": 0,
+          "reserved": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "outline_prompts": [
+        {
+          "seq": 1,
+          "preview": "Execute task #26"
+        },
+        {
+          "seq": 5,
+          "preview": "Follow-up #26"
+        }
+      ]
+    }
+  },
+  {
+    "id": "turn_case_27",
+    "description": "steer_confirmed=true, has_failure=false, streaming=false, tools=4",
+    "events": [
+      {
+        "seq": 1,
+        "epoch": 1,
+        "agent_id": "ag_27",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:01Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_a",
+          "text": "Execute task #27"
+        }
+      },
+      {
+        "seq": 2,
+        "epoch": 1,
+        "agent_id": "ag_27",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:02Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_0",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 0",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 3,
+        "epoch": 1,
+        "agent_id": "ag_27",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:03Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_1",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 1",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 4,
+        "epoch": 1,
+        "agent_id": "ag_27",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:04Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_2",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 2",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 5,
+        "epoch": 1,
+        "agent_id": "ag_27",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:05Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_3",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 3",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 6,
+        "epoch": 1,
+        "agent_id": "ag_27",
+        "turn_id": null,
+        "timestamp": "2026-02-02T02:40:06Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_b",
+          "text": "Follow-up #27"
+        }
+      },
+      {
+        "seq": 7,
+        "epoch": 1,
+        "agent_id": "ag_27",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:07Z",
+        "payload": {
+          "type": "agent_message_delivery_updated",
+          "message_id": "p_b",
+          "status": "settled",
+          "delivery_turn_id": "t_a",
+          "timestamp_ms": 1770000100000
+        }
+      },
+      {
+        "seq": 8,
+        "epoch": 1,
+        "agent_id": "ag_27",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:08Z",
+        "payload": {
+          "type": "assistant_message",
+          "item_id": "ans",
+          "text": "Completed case #27",
+          "streaming": false
+        }
+      }
+    ],
+    "expected": {
+      "ordered_event_indices": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        7
+      ],
+      "turns": [
+        {
+          "first_seq": 1,
+          "last_seq": 8,
+          "start_event_idx": 0,
+          "event_count": 7,
+          "flags": 1
+        }
+      ],
+      "step_groups": [
+        {
+          "first_seq": 2,
+          "last_seq": 5,
+          "turn_index": 0,
+          "start_offset_in_turn": 1,
+          "event_count": 4,
+          "tool_count": 4,
+          "failed_count": 0,
+          "running_count": 0,
+          "reserved": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "outline_prompts": [
+        {
+          "seq": 1,
+          "preview": "Execute task #27"
+        },
+        {
+          "seq": 6,
+          "preview": "Follow-up #27"
+        }
+      ]
+    }
+  },
+  {
+    "id": "turn_case_28",
+    "description": "steer_confirmed=false, has_failure=true, streaming=false, tools=1",
+    "events": [
+      {
+        "seq": 1,
+        "epoch": 1,
+        "agent_id": "ag_28",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:01Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_a",
+          "text": "/compact preserve ABI decisions"
+        }
+      },
+      {
+        "seq": 2,
+        "epoch": 1,
+        "agent_id": "ag_28",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:02Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_0",
+          "status": "failed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 0",
+            "cwd": null,
+            "exit_code": 1,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 3,
+        "epoch": 1,
+        "agent_id": "ag_28",
+        "turn_id": "t_b",
+        "timestamp": "2026-02-02T02:40:03Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_b",
+          "text": "Follow-up #28"
+        }
+      },
+      {
+        "seq": 4,
+        "epoch": 1,
+        "agent_id": "ag_28",
+        "turn_id": "t_b",
+        "timestamp": "2026-02-02T02:40:04Z",
+        "payload": {
+          "type": "assistant_message",
+          "item_id": "ans",
+          "text": "Completed case #28",
+          "streaming": false
+        }
+      }
+    ],
+    "expected": {
+      "ordered_event_indices": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "turns": [
+        {
+          "first_seq": 1,
+          "last_seq": 2,
+          "start_event_idx": 0,
+          "event_count": 2,
+          "flags": 8
+        },
+        {
+          "first_seq": 3,
+          "last_seq": 4,
+          "start_event_idx": 2,
+          "event_count": 2,
+          "flags": 0
+        }
+      ],
+      "step_groups": [
+        {
+          "first_seq": 2,
+          "last_seq": 2,
+          "turn_index": 0,
+          "start_offset_in_turn": 1,
+          "event_count": 1,
+          "tool_count": 1,
+          "failed_count": 1,
+          "running_count": 0,
+          "reserved": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "outline_prompts": [
+        {
+          "seq": 3,
+          "preview": "Follow-up #28"
+        }
+      ]
+    }
+  },
+  {
+    "id": "turn_case_29",
+    "description": "steer_confirmed=false, has_failure=false, streaming=true, tools=2",
+    "events": [
+      {
+        "seq": 1,
+        "epoch": 1,
+        "agent_id": "ag_29",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:01Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_a",
+          "text": "Execute task #29"
+        }
+      },
+      {
+        "seq": 2,
+        "epoch": 1,
+        "agent_id": "ag_29",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:02Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_0",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 0",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 3,
+        "epoch": 1,
+        "agent_id": "ag_29",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:03Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_1",
+          "status": "running",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 1",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 4,
+        "epoch": 1,
+        "agent_id": "ag_29",
+        "turn_id": "t_b",
+        "timestamp": "2026-02-02T02:40:04Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_b",
+          "text": "Follow-up #29"
+        }
+      },
+      {
+        "seq": 5,
+        "epoch": 1,
+        "agent_id": "ag_29",
+        "turn_id": "t_b",
+        "timestamp": "2026-02-02T02:40:05Z",
+        "payload": {
+          "type": "assistant_message",
+          "item_id": "ans",
+          "text": "Completed case #29",
+          "streaming": true
+        }
+      }
+    ],
+    "expected": {
+      "ordered_event_indices": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "turns": [
+        {
+          "first_seq": 1,
+          "last_seq": 3,
+          "start_event_idx": 0,
+          "event_count": 3,
+          "flags": 0
+        },
+        {
+          "first_seq": 4,
+          "last_seq": 5,
+          "start_event_idx": 3,
+          "event_count": 2,
+          "flags": 2
+        }
+      ],
+      "step_groups": [
+        {
+          "first_seq": 2,
+          "last_seq": 3,
+          "turn_index": 0,
+          "start_offset_in_turn": 1,
+          "event_count": 2,
+          "tool_count": 2,
+          "failed_count": 0,
+          "running_count": 1,
+          "reserved": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "outline_prompts": [
+        {
+          "seq": 1,
+          "preview": "Execute task #29"
+        },
+        {
+          "seq": 4,
+          "preview": "Follow-up #29"
+        }
+      ]
+    }
+  },
+  {
+    "id": "turn_case_30",
+    "description": "steer_confirmed=true, has_failure=true, streaming=false, tools=3",
+    "events": [
+      {
+        "seq": 1,
+        "epoch": 1,
+        "agent_id": "ag_30",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:01Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_a",
+          "text": "Execute task #30"
+        }
+      },
+      {
+        "seq": 2,
+        "epoch": 1,
+        "agent_id": "ag_30",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:02Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_0",
+          "status": "failed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 0",
+            "cwd": null,
+            "exit_code": 1,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 3,
+        "epoch": 1,
+        "agent_id": "ag_30",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:03Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_1",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 1",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 4,
+        "epoch": 1,
+        "agent_id": "ag_30",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:04Z",
+        "payload": {
+          "type": "tool_call",
+          "call_id": "call_2",
+          "status": "completed",
+          "detail": {
+            "kind": "shell",
+            "command": "cargo check --case 2",
+            "cwd": null,
+            "exit_code": 0,
+            "output_preview": null
+          }
+        }
+      },
+      {
+        "seq": 5,
+        "epoch": 1,
+        "agent_id": "ag_30",
+        "turn_id": null,
+        "timestamp": "2026-02-02T02:40:05Z",
+        "payload": {
+          "type": "user_prompt",
+          "message_id": "p_b",
+          "text": "Follow-up #30"
+        }
+      },
+      {
+        "seq": 6,
+        "epoch": 1,
+        "agent_id": "ag_30",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:06Z",
+        "payload": {
+          "type": "agent_message_delivery_updated",
+          "message_id": "p_b",
+          "status": "settled",
+          "delivery_turn_id": "t_a",
+          "timestamp_ms": 1770000100000
+        }
+      },
+      {
+        "seq": 7,
+        "epoch": 1,
+        "agent_id": "ag_30",
+        "turn_id": "t_a",
+        "timestamp": "2026-02-02T02:40:07Z",
+        "payload": {
+          "type": "assistant_message",
+          "item_id": "ans",
+          "text": "Completed case #30",
+          "streaming": false
+        }
+      }
+    ],
+    "expected": {
+      "ordered_event_indices": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        6
+      ],
+      "turns": [
+        {
+          "first_seq": 1,
+          "last_seq": 7,
+          "start_event_idx": 0,
+          "event_count": 6,
+          "flags": 1
+        }
+      ],
+      "step_groups": [
+        {
+          "first_seq": 2,
+          "last_seq": 4,
+          "turn_index": 0,
+          "start_offset_in_turn": 1,
+          "event_count": 3,
+          "tool_count": 3,
+          "failed_count": 1,
+          "running_count": 0,
+          "reserved": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "outline_prompts": [
+        {
+          "seq": 1,
+          "preview": "Execute task #30"
+        },
+        {
+          "seq": 5,
+          "preview": "Follow-up #30"
+        }
+      ]
+    }
+  }
+]

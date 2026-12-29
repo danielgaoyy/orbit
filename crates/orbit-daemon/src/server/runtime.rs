@@ -236,9 +236,8 @@ pub(crate) fn collect_lan_ipv4s_from_interfaces<'a>(
     ips
 }
 
-/// Enumerate operational IPv4 interfaces in-process (`getifaddrs` / `GetAdaptersAddresses`)
-/// with zero subprocesses, so Windows never flashes consoles and catches Tailscale / Wi-Fi /
-/// secondary NICs that `ip` / `ifconfig` subprocess parsing missed.
+/// Enumerate operational IPv4 interfaces in-process (`getifaddrs`) with zero subprocesses,
+/// catching Tailscale / Wi-Fi / secondary NICs cleanly.
 fn enumerate_interface_lan_ipv4s() -> Vec<String> {
     let Ok(ifaces) = if_addrs::get_if_addrs() else {
         return Vec::new();
@@ -399,8 +398,7 @@ pub struct DaemonRuntime {
     quota_refresh_lock: AsyncMutex<()>,
     pub(crate) upgrade_lock: AsyncMutex<()>,
     /// Internal graceful-shutdown trigger fired by the authenticated loopback
-    /// `POST /internal/shutdown` RPC (Windows has no `SIGTERM`; `schtasks /End` and
-    /// `taskkill /F` would otherwise skip cursor flushing and resource cleanup).
+    /// `POST /internal/shutdown` RPC.
     pub(crate) graceful_shutdown: crate::server::GracefulShutdownTrigger,
 }
 
@@ -597,19 +595,9 @@ impl DaemonRuntime {
         orbit_providers::antigravity::install_log_opener(crate::plugins::open_log);
         let shims_dir = home_dir.join("shims");
         let runtime_dir = home_dir.join("runtime");
-        #[cfg(not(windows))]
-        {
-            ensure_private_dir(home_dir)?;
-            ensure_private_dir(&shims_dir)?;
-            ensure_private_dir(&runtime_dir)?;
-        }
-        #[cfg(windows)]
-        {
-            for dir in [home_dir, shims_dir.as_path(), runtime_dir.as_path()] {
-                crate::platform::reject_link_or_reparse_point(dir)?;
-                std::fs::create_dir_all(dir)?;
-            }
-        }
+        ensure_private_dir(home_dir)?;
+        ensure_private_dir(&shims_dir)?;
+        ensure_private_dir(&runtime_dir)?;
 
         let keypair_path = home_dir.join("host-keypair.json");
         let pairing_path = home_dir.join(PAIRING_SECRET_FILENAME);
@@ -625,13 +613,7 @@ impl DaemonRuntime {
         let pairing_exists = pairing_path.try_exists()?;
         let mcp_exists = mcp_path.try_exists()?;
 
-        let mut bootstrap_batch: Vec<(&Path, bool)> = Vec::with_capacity(6);
-        #[cfg(windows)]
-        {
-            bootstrap_batch.push((home_dir, true));
-            bootstrap_batch.push((shims_dir.as_path(), true));
-            bootstrap_batch.push((runtime_dir.as_path(), true));
-        }
+        let mut bootstrap_batch: Vec<(&Path, bool)> = Vec::with_capacity(3);
         if keypair_exists {
             bootstrap_batch.push((keypair_path.as_path(), false));
         }
@@ -1741,7 +1723,6 @@ impl DaemonRuntime {
     ) {
         let _guard = self.capabilities_refresh_lock.lock().await;
         if force {
-            orbit_providers::invalidate_windows_fresh_path_cache();
             orbit_providers::invalidate_shell_snapshot();
             let _ = orbit_providers::resolve_login_shell_env().await;
         }
@@ -2225,35 +2206,6 @@ fn collect_cli_discovery_watch_dirs(orbit_home: &Path) -> Vec<PathBuf> {
             let p = PathBuf::from(sys);
             if p.is_dir() {
                 dirs.push(p);
-            }
-        }
-    }
-    #[cfg(windows)]
-    {
-        for rel in [
-            ".local\\bin",
-            ".npm-global\\bin",
-            ".cargo\\bin",
-            ".volta\\bin",
-            ".bun\\bin",
-        ] {
-            let p = user_home.join(rel);
-            if p.is_dir() {
-                dirs.push(p);
-            }
-        }
-        if let Ok(appdata) = std::env::var("APPDATA") {
-            let p = PathBuf::from(appdata).join("npm");
-            if p.is_dir() {
-                dirs.push(p);
-            }
-        }
-        if let Ok(local_appdata) = std::env::var("LOCALAPPDATA") {
-            for sub in ["pnpm", "Microsoft\\WinGet\\Links"] {
-                let p = PathBuf::from(&local_appdata).join(sub);
-                if p.is_dir() {
-                    dirs.push(p);
-                }
             }
         }
     }
@@ -2741,23 +2693,6 @@ mod concurrent_bootstrap_tests {
         )
         .expect("write mcp token");
 
-        #[cfg(windows)]
-        {
-            let root = std::env::var_os("SystemRoot")
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-            let icacls = root.join(r"System32\icacls.exe");
-            for name in ["host-keypair.json", "pairing-secret", "mcp-token"] {
-                let grant = std::process::Command::new(&icacls)
-                    .arg(home.join(name))
-                    .args(["/grant", "*S-1-1-0:F"])
-                    .output()
-                    .expect("run icacls");
-                assert!(grant.status.success(), "icacls grant failed for {name}");
-            }
-        }
-
         // First bootstrap (mirrors `orbit daemon up` pre-flight).
         let pre = DaemonRuntime::bootstrap(&home)
             .await
@@ -2837,48 +2772,6 @@ mod concurrent_bootstrap_tests {
             startup_budget,
             startup_started.elapsed()
         );
-
-        #[cfg(windows)]
-        {
-            let root = std::env::var_os("SystemRoot")
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-            let ps_exe = root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-            let ps_mods = orbit_shim::windows_powershell5_modules_dir(&root);
-            for rel in [
-                "",
-                "shims",
-                "runtime",
-                "host-keypair.json",
-                "pairing-secret",
-                "mcp-token",
-                "orbit.db",
-            ] {
-                let target = if rel.is_empty() {
-                    home.clone()
-                } else {
-                    home.join(rel)
-                };
-                let check = std::process::Command::new(&ps_exe)
-                    .env("PSModulePath", &ps_mods)
-                    .env("ORBIT_TEST_PATH", &target)
-                    .args([
-                        "-NoProfile",
-                        "-NonInteractive",
-                        "-Command",
-                        "$ErrorActionPreference='Stop'; $a = Get-Acl -LiteralPath $env:ORBIT_TEST_PATH; if (!$a.AreAccessRulesProtected -or $a.Sddl.Contains(';;;WD)')) { exit 1 }",
-                    ])
-                    .output()
-                    .expect("run Get-Acl check");
-                assert!(
-                    check.status.success(),
-                    "expected protected ACL without Everyone on {}: {}",
-                    target.display(),
-                    String::from_utf8_lossy(&check.stderr)
-                );
-            }
-        }
 
         let _ = shutdown_tx.send(());
         server_task

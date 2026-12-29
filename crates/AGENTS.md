@@ -12,8 +12,8 @@ Applies to all Rust crates under `crates/*`.
    - **Crypto / Auth / Sandbox / Supply Chain**: [`SECURITY.md`](../SECURITY.md) and [`docs/architecture/security-architecture.md`](../docs/architecture/security-architecture.md).
 3. **Compatibility, Cross-Platform & Contract Sync**:
    - **Wire, Shim & Storage Compatibility**: Keep new `WireMessage` variants, Daemon↔Shim IPC changes, additive JSON fields (`#[serde(default)]`), CLI flags/output, and SQLite schema changes backward-compatible with safe defaults and idempotent migrations so live shims and rolling upgrades never break.
-   - **Cross-Platform Portability**: Shared crates compile and run on Linux, macOS, and Windows — gate OS-specific APIs cleanly with `#[cfg(...)]`, never hardcode Unix-only path separators or shell assumptions, and preserve lock ordering and async cancellation safety.
-   - **Downstream Binding Sync**: When changing `orbit-client-core`, `orbit-ffi-uniffi`, or `orbit-ffi-ohos` contracts, synchronize bindings and run the affected client contract guards (`sync-bindings.sh --check`, `check-desktop-guards.mjs`, `check-mobile-guards.mjs`, `check-ohos-dts-sync.sh`, `check-harmony-dto-contract.mjs`) in the same PR.
+   - **Cross-Platform Portability**: Shared crates compile and run across Linux, macOS, iOS, Android, and HarmonyOS NEXT — gate OS-specific APIs cleanly with `#[cfg(...)]`, preserve remote protocol path compatibility, and preserve lock ordering and async cancellation safety.
+   - **Downstream Binding Sync**: When changing `orbit-client-core`, `orbit-ffi-uniffi`, or `orbit-ffi-ohos` contracts, synchronize bindings and run the affected client contract guards (`sync-bindings.sh --check`, `check-thin-ui-guards.mjs`, `check-mobile-guards.mjs`, `check-ohos-dts-sync.sh`, `check-harmony-dto-contract.mjs`) in the same PR.
 4. **Regression Tests & Verification Chain** (see [`docs/engineering/testing-and-ci.md`](../docs/engineering/testing-and-ci.md)):
    - Add targeted unit or E2E regression tests for every new feature, edge case, and bug fix; never weaken existing assertions to pass.
    ```bash

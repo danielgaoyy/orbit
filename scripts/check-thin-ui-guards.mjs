@@ -6,7 +6,7 @@
 //    (CommandCatalogQuery / ResolveSlashInputRequest).
 // 3. Blocks resurrection of deleted / converged legacy UI copies across iOS, macOS, and Desktop.
 // 4. Verifies all converged Wave 1-4 Rust core modules exist and remain bridged across
-//    Desktop Tauri, UniFFI, and HarmonyOS N-API with zero cross-bridge drift.
+//    UniFFI (macOS / iOS / Android) and HarmonyOS N-API with zero cross-bridge drift.
 
 import fs from "node:fs";
 import path from "node:path";
@@ -240,19 +240,22 @@ for (const file of iosFiles) {
   }
 }
 
-const desktopSrcFiles = walk(
-  path.join(ROOT, "apps/desktop/src"),
-  (p) => (p.endsWith(".ts") || p.endsWith(".tsx")) && !p.endsWith(".test.ts"),
-);
-for (const file of desktopSrcFiles) {
-  const rel = path.relative(ROOT, file).replace(/\\/g, "/");
-  if (rel.startsWith("apps/desktop/src/lib/ipc/")) continue;
-  const content = fs.readFileSync(file, "utf8");
-  if (/\bfunction\s+suggestVerifyCommandFromWorkspaceFiles\b/.test(content)) {
-    errors.push(
-      `Resurrected converged Desktop copy \`suggestVerifyCommandFromWorkspaceFiles\` in ${rel} (use Rust core suggest_workspace_verify_command)`,
-    );
-  }
+function hasNonIgnoredFiles(relDir, ignoredPrefixes) {
+  const fullDir = path.join(ROOT, relDir);
+  if (!fs.existsSync(fullDir)) return false;
+  const files = walk(fullDir, () => true);
+  return files.some((file) => {
+    const rel = path.relative(fullDir, file).replace(/\\/g, "/");
+    return !ignoredPrefixes.some((p) => rel === p || rel.startsWith(`${p}/`));
+  });
+}
+
+if (hasNonIgnoredFiles("apps/desktop", ["node_modules", "dist", "src-tauri/target", "src-tauri/gen"])) {
+  errors.push("Legacy Tauri directory `apps/desktop` must stay retired");
+}
+
+if (hasNonIgnoredFiles("apps/windows", ["target", "dist"])) {
+  errors.push("Retired Windows directory `apps/windows` must stay removed");
 }
 
 const macosFiles = walk(path.join(ROOT, "apps/macos/Sources"), (p) => p.endsWith(".swift"));
@@ -284,12 +287,6 @@ for (const modPath of requiredCoreModules) {
   }
 }
 
-const tauriLibStripped = stripRustCommentsAndStrings(readRel("apps/desktop/src-tauri/src/lib.rs"));
-const tauriHandlerMatch = /tauri::generate_handler!\[([\s\S]*?)\]/.exec(tauriLibStripped);
-const tauriHandlerBody = tauriHandlerMatch ? tauriHandlerMatch[1] : "";
-if (!tauriHandlerMatch) {
-  errors.push("Could not locate `tauri::generate_handler![...]` in apps/desktop/src-tauri/src/lib.rs");
-}
 const uniffiHelpersStripped = stripRustCommentsAndStrings(
   readRel("crates/orbit-ffi-uniffi/src/helpers.rs"),
 );
@@ -301,35 +298,32 @@ const ohosNapiStripped = walk(
   .join("\n");
 
 const requiredConvergedExports = [
-  { tauri: "summarize_stage_activity_wave", uniffi: "summarize_stage_activity_wave", ohos: "summarize_stage_activity_wave_json" },
-  { tauri: "disambiguate_file_paths", uniffi: "disambiguate_file_paths", ohos: "disambiguate_file_paths_json" },
-  { tauri: "collect_overview_side_question_entries", uniffi: "collect_overview_side_question_entries", ohos: "collect_overview_side_question_entries_json" },
-  { tauri: "classify_external_link", uniffi: "classify_external_link", ohos: "classify_external_link" },
-  { tauri: "is_valid_https_reference_url", uniffi: "is_valid_https_reference_url", ohos: "is_valid_https_reference_url" },
-  { tauri: "parse_orbit_link_target", uniffi: "parse_orbit_link_target", ohos: "parse_orbit_link_target_json" },
-  { tauri: "extract_inline_artifact_directives", uniffi: "extract_inline_artifact_directives", ohos: "extract_inline_artifact_directives_json" },
-  { tauri: "resolve_composer_prompt_dispatch", uniffi: "resolve_composer_prompt_dispatch", ohos: "resolve_composer_prompt_dispatch_json" },
-  { tauri: "sanitize_composer_draft_utf8", uniffi: "sanitize_composer_draft_utf8", ohos: "sanitize_composer_draft_utf8_json" },
-  { tauri: "estimate_context_window_label", uniffi: "estimate_context_window_label", ohos: "estimate_context_window_label" },
-  { tauri: "validate_git_branch_name", uniffi: "validate_git_branch_name", ohos: "validate_git_branch_name_json" },
-  { tauri: "parse_hunk_header", uniffi: "parse_hunk_header", ohos: "parse_hunk_header_json" },
-  { tauri: "normalize_and_validate_patch_path", uniffi: "normalize_and_validate_patch_path", ohos: "normalize_and_validate_patch_path" },
-  { tauri: "extract_file_hunks", uniffi: "extract_file_hunks", ohos: "extract_file_hunks_json" },
-  { tauri: "build_single_hunk_patch", uniffi: "build_single_hunk_patch", ohos: "build_single_hunk_patch" },
-  { tauri: "derive_default_pr_title", uniffi: "derive_default_pr_title", ohos: "derive_default_pr_title" },
-  { tauri: "parse_board_markdown", uniffi: "parse_board_markdown", ohos: "parse_board_markdown_json" },
-  { tauri: "validate_cron_expr", uniffi: "validate_cron_expr", ohos: "validate_cron_expr_json" },
-  { tauri: "describe_cron_expr", uniffi: "describe_cron_expr", ohos: "describe_cron_expr" },
-  { tauri: "is_math_code_fence_lang", uniffi: "is_math_code_fence_lang", ohos: "is_math_code_fence_lang" },
-  { tauri: "preprocess_markdown_math", uniffi: "preprocess_markdown_math", ohos: "preprocess_markdown_math" },
-  { tauri: "render_latex_to_mathml", uniffi: "render_latex_to_mathml", ohos: "render_latex_to_mathml" },
-  { tauri: "latex_to_unicode_fallback", uniffi: "latex_to_unicode_fallback", ohos: "latex_to_unicode_fallback_json" },
+  { uniffi: "summarize_stage_activity_wave", ohos: "summarize_stage_activity_wave_json" },
+  { uniffi: "disambiguate_file_paths", ohos: "disambiguate_file_paths_json" },
+  { uniffi: "collect_overview_side_question_entries", ohos: "collect_overview_side_question_entries_json" },
+  { uniffi: "classify_external_link", ohos: "classify_external_link" },
+  { uniffi: "is_valid_https_reference_url", ohos: "is_valid_https_reference_url" },
+  { uniffi: "parse_orbit_link_target", ohos: "parse_orbit_link_target_json" },
+  { uniffi: "extract_inline_artifact_directives", ohos: "extract_inline_artifact_directives_json" },
+  { uniffi: "resolve_composer_prompt_dispatch", ohos: "resolve_composer_prompt_dispatch_json" },
+  { uniffi: "sanitize_composer_draft_utf8", ohos: "sanitize_composer_draft_utf8_json" },
+  { uniffi: "estimate_context_window_label", ohos: "estimate_context_window_label" },
+  { uniffi: "validate_git_branch_name", ohos: "validate_git_branch_name_json" },
+  { uniffi: "parse_hunk_header", ohos: "parse_hunk_header_json" },
+  { uniffi: "normalize_and_validate_patch_path", ohos: "normalize_and_validate_patch_path" },
+  { uniffi: "extract_file_hunks", ohos: "extract_file_hunks_json" },
+  { uniffi: "build_single_hunk_patch", ohos: "build_single_hunk_patch" },
+  { uniffi: "derive_default_pr_title", ohos: "derive_default_pr_title" },
+  { uniffi: "parse_board_markdown", ohos: "parse_board_markdown_json" },
+  { uniffi: "validate_cron_expr", ohos: "validate_cron_expr_json" },
+  { uniffi: "describe_cron_expr", ohos: "describe_cron_expr" },
+  { uniffi: "is_math_code_fence_lang", ohos: "is_math_code_fence_lang" },
+  { uniffi: "preprocess_markdown_math", ohos: "preprocess_markdown_math" },
+  { uniffi: "render_latex_to_mathml", ohos: "render_latex_to_mathml" },
+  { uniffi: "latex_to_unicode_fallback", ohos: "latex_to_unicode_fallback_json" },
 ];
 
 for (const entry of requiredConvergedExports) {
-  if (!new RegExp(`\\bstage::${entry.tauri}\\b`).test(tauriHandlerBody)) {
-    errors.push(`Missing Tauri handler registration \`stage::${entry.tauri}\` in tauri::generate_handler![]`);
-  }
   if (!new RegExp(`\\bpub fn ${entry.uniffi}\\b`).test(uniffiHelpersStripped)) {
     errors.push(`Missing UniFFI export \`pub fn ${entry.uniffi}\` in crates/orbit-ffi-uniffi/src/helpers.rs`);
   }
@@ -347,5 +341,5 @@ if (errors.length > 0) {
 }
 
 console.log(
-  `[check-thin-ui-guards] PASS: OrbitAppleLogic (${exportedLogicTypes.size} public types unshadowed), ${requiredCoreModules.length} converged Rust kernels, ${requiredConvergedExports.length} x 3-bridge exports verified.`,
+  `[check-thin-ui-guards] PASS: OrbitAppleLogic (${exportedLogicTypes.size} public types unshadowed), ${requiredCoreModules.length} converged Rust kernels, ${requiredConvergedExports.length} cross-bridge exports verified.`,
 );

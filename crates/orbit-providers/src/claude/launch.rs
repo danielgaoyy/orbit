@@ -96,11 +96,8 @@ fn extract_claude_mcp_config_agent_id(file_name: &str) -> Option<&str> {
 /// Write a private MCP config JSON file under `<runtime_dir>/claude-mcp-<agent_id>-<uuid>.json`
 /// so the Orbit MCP Bearer token is never exposed on `claude`'s process `argv`.
 ///
-/// - On Unix, `<runtime_dir>` is created/verified as a real, current-UID-owned `0700` directory
+/// - `<runtime_dir>` is created/verified as a real, current-UID-owned `0700` directory
 ///   and the file is opened directly via `create_new(true)` with mode `0600` before writing.
-/// - On Windows (with workspace `unsafe_code = "deny"`), `<runtime_dir>` resides under the current
-///   user's private Orbit profile directory (`%USERPROFILE%\.orbit\runtime`) with exclusive
-///   `create_new(true)` creation.
 /// - Always returns an absolute path so relative `--home` flags work regardless of `claude`'s `cwd`.
 fn write_claude_mcp_config_file(
     runtime_dir: &Path,

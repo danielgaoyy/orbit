@@ -152,9 +152,7 @@ pub(crate) fn refers_to_same_file(a: &Path, b: &Path) -> bool {
 pub fn bundled_orbit_sidecar_path() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
-    let names: &[&str] = if cfg!(windows) {
-        &["orbit.exe", "orbit-x86_64-pc-windows-msvc.exe"]
-    } else if cfg!(target_os = "macos") {
+    let names: &[&str] = if cfg!(target_os = "macos") {
         &["orbit", "orbit-aarch64-apple-darwin"]
     } else {
         &[
@@ -179,8 +177,6 @@ pub async fn probe_orbit_binary_version(path: &Path) -> Option<String> {
     }
     let mut cmd = tokio::process::Command::new(path);
     cmd.arg("--version").kill_on_drop(true);
-    #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000);
     let out = tokio::time::timeout(Duration::from_secs(5), cmd.output())
         .await
         .ok()?
@@ -262,8 +258,7 @@ pub fn install_bundled_cli_to_local_bin() -> Result<String, String> {
     })?;
     let home =
         resolve_user_home().ok_or_else(|| "Unable to resolve user home directory".to_string())?;
-    let exe_name = if cfg!(windows) { "orbit.exe" } else { "orbit" };
-    let dst = home.join(".local").join("bin").join(exe_name);
+    let dst = home.join(".local").join("bin").join("orbit");
     atomic_install_executable(&sidecar, &dst)?;
     Ok(dst.to_string_lossy().into_owned())
 }
@@ -288,8 +283,7 @@ pub async fn sync_local_daemon_from_sidecar(force: bool) -> Result<LocalDaemonSy
     let home =
         resolve_user_home().ok_or_else(|| "Unable to resolve user home directory".to_string())?;
     let install_dir = home.join(".local").join("bin");
-    let exe_name = if cfg!(windows) { "orbit.exe" } else { "orbit" };
-    let install_path = install_dir.join(exe_name);
+    let install_path = install_dir.join("orbit");
 
     let mut source = "existing";
     let mut installed_version = probe_orbit_binary_version(&install_path).await;
@@ -311,8 +305,6 @@ pub async fn sync_local_daemon_from_sidecar(force: bool) -> Result<LocalDaemonSy
 
     let mut up_cmd = tokio::process::Command::new(&install_path);
     up_cmd.kill_on_drop(true);
-    #[cfg(windows)]
-    up_cmd.creation_flags(0x0800_0000);
     // Note: custom `daemon.addr` is honored when `ORBIT_HOME` is explicitly set (matching Tauri).
     if let Some(custom_home) = std::env::var_os("ORBIT_HOME")
         .map(PathBuf::from)
@@ -401,13 +393,10 @@ pub async fn probe_local_daemon_healthz(port: u16) -> Option<String> {
 
 /// Resolve the best locally installed `orbit` executable for starting the local daemon.
 pub fn resolve_installed_orbit_binary(home: &Path) -> Option<PathBuf> {
-    let exe_name = if cfg!(windows) { "orbit.exe" } else { "orbit" };
-    let mut candidates = vec![home.join(".local").join("bin").join(exe_name)];
-    #[cfg(windows)]
-    if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
-        candidates.push(local.join("OrbitRuntime/current").join(exe_name));
-    }
-    candidates.push(home.join(".cargo").join("bin").join(exe_name));
+    let mut candidates = vec![
+        home.join(".local").join("bin").join("orbit"),
+        home.join(".cargo").join("bin").join("orbit"),
+    ];
     #[cfg(unix)]
     {
         candidates.extend([
@@ -416,9 +405,7 @@ pub fn resolve_installed_orbit_binary(home: &Path) -> Option<PathBuf> {
             PathBuf::from("/usr/bin/orbit"),
         ]);
     }
-    candidates
-        .into_iter()
-        .find(|p| p.is_file() && (cfg!(unix) || !p.is_symlink()))
+    candidates.into_iter().find(|p| p.is_file())
 }
 
 /// Ensure the local Orbit daemon is staged and running without unnecessarily restarting an
@@ -439,8 +426,7 @@ pub async fn ensure_local_daemon_running(
 
     let home =
         resolve_user_home().ok_or_else(|| "Unable to resolve user home directory".to_string())?;
-    let exe_name = if cfg!(windows) { "orbit.exe" } else { "orbit" };
-    let install_path = home.join(".local").join("bin").join(exe_name);
+    let install_path = home.join(".local").join("bin").join("orbit");
     let dev_mode = cfg!(debug_assertions) || is_dev_daemon_configured();
 
     let mut source = "existing";
@@ -455,15 +441,7 @@ pub async fn ensure_local_daemon_running(
         bundled_version = Some(sidecar_ver.clone());
         if should_install_sidecar(&sidecar_ver, installed_version.as_deref(), false) {
             stage_cb("installing_runtime");
-            #[cfg(windows)]
-            {
-                crate::desktop_ops::stage_runtime(&sidecar, &install_path)
-                    .map_err(|e| format!("Failed to stage orbit runtime: {e}"))?;
-            }
-            #[cfg(not(windows))]
-            {
-                atomic_install_executable(&sidecar, &install_path)?;
-            }
+            atomic_install_executable(&sidecar, &install_path)?;
             installed_version = Some(sidecar_ver);
             source = "bundled";
             did_stage = true;
@@ -505,15 +483,7 @@ pub async fn ensure_local_daemon_running(
         // Last resort (e.g. debug bundle): stage to `~/.local/bin/orbit` so LaunchAgent/systemd
         // never points at a transient mount or bundle path.
         stage_cb("installing_runtime");
-        #[cfg(windows)]
-        {
-            crate::desktop_ops::stage_runtime(&sidecar, &install_path)
-                .map_err(|e| format!("Failed to stage orbit runtime: {e}"))?;
-        }
-        #[cfg(not(windows))]
-        {
-            atomic_install_executable(&sidecar, &install_path)?;
-        }
+        atomic_install_executable(&sidecar, &install_path)?;
         source = "bundled";
         install_path
     } else {
@@ -525,8 +495,6 @@ pub async fn ensure_local_daemon_running(
     stage_cb("starting_daemon");
     let mut up_cmd = tokio::process::Command::new(&orbit_bin);
     up_cmd.kill_on_drop(true);
-    #[cfg(windows)]
-    up_cmd.creation_flags(0x0800_0000);
     if let Some(custom_home) = std::env::var_os("ORBIT_HOME")
         .map(PathBuf::from)
         .filter(|p| !p.as_os_str().is_empty())

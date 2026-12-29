@@ -128,8 +128,14 @@ impl OrbitMobileCore {
             .worker_threads
             .map(|n| (n as usize).clamp(1, 8))
             .unwrap_or_else(default_desktop_worker_threads);
+        let local_orbit_home = if req.auto_discover_local_daemon {
+            orbit_client_core::desktop_ops::resolve_orbit_home_dir()
+        } else {
+            None
+        };
         let opts = OrbitCoreOpenOptions {
             auto_discover_local_daemon: req.auto_discover_local_daemon,
+            local_orbit_home,
             master_key,
             require_exclusive_lock: req.require_exclusive_lock,
             lock_retry_timeout: req

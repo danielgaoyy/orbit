@@ -353,7 +353,6 @@ pub(crate) fn resolve_orbit_home() -> Option<PathBuf> {
     }
     std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
-        .or_else(|| std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()))
         .map(|h| PathBuf::from(h).join(".orbit"))
 }
 
@@ -669,11 +668,6 @@ impl ShellSnapshotCache {
     /// Async full resolution: checks memory -> disk -> bounded login-shell probe (with
     /// single-flight deduplication so concurrent callers never spawn redundant shells).
     pub async fn resolve_env(&self) -> HashMap<String, String> {
-        #[cfg(not(unix))]
-        {
-            HashMap::new()
-        }
-
         #[cfg(unix)]
         {
             if self.cache_dir_override.is_none() && is_shell_snapshot_disabled() {
@@ -1149,10 +1143,6 @@ pub fn apply_shell_env_to_std_command(
     }
 
     for (key, value) in snapshot {
-        #[cfg(windows)]
-        if orbit_shim::sandbox::sensitive_env(key) {
-            continue;
-        }
         if key == "PATH" {
             continue;
         }
@@ -1196,10 +1186,6 @@ pub async fn merge_login_shell_env_into_map_async(target: &mut HashMap<String, S
 
 fn collect_orbit_extra_runtime_path_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    #[cfg(windows)]
-    {
-        dirs.extend(crate::windows_fresh_registry_path_dirs());
-    }
     for dir in crate::harness_install::managed_tools_runtime_path_dirs() {
         if dir.is_dir() {
             dirs.push(dir);
@@ -1291,10 +1277,6 @@ pub fn merge_shell_env_into_map(
     }
 
     for (key, value) in snapshot {
-        #[cfg(windows)]
-        if orbit_shim::sandbox::sensitive_env(key) {
-            continue;
-        }
         if key == "PATH" || target.contains_key(key) {
             continue;
         }
@@ -1367,36 +1349,24 @@ fn is_timestamp_within_ttl(created_at_unix: u64, now_unix: u64, ttl: Duration) -
 fn resolve_default_home_dir() -> PathBuf {
     std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
-        .or_else(|| std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()))
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
 }
 
 /// Detect the current user's preferred login shell path.
 pub fn detect_login_shell() -> String {
-    #[cfg(not(unix))]
-    {
-        std::env::var("COMSPEC")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "cmd.exe".to_string())
-    }
-
-    #[cfg(unix)]
-    {
-        if let Ok(shell) = std::env::var("SHELL") {
-            let trimmed = shell.trim();
-            if !trimmed.is_empty() && Path::new(trimmed).is_file() {
-                return trimmed.to_string();
-            }
+    if let Ok(shell) = std::env::var("SHELL") {
+        let trimmed = shell.trim();
+        if !trimmed.is_empty() && Path::new(trimmed).is_file() {
+            return trimmed.to_string();
         }
-        for candidate in ["/bin/zsh", "/bin/bash", "/usr/bin/zsh", "/usr/bin/bash"] {
-            if Path::new(candidate).is_file() {
-                return candidate.to_string();
-            }
-        }
-        "/bin/sh".to_string()
     }
+    for candidate in ["/bin/zsh", "/bin/bash", "/usr/bin/zsh", "/usr/bin/bash"] {
+        if Path::new(candidate).is_file() {
+            return candidate.to_string();
+        }
+    }
+    "/bin/sh".to_string()
 }
 
 /// Returns `true` for non-POSIX login shells (`csh`, `tcsh`, `nu`, `pwsh`, etc.) that do not
@@ -2356,10 +2326,9 @@ mod tests {
             .and_then(|v| v.as_ref())
             .and_then(|v| v.to_str())
             .expect("merged PATH present");
-        let path_sep = if cfg!(windows) { ';' } else { ':' };
-        let expected_prefix = format!("/opt/orbit-login-bin{path_sep}");
+        let expected_prefix = "/opt/orbit-login-bin:";
         assert!(
-            merged_path.starts_with(&expected_prefix) || merged_path == "/opt/orbit-login-bin",
+            merged_path.starts_with(expected_prefix) || merged_path == "/opt/orbit-login-bin",
             "login PATH entries should lead merged PATH, got: {merged_path}"
         );
 
@@ -2367,12 +2336,6 @@ mod tests {
         let mut map_target = HashMap::new();
         map_target.insert("ORBIT_TEST_SNAP_EXPLICIT".into(), "shim_caller".into());
         merge_shell_env_into_map(&snapshot, &mut map_target);
-        #[cfg(windows)]
-        {
-            assert!(!map_target.contains_key("ORBIT_TEST_SNAP_ONLY"));
-            assert!(!envs.contains_key(OsStr::new("ORBIT_TEST_SNAP_ONLY")));
-            assert!(!tokio_envs.contains_key(OsStr::new("ORBIT_TEST_SNAP_ONLY")));
-        }
         assert_eq!(
             map_target
                 .get("ORBIT_TEST_SNAP_EXPLICIT")
@@ -2386,7 +2349,7 @@ mod tests {
         assert!(
             map_target
                 .get("PATH")
-                .is_some_and(|p| p.starts_with(&expected_prefix) || p == "/opt/orbit-login-bin")
+                .is_some_and(|p| p.starts_with(expected_prefix) || p == "/opt/orbit-login-bin")
         );
 
         // 4. Verify real child process observes explicit caller precedence end-to-end

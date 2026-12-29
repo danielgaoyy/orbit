@@ -4,10 +4,15 @@
 from __future__ import annotations
 
 import importlib.util
+import io
+import json
+import os
 import sys
 import unittest
+from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 
@@ -28,21 +33,10 @@ gate = load_module("verify_release_gate", "verify-release-gate.py")
 
 class DetectChangesTests(unittest.TestCase):
     def test_version_bump_with_changelog_passes(self) -> None:
+        self.assertEqual(len(detect.VERSION_BUMP_FILES), 10)
         files = sorted(detect.VERSION_BUMP_FILES | {"CHANGELOG.md"})
         patches = {
             "Cargo.toml": '-version = "0.16.6"\n+version = "0.16.7"',
-            "apps/desktop/src-tauri/Cargo.toml": '-version = "0.16.6"\n+version = "0.16.7"',
-            "apps/desktop/src-tauri/tauri.conf.json": '-  "version": "0.16.6",\n+  "version": "0.16.7",',
-            "apps/desktop/src/components/settings/general-section.tsx": (
-                '-normalizeSemver(storeAppVersion) ?? "0.16.6"\n'
-                '+normalizeSemver(storeAppVersion) ?? "0.16.7"'
-            ),
-            "apps/desktop/src/lib/ipc/client.ts": (
-                '-get_app_version", "0.16.6"\n+get_app_version", "0.16.7"'
-            ),
-            "apps/desktop/scripts/smoke-render.mjs": (
-                '-daemon_version: "0.16.6"\n+daemon_version: "0.16.7"'
-            ),
             "apps/docs/src/data/landing-copy.ts": (
                 '-export const ORBIT_VERSION = "v0.16.6";\n+export const ORBIT_VERSION = "v0.16.7";'
             ),
@@ -71,13 +65,7 @@ class DetectChangesTests(unittest.TestCase):
             gate.ALLOWED_RELEASE_BUMP_FILES,
         )
 
-    def test_backend_rust_pr_skips_untouched_mobile_and_windows_packaging(self) -> None:
-        import io
-        import json
-        import os
-        from contextlib import redirect_stdout
-        from unittest.mock import patch
-
+    def test_backend_rust_pr_skips_untouched_mobile_and_docs(self) -> None:
         buf = io.StringIO()
         with (
             patch.object(sys, "argv", ["ci-detect-changes.py", "crates/orbit-daemon/src/lib.rs"]),
@@ -88,14 +76,32 @@ class DetectChangesTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         out = json.loads(buf.getvalue())["outputs"]
         self.assertEqual(out["rust_core"], "true")
-        self.assertEqual(out["windows_rust"], "true")
-        self.assertEqual(out["windows_packaging"], "false")
-        self.assertEqual(out["windows_frontend"], "false")
+        self.assertEqual(out["desktop"], "false")
         self.assertEqual(out["ios"], "false")
         self.assertEqual(out["macos_native"], "false")
         self.assertEqual(out["android"], "false")
         self.assertEqual(out["harmony_app"], "false")
         self.assertEqual(out["docs_site"], "false")
+        for retired_key in ("windows_rust", "windows_packaging", "windows_frontend", "tauri_rust"):
+            self.assertNotIn(retired_key, out)
+
+    def test_client_core_and_docs_trigger_desktop_output(self) -> None:
+        for touched in (
+            "apps/docs/src/data/landing-copy.ts",
+            "crates/orbit-client-core/src/lib.rs",
+            "assets/i18n/en.json",
+            "scripts/check-version-sync.mjs",
+        ):
+            buf = io.StringIO()
+            with (
+                patch.object(sys, "argv", ["ci-detect-changes.py", touched]),
+                patch.dict(os.environ, {"GITHUB_EVENT_NAME": "pull_request"}, clear=False),
+                redirect_stdout(buf),
+            ):
+                rc = detect.main()
+            self.assertEqual(rc, 0)
+            out = json.loads(buf.getvalue())["outputs"]
+            self.assertEqual(out["desktop"], "true", f"Expected desktop=true for {touched}")
 
 
 class PruneCachesTests(unittest.TestCase):
@@ -143,7 +149,7 @@ class PruneCachesTests(unittest.TestCase):
     def test_budget_evicts_gradle_before_release_rust_cache(self) -> None:
         caches = [
             self.make_cache(10, "gradle-transforms-v1-new", 300, hours_ago=1),
-            self.make_cache(11, "v0-rust-orbit-rel-windows-x64-Windows_NT-x64-aa-bb", 600, hours_ago=24),
+            self.make_cache(11, "v0-rust-orbit-rel-apple-Darwin-arm64-aa-bb", 600, hours_ago=24),
         ]
         victims = prune.select_caches_to_delete(caches, now=self.now, budget_bytes=650 * 1024 * 1024)
         self.assertEqual([c["id"] for c in victims], [10])

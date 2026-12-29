@@ -1009,6 +1009,12 @@ fn has_boundary_coalesce_collision(
 pub(super) struct HostMemoryState {
     pub(super) profile: SavedHostProfile,
     pub(super) is_local: bool,
+    /// In-memory contiguous cursor watermark per agent for `is_local == true` hosts (which bypass
+    /// `ReplicaWriter` SQLite double-writes against `$ORBIT_HOME/orbit.db`).
+    pub(super) local_contiguous_seqs: HashMap<String, u64>,
+    /// Ensures one-time sweep of any legacy local `client_replica_events` rows without repeating
+    /// on sleep/wake reconnects.
+    pub(super) local_timeline_replica_purged: bool,
     pub(super) bridge_host_ids: Vec<String>,
     pub(super) last_error: Option<String>,
     pub(super) via_ssh_tunnel: bool,
@@ -1406,6 +1412,8 @@ impl HostMemoryState {
         Self {
             profile,
             is_local: false,
+            local_contiguous_seqs: HashMap::new(),
+            local_timeline_replica_purged: false,
             bridge_host_ids: Vec::new(),
             last_error: None,
             via_ssh_tunnel: false,
@@ -1624,9 +1632,6 @@ impl HostMemoryState {
             }
         }
         if self.is_local {
-            if cfg!(windows) {
-                return crate::viewmodel::GitPathFlavor::Windows;
-            }
             return crate::viewmodel::GitPathFlavor::Posix;
         }
         crate::viewmodel::GitPathFlavor::Unknown

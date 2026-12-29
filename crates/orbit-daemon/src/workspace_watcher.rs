@@ -1,7 +1,7 @@
 //! OS-native debounced filesystem watcher (`notify`) for active Orbit workspaces.
 //!
-//! Watches active workspace roots (via FSEvents on macOS, inotify on Linux, ReadDirectoryChangesW
-//! on Windows), filters out noisy build/VCS internals (`.git/objects`, `.git/logs`, `target/`,
+//! Watches active workspace roots (via FSEvents on macOS and inotify on Linux), filters out noisy
+//! build/VCS internals (`.git/objects`, `.git/logs`, `target/`,
 //! `node_modules/`, `dist/`, `.next/`, `build/`), coalesces bursts over a ~250ms debounce window,
 //! and emits lightweight invalidation batches for symbol-index, skills/rules, and git/files UI sync.
 //!
@@ -93,104 +93,35 @@ pub(crate) struct ClassifiedPathChange {
 }
 
 /// Normalize a canonical workspace root into a registry lookup key.
-/// Strips Windows `\\?\` verbatim prefixes, normalizes `\` -> `/`, trims trailing slashes,
-/// and folds ASCII/Unicode case on Windows (preserving case on POSIX).
-pub(crate) fn normalize_watch_root_key(root: &Path, case_insensitive: bool) -> String {
-    let stripped = crate::platform::strip_windows_verbatim_prefix_str(&root.to_string_lossy());
-    let mut key = stripped.replace('\\', "/");
-    while key.len() > 1 && key.ends_with('/') && !key.ends_with(":/") {
+pub(crate) fn normalize_watch_root_key(root: &Path) -> String {
+    let mut key = root.to_string_lossy().replace('\\', "/");
+    while key.len() > 1 && key.ends_with('/') {
         key.pop();
     }
-    if case_insensitive {
-        key.to_lowercase()
-    } else {
-        key
-    }
+    key
 }
 
 fn watch_root_key(root: &Path) -> String {
-    normalize_watch_root_key(root, cfg!(windows))
+    normalize_watch_root_key(root)
 }
 
-/// Split a normalized path string (`\` -> `/`, verbatim prefix stripped) into its prefix/root
-/// anchor plus non-empty relative path segments, rejecting `..` traversal components.
-fn split_normalized_path_segments(path: &Path) -> Option<Vec<String>> {
-    let stripped = crate::platform::strip_windows_verbatim_prefix_str(&path.to_string_lossy());
-    let unified = stripped.replace('\\', "/");
-    let mut out = Vec::new();
-    // Preserve leading root/UNC/drive distinction so `/a/b` never matches `a/b` or `C:/a/b`.
-    if let Some(rest) = unified.strip_prefix("//") {
-        out.push("//".to_string());
-        for seg in rest.split('/') {
-            if seg.is_empty() || seg == "." {
-                continue;
-            }
-            if seg == ".." {
-                return None;
-            }
-            out.push(seg.to_string());
-        }
-    } else if let Some(rest) = unified.strip_prefix('/') {
-        out.push("/".to_string());
-        for seg in rest.split('/') {
-            if seg.is_empty() || seg == "." {
-                continue;
-            }
-            if seg == ".." {
-                return None;
-            }
-            out.push(seg.to_string());
-        }
-    } else {
-        for seg in unified.split('/') {
-            if seg.is_empty() || seg == "." {
-                continue;
-            }
-            if seg == ".." {
-                return None;
-            }
-            out.push(seg.to_string());
-        }
-    }
-    (!out.is_empty()).then_some(out)
-}
-
-/// Strip `root` from `raw_path`, comparing leading components case-insensitively when
-/// `case_insensitive` is true (Windows), while preserving the original casing of the returned
-/// relative path segments.
-pub(crate) fn strip_watched_prefix_components(
-    root: &Path,
-    raw_path: &Path,
-    case_insensitive: bool,
-) -> Option<Vec<String>> {
-    if !case_insensitive {
-        let rel = raw_path.strip_prefix(root).ok()?;
-        let mut comps: Vec<String> = Vec::new();
-        for comp in rel.components() {
-            match comp {
-                Component::Normal(os) => {
-                    let s = os.to_string_lossy();
-                    if !s.is_empty() {
-                        comps.push(s.into_owned());
-                    }
+/// Strip `root` from `raw_path`, returning the non-empty relative path segments.
+pub(crate) fn strip_watched_prefix_components(root: &Path, raw_path: &Path) -> Option<Vec<String>> {
+    let rel = raw_path.strip_prefix(root).ok()?;
+    let mut comps: Vec<String> = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(os) => {
+                let s = os.to_string_lossy();
+                if !s.is_empty() {
+                    comps.push(s.into_owned());
                 }
-                Component::CurDir => {}
-                Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
             }
-        }
-        return Some(comps);
-    }
-    let root_segs = split_normalized_path_segments(root)?;
-    let raw_segs = split_normalized_path_segments(raw_path)?;
-    if raw_segs.len() < root_segs.len() {
-        return None;
-    }
-    for (r, p) in root_segs.iter().zip(raw_segs.iter()) {
-        if r.to_lowercase() != p.to_lowercase() {
-            return None;
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
         }
     }
-    Some(raw_segs[root_segs.len()..].to_vec())
+    Some(comps)
 }
 
 /// Filter and classify a raw filesystem path relative to a watched canonical workspace root.
@@ -198,15 +129,7 @@ pub(crate) fn strip_watched_prefix_components(
 /// Returns `None` for ignored build/VCS noise (`.git/objects`, `.git/logs`, `target/`,
 /// `node_modules/`, `dist/`, `.next/`, `build/`, editor swap/temp files).
 pub(crate) fn classify_watched_path(root: &Path, raw_path: &Path) -> Option<ClassifiedPathChange> {
-    classify_watched_path_with_case(root, raw_path, cfg!(windows))
-}
-
-pub(crate) fn classify_watched_path_with_case(
-    root: &Path,
-    raw_path: &Path,
-    case_insensitive: bool,
-) -> Option<ClassifiedPathChange> {
-    let comps = strip_watched_prefix_components(root, raw_path, case_insensitive)?;
+    let comps = strip_watched_prefix_components(root, raw_path)?;
     if comps.is_empty() {
         return None;
     }
@@ -312,7 +235,7 @@ fn is_interesting_event_kind(kind: &EventKind) -> bool {
     !matches!(kind, EventKind::Access(_))
 }
 
-#[cfg(any(test, not(any(target_os = "macos", target_os = "windows"))))]
+#[cfg(any(test, not(target_os = "macos")))]
 fn should_skip_dir_on_watch(rel_components: &[String]) -> bool {
     if rel_components.is_empty() {
         return false;
@@ -348,7 +271,7 @@ fn should_skip_dir_on_watch(rel_components: &[String]) -> bool {
     false
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(target_os = "macos"))]
 fn collect_rel_components(root: &Path, path: &Path) -> Option<Vec<String>> {
     let rel = path.strip_prefix(root).ok()?;
     let mut comps = Vec::new();
@@ -369,16 +292,16 @@ fn collect_rel_components(root: &Path, path: &Path) -> Option<Vec<String>> {
 
 enum RawWatchSignal {
     Event(Event),
-    /// Emitted when `notify` reports a buffer overflow (`Flag::Rescan`) or OS watcher error
-    /// (e.g. Windows `ReadDirectoryChangesW` `ERROR_NOTIFY_ENUM_DIR`), requesting a clean
-    /// git + file-tree rescan for the affected root (or all watched roots when `root_key` is empty).
+    /// Emitted when `notify` reports a buffer overflow (`Flag::Rescan`) or OS watcher error,
+    /// requesting a clean git + file-tree rescan for the affected root (or all watched roots
+    /// when `root_key` is empty).
     Rescan {
         root_key: String,
     },
 }
 
 /// Process-shared OS watcher backend multiplexing all workspace roots onto a single
-/// `notify::RecommendedWatcher` thread (collapsing N `inotify`/`FSEvents`/`ReadDirectoryChangesW`
+/// `notify::RecommendedWatcher` thread (collapsing N `inotify`/`FSEvents`
 /// threads and 3*N `anon_inode` FDs into 1 thread + 3 FDs, and 0 when idle) with exact per-directory
 /// reference counting so partial-failure rollbacks and unwatches never leak watches.
 #[derive(Default)]
@@ -722,8 +645,8 @@ impl WorkspaceWatcherManager {
                 });
             (Arc::clone(&guard.os_watcher), dirs)
         };
-        // Detach OS watches synchronously outside the registry mutex so Windows `ReadDirectoryChangesW`
-        // directory handles close promptly before worktree teardown begins.
+        // Detach OS watches synchronously outside the registry mutex so OS directory descriptors
+        // close promptly before worktree teardown begins.
         if let Some(dirs) = detached_dirs
             && let Ok(mut os_guard) = os_watcher.lock()
         {
@@ -1019,7 +942,7 @@ fn watch_workspace_inner(
     true
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(target_os = "macos")]
 fn collect_os_watch_candidates(
     canonical_root: &Path,
     _ws_id: &str,
@@ -1032,7 +955,7 @@ fn collect_os_watch_candidates(
     )
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(target_os = "macos"))]
 fn collect_os_watch_candidates(
     canonical_root: &Path,
     ws_id: &str,
@@ -1042,7 +965,7 @@ fn collect_os_watch_candidates(
     (dirs, RecursiveMode::NonRecursive, truncated)
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(target_os = "macos"))]
 fn collect_pruned_bfs_watch_dirs(
     canonical_root: &Path,
     ws_id: &str,
@@ -1101,7 +1024,7 @@ fn collect_pruned_bfs_watch_dirs(
     (dirs, truncated)
 }
 
-#[cfg(any(test, not(any(target_os = "macos", target_os = "windows"))))]
+#[cfg(any(test, not(target_os = "macos")))]
 fn is_watch_limit_or_resource_error(err: &notify::Error) -> bool {
     match &err.kind {
         notify::ErrorKind::MaxFilesWatch => true,
@@ -1110,7 +1033,7 @@ fn is_watch_limit_or_resource_error(err: &notify::Error) -> bool {
     }
 }
 
-#[cfg(any(test, not(any(target_os = "macos", target_os = "windows"))))]
+#[cfg(any(test, not(target_os = "macos")))]
 fn is_transient_missing_watch_error(err: &notify::Error) -> bool {
     match &err.kind {
         notify::ErrorKind::PathNotFound => true,
@@ -1124,7 +1047,7 @@ fn is_transient_missing_watch_error(err: &notify::Error) -> bool {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(target_os = "macos"))]
 fn attach_dynamic_subdir_watches(
     state: &Arc<Mutex<WatcherRegistryState>>,
     root_key: &str,
@@ -1317,7 +1240,7 @@ fn attach_dynamic_subdir_watches(
     discovered_files
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(target_os = "macos"))]
 fn detach_deleted_subdirs(
     state: &Arc<Mutex<WatcherRegistryState>>,
     root_key: &str,
@@ -1547,12 +1470,12 @@ fn ingest_raw_signal(
             }
 
             let is_remove = matches!(ev.kind, EventKind::Remove(_));
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            #[cfg(not(target_os = "macos"))]
             let is_remove_or_rename = matches!(
                 ev.kind,
                 EventKind::Remove(_) | EventKind::Modify(notify::event::ModifyKind::Name(_))
             );
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            #[cfg(not(target_os = "macos"))]
             let is_dir_create = matches!(
                 ev.kind,
                 EventKind::Create(_) | EventKind::Modify(notify::event::ModifyKind::Name(_))
@@ -1560,9 +1483,8 @@ fn ingest_raw_signal(
 
             let mut deleted_roots: Vec<String> = Vec::new();
             for raw_path in ev.paths {
-                let clean_path = crate::platform::strip_windows_verbatim_prefix(&raw_path);
                 for (root_key, root) in &roots {
-                    if strip_watched_prefix_components(root, &clean_path, cfg!(windows)).is_none() {
+                    if strip_watched_prefix_components(root, &raw_path).is_none() {
                         continue;
                     }
                     if is_remove && !root.exists() {
@@ -1571,19 +1493,19 @@ fn ingest_raw_signal(
                         }
                         continue;
                     }
-                    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-                    if is_remove_or_rename && clean_path != *root && !clean_path.is_dir() {
-                        detach_deleted_subdirs(state, root_key, &clean_path);
+                    #[cfg(not(target_os = "macos"))]
+                    if is_remove_or_rename && raw_path != *root && !raw_path.is_dir() {
+                        detach_deleted_subdirs(state, root_key, &raw_path);
                     }
-                    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                    #[cfg(not(target_os = "macos"))]
                     if is_dir_create {
                         for discovered in
-                            attach_dynamic_subdir_watches(state, root_key, root, &clean_path)
+                            attach_dynamic_subdir_watches(state, root_key, root, &raw_path)
                         {
                             record_classified_path(pending, root_key, root, &discovered, now);
                         }
                     }
-                    record_classified_path(pending, root_key, root, &clean_path, now);
+                    record_classified_path(pending, root_key, root, &raw_path, now);
                 }
             }
             for dead_key in deleted_roots {
@@ -2057,7 +1979,7 @@ mod tests {
         let mgr = WorkspaceWatcherManager::with_debounce(Duration::from_millis(50), |_| {});
 
         // 1. Direct `watch_workspace_inner` with a tight dir cap stops promptly & marks truncated
-        //    on platforms using per-directory BFS watches (Linux), and succeeds on macOS/Windows.
+        //    on platforms using per-directory BFS watches (Linux), and succeeds on macOS.
         let gen1 = {
             let mut guard = mgr.state.lock().expect("state");
             guard.alloc_watch_gen("ws_cap_1")
@@ -2070,7 +1992,7 @@ mod tests {
             4
         ));
         assert_eq!(mgr.watched_root_count(), 1);
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        #[cfg(not(target_os = "macos"))]
         {
             assert!(mgr.watched_dir_count(&dir) <= 4);
             assert!(mgr.is_root_truncated(&dir));
@@ -2140,7 +2062,7 @@ mod tests {
         assert!(is_watch_limit_or_resource_error(&max_watch_err));
         assert!(!is_transient_missing_watch_error(&max_watch_err));
 
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        #[cfg(not(target_os = "macos"))]
         {
             let canon = crate::platform::canonicalize_clean(&dir).unwrap_or_else(|_| dir.clone());
             let canon_key = watch_root_key(&canon);
@@ -2160,32 +2082,25 @@ mod tests {
     }
 
     #[test]
-    fn windows_watcher_keys_and_prefix_stripping_are_case_insensitive_and_preserve_rel_case() {
-        assert_eq!(
-            normalize_watch_root_key(Path::new(r"\\?\C:\Users\Alice\Repo\"), true),
-            normalize_watch_root_key(Path::new(r"c:/users/alice/repo"), true)
-        );
-        // POSIX keeps case-sensitivity.
+    fn watcher_keys_preserve_posix_case_sensitivity_and_reject_sibling_prefixes() {
         assert_ne!(
-            normalize_watch_root_key(Path::new("/Users/Alice/Repo"), false),
-            normalize_watch_root_key(Path::new("/users/alice/repo"), false)
+            normalize_watch_root_key(Path::new("/Users/Alice/Repo")),
+            normalize_watch_root_key(Path::new("/users/alice/repo"))
         );
 
-        let classified = classify_watched_path_with_case(
-            Path::new(r"C:\Users\Alice\Repo"),
-            Path::new(r"\\?\c:\users\alice\repo\src\MyModule.rs"),
-            true,
+        let classified = classify_watched_path(
+            Path::new("/Users/Alice/Repo"),
+            Path::new("/Users/Alice/Repo/src/MyModule.rs"),
         )
-        .expect("case-insensitive Windows prefix should match");
+        .expect("POSIX prefix should match");
         assert_eq!(classified.rel_path, "src/MyModule.rs");
         assert!(!classified.is_git_state);
 
         // Must not false-match sibling directory sharing a string prefix (`Repo2`).
         assert!(
-            classify_watched_path_with_case(
-                Path::new(r"C:\Users\Alice\Repo"),
-                Path::new(r"C:\Users\Alice\Repo2\src\lib.rs"),
-                true,
+            classify_watched_path(
+                Path::new("/Users/Alice/Repo"),
+                Path::new("/Users/Alice/Repo2/src/lib.rs"),
             )
             .is_none()
         );
@@ -2279,20 +2194,18 @@ mod tests {
     fn classify_watched_path_ignores_nested_orbit_dev_worktrees_but_allows_direct_worktree_root() {
         let repo_root = Path::new("/repo/orbit");
         assert!(
-            classify_watched_path_with_case(
+            classify_watched_path(
                 repo_root,
                 Path::new("/repo/orbit/.orbit-dev/wave2-perf/crates/lib.rs"),
-                false,
             )
             .is_none(),
             "nested .orbit-dev worktree inside watched parent repo must be ignored"
         );
 
         let direct_wt_root = Path::new("/repo/orbit/.orbit-dev/wave2-perf");
-        let direct_change = classify_watched_path_with_case(
+        let direct_change = classify_watched_path(
             direct_wt_root,
             Path::new("/repo/orbit/.orbit-dev/wave2-perf/crates/lib.rs"),
-            false,
         )
         .expect("file inside directly watched .orbit-dev worktree root must still classify");
         assert_eq!(direct_change.rel_path, "crates/lib.rs");

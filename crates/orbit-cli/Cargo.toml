@@ -25,6 +25,7 @@ orbit-daemon.workspace = true
 orbit-relay.workspace = true
 orbit-relay-transport.workspace = true
 orbit-client-core = { workspace = true, default-features = false, features = ["native"] }
+orbit-engine = { workspace = true, default-features = false, features = ["native"] }
 orbit-store.workspace = true
 clap.workspace = true
 chrono.workspace = true
@@ -42,11 +43,6 @@ qrcode.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["termios", "stdio", "process"] }
-
-[target.'cfg(windows)'.dependencies]
-sysinfo.workspace = true
-windows-service = "0.8"
-sha2.workspace = true
 
 [dev-dependencies]
 russh.workspace = true

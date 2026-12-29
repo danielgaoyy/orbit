@@ -28,17 +28,12 @@ jobs:
       - uses: actions/cache/restore@v4
         with:
           path: ~/.npm
-          key: npm-Linux-${{ hashFiles('apps/desktop/package-lock.json', 'apps/docs/package-lock.json') }}
+          key: npm-Linux-${{ hashFiles('apps/docs/package-lock.json') }}
           restore-keys: |
             npm-Linux-
       - name: Configure GitHub Pages
         id: pages
         uses: actions/configure-pages@v5
-      - name: Build Embedded Desktop Web Demo Bundle
-        working-directory: apps/desktop
-        run: |
-          npm ci --prefer-offline
-          node scripts/build-docs-demo.mjs
       - name: Install & Build Bilingual Docs Site
         working-directory: apps/docs
         env:
@@ -47,6 +42,7 @@ jobs:
         run: |
           npm ci --prefer-offline
           npm run build
+          test -f dist/desktop-demo/index.html
           # Disable Jekyll processing so `_astro/` assets are served verbatim
           touch dist/.nojekyll
       - name: Upload Pages Artifact

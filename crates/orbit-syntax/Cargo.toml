@@ -1,0 +1,18 @@
+[package]
+name = "orbit-syntax"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-allocation UTF-8/UTF-16 streaming Markdown scanner, incremental O(N) code lexer, and unified Diagram/Math Vector Display List compiler for Orbit Native v3"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "deny"
+
+[dependencies]
+pulldown-cmark.workspace = true
+thiserror.workspace = true

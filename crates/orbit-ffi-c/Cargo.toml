@@ -1,0 +1,30 @@
+[package]
+name = "orbit-ffi-c"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Versioned 64-byte OrbitRecordHeaderC C-ABI, 64 KiB elastic slab / Jumbo page transit pool, and dual-priority MPSC + Eventcount channel for Orbit Native v3"
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+# Confined C-ABI boundary crate (RFC §2.1 Invariant #5): `abi`, `slab`, and `ring` enforce
+# `#[forbid(unsafe_code)]`; `unsafe` is confined strictly to `ffi.rs` C pointer entry points with
+# `// SAFETY:` proofs on every block.
+[lints.rust]
+unsafe_code = "allow"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "deny"
+
+[dependencies]
+orbit-protocol = { workspace = true, default-features = false }
+orbit-syntax.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+chrono.workspace = true
+tempfile = "3"
+uuid.workspace = true

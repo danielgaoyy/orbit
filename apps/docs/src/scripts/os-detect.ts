@@ -1,9 +1,9 @@
-export type DetectedPlatform = "mac" | "win" | "linux" | "mobile";
+export type DetectedPlatform = "mac" | "linux" | "mobile" | "other";
 
 /**
  * Single source of truth for client OS detection across the landing & download pages.
- * Detects desktop OSes for direct installer links and routes phones/tablets to /download/
- * so mobile visitors are never handed a macOS .dmg.
+ * Detects macOS for direct `.dmg` download, Linux for static CLI links, and phones/tablets
+ * for native mobile client downloads.
  */
 export function detectClientPlatform(): DetectedPlatform {
   const nav = navigator as Navigator & { userAgentData?: { platform?: string; mobile?: boolean } };
@@ -12,27 +12,24 @@ export function detectClientPlatform(): DetectedPlatform {
     return "mobile";
   }
   const raw = (nav.userAgentData?.platform || navigator.platform || ua).toLowerCase();
-  if (raw.includes("win")) return "win";
+  if (raw.includes("mac")) return "mac";
   if (raw.includes("linux")) return "linux";
-  return "mac";
+  return "other";
 }
 
 export function hydrateOsDownloadButtons(root: ParentNode, platform: DetectedPlatform): void {
   root.querySelectorAll<HTMLAnchorElement>("[data-os-download]").forEach((anchor) => {
     let href: string | undefined;
     let label: string | undefined;
-    if (platform === "win") {
-      href = anchor.dataset.hrefWin;
-      label = anchor.dataset.labelWin;
+    if (platform === "mac") {
+      href = anchor.dataset.hrefMac;
+      label = anchor.dataset.labelMac;
     } else if (platform === "linux") {
       href = anchor.dataset.hrefLinux;
       label = anchor.dataset.labelLinux;
     } else if (platform === "mobile") {
       href = anchor.dataset.hrefMobile || anchor.dataset.hrefMac;
       label = anchor.dataset.labelMobile || anchor.dataset.labelMac;
-    } else {
-      href = anchor.dataset.hrefMac;
-      label = anchor.dataset.labelMac;
     }
     if (href) anchor.href = href;
     const span = anchor.querySelector<HTMLElement>("[data-os-label]");

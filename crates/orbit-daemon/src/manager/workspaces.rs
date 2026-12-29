@@ -765,7 +765,7 @@ impl AgentOrchestrator {
         }
         crate::platform::canonicalize_clean_async(path)
             .await
-            .unwrap_or_else(|_| crate::platform::strip_windows_verbatim_prefix(path))
+            .unwrap_or_else(|_| path.to_path_buf())
             .to_string_lossy()
             .into_owned()
     }
@@ -2169,8 +2169,7 @@ impl AgentOrchestrator {
 
     /// Resolve active Conflict Radar alert(s) in `workspace_id`.
     ///
-    /// - `file_path = Some(path)`: resolves active warning(s) matching `path` (normalized for
-    ///   POSIX/Windows paths).
+    /// - `file_path = Some(path)`: resolves active warning(s) matching `path`.
     /// - `file_path = None` (or blank): resolves all active warnings in `workspace_id`.
     /// - Idempotent: if no matching active unresolved warning exists, returns `Ok(None)` without
     ///   appending duplicate resolution events.
@@ -2219,12 +2218,10 @@ impl AgentOrchestrator {
 
                 let target_norm_path: Option<String> = if let Some(ref raw) = raw_file {
                     let norm = crate::platform::normalize_workspace_file_path(raw, &ws.cwd);
-                    let target_key = orbit_protocol::conflict_file_path_key(&norm, cfg!(windows));
-                    // Prefer the exact `file_path` stored on the matching active warning so
-                    // case-folding on Windows resolves the warning cleanly across all clients.
+                    let target_key = orbit_protocol::conflict_file_path_key(&norm, false);
                     let matched_exact = active.iter().find_map(|ev| {
                         let fp = ev.file_path.as_deref()?;
-                        let k = orbit_protocol::conflict_file_path_key(fp, cfg!(windows));
+                        let k = orbit_protocol::conflict_file_path_key(fp, false);
                         (k == target_key).then(|| fp.to_string())
                     });
                     let Some(resolved_path) = matched_exact else {
@@ -2260,7 +2257,7 @@ impl AgentOrchestrator {
                     .collect();
                 let key_out = target_norm_path
                     .as_deref()
-                    .map(|p| orbit_protocol::conflict_file_path_key(p, cfg!(windows)));
+                    .map(|p| orbit_protocol::conflict_file_path_key(p, false));
                 Ok((Some(ev), key_out, peer_ids))
             })
             .await?;
@@ -2443,7 +2440,7 @@ impl AgentOrchestrator {
             return;
         }
         let handle = agent.handle.as_deref().unwrap_or("peer");
-        let cooldown_path_key = orbit_protocol::conflict_file_path_key(&norm_path, cfg!(windows));
+        let cooldown_path_key = orbit_protocol::conflict_file_path_key(&norm_path, false);
 
         if !same_dir_peers.is_empty()
             && self

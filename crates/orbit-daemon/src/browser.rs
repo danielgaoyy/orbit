@@ -634,20 +634,15 @@ impl BrowserManager {
     }
 }
 
-/// Safe RAII guard owning the spawned browser child process, its Windows kill-on-close Job
-/// Object (if any), and its isolated profile dir.
+/// Safe RAII guard owning the spawned browser child process and its isolated profile dir.
 struct BrowserProcessHandle {
     child: Option<Child>,
     pid: Option<u32>,
-    job: Option<crate::platform::ProcessJobGuard>,
     user_data_dir: PathBuf,
 }
 
 impl BrowserProcessHandle {
     async fn terminate_and_cleanup(&mut self) {
-        // Drop the Windows KILL_ON_JOB_CLOSE Job Object first so the browser + all GPU/renderer
-        // subprocesses terminate atomically before profile deletion.
-        drop(self.job.take());
         if let Some(pid) = self.pid.take() {
             terminate_process_group_async(pid).await;
         }
@@ -665,7 +660,6 @@ impl BrowserProcessHandle {
 
 impl Drop for BrowserProcessHandle {
     fn drop(&mut self) {
-        drop(self.job.take());
         if let Some(pid) = self.pid.take() {
             terminate_process_group_sync(pid);
         }
@@ -720,8 +714,6 @@ fn create_isolated_profile_dir(home_dir: &Path, session_id: &str) -> Result<Path
         }
         let _ = std::fs::set_permissions(&profiles_root, std::fs::Permissions::from_mode(0o700));
     }
-    #[cfg(windows)]
-    crate::platform::harden_private_dir_best_effort(&profiles_root);
 
     let user_data_dir = profiles_root.join(format!("orbit-cdp-{session_id}"));
     // `create_dir` fails atomically if the path already exists (including pre-planted symlinks).
@@ -740,14 +732,8 @@ fn create_isolated_profile_dir(home_dir: &Path, session_id: &str) -> Result<Path
         std::fs::set_permissions(&user_data_dir, std::fs::Permissions::from_mode(0o700))
             .map_err(|e| format!("failed to chmod browser profile dir: {e}"))?;
     }
-    #[cfg(windows)]
-    crate::platform::harden_private_dir_logged(&user_data_dir)
-        .map_err(|e| format!("failed to harden browser profile dir ACL: {e}"))?;
 
     let pid = std::process::id();
-    #[cfg(windows)]
-    let start = orbit_shim::windows_process_start(pid).ok_or("missing process start")?;
-    #[cfg(not(windows))]
     let start = profile_owner_start(pid);
     std::fs::write(user_data_dir.join(".owner.pid"), format!("{pid}:{start}"))
         .map_err(|e| format!("cannot record CDP owner: {e}"))?;
@@ -755,8 +741,7 @@ fn create_isolated_profile_dir(home_dir: &Path, session_id: &str) -> Result<Path
 }
 
 /// Remove a browser profile directory ONLY after verifying via `symlink_metadata` that it is a real
-/// non-symlink directory (prevents symlink traversal deletion). Uses bounded exponential backoff
-/// retries on Windows to survive brief browser process handle release delays.
+/// non-symlink directory (prevents symlink traversal deletion).
 fn remove_profile_dir_if_real(dir: &Path) -> Result<(), String> {
     let meta = match std::fs::symlink_metadata(dir) {
         Ok(m) => m,
@@ -773,7 +758,6 @@ fn remove_profile_dir_if_real(dir: &Path) -> Result<(), String> {
         .map_err(|e| format!("failed to remove browser profile dir: {e}"))
 }
 
-#[cfg(not(windows))]
 fn profile_owner_start(pid: u32) -> u64 {
     // BSD and GNU ps expose the same lstart format in the C locale.
     std::process::Command::new("/bin/ps")
@@ -840,11 +824,6 @@ fn sweep_stale_profile_dirs(home_dir: &Path) -> usize {
                 if pid == 0 || start == 0 || pid == std::process::id() {
                     continue;
                 }
-                #[cfg(windows)]
-                if !orbit_shim::windows_pid_confirmed_absent(pid) {
-                    continue;
-                }
-                #[cfg(not(windows))]
                 if orbit_shim::is_pid_alive(pid) {
                     continue;
                 }
@@ -893,7 +872,6 @@ async fn spawn_isolated_browser(
         tokio::task::spawn_blocking(move || create_isolated_profile_dir(&home_owned, &sid_owned))
             .await
             .map_err(|e| format!("profile creation task failed: {e}"))??;
-    let clean_user_data_dir = crate::platform::strip_windows_verbatim_prefix(&user_data_dir);
 
     let mut cmd = Command::new(chrome_binary);
     // Scrub dangerous / Orbit-internal environment variables before spawning browser child.
@@ -906,7 +884,7 @@ async fn spawn_isolated_browser(
 
     cmd.arg("--remote-debugging-port=0")
         .arg("--remote-debugging-address=127.0.0.1")
-        .arg(format!("--user-data-dir={}", clean_user_data_dir.display()))
+        .arg(format!("--user-data-dir={}", user_data_dir.display()))
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
         .arg("--disable-background-networking")
@@ -915,9 +893,6 @@ async fn spawn_isolated_browser(
         .arg("--disable-default-apps")
         .arg("--mute-audio")
         .arg(format!("--window-size={viewport_width},{viewport_height}"));
-    // On Windows, GUI Chromium builds (headed Chrome/Edge) drop stderr unless explicitly asked.
-    #[cfg(windows)]
-    cmd.arg("--enable-logging=stderr");
     if headless {
         cmd.arg("--headless=new");
     }
@@ -931,12 +906,6 @@ async fn spawn_isolated_browser(
     {
         // Safe Rust since 1.64: isolates browser + renderer helpers in their own process group.
         cmd.process_group(0);
-    }
-    #[cfg(windows)]
-    {
-        cmd.creation_flags(
-            crate::platform::WIN_CREATE_NEW_PROCESS_GROUP | crate::platform::WIN_CREATE_NO_WINDOW,
-        );
     }
 
     let mut child = match cmd.spawn() {
@@ -952,14 +921,12 @@ async fn spawn_isolated_browser(
     };
 
     let pid = child.id();
-    let job = crate::platform::assign_child_to_kill_on_close_job(&child);
     let stderr = match child.stderr.take() {
         Some(s) => s,
         None => {
             let mut handle = BrowserProcessHandle {
                 child: Some(child),
                 pid,
-                job,
                 user_data_dir,
             };
             handle.terminate_and_cleanup().await;
@@ -969,8 +936,7 @@ async fn spawn_isolated_browser(
 
     let active_port_path = user_data_dir.join("DevToolsActivePort");
     let ws_result = tokio::time::timeout(CDP_STARTUP_TIMEOUT, async {
-        // Race stderr parsing against `<user_data_dir>/DevToolsActivePort` polling (essential for
-        // headed Chrome/Edge on Windows which may omit stderr output) and early child exit.
+        // Race stderr parsing against `<user_data_dir>/DevToolsActivePort` polling and early child exit.
         let stderr_fut = async move {
             let mut reader = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = reader.next_line().await {
@@ -978,8 +944,8 @@ async fn spawn_isolated_browser(
                     return ws_url;
                 }
             }
-            // Stderr closed without printing a URL (e.g. headed Windows GUI subsystem): stay
-            // pending so `DevToolsActivePort` polling or `child.wait()` decides the outcome.
+            // Stderr closed without printing a URL: stay pending so `DevToolsActivePort`
+            // polling or `child.wait()` decides the outcome.
             std::future::pending::<String>().await
         };
         let port_file_fut = async move {
@@ -1005,7 +971,6 @@ async fn spawn_isolated_browser(
     let mut process = BrowserProcessHandle {
         child: Some(child),
         pid,
-        job,
         user_data_dir,
     };
 
@@ -3925,27 +3890,12 @@ pub fn discover_chrome_binary() -> Option<String> {
         ]);
     }
 
-    #[cfg(target_os = "windows")]
-    {
-        for env_key in ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"] {
-            if let Ok(base) = std::env::var(env_key) {
-                let root = PathBuf::from(base);
-                fixed_candidates.push(root.join("Google\\Chrome\\Application\\chrome.exe"));
-                fixed_candidates.push(root.join("Google\\Chrome SxS\\Application\\chrome.exe"));
-                fixed_candidates.push(root.join("Microsoft\\Edge\\Application\\msedge.exe"));
-                fixed_candidates
-                    .push(root.join("BraveSoftware\\Brave-Browser\\Application\\brave.exe"));
-            }
-        }
-    }
-
     for candidate in fixed_candidates {
         if candidate.is_file() {
             return Some(candidate.to_string_lossy().to_string());
         }
     }
 
-    #[cfg(not(target_os = "windows"))]
     let path_names = [
         "google-chrome",
         "google-chrome-stable",
@@ -3954,8 +3904,6 @@ pub fn discover_chrome_binary() -> Option<String> {
         "brave-browser",
         "microsoft-edge",
     ];
-    #[cfg(target_os = "windows")]
-    let path_names = ["chrome.exe", "msedge.exe", "brave.exe"];
 
     if let Some(path_env) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_env) {

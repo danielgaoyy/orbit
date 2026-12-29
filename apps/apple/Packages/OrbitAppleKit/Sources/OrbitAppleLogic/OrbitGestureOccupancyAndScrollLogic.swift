@@ -1,4 +1,6 @@
+#if canImport(CoreGraphics)
 import CoreGraphics
+#endif
 import Foundation
 
 // MARK: - Drawer Swipe vs Horizontal Scroll Gesture Arbitration (Parity-2)

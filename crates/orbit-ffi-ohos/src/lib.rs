@@ -3,6 +3,7 @@
 //! Uses `ohos-rs` (`napi-ohos` + `ThreadsafeFunction`) on HarmonyOS targets to drive ArkTS `@ObservedV2`
 //! state models, while remaining 100% buildable and testable on macOS/Linux host toolchains.
 
+pub mod capi_stage;
 pub mod dto;
 mod events;
 mod facade;

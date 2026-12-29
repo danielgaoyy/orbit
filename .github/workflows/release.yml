@@ -1,4 +1,4 @@
-name: Build & Release Orbit (CLI + Tauri & Native macOS Desktop + Mobile)
+name: Build & Release Orbit (CLI + Native macOS Desktop + Mobile)
 
 on:
   push:
@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       warm_caches_only:
-        description: "Only build & save the 3 critical-path Apple/Windows Release Rust caches on main (no publish)"
+        description: "Only build & save the Apple Release Rust cache on main (no publish)"
         type: boolean
         default: false
 
@@ -42,9 +42,8 @@ jobs:
           node-version: "24"
       - name: Release version, governance, shell & cross-platform contract guards
         run: |
-          bash -n deploy/install.sh deploy/install-desktop-linux.sh scripts/verify-release-artifacts.sh scripts/package-macos-native.sh scripts/build-apple-xcframework.sh scripts/build-ghostty-xcframework.sh apps/ios/scripts/build-rust-xcframework.sh
-          sh -n deploy/install.sh deploy/install-desktop-linux.sh
-          bash scripts/verify-release-artifacts.sh install-ps1 deploy/install.ps1 scripts/windows-sign.ps1 scripts/windows-release-smoke.ps1
+          bash -n deploy/install.sh scripts/verify-release-artifacts.sh scripts/package-macos-native.sh scripts/build-apple-xcframework.sh scripts/build-ghostty-xcframework.sh apps/ios/scripts/build-rust-xcframework.sh
+          sh -n deploy/install.sh
           bash scripts/check-docs-index.sh
           python3 -m py_compile scripts/ci-detect-changes.py scripts/prune-gh-caches.py scripts/verify-release-gate.py scripts/test-ci-scripts.py
           python3 scripts/test-ci-scripts.py
@@ -53,8 +52,6 @@ jobs:
           else
             node scripts/check-version-sync.mjs
           fi
-          node scripts/check-desktop-guards.mjs
-          node scripts/check-windows-guards.mjs
           node scripts/check-mobile-guards.mjs
           node scripts/check-thin-ui-guards.mjs
           bash scripts/check-ohos-dts-sync.sh --print-count
@@ -94,10 +91,9 @@ jobs:
         with:
           shared-key: "orbit-rust-unit"
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Rust formatting checks (workspace & Tauri desktop crate)
+      - name: Rust formatting checks (workspace)
         run: |
           cargo fmt --all -- --check
-          cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml -- --check
       - name: Clippy (--workspace --all-targets -D warnings & desktop-ffi)
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
@@ -155,7 +151,7 @@ jobs:
           echo "E2E shard '${{ matrix.label }}' finished in ${elapsed}s" >> "$GITHUB_STEP_SUMMARY"
 
   desktop-frontend-quality:
-    name: Desktop Frontend Tests, Build & Runtime Smoke
+    name: Desktop Showcase & Docs Build Verification
     needs: verify-release-gate
     if: ${{ inputs.warm_caches_only != true && needs.verify-release-gate.outputs.skip_full_tests != 'true' }}
     runs-on: ubuntu-latest
@@ -168,21 +164,20 @@ jobs:
       - uses: actions/cache/restore@v4
         with:
           path: ~/.npm
-          key: npm-Linux-${{ hashFiles('apps/desktop/package-lock.json', 'apps/docs/package-lock.json') }}
+          key: npm-Linux-docs-${{ hashFiles('apps/docs/package-lock.json') }}
           restore-keys: |
-            npm-Linux-
-      - name: Install, test, build & runtime smoke check Desktop frontend
-        working-directory: apps/desktop
+            npm-Linux-docs-
+      - name: Build Showcase + Docs Site
         run: |
+          cd apps/docs
           npm ci --prefer-offline
-          npm test
           npm run build
-          npm run test:smoke
+          test -f dist/desktop-demo/index.html
 
   build-linux:
-    name: Build & Bundle Linux CLI + Tauri Desktop (${{ matrix.arch }})
+    name: Build Static Linux CLI (${{ matrix.arch }})
     if: ${{ inputs.warm_caches_only != true }}
-    timeout-minutes: 35
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -190,19 +185,11 @@ jobs:
           - os: ubuntu-latest
             arch: x64
             musl_target: x86_64-unknown-linux-musl
-            gnu_target: x86_64-unknown-linux-gnu
             cli_artifact: orbit-cli-linux-x64
-            deb_artifact: Orbit-Linux-x64.deb
-            rustflags_var: CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS
-            linker_var: CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER
           - os: ubuntu-24.04-arm
             arch: arm64
             musl_target: aarch64-unknown-linux-musl
-            gnu_target: aarch64-unknown-linux-gnu
             cli_artifact: orbit-cli-linux-arm64
-            deb_artifact: Orbit-Linux-arm64.deb
-            rustflags_var: CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS
-            linker_var: CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER
     runs-on: ${{ matrix.os }}
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
@@ -211,30 +198,16 @@ jobs:
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: "-C force-unwind-tables=no"
     steps:
       - uses: actions/checkout@v4
-      - name: Install musl-tools, WebKit2GTK 4.1 dependencies & fast lld linker
+      - name: Install musl-tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y musl-tools libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev clang lld
-          echo "${{ matrix.linker_var }}=clang" >> "$GITHUB_ENV"
-          echo "${{ matrix.rustflags_var }}=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-      - uses: actions/cache/restore@v4
-        with:
-          path: ~/.npm
-          key: npm-Linux-${{ hashFiles('apps/desktop/package-lock.json', 'apps/docs/package-lock.json') }}
-          restore-keys: |
-            npm-Linux-
+          sudo apt-get install -y musl-tools
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.musl_target }},${{ matrix.gnu_target }}
+          targets: ${{ matrix.musl_target }}
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: "orbit-rel-linux-${{ matrix.arch }}"
-          workspaces: |
-            . -> target
-            apps/desktop/src-tauri -> ../../../target
           save-if: false
       - name: Build & verify static musl CLI binary
         shell: bash
@@ -245,36 +218,19 @@ jobs:
           chmod +x "${{ matrix.cli_artifact }}"
           EXPECTED_VER="$(sed -nE '/^\[workspace\.package\]/,/^\[/ s/^version = "([^"]+)"/\1/p' Cargo.toml | head -n 1)"
           bash scripts/verify-release-artifacts.sh cli-linux "./${{ matrix.cli_artifact }}" "$EXPECTED_VER"
-          mkdir -p apps/desktop/src-tauri/binaries
-          cp "${{ matrix.cli_artifact }}" "apps/desktop/src-tauri/binaries/orbit-${{ matrix.gnu_target }}"
-          chmod +x "apps/desktop/src-tauri/binaries/orbit-${{ matrix.gnu_target }}"
-      - name: Build, bundle & verify Tauri v2 Linux .deb package
-        working-directory: apps/desktop
-        run: |
-          set -euo pipefail
-          npm ci --prefer-offline
-          npx tauri build --target ${{ matrix.gnu_target }} --bundles deb --config '{"bundle":{"externalBin":["binaries/orbit"]}}'
-          cp "$CARGO_TARGET_DIR/${{ matrix.gnu_target }}/release/bundle/deb/"*.deb "../${{ matrix.deb_artifact }}"
-          bash ../../scripts/verify-release-artifacts.sh deb "../${{ matrix.deb_artifact }}"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.cli_artifact }}
           path: ${{ matrix.cli_artifact }}
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.deb_artifact }}
-          path: apps/${{ matrix.deb_artifact }}
 
   build-apple-release:
-    name: Build, Bundle & Sign Apple Release (macOS Native + Tauri + iOS)
+    name: Build, Bundle & Sign Apple Release (macOS Native + iOS)
     runs-on: macos-latest
-    timeout-minutes: 95
+    timeout-minutes: 75
     outputs:
-      notarized: ${{ steps.macos-signing.outputs.notarized }}
+      notarized: ${{ steps.macos-native-signing.outputs.notarized }}
       native_notarized: ${{ steps.macos-native-signing.outputs.notarized }}
     env:
-      # One sequential macOS runner eliminates parallel Mac queue cancellations, reuses the compiled
-      # `orbit` CLI binary across both macOS DMGs, and shares one Cargo target dir + rust-cache.
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
       HOMEBREW_NO_AUTO_UPDATE: "1"
       HOMEBREW_NO_INSTALL_CLEANUP: "1"
@@ -282,58 +238,28 @@ jobs:
       CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS: "-C force-unwind-tables=no"
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        if: ${{ inputs.warm_caches_only != true }}
-        with:
-          node-version: "22"
-      - name: Restore npm cache (macOS, read-only on tags)
-        if: ${{ inputs.warm_caches_only != true && github.ref != 'refs/heads/main' }}
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/.npm
-          key: npm-macOS-${{ hashFiles('apps/desktop/package-lock.json') }}
-          restore-keys: |
-            npm-macOS-
-      - name: Restore & save npm cache (macOS, main only)
-        if: ${{ inputs.warm_caches_only != true && github.ref == 'refs/heads/main' }}
-        uses: actions/cache@v4
-        with:
-          path: ~/.npm
-          key: npm-macOS-${{ hashFiles('apps/desktop/package-lock.json') }}
-          restore-keys: |
-            npm-macOS-
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,aarch64-apple-ios
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: "orbit-rel-apple"
-          workspaces: |
-            . -> target
-            apps/desktop/src-tauri -> ../../../target
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build Release OrbitCoreFFI & orbit CLI together (shared deps)
         run: |
           set -euo pipefail
-          # Compile in two sequential invocations sharing `$CARGO_TARGET_DIR` + target-scoped
-          # `CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS` so ~98% of dependencies build once
-          # (preserving Phase 2 Tauri crate fingerprints) while `orbit-cli` stays free of
-          # `orbit-client-core/app-core` (`syntect` / `diagram-renderer`) feature unification.
           cargo build --release --target aarch64-apple-darwin \
             -p orbit-ffi-uniffi \
             --features orbit-ffi-uniffi/desktop-ffi
           cargo build --release --target aarch64-apple-darwin \
             -p orbit-cli
-      - name: Warm Tauri desktop & iOS release crate caches (warm_caches_only)
+      - name: Warm iOS release crate cache (warm_caches_only)
         if: ${{ inputs.warm_caches_only == true }}
         run: |
           set -euo pipefail
-          mkdir -p apps/desktop/dist
-          printf '<!doctype html><title>Orbit Cache Warm</title>\n' > apps/desktop/dist/index.html
-          cargo build --release --manifest-path apps/desktop/src-tauri/Cargo.toml --target aarch64-apple-darwin
           IPHONEOS_DEPLOYMENT_TARGET=17.0 cargo build --release --target aarch64-apple-ios \
             -p orbit-ffi-uniffi --features desktop-ffi
-          echo "Warmed orbit-rel-apple release cache (macOS Native + Tauri + iOS)." >> "$GITHUB_STEP_SUMMARY"
+          echo "Warmed orbit-rel-apple release cache (macOS Native + iOS)." >> "$GITHUB_STEP_SUMMARY"
 
       # --- Phase 1: Native macOS Desktop + standalone CLI ---
       - name: Install XcodeGen & Assemble macOS Headerless XCFramework (skip bindgen)
@@ -433,17 +359,18 @@ jobs:
           set -euo pipefail
           CLI_BIN="$CARGO_TARGET_DIR/aarch64-apple-darwin/release/orbit"
           chmod 755 "$CLI_BIN"
-          PKG_ARGS=(
-            --channel beta
-            --dmg-name Orbit-macOS-Native-AppleSilicon.dmg
+          COMMON_PKG_ARGS=(
             --skip-rust
             --cli-bin "$CLI_BIN"
             --output-dir "$PWD/apps/macos/dist"
           )
           if [ "$SIGNING_MODE" = "developer-id" ] && [ "$NOTARIZE_MODE" = "api-key" ]; then
-            PKG_ARGS+=(--notarize)
+            COMMON_PKG_ARGS+=(--notarize)
           fi
-          bash scripts/package-macos-native.sh "${PKG_ARGS[@]}"
+          bash scripts/package-macos-native.sh --channel ga --dmg-name Orbit-macOS-AppleSilicon.dmg "${COMMON_PKG_ARGS[@]}"
+          # Package the beta-bundle-id DMG (`dev.orbit.desktop.beta`) reusing the built Rust
+          # XCFramework and CLI binary so installed beta copies self-update without bundle-ID mismatch.
+          bash scripts/package-macos-native.sh --channel beta --dmg-name Orbit-macOS-Native-AppleSilicon.dmg "${COMMON_PKG_ARGS[@]}"
           EXPECTED_VER="$(sed -nE '/^\[workspace\.package\]/,/^\[/ s/^version = "([^"]+)"/\1/p' Cargo.toml | head -n 1)"
           bash scripts/verify-release-artifacts.sh cli-native "$PWD/apps/macos/dist/orbit-cli-macos-arm64" "$EXPECTED_VER"
       - name: Cleanup Temporary Native Signing Materials
@@ -458,6 +385,11 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: ${{ inputs.warm_caches_only != true }}
         with:
+          name: Orbit-macOS-AppleSilicon.dmg
+          path: apps/macos/dist/Orbit-macOS-AppleSilicon.dmg
+      - uses: actions/upload-artifact@v4
+        if: ${{ inputs.warm_caches_only != true }}
+        with:
           name: Orbit-macOS-Native-AppleSilicon.dmg
           path: apps/macos/dist/Orbit-macOS-Native-AppleSilicon.dmg
       - uses: actions/upload-artifact@v4
@@ -469,176 +401,7 @@ jobs:
         if: ${{ inputs.warm_caches_only != true }}
         run: rm -rf apps/macos/build/DerivedData
 
-      # --- Phase 2: Tauri v2 macOS Desktop App (reuses built `orbit` CLI sidecar) ---
-      - name: Stage prebuilt macOS CLI sidecar for Tauri
-        if: ${{ inputs.warm_caches_only != true }}
-        run: |
-          set -euo pipefail
-          mkdir -p apps/desktop/src-tauri/binaries
-          cp "$CARGO_TARGET_DIR/aarch64-apple-darwin/release/orbit" apps/desktop/src-tauri/binaries/orbit-aarch64-apple-darwin
-          chmod 755 apps/desktop/src-tauri/binaries/orbit-aarch64-apple-darwin
-      - name: Prepare macOS Signing & Notarization
-        if: ${{ inputs.warm_caches_only != true }}
-        id: macos-signing
-        env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          API_KEY_ID: ${{ secrets.APPLE_API_KEY || secrets.APP_STORE_CONNECT_KEY_IDENTIFIER }}
-          API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER || secrets.APP_STORE_CONNECT_ISSUER_ID }}
-          API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY || secrets.APP_STORE_CONNECT_PRIVATE_KEY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: |
-          if [ -n "$APPLE_CERTIFICATE" ]; then
-            if [ -z "$APPLE_CERTIFICATE_PASSWORD" ]; then
-              echo "::error::APPLE_CERTIFICATE is set, but APPLE_CERTIFICATE_PASSWORD is missing."
-              exit 1
-            fi
-            echo "mode=developer-id" >> "$GITHUB_OUTPUT"
-            if [ -n "$API_KEY_ID" ] && [ -n "$API_ISSUER_ID" ] && [ -n "$API_PRIVATE_KEY" ]; then
-              KEY_PATH="$RUNNER_TEMP/AuthKey_${API_KEY_ID}.p8"
-              (
-                umask 077
-                printf '%s\n' "$API_PRIVATE_KEY" > "$KEY_PATH"
-                chmod 600 "$KEY_PATH"
-              )
-              echo "notarize=api-key" >> "$GITHUB_OUTPUT"
-              echo "notarized=true" >> "$GITHUB_OUTPUT"
-              echo "api_key_path=$KEY_PATH" >> "$GITHUB_OUTPUT"
-            elif [ -n "$APPLE_ID" ] && [ -n "$APPLE_PASSWORD" ] && [ -n "$APPLE_TEAM_ID" ]; then
-              echo "notarize=apple-id" >> "$GITHUB_OUTPUT"
-              echo "notarized=true" >> "$GITHUB_OUTPUT"
-              echo "api_key_path=" >> "$GITHUB_OUTPUT"
-            else
-              echo "notarize=none" >> "$GITHUB_OUTPUT"
-              echo "notarized=false" >> "$GITHUB_OUTPUT"
-              echo "api_key_path=" >> "$GITHUB_OUTPUT"
-              echo "::warning::APPLE_CERTIFICATE is configured without Apple notarization secrets; macOS Gatekeeper will still block browser-downloaded builds until notarization secrets are added (see docs/engineering/release-signing.md)."
-            fi
-          else
-            echo "mode=ad-hoc" >> "$GITHUB_OUTPUT"
-            echo "notarize=none" >> "$GITHUB_OUTPUT"
-            echo "notarized=false" >> "$GITHUB_OUTPUT"
-            echo "api_key_path=" >> "$GITHUB_OUTPUT"
-            echo "::notice::APPLE_CERTIFICATE secret is not configured; building an ad-hoc signed macOS bundle. Configure Developer ID + notarization secrets (see docs/engineering/release-signing.md) for zero-warning public releases."
-          fi
-      - name: Build, Bundle & Sign Tauri v2 macOS App & DMG
-        if: ${{ inputs.warm_caches_only != true }}
-        working-directory: apps/desktop
-        env:
-          CERT_B64: ${{ secrets.APPLE_CERTIFICATE }}
-          CERT_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          SIGNING_IDENTITY_OVERRIDE: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          API_KEY_ID: ${{ secrets.APPLE_API_KEY || secrets.APP_STORE_CONNECT_KEY_IDENTIFIER }}
-          API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER || secrets.APP_STORE_CONNECT_ISSUER_ID }}
-          NOTARY_APPLE_ID: ${{ secrets.APPLE_ID }}
-          NOTARY_APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          NOTARY_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          SIGNING_MODE: ${{ steps.macos-signing.outputs.mode }}
-          NOTARIZE_MODE: ${{ steps.macos-signing.outputs.notarize }}
-          API_KEY_PATH: ${{ steps.macos-signing.outputs.api_key_path }}
-        run: |
-          unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY \
-            APPLE_API_KEY APPLE_API_ISSUER APPLE_API_KEY_PATH \
-            APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
-
-          TAURI_EXTRA_ARGS=(--config '{"bundle":{"externalBin":["binaries/orbit"]}}')
-          if [ "$SIGNING_MODE" = "developer-id" ]; then
-            export APPLE_CERTIFICATE="$CERT_B64"
-            export APPLE_CERTIFICATE_PASSWORD="$CERT_PASSWORD"
-            if [ -n "$SIGNING_IDENTITY_OVERRIDE" ]; then
-              export APPLE_SIGNING_IDENTITY="$SIGNING_IDENTITY_OVERRIDE"
-            fi
-            if [ "$NOTARIZE_MODE" = "api-key" ]; then
-              export APPLE_API_KEY="$API_KEY_ID"
-              export APPLE_API_ISSUER="$API_ISSUER_ID"
-              export APPLE_API_KEY_PATH="$API_KEY_PATH"
-            elif [ "$NOTARIZE_MODE" = "apple-id" ]; then
-              export APPLE_ID="$NOTARY_APPLE_ID"
-              export APPLE_PASSWORD="$NOTARY_APPLE_PASSWORD"
-              export APPLE_TEAM_ID="$NOTARY_APPLE_TEAM_ID"
-            fi
-          else
-            export APPLE_SIGNING_IDENTITY="-"
-            TAURI_EXTRA_ARGS=(--config '{"bundle":{"externalBin":["binaries/orbit"],"macOS":{"hardenedRuntime":false}}}')
-          fi
-
-          npm ci --prefer-offline
-          npx tauri build --target aarch64-apple-darwin --bundles app,dmg "${TAURI_EXTRA_ARGS[@]}"
-          cp "$CARGO_TARGET_DIR/aarch64-apple-darwin/release/bundle/dmg/"*.dmg Orbit-macOS-AppleSilicon.dmg
-      - name: Verify Signature & Notarize macOS DMG
-        if: ${{ inputs.warm_caches_only != true }}
-        working-directory: apps/desktop
-        env:
-          API_KEY_ID: ${{ secrets.APPLE_API_KEY || secrets.APP_STORE_CONNECT_KEY_IDENTIFIER }}
-          API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER || secrets.APP_STORE_CONNECT_ISSUER_ID }}
-          NOTARY_APPLE_ID: ${{ secrets.APPLE_ID }}
-          NOTARY_APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          NOTARY_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          SIGNING_MODE: ${{ steps.macos-signing.outputs.mode }}
-          NOTARIZE_MODE: ${{ steps.macos-signing.outputs.notarize }}
-          API_KEY_PATH: ${{ steps.macos-signing.outputs.api_key_path }}
-        run: |
-          APP_PATH="$CARGO_TARGET_DIR/aarch64-apple-darwin/release/bundle/macos/Orbit.app"
-          DMG_PATH="Orbit-macOS-AppleSilicon.dmg"
-          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
-          codesign -dv --verbose=4 "$APP_PATH"
-          codesign --verify --strict --verbose=2 "$APP_PATH/Contents/MacOS/orbit"
-          codesign -dv --verbose=4 "$APP_PATH/Contents/MacOS/orbit"
-
-          for dir_path in "$APP_PATH" "$APP_PATH/Contents" "$APP_PATH/Contents/MacOS"; do
-            mode="$(stat -f '%Lp' "$dir_path")"
-            if [ "$mode" != "755" ]; then
-              echo "::error::Expected mode 755 for $dir_path, got $mode"
-              exit 1
-            fi
-          done
-          plist_mode="$(stat -f '%Lp' "$APP_PATH/Contents/Info.plist")"
-          if [ "$plist_mode" != "644" ]; then
-            echo "::error::Expected mode 644 for $APP_PATH/Contents/Info.plist, got $plist_mode"
-            exit 1
-          fi
-          bin_mode="$(stat -f '%Lp' "$APP_PATH/Contents/MacOS/orbit")"
-          if [ "$bin_mode" != "755" ]; then
-            echo "::error::Expected mode 755 for $APP_PATH/Contents/MacOS/orbit, got $bin_mode"
-            exit 1
-          fi
-
-          if [ "$SIGNING_MODE" = "developer-id" ] && [ "$NOTARIZE_MODE" != "none" ]; then
-            spctl --assess --type execute --verbose=4 "$APP_PATH"
-            xcrun stapler validate -v "$APP_PATH"
-
-            if [ "$NOTARIZE_MODE" = "api-key" ]; then
-              xcrun notarytool submit "$DMG_PATH" \
-                --key "$API_KEY_PATH" \
-                --key-id "$API_KEY_ID" \
-                --issuer "$API_ISSUER_ID" \
-                --wait
-            elif [ "$NOTARIZE_MODE" = "apple-id" ]; then
-              xcrun notarytool submit "$DMG_PATH" \
-                --apple-id "$NOTARY_APPLE_ID" \
-                --password "$NOTARY_APPLE_PASSWORD" \
-                --team-id "$NOTARY_APPLE_TEAM_ID" \
-                --wait
-            fi
-
-            xcrun stapler staple -v "$DMG_PATH"
-            xcrun stapler validate -v "$DMG_PATH"
-          fi
-      - name: Cleanup Temporary Signing Key
-        if: always()
-        run: rm -f "$RUNNER_TEMP"/AuthKey_*.p8
-      - uses: actions/upload-artifact@v4
-        if: ${{ inputs.warm_caches_only != true }}
-        with:
-          name: Orbit-macOS-AppleSilicon.dmg
-          path: apps/desktop/Orbit-macOS-AppleSilicon.dmg
-      - name: Reclaim Tauri bundle disk space (preserve Cargo target cache)
-        if: ${{ inputs.warm_caches_only != true }}
-        run: rm -rf "$CARGO_TARGET_DIR/aarch64-apple-darwin/release/bundle" apps/desktop/Orbit-macOS-AppleSilicon.dmg
-
-      # --- Phase 3: Native iOS App (+ Optional TestFlight Upload) ---
+      # --- Phase 2: Native iOS App (+ Optional TestFlight Upload) ---
       - name: Build iOS OrbitCoreFFI.xcframework (skip bindgen) & Generate Xcode Project
         if: ${{ inputs.warm_caches_only != true }}
         run: |
@@ -720,243 +483,6 @@ jobs:
         if: always()
         run: rm -rf apps/ios/build/DerivedData apps/ios/Payload apps/ios/build/ios
 
-  build-windows:
-    name: Build, Bundle & Sign Windows CLI + Tauri Desktop (${{ matrix.arch }})
-    runs-on: windows-latest
-    timeout-minutes: 50
-    outputs:
-      signed: ${{ steps.windows-signing.outputs.signed }}
-    env:
-      CARGO_TARGET_DIR: ${{ github.workspace }}/target
-      CARGO_INCREMENTAL: "0"
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x64
-            target: x86_64-pc-windows-msvc
-            cli_asset: orbit-windows-x86_64.exe
-            cache_key: orbit-rel-windows-x64
-          # Cross-compiled on the x64 runner (MSVC ARM64 build tools + LLVM clang for `ring`).
-          - arch: arm64
-            target: aarch64-pc-windows-msvc
-            cli_asset: orbit-windows-aarch64.exe
-            cache_key: orbit-rel-windows-arm64
-    steps:
-      - name: Exclude build paths from Windows Defender real-time scanning
-        shell: pwsh
-        run: |
-          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:TEMP, "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup" -ErrorAction SilentlyContinue
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-      - name: Restore npm cache (Windows, read-only on tags)
-        if: github.ref != 'refs/heads/main'
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/AppData/Local/npm-cache
-          key: npm-Windows-${{ hashFiles('apps/desktop/package-lock.json') }}
-          restore-keys: |
-            npm-Windows-
-      - name: Restore & save npm cache (Windows, main only)
-        if: github.ref == 'refs/heads/main'
-        uses: actions/cache@v4
-        with:
-          path: ~/AppData/Local/npm-cache
-          key: npm-Windows-${{ hashFiles('apps/desktop/package-lock.json') }}
-          restore-keys: |
-            npm-Windows-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - name: Configure LLVM (clang for ARM64 ring, lld-link for x64) if preinstalled
-        shell: pwsh
-        env:
-          TARGET_ARCH: ${{ matrix.arch }}
-        run: |
-          $llvmBin = "C:\Program Files\LLVM\bin"
-          if (Test-Path "$llvmBin\clang.exe") {
-            "$llvmBin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-            Write-Host "Added $llvmBin to PATH"
-          }
-          if ($env:TARGET_ARCH -eq "x64" -and (Test-Path "$llvmBin\lld-link.exe")) {
-            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-            Write-Host "Enabled lld-link from $llvmBin"
-          }
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: ${{ matrix.cache_key }}
-          workspaces: |
-            . -> target
-            apps/desktop/src-tauri -> ../../../target
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Build release Windows CLI & Daemon binary (${{ matrix.target }})
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo build --release -p orbit-cli --target ${{ matrix.target }}
-          cp "$CARGO_TARGET_DIR/${{ matrix.target }}/release/orbit.exe" "${{ matrix.cli_asset }}"
-      - name: Warm Tauri desktop release crate cache (warm_caches_only)
-        if: ${{ inputs.warm_caches_only == true }}
-        shell: bash
-        run: |
-          mkdir -p apps/desktop/dist
-          printf '<!doctype html><title>Orbit Cache Warm</title>\n' > apps/desktop/dist/index.html
-          cargo build --release --manifest-path apps/desktop/src-tauri/Cargo.toml --target ${{ matrix.target }}
-      - name: Probe Windows Authenticode signing secrets
-        if: ${{ inputs.warm_caches_only != true }}
-        id: windows-signing
-        shell: pwsh
-        env:
-          WINDOWS_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}
-          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
-          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
-          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
-          AZURE_TRUSTED_SIGNING_ENDPOINT: ${{ secrets.AZURE_TRUSTED_SIGNING_ENDPOINT }}
-          AZURE_TRUSTED_SIGNING_ACCOUNT: ${{ secrets.AZURE_TRUSTED_SIGNING_ACCOUNT }}
-          AZURE_TRUSTED_SIGNING_PROFILE: ${{ secrets.AZURE_TRUSTED_SIGNING_PROFILE }}
-        run: ./scripts/windows-sign.ps1 -Probe
-      - name: Prepare Authenticode signing (import certificate or Trusted Signing client)
-        if: ${{ inputs.warm_caches_only != true && steps.windows-signing.outputs.signed == 'true' }}
-        shell: pwsh
-        env:
-          ORBIT_WINDOWS_SIGNING_MODE: ${{ steps.windows-signing.outputs.mode }}
-          WINDOWS_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}
-          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
-          AZURE_TRUSTED_SIGNING_ENDPOINT: ${{ secrets.AZURE_TRUSTED_SIGNING_ENDPOINT }}
-          AZURE_TRUSTED_SIGNING_ACCOUNT: ${{ secrets.AZURE_TRUSTED_SIGNING_ACCOUNT }}
-          AZURE_TRUSTED_SIGNING_PROFILE: ${{ secrets.AZURE_TRUSTED_SIGNING_PROFILE }}
-        run: ./scripts/windows-sign.ps1 -Setup
-      - name: Authenticode-sign standalone Windows CLI binary
-        if: ${{ inputs.warm_caches_only != true && steps.windows-signing.outputs.signed == 'true' }}
-        shell: pwsh
-        env:
-          ORBIT_WINDOWS_SIGNING_MODE: ${{ steps.windows-signing.outputs.mode }}
-          WINDOWS_TIMESTAMP_URL: ${{ secrets.WINDOWS_TIMESTAMP_URL }}
-          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
-          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
-        run: ./scripts/windows-sign.ps1 -Path "${{ matrix.cli_asset }}"
-      - name: Verify release Windows CLI binary (PE machine, --version & doctor smoke)
-        if: ${{ inputs.warm_caches_only != true }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          EXPECTED_VER="$(sed -nE '/^\[workspace\.package\]/,/^\[/ s/^version = "([^"]+)"/\1/p' Cargo.toml | head -n 1)"
-          bash scripts/verify-release-artifacts.sh cli-windows "./${{ matrix.cli_asset }}" "${{ matrix.arch }}" "$EXPECTED_VER"
-          mkdir -p apps/desktop/src-tauri/binaries
-          cp "${{ matrix.cli_asset }}" "apps/desktop/src-tauri/binaries/orbit-${{ matrix.target }}.exe"
-      - name: Build, Bundle & Sign Tauri v2 Windows .msi & NSIS .exe Packages
-        if: ${{ inputs.warm_caches_only != true }}
-        working-directory: apps/desktop
-        shell: bash
-        env:
-          SHOULD_SIGN: ${{ steps.windows-signing.outputs.signed }}
-          ORBIT_WINDOWS_SIGNING_MODE: ${{ steps.windows-signing.outputs.mode }}
-          WINDOWS_TIMESTAMP_URL: ${{ secrets.WINDOWS_TIMESTAMP_URL }}
-          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
-          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
-        run: |
-          set -euo pipefail
-          ARCH="${{ matrix.arch }}"
-          TARGET="${{ matrix.target }}"
-          npm ci --prefer-offline
-          if [ "$SHOULD_SIGN" = "true" ]; then
-            SIGN_SCRIPT="$(cygpath -m "$GITHUB_WORKSPACE/scripts/windows-sign.ps1")"
-            TAURI_CONFIG="$(node -e 'console.log(JSON.stringify({bundle:{externalBin":["binaries/orbit"],windows:{signCommand:{cmd:"pwsh",args:["-NoProfile","-NonInteractive","-File",process.argv[1],"-Path","%1"]}}}}))' "$SIGN_SCRIPT")"
-          else
-            TAURI_CONFIG='{"bundle":{"externalBin":["binaries/orbit"]}}'
-          fi
-          npx tauri build --target "$TARGET" --bundles msi,nsis --config "$TAURI_CONFIG"
-          MSI_FILE="$(find "$CARGO_TARGET_DIR/${TARGET}/release/bundle/msi" -maxdepth 2 -type f -name '*.msi' | head -n 1)"
-          NSIS_FILE="$(find "$CARGO_TARGET_DIR/${TARGET}/release/bundle/nsis" -maxdepth 2 -type f -name '*.exe' | head -n 1)"
-          if [ -z "$MSI_FILE" ] || [ -z "$NSIS_FILE" ]; then
-            echo "::error::Failed to locate built Windows MSI/NSIS installers for ${ARCH}"
-            exit 1
-          fi
-          cp "$MSI_FILE" "Orbit-Windows-${ARCH}.msi"
-          cp "$NSIS_FILE" "Orbit-Windows-${ARCH}-setup.exe"
-          bash ../../scripts/verify-release-artifacts.sh windows-installer "Orbit-Windows-${ARCH}-setup.exe" "Orbit-Windows-${ARCH}.msi"
-          bash ../../scripts/verify-release-artifacts.sh pe-arch "$CARGO_TARGET_DIR/${TARGET}/release/orbit-desktop.exe" "$ARCH"
-      - name: Verify Authenticode signatures (signtool verify /pa)
-        if: ${{ inputs.warm_caches_only != true && steps.windows-signing.outputs.signed == 'true' }}
-        working-directory: apps/desktop
-        shell: pwsh
-        run: |
-          ../../scripts/windows-sign.ps1 -Verify -Path `
-            "Orbit-Windows-${{ matrix.arch }}-setup.exe", `
-            "Orbit-Windows-${{ matrix.arch }}.msi", `
-            "$env:CARGO_TARGET_DIR/${{ matrix.target }}/release/orbit-desktop.exe", `
-            "src-tauri/binaries/orbit-${{ matrix.target }}.exe"
-      - name: Cleanup Temporary Windows Signing Materials
-        if: always()
-        shell: pwsh
-        run: ./scripts/windows-sign.ps1 -Cleanup
-      - uses: actions/upload-artifact@v4
-        if: ${{ inputs.warm_caches_only != true }}
-        with:
-          name: ${{ matrix.cli_asset }}
-          path: ${{ matrix.cli_asset }}
-      - uses: actions/upload-artifact@v4
-        if: ${{ inputs.warm_caches_only != true }}
-        with:
-          name: Orbit-Windows-${{ matrix.arch }}.msi
-          path: apps/desktop/Orbit-Windows-${{ matrix.arch }}.msi
-      - uses: actions/upload-artifact@v4
-        if: ${{ inputs.warm_caches_only != true }}
-        with:
-          name: Orbit-Windows-${{ matrix.arch }}-setup.exe
-          path: apps/desktop/Orbit-Windows-${{ matrix.arch }}-setup.exe
-
-  windows-release-smoke:
-    name: Windows Release Smoke (NSIS Live Daemon/Shim Upgrade & MSI Lifecycle)
-    if: ${{ inputs.warm_caches_only != true }}
-    needs:
-      - build-windows
-    runs-on: windows-latest
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: Orbit-Windows-x64-setup.exe
-          path: release-smoke
-      - uses: actions/download-artifact@v4
-        with:
-          name: Orbit-Windows-x64.msi
-          path: release-smoke
-      - uses: actions/download-artifact@v4
-        with:
-          name: orbit-windows-x86_64.exe
-          path: release-smoke
-      - name: Resolve expected release version
-        shell: bash
-        run: |
-          EXPECTED_VER="$(sed -nE '/^\[workspace\.package\]/,/^\[/ s/^version = "([^"]+)"/\1/p' Cargo.toml | head -n 1)"
-          echo "ORBIT_EXPECTED_VERSION=${EXPECTED_VER}" >> "$GITHUB_ENV"
-      - name: NSIS upgrade & live daemon/shim survival + MSI install/upgrade/uninstall smoke
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ORBIT_SMOKE_REPO: ${{ github.repository }}
-          ORBIT_SMOKE_TAG: ${{ github.ref_name }}
-        run: |
-          ./scripts/windows-release-smoke.ps1 `
-            -Installer release-smoke/Orbit-Windows-x64-setup.exe `
-            -MsiInstaller release-smoke/Orbit-Windows-x64.msi `
-            -CliAsset release-smoke/orbit-windows-x86_64.exe `
-            -ExpectedVersion $env:ORBIT_EXPECTED_VERSION `
-            -DiagnosticsDir "$env:RUNNER_TEMP/orbit-release-smoke"
-      - uses: actions/upload-artifact@v4
-        if: failure()
-        with:
-          name: windows-release-smoke-diagnostics
-          path: ${{ runner.temp }}/orbit-release-smoke
-          if-no-files-found: ignore
-
   build-android-apk:
     name: Build Native Android APK (Jetpack Compose + UniFFI, minSdk 29)
     if: ${{ inputs.warm_caches_only != true }}
@@ -981,9 +507,10 @@ jobs:
         with:
           shared-key: "orbit-rust-android"
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Build Rust UniFFI JNI Libraries (API 29+) & Verify 16KB ELF Alignment
+      - name: Build Rust FastJNI & UniFFI JNI Libraries (API 29+) & Verify 16KB ELF Alignment
         run: |
           ./apps/android/scripts/build-rust-android.sh --arm64-only
+          bash scripts/verify-release-artifacts.sh elf-16k apps/android/app/src/main/jniLibs/arm64-v8a/liborbit_ffi_jni.so
           bash scripts/verify-release-artifacts.sh elf-16k apps/android/app/src/main/jniLibs/arm64-v8a/liborbit_ffi_uniffi.so
       - name: Probe Android Release Signing Secrets
         id: android-signing
@@ -1176,8 +703,6 @@ jobs:
       - desktop-frontend-quality
       - build-linux
       - build-apple-release
-      - build-windows
-      - windows-release-smoke
       - build-android-apk
       - build-harmony
     if: >-
@@ -1189,8 +714,6 @@ jobs:
       (needs.desktop-frontend-quality.result == 'success' || (needs.verify-release-gate.outputs.skip_full_tests == 'true' && needs.desktop-frontend-quality.result == 'skipped')) &&
       needs.build-linux.result == 'success' &&
       needs.build-apple-release.result == 'success' &&
-      needs.build-windows.result == 'success' &&
-      needs.windows-release-smoke.result == 'success' &&
       needs.build-android-apk.result == 'success' &&
       needs.build-harmony.result == 'success'
     timeout-minutes: 10
@@ -1209,7 +732,7 @@ jobs:
           rm -f _internal-*
           ls -la
           chmod +x orbit-cli-*
-          for cli_asset in orbit-cli-macos-arm64 orbit-cli-linux-arm64 orbit-cli-linux-x64 orbit-windows-x86_64.exe orbit-windows-aarch64.exe; do
+          for cli_asset in orbit-cli-macos-arm64 orbit-cli-linux-arm64 orbit-cli-linux-x64; do
             if [ -f "$cli_asset" ]; then
               gzip -n -6 -k -f "$cli_asset"
             fi
@@ -1221,18 +744,16 @@ jobs:
         env:
           NOTARIZED: ${{ needs.build-apple-release.outputs.notarized }}
           NATIVE_NOTARIZED: ${{ needs.build-apple-release.outputs.native_notarized }}
-          WINDOWS_SIGNED: ${{ needs.build-windows.outputs.signed }}
           ANDROID_SIGNED: ${{ needs.build-android-apk.outputs.signed }}
           HARMONY_SIGNED: ${{ needs.build-harmony.outputs.signed }}
         run: |
           {
             echo "body<<ORBIT_RELEASE_BODY_EOF"
-            cat <<'MACDUAL'
-          > **Dual macOS Downloads (Apple Silicon)**:
-          > - **`Orbit-macOS-AppleSilicon.dmg`** — Tauri v2 Desktop (`dev.orbit.desktop`, macOS 11+, includes the Bridge macOS 14+ & Team-ID updater gate for existing auto-update users).
-          > - **`Orbit-macOS-Native-AppleSilicon.dmg`** — Native AppKit/SwiftUI Flagship Preview (`dev.orbit.desktop.beta`, macOS 14+ Sonoma+, side-by-side safe with isolated `~/.orbit/macos-client.sqlite` seeded read-only from `desktop-client.sqlite`).
+            cat <<'MACNATIVE'
+          > **macOS Desktop Download (Apple Silicon)**:
+          > - **`Orbit-macOS-AppleSilicon.dmg`** — Native AppKit/SwiftUI Desktop (`dev.orbit.desktop`, macOS 14+ Sonoma+, bundled with the `orbit` CLI sidecar; `Orbit-macOS-Native-AppleSilicon.dmg` is published as an identical compatibility alias).
 
-          MACDUAL
+          MACNATIVE
             if [ "$NOTARIZED" != "true" ] || [ "$NATIVE_NOTARIZED" != "true" ]; then
               cat <<'NOTE'
           > **macOS First Launch Note**: This build is ad-hoc signed without Apple Notarization. On first launch, go to **System Settings → Privacy & Security** and click **Open Anyway**. On macOS Sequoia (15+) or newer, if the *Open Anyway* button does not appear, run:
@@ -1241,15 +762,6 @@ jobs:
           > ```
 
           NOTE
-            fi
-            if [ "$WINDOWS_SIGNED" != "true" ]; then
-              cat <<'WNOTE'
-          > **Windows SmartScreen Note**: The Windows installers (`Orbit-Windows-*-setup.exe` / `.msi`) and CLI binaries (`orbit-windows-*.exe`) in this release are not Authenticode-signed. If Microsoft Defender SmartScreen shows *"Windows protected your PC"*, verify the file against `SHA256SUMS.txt` (`Get-FileHash .\Orbit-Windows-x64-setup.exe -Algorithm SHA256`), then click **More info → Run anyway**. For the CLI, the one-line installer verifies SHA-256 automatically:
-          > ```powershell
-          > irm https://raw.githubusercontent.com/danielgaoyy/orbit/main/deploy/install.ps1 | iex
-          > ```
-
-          WNOTE
             fi
             if [ "$ANDROID_SIGNED" != "true" ]; then
               cat <<'ANOTE'
@@ -1272,22 +784,12 @@ jobs:
           files: |
             release-dist/Orbit-macOS-AppleSilicon.dmg
             release-dist/Orbit-macOS-Native-AppleSilicon.dmg
-            release-dist/Orbit-Linux-arm64.deb
-            release-dist/Orbit-Linux-x64.deb
-            release-dist/Orbit-Windows-x64.msi
-            release-dist/Orbit-Windows-x64-setup.exe
-            release-dist/Orbit-Windows-arm64.msi
-            release-dist/Orbit-Windows-arm64-setup.exe
             release-dist/orbit-cli-macos-arm64
             release-dist/orbit-cli-macos-arm64.gz
             release-dist/orbit-cli-linux-arm64
             release-dist/orbit-cli-linux-arm64.gz
             release-dist/orbit-cli-linux-x64
             release-dist/orbit-cli-linux-x64.gz
-            release-dist/orbit-windows-x86_64.exe
-            release-dist/orbit-windows-x86_64.exe.gz
-            release-dist/orbit-windows-aarch64.exe
-            release-dist/orbit-windows-aarch64.exe.gz
             release-dist/Orbit-Android-*.apk
             release-dist/Orbit-iOS-sideload.ipa
             release-dist/Orbit-HarmonyOS.hap

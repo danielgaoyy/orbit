@@ -57,8 +57,7 @@ impl std::fmt::Debug for OrbitStoreOpenOptions {
     }
 }
 
-/// RAII handle holding an exclusive OS advisory file lock (`flock` on Unix, `LockFileEx` on
-/// Windows) on `<db_path>.lock`.
+/// RAII handle holding an exclusive OS advisory file lock (`flock`) on `<db_path>.lock`.
 ///
 /// The `.lock` file is intentionally **never unlinked on drop**: unlinking a `flock` lock file
 /// introduces a classic inode race where two concurrent openers acquire locks on different inodes.
@@ -488,22 +487,12 @@ fn paths_refer_to_same_target(src: &Path, dst: &Path) -> bool {
 
 fn ensure_parent_dir_hardened(path: &Path) -> Result<(), StoreError> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        #[cfg(windows)]
-        orbit_shim::reject_if_symlink(parent)?;
-        #[cfg(windows)]
-        let created_parent = !parent.try_exists()?;
         std::fs::create_dir_all(parent)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             if crate::migrations::is_under_orbit_home(parent) {
                 std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
-            }
-        }
-        #[cfg(windows)]
-        {
-            if created_parent || crate::migrations::is_under_orbit_home(parent) {
-                orbit_shim::harden_private_dir(parent)?;
             }
         }
     }
@@ -563,14 +552,6 @@ fn verify_opened_file_not_symlink_and_harden(file: &File, path: &Path) -> Result
             )));
         }
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
-    #[cfg(windows)]
-    {
-        let _ = file;
-        orbit_shim::reject_if_symlink(path)?;
-        if path.try_exists()? {
-            orbit_shim::harden_private_paths(&[(path, false)])?;
-        }
     }
     Ok(())
 }

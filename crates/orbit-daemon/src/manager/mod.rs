@@ -176,6 +176,7 @@ struct SharedBroadcastInner<T> {
     direct_json: std::sync::OnceLock<axum::extract::ws::Utf8Bytes>,
     e2ee_zstd: std::sync::OnceLock<axum::body::Bytes>,
     e2ee_json: std::sync::OnceLock<axum::body::Bytes>,
+    ipc_tlv: std::sync::OnceLock<axum::body::Bytes>,
 }
 
 impl<T> SharedBroadcast<T> {
@@ -187,8 +188,21 @@ impl<T> SharedBroadcast<T> {
                 direct_json: std::sync::OnceLock::new(),
                 e2ee_zstd: std::sync::OnceLock::new(),
                 e2ee_json: std::sync::OnceLock::new(),
+                ipc_tlv: std::sync::OnceLock::new(),
             }),
         }
+    }
+
+    pub(crate) fn encode_ipc_tlv_with<F>(&self, encode_ref: F) -> axum::body::Bytes
+    where
+        F: FnOnce(&T) -> Vec<u8>,
+    {
+        if let Some(cached) = self.inner.ipc_tlv.get() {
+            return cached.clone();
+        }
+        let bytes = axum::body::Bytes::from(encode_ref(&self.inner.event));
+        let _ = self.inner.ipc_tlv.set(bytes.clone());
+        bytes
     }
 
     pub(crate) async fn encode_direct_with<F>(
@@ -1801,9 +1815,8 @@ impl AgentOrchestrator {
         match first {
             Ok(found) => Ok(found),
             Err(first_err) => {
-                // Retry once after refreshing login-shell PATH & Windows registry PATH so a CLI
-                // installed while the daemon is already running launches immediately without restart.
-                orbit_providers::invalidate_windows_fresh_path_cache();
+                // Retry once after refreshing login-shell PATH so a CLI installed while the
+                // daemon is already running launches immediately without restart.
                 orbit_providers::invalidate_shell_snapshot();
                 let _ = orbit_providers::resolve_login_shell_env().await;
                 lookup_once()

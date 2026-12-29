@@ -6,8 +6,7 @@
 //! - Subprocess introspection reads strictly non-secret provider metadata via Hermes's
 //!   official `--print-runtime-command` machine boundary.
 //! - API keys are delivered strictly over stdin (never process `argv`) with controlling-TTY
-//!   detachment so Python's `getpass.getpass` reads piped stdin cleanly on Linux, macOS,
-//!   and Windows.
+//!   detachment so Python's `getpass.getpass` reads piped stdin cleanly on Linux and macOS.
 //! - Loopback OAuth callback relay validates exact `(127.0.0.1/localhost, port, path)`
 //!   captured from the session's own Hermes process, preventing SSRF.
 
@@ -196,8 +195,8 @@ print(json.dumps(oauth_items + custom_items + key_items))
 "#;
 
 /// Overrides `getpass.getpass` before `hermes_cli.main` imports it so non-TTY piped API-key
-/// delivery reads strictly from `sys.stdin` on Linux, macOS, and Windows without ever opening
-/// `/dev/tty` (which fails or receives `SIGTTIN` under `process_group(0)`) or Windows `msvcrt`.
+/// delivery reads strictly from `sys.stdin` on Linux and macOS without ever opening `/dev/tty`
+/// (which fails or receives `SIGTTIN` under `process_group(0)`).
 const HERMES_STDIN_SAFE_MAIN_PY: &str = r#"
 import getpass as _o_gp, sys as _o_sys, runpy as _o_runpy
 def _o_stdin_getpass(prompt='', stream=None):
@@ -595,7 +594,7 @@ pub(super) async fn prepare_login(
 
     // For API-key and piped-code sign-ins (e.g. OpenRouter headless PKCE), wrap Hermes's published
     // runtime command so Python's `getpass.getpass()` always reads piped stdin cleanly without
-    // hanging on `/dev/tty` or Windows console buffers.
+    // hanging on `/dev/tty`.
     let pipe_stdin = is_api_key || accepts_code;
     let (launch_program, launch_args) = if pipe_stdin
         && let Some((python_exe, bootstrap_prefix)) = probe_hermes_runtime_command(&program).await

@@ -556,59 +556,22 @@ pub async fn push_pending_attribution_or_fail_closed(
 // (delegating directly to `orbit_shim::process::*`)
 // ---------------------------------------------------------------------------
 
-/// Places `cmd` into its own isolated process group (Unix `process_group(0)`, Windows
-/// `CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`) so cancelling/shutting down a worker can
-/// reliably reap its entire descendant tree without affecting Orbit itself.
+/// Places `cmd` into its own isolated process group (`process_group(0)`) so cancelling/shutting
+/// down a worker can reliably reap its entire descendant tree without affecting Orbit itself.
 pub(crate) fn configure_isolated_process_group(cmd: &mut tokio::process::Command) {
-    #[cfg(unix)]
-    {
-        cmd.process_group(0);
-    }
-    #[cfg(windows)]
-    {
-        // CREATE_NEW_PROCESS_GROUP (0x200) | CREATE_NO_WINDOW (0x0800_0000)
-        cmd.creation_flags(0x0000_0200 | 0x0800_0000);
-    }
+    cmd.process_group(0);
 }
 
 /// Synchronously delivers `signal` to an isolated process group via `orbit_shim::process`
-/// (`pgid > 1` + mandatory `--` before `-<pgid>` on Unix; `taskkill /T /F` on Windows).
+/// (`pgid > 1` + mandatory `--` before `-<pgid>`).
 pub(crate) fn terminate_process_group_sync(pgid: u32, signal: &str) {
-    #[cfg(unix)]
-    {
-        orbit_shim::process::signal_pid_group(pgid, signal);
-    }
-    #[cfg(windows)]
-    {
-        let _ = signal;
-        if pgid > 1 {
-            orbit_shim::process::kill_process_tree_sync(pgid);
-        }
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = (pgid, signal);
-    }
+    orbit_shim::process::signal_pid_group(pgid, signal);
 }
 
 /// Non-blocking async delivery of `signal` to an isolated process group via `orbit_shim::process`
-/// (offloaded onto Tokio's blocking pool on Unix; async `taskkill` on Windows).
+/// (offloaded onto Tokio's blocking pool).
 pub(crate) async fn terminate_process_group_async(pgid: u32, signal: &'static str) {
-    #[cfg(unix)]
-    {
-        orbit_shim::process::signal_pid_group_async(pgid, signal).await;
-    }
-    #[cfg(windows)]
-    {
-        let _ = signal;
-        if pgid > 1 {
-            orbit_shim::process::kill_process_tree_async(pgid).await;
-        }
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = (pgid, signal);
-    }
+    orbit_shim::process::signal_pid_group_async(pgid, signal).await;
 }
 
 /// Non-blocking `SIGTERM -> grace -> SIGKILL` process-group escalation guarded by an atomic

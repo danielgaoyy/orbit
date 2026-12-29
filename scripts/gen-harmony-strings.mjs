@@ -12,7 +12,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
-const DESKTOP_LOCALES_DIR = join(ROOT, 'apps/desktop/src/lib/i18n/locales');
+const DESKTOP_LOCALES_DIR = join(ROOT, 'assets/i18n/locales');
 const WHITELIST_PATH = join(ROOT, 'apps/harmony/i18n-keys.txt');
 const APPENDIX_PATH = join(ROOT, 'apps/harmony/i18n-harmony-only.json');
 const HARMONY_RES_DIR = join(ROOT, 'apps/harmony/entry/src/main/resources');

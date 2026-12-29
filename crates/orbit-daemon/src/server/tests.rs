@@ -711,116 +711,11 @@ mod self_upgrade_tests {
     }
 
     #[test]
-    fn windows_self_upgrade_ps_script_delays_and_handles_custom_home_and_relay() {
-        let exe = Path::new(r"C:\Users\O'Connor\.local\bin\orbit.exe");
-        let default_script = build_windows_self_upgrade_ps_script(exe, None, 17890, false);
-        assert!(default_script.starts_with("Start-Sleep -Milliseconds 400; "));
-        // cmd line embedded as a PowerShell single-quoted literal (`'` doubled).
-        assert!(default_script.contains(
-            r#"'/d /s /c ""C:\Users\O''Connor\.local\bin\orbit.exe" daemon up --port 17890 >nul 2>&1"'"#
-        ));
-        assert!(!default_script.contains("relay up"));
-        assert!(!default_script.contains("*>$null"));
-
-        let custom_home = Path::new(r"C:\Orbit's Home");
-        let full_script = build_windows_self_upgrade_ps_script(exe, Some(custom_home), 0, true);
-        assert!(full_script.contains(r#"--home "C:\Orbit''s Home" daemon up >nul 2>&1"#));
-        assert!(!full_script.contains("--port"));
-        assert!(full_script.contains(r#"--home "C:\Orbit''s Home" relay up >nul 2>&1"#));
-        assert!(full_script.contains("if ($__orbitProc.ExitCode -ne 0) { break }"));
-    }
-
-    #[test]
-    fn windows_self_upgrade_script_passes_live_listen_and_appends_daemon_log_without_relay_argv() {
-        let exe = Path::new(r"C:\Program Files\Orbit Runtime\orbit.exe");
-        let log = Path::new(r"C:\Users\alice\.orbit\logs\daemon.log");
-        let script =
-            build_windows_self_upgrade_ps_script_with_opts(&WindowsSelfUpgradeScriptOpts {
-                install_path: exe,
-                custom_home: None,
-                listen_addr: Some("0.0.0.0:6870".parse().expect("addr")),
-                port: 6870,
-                restart_relay: true,
-                log_path: Some(log),
-            });
-        assert!(script.contains(
-            r#"daemon up --listen 0.0.0.0:6870 >> "C:\Users\alice\.orbit\logs\daemon.log" 2>&1"#
-        ));
-        assert!(!script.contains("--port"));
-        assert!(script.contains(r#"relay up >> "C:\Users\alice\.orbit\logs\daemon.log" 2>&1"#));
-        assert!(!script.contains("--relay"));
-        assert!(!script.contains("$null"));
-        // The script round-trips through -EncodedCommand without quoting hazards.
-        let encoded = crate::platform::encode_powershell_command(&script);
-        assert!(
-            encoded
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
-        );
-    }
-
-    #[test]
-    fn self_upgrade_install_path_respects_service_and_stable_runtime() {
-        let home = Path::new(r"C:\Users\alice");
-        let stable = home.join(".local").join("bin").join("orbit.exe");
-        // Interactive Windows user running the NSIS bundle exe -> stable user runtime.
+    fn self_upgrade_install_path_targets_stable_local_bin() {
         assert_eq!(
-            resolve_self_upgrade_install_path(
-                home,
-                Some(Path::new(r"C:\Users\alice\AppData\Local\Orbit\orbit.exe")),
-                true,
-                false
-            ),
-            stable
-        );
-        // Already in the stable runtime -> unchanged.
-        assert_eq!(
-            resolve_self_upgrade_install_path(home, Some(&stable), true, true),
-            stable
-        );
-        // LocalService with a managed runtime exe -> upgrade that exe in place.
-        let svc_home = Path::new(r"C:\Windows\ServiceProfiles\LocalService");
-        let managed = Path::new(r"C:\ProgramData\OrbitRuntime\orbit.exe");
-        assert_eq!(
-            resolve_self_upgrade_install_path(svc_home, Some(managed), true, true),
-            managed.to_path_buf()
-        );
-        // Temp-dir executables are never upgraded in place.
-        assert_eq!(
-            resolve_self_upgrade_install_path(
-                svc_home,
-                Some(Path::new(r"C:\Windows\Temp\orbit.exe")),
-                true,
-                true
-            ),
-            svc_home.join(".local").join("bin").join("orbit.exe")
-        );
-        // Unix is unchanged.
-        assert_eq!(
-            resolve_self_upgrade_install_path(
-                Path::new("/home/alice"),
-                Some(Path::new("/opt/orbit/orbit")),
-                false,
-                true
-            ),
+            resolve_self_upgrade_install_path(Path::new("/home/alice")),
             PathBuf::from("/home/alice/.local/bin/orbit")
         );
-        assert!(crate::platform::is_windows_service_profile(
-            Some(r"C:\Windows\ServiceProfiles\LocalService"),
-            Some("LOCAL SERVICE")
-        ));
-        assert!(crate::platform::is_windows_service_profile(
-            Some(r"C:\Windows\system32\config\systemprofile"),
-            None
-        ));
-        assert!(crate::platform::is_windows_service_profile(
-            None,
-            Some("DESKTOP-1$")
-        ));
-        assert!(!crate::platform::is_windows_service_profile(
-            Some(r"C:\Users\alice"),
-            Some("alice")
-        ));
     }
 
     #[tokio::test]
@@ -4317,19 +4212,6 @@ utun6: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
             serde_json::from_slice(&std::fs::read(home.join("host-keypair.json")).expect("key"))
                 .expect("keypair");
         assert_eq!(health["host_id"], key.host_id().expect("host ID"));
-        #[cfg(windows)]
-        {
-            let pid = std::process::id();
-            assert_eq!(
-                std::fs::read_to_string(home.join(DAEMON_PID_FILENAME))
-                    .expect("record")
-                    .trim(),
-                format!(
-                    "{pid}:{}",
-                    orbit_shim::windows_process_start(pid).expect("created")
-                )
-            );
-        }
         let mcp_token = std::fs::read_to_string(home.join("mcp-token")).expect("mcp token");
         let resp = reqwest::Client::new()
             .post(format!("http://{addr}/internal/shutdown"))

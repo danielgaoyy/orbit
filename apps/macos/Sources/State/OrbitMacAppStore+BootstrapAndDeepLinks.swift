@@ -14,7 +14,11 @@ extension OrbitMacAppStore {
 
         let orbitHome = Self.resolveOrbitHomeDirectory()
         let productionDbURL = orbitHome.appendingPathComponent("macos-client.sqlite")
-        let legacySeedURL = orbitHome.appendingPathComponent("desktop-client.sqlite")
+        let cliSeedURL = orbitHome.appendingPathComponent("client-state.sqlite")
+        let tauriSeedURL = orbitHome.appendingPathComponent("desktop-client.sqlite")
+        let legacySeedURL = FileManager.default.fileExists(atPath: cliSeedURL.path)
+            ? cliSeedURL
+            : tauriSeedURL
 
         do {
             let opened = try await openCoreWithPolicy(

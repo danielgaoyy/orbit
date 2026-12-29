@@ -58,7 +58,7 @@ orbit use-relay <YOUR_RELAY_SERVER_IP>:7878
 `orbit use-relay` automatically:
 1. Normalizes the WebSocket URL and runs a 4-second live preflight check against your Relay,
 2. Persists `relay_url` to `~/.orbit/config.json` and starts/restarts the background `orbit-daemon` service (existing `orbit shim` agent sessions stay alive uninterrupted),
-3. Prints the fresh `orbit://pair/...` Pairing Code containing both LAN direct IPs and the E2EE Relay route — ready to paste or scan into **Orbit App** (Desktop / Web PWA / iOS / Android / HarmonyOS)!
+3. Prints the fresh `orbit://pair/...` Pairing Code containing both LAN direct IPs and the E2EE Relay route — ready to paste or scan into **Orbit App** (macOS / iOS / Android / HarmonyOS)!
 
 ## Direct LAN / Tailscale Mode (No Relay Needed)
 

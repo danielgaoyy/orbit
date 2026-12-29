@@ -333,8 +333,7 @@ impl SideSessionManager {
         })
         .to_string();
 
-        let abs_dir = crate::platform::canonicalize_clean(&runtime_dir)
-            .unwrap_or_else(|_| crate::platform::strip_windows_verbatim_prefix(&runtime_dir));
+        let abs_dir = crate::platform::canonicalize_clean(&runtime_dir).unwrap_or(runtime_dir);
         let path = abs_dir.join(format!("claude-side-mcp-{}.json", Uuid::new_v4().simple()));
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
@@ -367,8 +366,6 @@ impl SideSessionManager {
             return None;
         }
         drop(file);
-        #[cfg(windows)]
-        let _ = crate::platform::harden_private_file_logged(&path);
         Some((path, scoped_token))
     }
 
@@ -398,7 +395,7 @@ impl SideSessionManager {
         let needs_unshare_net = peeked_host_policy.as_ref().is_some();
 
         // Codex enforces its own native kernel `readOnly` sandbox (never double-wrap in bwrap),
-        // verified against actual host kernel-sandbox capability (cooperative/None on Windows or
+        // verified against actual host kernel-sandbox capability (cooperative/None in
         // restricted containers); all other providers probe Orbit's `SideSandboxSpec` tier once.
         let sandbox_tier = if target.provider == ProviderKind::Codex {
             #[cfg(any(target_os = "macos", target_os = "linux"))]

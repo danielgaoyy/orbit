@@ -1,6 +1,6 @@
 # Desktop Per-Session Right Side Panel Architecture
 
-Authoritative contract for the right-hand `WorkspaceSidePanel` in `apps/desktop` (`src/state/side-panel-scope.ts`, `src/state/slices/{fleet,workspace,terminal}-slice.ts`, `src/components/side-panel/`, `src/lib/workspace-layout.ts`, `src/components/layout/workspace-motion.tsx`).
+Authoritative contract for the per-session right-hand `WorkspaceSidePanel` on Orbit Desktop (`apps/macos`).
 
 ---
 

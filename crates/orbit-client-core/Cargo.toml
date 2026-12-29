@@ -8,10 +8,12 @@ license.workspace = true
 workspace = true
 
 [features]
-default = ["native", "app-core", "diagram-renderer"]
+default = ["native", "app-core", "syntect-highlight", "diagram-renderer"]
+syntect-highlight = [
+    "dep:syntect",
+]
 app-core = [
     "native",
-    "dep:syntect",
     "dep:vt100",
 ]
 diagram-renderer = [
@@ -21,6 +23,7 @@ diagram-renderer = [
 native = [
     "orbit-protocol/zstd-compression",
     "dep:orbit-crypto",
+    "dep:orbit-os-ipc",
     "dep:orbit-store",
     "dep:orbit-relay-transport",
     "dep:tokio",
@@ -34,8 +37,9 @@ native = [
 ]
 
 [dependencies]
-orbit-protocol.workspace = true
+orbit-protocol = { workspace = true, default-features = false }
 orbit-crypto = { workspace = true, optional = true }
+orbit-os-ipc = { workspace = true, optional = true }
 orbit-relay-transport = { workspace = true, optional = true }
 orbit-store = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
@@ -57,8 +61,3 @@ similar.workspace = true
 vt100 = { workspace = true, optional = true }
 layout-rs = { workspace = true, optional = true }
 mermaid-rs-renderer = { workspace = true, optional = true }
-
-[target.'cfg(target_os = "windows")'.dependencies]
-open.workspace = true
-rfd.workspace = true
-dirs.workspace = true

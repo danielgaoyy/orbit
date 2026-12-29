@@ -219,10 +219,20 @@ private final class OrbitFixedStackLanePool: @unchecked Sendable {
         condition.unlock()
 
         if let workerIdx = workerNumberToSpawn {
+            let workerName = "\(name).\(workerIdx)"
             let thread = Thread { [weak self] in
+                #if os(Linux)
+                // Linux `pthread_setname_np` rejects names > 15 bytes (`TASK_COMM_LEN - 1`) with `ERANGE`.
+                let shortName = workerName.replacingOccurrences(of: "dev.orbit.core.", with: "")
+                Thread.current.name = String(shortName.prefix(15))
+                #else
+                Thread.current.name = workerName
+                #endif
                 self?.workerLoop()
             }
-            thread.name = "\(name).\(workerIdx)"
+            #if !os(Linux)
+            thread.name = workerName
+            #endif
             thread.stackSize = OrbitCoreExecutor.workerStackSizeBytes
             thread.qualityOfService = qos
             thread.start()

@@ -80,6 +80,7 @@ impl Boundary {
             "orbit.db-wal",
             "orbit.db-shm",
             "shims",
+            "run",
             "relay.json",
             "mcp-token",
             "mcp-servers.json",

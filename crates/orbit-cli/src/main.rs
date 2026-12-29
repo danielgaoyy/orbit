@@ -40,14 +40,6 @@ use crate::orchestration_cli::{
 };
 use crate::service::self_upgrade_cli;
 
-#[cfg(windows)]
-const HELP_EXAMPLES: &str = "Examples (PowerShell)
-  orbit status
-  orbit daemon up
-  orbit harness install claude_code
-  orbit run \"explain this repo\"
-  orbit completions powershell | Out-String | Invoke-Expression";
-#[cfg(not(windows))]
 const HELP_EXAMPLES: &str = "Examples
   orbit status
   orbit daemon up
@@ -92,12 +84,6 @@ enum Commands {
     Completions {
         #[arg(value_enum)]
         shell: clap_complete::Shell,
-    },
-    #[cfg(windows)]
-    #[command(hide = true)]
-    ServiceRun {
-        #[arg(value_parser=["daemon","relay"])]
-        role: String,
     },
     #[cfg(target_os = "linux")]
     #[command(hide = true)]
@@ -288,25 +274,7 @@ fn main() -> anyhow::Result<()> {
         anyhow::ensure!(std::env::args_os().nth(2).is_none(), "expected one URL");
         return emit_auth_url(&url, std::io::stderr().lock());
     }
-    #[cfg(windows)]
-    {
-        let handle = std::thread::Builder::new()
-            .name("orbit-main".into())
-            .stack_size(8 * 1024 * 1024)
-            .spawn(main_impl)?;
-        match handle.join() {
-            Ok(Err(err)) if err.is::<service::ElevationRequiredError>() => {
-                eprintln!("{err:#}");
-                std::process::exit(5)
-            }
-            Ok(res) => res,
-            Err(payload) => std::panic::resume_unwind(payload),
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        main_impl()
-    }
+    main_impl()
 }
 
 fn main_impl() -> anyhow::Result<()> {
@@ -316,16 +284,10 @@ fn main_impl() -> anyhow::Result<()> {
     let cli = Cli::from_arg_matches(&matches)?;
 
     // Only spawn the multi-threaded server runtime for foreground `orbit daemon` / `orbit relay`.
-    // Keep 8 MiB on Windows where recursive Win32 ACL / provider spawn call frames run deeper;
-    // on Unix, 2 MiB per Tokio worker saves 60 MiB of thread stack VmSize across 10 workers.
-    let daemon_stack_bytes = if cfg!(windows) {
-        8 * 1024 * 1024
-    } else {
-        2 * 1024 * 1024
-    };
+    // 2 MiB per Tokio worker saves thread stack VmSize across workers.
     let server_stack_bytes = match &cli.command {
-        Commands::Daemon(DaemonArgs { action: None, .. }) => Some(daemon_stack_bytes),
-        Commands::Relay(RelayArgs { action: None, .. }) => Some(2 * 1024 * 1024),
+        Commands::Daemon(DaemonArgs { action: None, .. })
+        | Commands::Relay(RelayArgs { action: None, .. }) => Some(2 * 1024 * 1024),
         _ => None,
     };
     let rt = if let Some(stack_bytes) = server_stack_bytes {
@@ -347,19 +309,6 @@ fn main_impl() -> anyhow::Result<()> {
 
 async fn run_cli(cli: Cli, home_from_cli: bool, server_from_cli: bool) -> anyhow::Result<()> {
     let home_dir = resolve_home(cli.home);
-    #[cfg(windows)]
-    if let Commands::Daemon(DaemonArgs {
-        action:
-            Some(cli::daemon_cmd::DaemonAction::WindowsLifecycle {
-                action,
-                install_dir,
-            }),
-        ..
-    }) = &cli.command
-        && action == "status"
-    {
-        return service::lifecycle(action, &home_dir, install_dir.as_deref());
-    }
     let explicit_server =
         resolve_effective_explicit_server(home_from_cli, cli.server, server_from_cli);
     let server = resolve_server_url(&home_dir, explicit_server.clone());
@@ -377,8 +326,6 @@ async fn run_cli(cli: Cli, home_from_cli: bool, server_from_cli: bool) -> anyhow
     );
     #[cfg(target_os = "linux")]
     let init_log = init_log && !matches!(cli.command, Commands::SandboxBridge { .. });
-    #[cfg(windows)]
-    let init_log = init_log && !matches!(cli.command, Commands::ServiceRun { .. });
     let is_fg_daemon = matches!(
         &cli.command,
         Commands::Daemon(DaemonArgs { action: None, .. })
@@ -401,15 +348,6 @@ async fn run_cli(cli: Cli, home_from_cli: bool, server_from_cli: bool) -> anyhow
                 return Err(err.into());
             }
         }
-        #[cfg(windows)]
-        Commands::ServiceRun { role } => service::dispatch(
-            if role == "relay" {
-                service::ServiceRole::Relay
-            } else {
-                service::ServiceRole::Daemon
-            },
-            ctx.home_dir,
-        )?,
         #[cfg(target_os = "linux")]
         Commands::SandboxBridge { port, command } => {
             cli::daemon_cmd::run_sandbox_bridge(port, command).await?
@@ -488,7 +426,7 @@ mod tests {
 
     #[test]
     fn completions_cover_desktop_shells() {
-        for name in ["powershell", "bash", "zsh", "fish"] {
+        for name in ["bash", "zsh", "fish"] {
             let cli = Cli::try_parse_from(["orbit", "completions", name]).expect("valid shell");
             let Commands::Completions { shell } = cli.command else {
                 panic!("wrong command")

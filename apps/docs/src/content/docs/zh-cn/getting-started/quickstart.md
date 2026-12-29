@@ -1,27 +1,21 @@
 ---
 title: 五分钟上手
-description: 安装单一静态 orbit 二进制，启动本机守护进程，配对桌面/移动设备并激活你的常驻 Personal Agent。
+description: 在 macOS 或 Linux 上安装单一静态 orbit 二进制，启动本机守护进程，配对桌面/移动设备并激活你的常驻 Personal Agent。
 ---
 
-Orbit 以**单一静态 Rust 二进制**（`orbit`）交付，零 Node.js 与 Python 运行时依赖。`daemon`、`shim`、`relay`、`pair`、`doctor` 以及全套多机编排 CLI 命令全部内聚在一个可执行文件中。
+Orbit 以**单一静态 Rust 二进制**（`orbit`）交付，零 Node.js 与 Python 运行时依赖。`daemon`、`shim`、`relay`、`pair`、`doctor` 以及全套多机编排 CLI 命令全部内聚在一个可执行文件中，面向 **macOS（Apple Silicon）** 与 **Linux（`x86_64` / `aarch64`）**。
 
 ## 1. 安装 Orbit
 
-在 **macOS（Apple Silicon）**、**Linux（`x86_64` / `aarch64`）** 与 **Windows Git Bash** 上执行：
+在 **macOS（Apple Silicon）** 与 **Linux（`x86_64` / `aarch64`）** 上执行：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/danielgaoyy/orbit/main/deploy/install.sh | sh
 ```
 
-在 **Windows（PowerShell 5.1 / 7+）** 上执行：
+也可前往 [下载页](../../download/) 与 [GitHub Releases](https://github.com/danielgaoyy/orbit/releases) 下载原生 **macOS 桌面端**安装包（`Orbit-macOS-AppleSilicon.dmg`，内置 `OrbitApp` 与 `orbit` CLI sidecar）或独立静态宿主二进制。
 
-```powershell
-irm https://raw.githubusercontent.com/danielgaoyy/orbit/main/deploy/install.ps1 | iex
-```
-
-也支持参数化调用（`-Version`、`-Arch x64|arm64`、`-InstallDir`、`-NoPath`），或前往 [下载页](../../download/) 与 [GitHub Releases](https://github.com/danielgaoyy/orbit/releases) 下载桌面安装包（`Orbit-Windows-x64-setup.exe`、`Orbit-Windows-arm64-setup.exe`、`.msi`）。
-
-两个安装脚本均通过 HTTPS 请求发布文件，并在安装前使用 `SHA256SUMS.txt` 校验二进制文件的 SHA-256。Windows 上 `install.ps1` 会将 `orbit.exe` 安装到 `%USERPROFILE%\.local\bin`，升级时自动将正在运行的旧文件重命名为 `orbit.exe.old.<pid>.<suffix>` 以保持活跃会话不中断，并幂等更新用户 `PATH` 且广播 `WM_SETTINGCHANGE`。Fork 或企业镜像可通过 `ORBIT_GITHUB_REPO=owner/repo` 覆盖下载源。
+安装脚本通过 HTTPS 请求发布文件，在安装前使用 `SHA256SUMS.txt` 校验二进制文件的 SHA-256，将 `orbit` 安装到 `~/.local/bin/orbit`（在可写时自动软链至 `/usr/local/bin/orbit`）。主机身份密钥、配对密钥、`orbit.db`、`config.json` 与独立 Shim 套接字均存放在 `~/.orbit`（可用 `ORBIT_HOME` 覆盖）。Fork 或企业镜像可通过 `ORBIT_GITHUB_REPO=owner/repo` 覆盖下载源。
 
 :::tip[一键迁移现有 IDE / CLI 配置]
 运行 `orbit migrate` 可预览从 Claude Code、Codex、Antigravity、Cursor 或 VS Code 导入 MCP Server 与规则，确认后加 `--apply` 应用迁移。
@@ -38,21 +32,13 @@ orbit pair          # 输出 orbit://pair/... 配对 URI 与终端二维码
 执行 `orbit daemon up` 后会自动建立三层保障：
 
 - **默认回环监听**：仅监听 `127.0.0.1:6868`，并强制持久化配对密钥与 `Origin` 校验。
-- **零中断 Shim 隔离**：所有有状态代理与 PTY 运行在独立脱离会话组的 `orbit shim` 中，后续 `orbit upgrade` 热升级绝不会杀死正在运行的会话。
-- **Windows 服务托管**：Windows 上 `orbit daemon up` 默认注册交互式用户任务（推荐用于桌面开发机，可完整继承用户态 AI CLI 登录态与 PATH）；`orbit daemon up --service` 适用于无头服务器或 Relay 节点（以 `NT AUTHORITY\LocalService` 身份运行并带崩溃自恢复）。
+- **持久化服务托管**：macOS 自动注册用户级 `launchd` LaunchAgent，Linux 自动注册 `systemd --user` 服务（配合 `loginctl enable-linger`），退出 SSH 或重启后自动拉起。
+- **零中断 Shim 隔离**：所有有状态代理与 PTY 运行在独立脱离会话组（`setsid`）的 `orbit shim` 中，后续 `orbit upgrade` 热升级绝不会杀死正在运行的会话。
 
-### Windows 安装、数据目录与排错说明
+## 3. 连接 macOS 原生桌面端或移动端
 
-- **NSIS 与 MSI 升级建议**：个人工作站推荐使用用户态 **NSIS**（`Orbit-Windows-*-setup.exe`，安装到 `%LOCALAPPDATA%\Orbit`）；企业批量部署可使用机级 **MSI**（`Orbit-Windows-*.msi`，安装到 `Program Files`）。升级时请保持同类型安装包，避免产生重复的快捷方式或双份安装。
-- **数据目录（`%USERPROFILE%\.orbit`）**：主机身份密钥、配对密钥、`orbit.db`、`config.json`、独立 Shim 日志均存放在 `%USERPROFILE%\.orbit`（可用 `ORBIT_HOME` 覆盖）。桌面端升级或卸载均会保留此目录。
-- **运行时与清理**：用户 CLI 位于 `%USERPROFILE%\.local\bin\orbit.exe`，机器服务使用 `%ProgramData%\Orbit\bin\orbit.exe`。卸载桌面端后，如不再使用单独安装的 CLI，请停止守护进程后手动删除用户 CLI。仅当其他工具不再使用该目录时，才从用户 `PATH` 中移除该目录。
-- **彻底卸载**：如需同时停止后台守护进程并移除计划任务，先运行 `orbit daemon down`，再在 **设置 → 应用** 中卸载 **Orbit**；仅在确认不再需要历史记录与密钥时手动删除 `%USERPROFILE%\.orbit`。
-- **PowerShell 5.1 与 SmartScreen 排错**：Windows PowerShell 5.1 不支持 `&&`，串联命令请改用分号 `;`（例如 `orbit daemon up; orbit pair`）。若未签名版本触发 Microsoft Defender SmartScreen 提示，可先执行 `Get-FileHash .\Orbit-Windows-x64-setup.exe -Algorithm SHA256` 核对 `SHA256SUMS.txt`，再点击 **更多信息 → 仍要运行**；遇到 PATH、WebView2 或 AI CLI 探测问题可随时执行 `orbit doctor`。
-
-## 3. 连接桌面端或原生移动端
-
-1. 启动 **Orbit Desktop**（macOS / Linux / Windows），会自动发现并连上本机 `127.0.0.1:6868` 守护进程。
-2. 在 **iOS**、**Android** 或 **HarmonyOS 7+** 中扫描 `orbit pair` 输出的二维码（或粘贴 `orbit://pair/...`）。
+1. 启动 **Orbit macOS 桌面端**（macOS 14+，Apple Silicon），会自动发现并连上本机 `127.0.0.1:6868` 守护进程。
+2. 在 **iOS**、**Android** 或 **HarmonyOS NEXT** 中扫描 `orbit pair` 输出的二维码（或粘贴 `orbit://pair/...`）。
 3. 在你的 Linux 构建机、Mac mini 或云端 GPU 上重复第 1–2 步，即可将全部主机纳入同一舰队。
 
 ## 4. 可选：开启离网（Off-LAN）远程访问
@@ -80,8 +66,8 @@ orbit login --mesh
 
 告别在多台机器和多个终端标签间来回切换：
 
-1. 在 Orbit Desktop 打开 **设置 → 代理与安全**，配置全局 **Personal Agent** 宿主。
-2. 从在线舰队中选定任意一台常驻机器（如家里的 Mac Studio 或云端服务器）担任全局 **Personal Agent**。
+1. 在 Orbit 桌面端打开 **设置 → 代理与安全**，配置全局 **Personal Agent** 宿主。
+2. 从在线舰队中选定任意一台常驻机器（如家里的 Mac Studio 或 Linux 服务器）担任全局 **Personal Agent**。
 3. 选择你偏好的总控引擎（`Claude Code`、`Codex`、`Antigravity`、`Pi` 或任意 ACP 代理），按需接入 **飞书 / Lark**、**Slack Socket Mode** 或 **Discord Gateway v10**（零公网 Webhook）。
 
 此后，Personal Agent 会持续掌握全舰队实时状态，自动在独立 Git Worktree 跨机派发专家，仅在涉及生产发布、高危变更或凭据操作等 **Tier-3 人类拍板** 节点通知你。

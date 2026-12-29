@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import OrbitAppleCore
 import OrbitAppleLogic
 import SwiftUI
 
@@ -375,7 +376,11 @@ struct OrbitCodeEditorTextViewBridge: NSViewRepresentable {
                    abs(tc.containerSize.width - targetWidth) > 0.5 {
                     tc.containerSize = NSSize(width: targetWidth, height: CGFloat.greatestFiniteMagnitude)
                     if sizeChanged {
-                        textView.layoutManager?.ensureLayout(forBoundingRect: scrollView.documentVisibleRect, in: tc)
+                        if let tlm = textView.textLayoutManager {
+                            tlm.ensureLayout(for: scrollView.documentVisibleRect)
+                        } else if let lm = textView.layoutManager {
+                            lm.ensureLayout(forBoundingRect: scrollView.documentVisibleRect, in: tc)
+                        }
                     }
                 }
             } else {
@@ -484,7 +489,11 @@ struct OrbitCodeEditorTextViewBridge: NSViewRepresentable {
                     } else {
                         tc.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
                     }
-                    textView.layoutManager?.ensureLayout(forBoundingRect: scrollView.documentVisibleRect, in: tc)
+                    if let tlm = textView.textLayoutManager {
+                        tlm.ensureLayout(for: scrollView.documentVisibleRect)
+                    } else if let lm = textView.layoutManager {
+                        lm.ensureLayout(forBoundingRect: scrollView.documentVisibleRect, in: tc)
+                    }
                 }
                 textView.needsDisplay = true
                 gutter.needsDisplay = true
@@ -552,21 +561,49 @@ struct OrbitCodeEditorTextViewBridge: NSViewRepresentable {
             let targetRange = NSRange(location: safeStart, length: safeLen)
             textView.setSelectedRange(targetRange)
 
-            if req.centerScroll, let lm = textView.layoutManager, let tc = textView.textContainer, let sv = scrollView {
-                // Bounded layout around the target line avoids laying out the entire tail of large files on the main thread.
-                let layoutStart = max(0, targetRange.location - 2_048)
-                let layoutEnd = min(textLength, targetRange.location + targetRange.length + 2_048)
-                if layoutEnd > layoutStart {
-                    lm.ensureLayout(forCharacterRange: NSRange(location: layoutStart, length: layoutEnd - layoutStart))
+            if req.centerScroll, let sv = scrollView {
+                if let tlm = textView.textLayoutManager, let tcm = tlm.textContentManager {
+                    let docStart = tcm.documentRange.location
+                    if let startLoc = tcm.location(docStart, offsetBy: targetRange.location) {
+                        let endLoc = tcm.location(startLoc, offsetBy: max(0, targetRange.length)) ?? startLoc
+                        if let textRange = NSTextRange(location: startLoc, end: endLoc) {
+                            tlm.ensureLayout(for: textRange)
+                            var segRect = NSRect.null
+                            tlm.enumerateTextSegments(in: textRange, type: .standard, options: [.rangeNotRequired]) { _, frame, _, _ in
+                                segRect = segRect.isNull ? frame : segRect.union(frame)
+                                return false
+                            }
+                            if !segRect.isNull && segRect.height > 0 {
+                                let centerY = max(0, segRect.midY + textView.textContainerInset.height - sv.contentView.bounds.height * 0.35)
+                                sv.contentView.scroll(to: NSPoint(x: 0, y: centerY))
+                                sv.reflectScrolledClipView(sv.contentView)
+                            } else {
+                                textView.scrollRangeToVisible(targetRange)
+                            }
+                        } else {
+                            textView.scrollRangeToVisible(targetRange)
+                        }
+                    } else {
+                        textView.scrollRangeToVisible(targetRange)
+                    }
+                } else if let lm = textView.layoutManager, let tc = textView.textContainer {
+                    // Bounded TextKit 1 fallback when TextKit 2 is unavailable.
+                    let layoutStart = max(0, targetRange.location - 2_048)
+                    let layoutEnd = min(textLength, targetRange.location + targetRange.length + 2_048)
+                    if layoutEnd > layoutStart {
+                        lm.ensureLayout(forCharacterRange: NSRange(location: layoutStart, length: layoutEnd - layoutStart))
+                    }
+                    let glyphRange = lm.glyphRange(forCharacterRange: targetRange, actualCharacterRange: nil)
+                    var rect = lm.boundingRect(forGlyphRange: glyphRange, in: tc)
+                    if rect.height <= 0 {
+                        rect = lm.extraLineFragmentRect
+                    }
+                    let centerY = max(0, rect.midY + textView.textContainerInset.height - sv.contentView.bounds.height * 0.35)
+                    sv.contentView.scroll(to: NSPoint(x: 0, y: centerY))
+                    sv.reflectScrolledClipView(sv.contentView)
+                } else {
+                    textView.scrollRangeToVisible(targetRange)
                 }
-                let glyphRange = lm.glyphRange(forCharacterRange: targetRange, actualCharacterRange: nil)
-                var rect = lm.boundingRect(forGlyphRange: glyphRange, in: tc)
-                if rect.height <= 0 {
-                    rect = lm.extraLineFragmentRect
-                }
-                let centerY = max(0, rect.midY + textView.textContainerInset.height - sv.contentView.bounds.height * 0.35)
-                sv.contentView.scroll(to: NSPoint(x: 0, y: centerY))
-                sv.reflectScrolledClipView(sv.contentView)
             } else {
                 textView.scrollRangeToVisible(targetRange)
             }
@@ -600,7 +637,7 @@ struct OrbitCodeEditorTextViewBridge: NSViewRepresentable {
         private func currentVisibleLineRange(for tv: OrbitCodeEditorTextView) -> ClosedRange<Int> {
             let starts = tv.lineStartOffsets
             let totalLines = max(1, starts.count)
-            guard let lm = tv.layoutManager, let tc = tv.textContainer else {
+            guard let tc = tv.textContainer else {
                 return 1...min(totalLines, 80)
             }
             let visibleRect = tv.visibleRect
@@ -611,6 +648,18 @@ struct OrbitCodeEditorTextViewBridge: NSViewRepresentable {
                 width: max(1, tc.containerSize.width),
                 height: max(120, visibleRect.height + insetY * 2)
             )
+            // Query TextKit 2 FIRST — accessing `.layoutManager` silently downgrades TextKit 2 to TextKit 1!
+            if let tlm = tv.textLayoutManager, let tcm = tlm.textContentManager {
+                tlm.ensureLayout(for: rect)
+                let startOff = tv.characterOffsetForVerticalPoint(rect.minY)
+                let endOff = max(startOff, tv.characterOffsetForVerticalPoint(rect.maxY))
+                let startLine = OrbitCodeEditorLogic.oneBasedLine(forUtf16Offset: startOff, lineStarts: starts)
+                let endLine = OrbitCodeEditorLogic.oneBasedLine(forUtf16Offset: endOff, lineStarts: starts)
+                return min(startLine, endLine)...max(startLine, min(totalLines, max(endLine + 2, startLine)))
+            }
+            guard let lm = tv.layoutManager else {
+                return 1...min(totalLines, 80)
+            }
             let glyphRange = lm.glyphRange(forBoundingRect: rect, in: tc)
             guard glyphRange.length > 0 else {
                 return 1...min(totalLines, 80)
@@ -664,90 +713,112 @@ struct OrbitCodeEditorTextViewBridge: NSViewRepresentable {
             let clampedWinLen = max(0, min(winEndOff, totalLen) - clampedWinStart)
             let windowRange = NSRange(location: clampedWinStart, length: clampedWinLen)
 
-            storage.beginEditing()
-            if !isLargeFile || resetFullDocumentBase {
-                let fullRange = NSRange(location: 0, length: totalLen)
-                storage.setAttributes([.font: baseFont, .foregroundColor: defaultFg], range: fullRange)
-            } else if windowRange.length > 0 {
-                storage.setAttributes([.font: baseFont, .foregroundColor: defaultFg], range: windowRange)
-            }
+            let performStyleUpdate = {
+                storage.beginEditing()
+                if !isLargeFile || resetFullDocumentBase {
+                    let fullRange = NSRange(location: 0, length: totalLen)
+                    storage.setAttributes([.font: baseFont, .foregroundColor: defaultFg], range: fullRange)
+                } else if windowRange.length > 0 {
+                    storage.setAttributes([.font: baseFont, .foregroundColor: defaultFg], range: windowRange)
+                }
 
-            if !lineSlots.isEmpty {
-                let loLine = max(1, window.lowerBound)
-                let hiLine = min(min(totalLines, lineSlots.count), window.upperBound)
-                if loLine <= hiLine {
-                    for lineNum in loLine...hiLine {
-                        let lineIdx = lineNum - 1
-                        guard lineIdx >= 0, lineIdx < starts.count, let hLine = lineSlots[lineIdx] else { continue }
-                        var cursor = starts[lineIdx]
-                        let lineLimit: Int = (lineIdx + 1 < starts.count)
-                            ? max(cursor, starts[lineIdx + 1] - 1)
-                            : totalLen
-                        for token in hLine.tokens {
-                            let tokLen = (token.text as NSString).length
-                            guard tokLen > 0 else { continue }
-                            if cursor >= totalLen || cursor >= lineLimit { break }
-                            let clampedLen = min(tokLen, lineLimit - cursor)
-                            guard clampedLen > 0 else { break }
+                if !lineSlots.isEmpty {
+                    let loLine = max(1, window.lowerBound)
+                    let hiLine = min(min(totalLines, lineSlots.count), window.upperBound)
+                    if loLine <= hiLine {
+                        for lineNum in loLine...hiLine {
+                            let lineIdx = lineNum - 1
+                            guard lineIdx >= 0, lineIdx < starts.count, let hLine = lineSlots[lineIdx] else { continue }
+                            var cursor = starts[lineIdx]
+                            let lineLimit: Int = (lineIdx + 1 < starts.count)
+                                ? max(cursor, starts[lineIdx + 1] - 1)
+                                : totalLen
+                            for token in hLine.tokens {
+                                let tokLen = (token.text as NSString).length
+                                guard tokLen > 0 else { continue }
+                                if cursor >= totalLen || cursor >= lineLimit { break }
+                                let clampedLen = min(tokLen, lineLimit - cursor)
+                                guard clampedLen > 0 else { break }
 
-                            let fg = NSColor.orbitTokenColor(token, isDark: palette.isDark, fallback: defaultFg)
-                            let font: NSFont
-                            if token.bold && token.italic {
-                                font = boldItalicFont
-                            } else if token.bold {
-                                font = boldFont
-                            } else if token.italic {
-                                font = italicFont
-                            } else {
-                                font = baseFont
+                                let fg = NSColor.orbitTokenColor(token, isDark: palette.isDark, fallback: defaultFg)
+                                let font: NSFont
+                                if token.bold && token.italic {
+                                    font = boldItalicFont
+                                } else if token.bold {
+                                    font = boldFont
+                                } else if token.italic {
+                                    font = italicFont
+                                } else {
+                                    font = baseFont
+                                }
+                                storage.addAttributes(
+                                    [.foregroundColor: fg, .font: font],
+                                    range: NSRange(location: cursor, length: clampedLen)
+                                )
+                                cursor += tokLen
                             }
-                            storage.addAttributes(
-                                [.foregroundColor: fg, .font: font],
-                                range: NSRange(location: cursor, length: clampedLen)
-                            )
-                            cursor += tokLen
                         }
                     }
                 }
-            }
 
-            if !diagnostics.isEmpty {
-                let ns = storage.string as NSString
-                for diag in diagnostics {
-                    if isLargeFile && (diag.endLine < window.lowerBound || diag.line > window.upperBound) {
-                        continue
+                if !diagnostics.isEmpty {
+                    let ns = storage.string as NSString
+                    for diag in diagnostics {
+                        if isLargeFile && (diag.endLine < window.lowerBound || diag.line > window.upperBound) {
+                            continue
+                        }
+                        let startOff = OrbitCodeEditorLogic.utf16Offset(
+                            line: diag.line,
+                            column: diag.col,
+                            lineStarts: starts,
+                            textLength: totalLen
+                        )
+                        var endOff = OrbitCodeEditorLogic.utf16Offset(
+                            line: diag.endLine,
+                            column: diag.endCol,
+                            lineStarts: starts,
+                            textLength: totalLen
+                        )
+                        if endOff <= startOff {
+                            let ident = OrbitCodeEditorLogic.identifierRange(in: ns, around: startOff)
+                            endOff = ident.length > 0 ? (ident.location + ident.length) : min(totalLen, startOff + 1)
+                        }
+                        let lo = min(max(0, startOff), totalLen)
+                        let len = max(0, min(endOff - lo, totalLen - lo))
+                        guard len > 0 else { continue }
+                        let underlineColor = diag.isError ? errorUnderlineColor : warningUnderlineColor
+                        storage.addAttributes(
+                            [
+                                .underlineStyle: NSUnderlineStyle.single.rawValue | NSUnderlineStyle.patternDot.rawValue,
+                                .underlineColor: underlineColor,
+                            ],
+                            range: NSRange(location: lo, length: len)
+                        )
                     }
-                    let startOff = OrbitCodeEditorLogic.utf16Offset(
-                        line: diag.line,
-                        column: diag.col,
-                        lineStarts: starts,
-                        textLength: totalLen
-                    )
-                    var endOff = OrbitCodeEditorLogic.utf16Offset(
-                        line: diag.endLine,
-                        column: diag.endCol,
-                        lineStarts: starts,
-                        textLength: totalLen
-                    )
-                    if endOff <= startOff {
-                        let ident = OrbitCodeEditorLogic.identifierRange(in: ns, around: startOff)
-                        endOff = ident.length > 0 ? (ident.location + ident.length) : min(totalLen, startOff + 1)
-                    }
-                    let lo = min(max(0, startOff), totalLen)
-                    let len = max(0, min(endOff - lo, totalLen - lo))
-                    guard len > 0 else { continue }
-                    let underlineColor = diag.isError ? errorUnderlineColor : warningUnderlineColor
-                    storage.addAttributes(
-                        [
-                            .underlineStyle: NSUnderlineStyle.single.rawValue | NSUnderlineStyle.patternDot.rawValue,
-                            .underlineColor: underlineColor,
-                        ],
-                        range: NSRange(location: lo, length: len)
-                    )
                 }
+
+                storage.endEditing()
             }
 
-            storage.endEditing()
+            if let ropeStorage = tv.ropeContentStorage {
+                ropeStorage.performEditingTransaction(performStyleUpdate)
+                if lineSlots.isEmpty {
+                    let directLang = OrbitDirectSyntaxLanguage.detect(
+                        identifier: tv.languageIdentifier,
+                        filePath: tv.filePath
+                    )
+                    if directLang != .plainText {
+                        ropeStorage.syntaxLanguage = directLang
+                        ropeStorage.palette = palette
+                        ropeStorage.codeFont = baseFont
+                        ropeStorage.highlightLinesDirectCABI(
+                            in: max(0, window.lowerBound - 1)...max(0, window.upperBound - 1)
+                        )
+                    }
+                }
+            } else {
+                performStyleUpdate()
+            }
             lastHighlightedWindow = window
             tv.typingAttributes = [.font: baseFont, .foregroundColor: defaultFg]
         }

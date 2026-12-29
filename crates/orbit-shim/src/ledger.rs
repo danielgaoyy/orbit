@@ -244,7 +244,6 @@ pub fn read_verified_exit_ledger(
     if expected.is_empty() {
         return None;
     }
-    #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let meta = std::fs::symlink_metadata(path).ok()?;
@@ -253,13 +252,6 @@ pub fn read_verified_exit_ledger(
         }
         let my_uid = current_unix_uid().ok()?;
         if meta.uid() != my_uid {
-            return None;
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let meta = std::fs::symlink_metadata(path).ok()?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
             return None;
         }
     }
@@ -534,8 +526,6 @@ pub(crate) fn write_self_sealed_control_response_ledger_0600(
     path: &Path,
     records: &[ShimControlResponseRecord],
 ) -> std::io::Result<()> {
-    #[cfg(windows)]
-    reject_if_symlink(path)?;
     if let Ok(meta) = std::fs::symlink_metadata(path)
         && (meta.file_type().is_symlink() || !meta.is_file())
     {
@@ -972,11 +962,6 @@ where
     F: FnMut(&[ShimControlResponseRecord]) -> std::io::Result<()>,
 {
     let seal_path = legacy_control_response_seal_path(path);
-    #[cfg(windows)]
-    {
-        reject_if_symlink(path)?;
-        reject_if_symlink(&seal_path)?;
-    }
     let seal_exists = match std::fs::symlink_metadata(&seal_path) {
         Ok(_) => true,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
@@ -1266,11 +1251,6 @@ impl ControlWriteDiskLedger {
             }
             match opts.open(path) {
                 Ok(mut file) => {
-                    #[cfg(windows)]
-                    if self.committed_records == 0 && crate::harden_private_file(path).is_err() {
-                        self.disk_healthy = false;
-                        return;
-                    }
                     let mut line = String::with_capacity(norm.len() + 1);
                     line.push_str(norm);
                     line.push('\n');

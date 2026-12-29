@@ -51,8 +51,7 @@ pub struct WorktreeManifestSection {
 pub enum CommandOrList {
     Single(String),
     List(Vec<String>),
-    /// Platform-aware form: `{ "command": "./setup.sh", "command_windows": "setup.cmd" }`.
-    /// `command_windows` is optional (`#[serde(default)]`) so existing manifests stay valid.
+    /// Structured form: `{ "command": "./setup.sh" }`.
     PerPlatform(PlatformCommandSpec),
 }
 
@@ -67,29 +66,22 @@ pub enum PlainCommandOrList {
 impl PlainCommandOrList {
     fn into_commands(self) -> Vec<String> {
         match self {
-            Self::Single(s) => CommandOrList::Single(s).into_commands_for(false),
-            Self::List(l) => CommandOrList::List(l).into_commands_for(false),
+            Self::Single(s) => CommandOrList::Single(s).into_commands(),
+            Self::List(l) => CommandOrList::List(l).into_commands(),
         }
     }
 }
 
-/// Worktree setup/teardown entry with an optional Windows-specific override.
+/// Worktree setup/teardown command specification.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct PlatformCommandSpec {
     #[serde(default)]
     pub command: Option<PlainCommandOrList>,
-    #[serde(default)]
-    pub command_windows: Option<PlainCommandOrList>,
 }
 
 impl CommandOrList {
-    /// Commands for the current host OS (prefers `command_windows` on Windows when present).
+    /// Resolve normalized command lines.
     pub fn into_commands(self) -> Vec<String> {
-        self.into_commands_for(cfg!(windows))
-    }
-
-    /// Commands for an explicit target OS (pure; unit-testable on every host).
-    pub fn into_commands_for(self, windows: bool) -> Vec<String> {
         match self {
             Self::Single(s) => s
                 .lines()
@@ -102,16 +94,10 @@ impl CommandOrList {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect(),
-            Self::PerPlatform(spec) => {
-                let chosen = if windows {
-                    spec.command_windows.or(spec.command)
-                } else {
-                    spec.command
-                };
-                chosen
-                    .map(PlainCommandOrList::into_commands)
-                    .unwrap_or_default()
-            }
+            Self::PerPlatform(spec) => spec
+                .command
+                .map(PlainCommandOrList::into_commands)
+                .unwrap_or_default(),
         }
     }
 }
@@ -119,9 +105,6 @@ impl CommandOrList {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ManifestScriptEntry {
     pub command: String,
-    /// Optional Windows-specific command (falls back to `command`).
-    #[serde(default)]
-    pub command_windows: Option<String>,
     #[serde(default, rename = "type")]
     pub kind: Option<String>,
     #[serde(default)]
@@ -129,21 +112,8 @@ pub struct ManifestScriptEntry {
 }
 
 impl ManifestScriptEntry {
-    /// Command to run on the current host OS.
+    /// Command to run on the host OS.
     pub fn effective_command(&self) -> &str {
-        self.command_for(cfg!(windows))
-    }
-
-    /// Command for an explicit target OS (pure).
-    pub fn command_for(&self, windows: bool) -> &str {
-        if windows
-            && let Some(win) = self
-                .command_windows
-                .as_deref()
-                .filter(|c| !c.trim().is_empty())
-        {
-            return win;
-        }
         &self.command
     }
 
@@ -264,7 +234,7 @@ fn patterns_may_target_inside(rel_dir: &str, dir_name: &str, patterns: &[String]
 
 fn record_copy_method(report: &mut WorktreeIncludeCopyReport, method: CopyMethod) {
     match method {
-        CopyMethod::ApfsClone | CopyMethod::LinuxReflink | CopyMethod::WindowsReflink => {
+        CopyMethod::ApfsClone | CopyMethod::LinuxReflink => {
             report.cow_cloned += 1;
         }
         CopyMethod::Standard => report.standard_copied += 1,
@@ -385,28 +355,7 @@ fn recreate_validated_symlink(
         }
         false
     }
-    #[cfg(windows)]
-    {
-        if resolved_target.is_dir() {
-            if crate::fast_copy::create_windows_dir_link(resolved_target, dst).is_ok() {
-                report.standard_copied += 1;
-                return true;
-            }
-            if let Ok(method) = copy_dir_cow_within(root, resolved_target, dst) {
-                record_copy_method(report, method);
-                return true;
-            }
-            return false;
-        }
-        if resolved_target.is_file()
-            && let Ok(method) = copy_file_cow_within(root, src_link, dst)
-        {
-            record_copy_method(report, method);
-            return true;
-        }
-        false
-    }
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(not(unix))]
     {
         if resolved_target.is_dir()
             && let Ok(method) = copy_dir_cow_within(root, resolved_target, dst)
@@ -943,34 +892,19 @@ pub async fn teardown_and_remove_worktree(
     }
 
     if let Some(src_repo) = source_cwd {
-        // Windows: watcher / AV / indexer handles can make `git worktree remove` fail with
-        // "Permission denied" for a moment; retry with bounded exponential backoff (~2.5s).
-        let removed = crate::platform::retry_with_windows_backoff_async(|| async {
-            let out = git_cmd_clean(src_repo)
-                .args([
-                    "worktree",
-                    "remove",
-                    "--force",
-                    &worktree_cwd.to_string_lossy(),
-                ])
-                .output()
-                .await;
-            match out {
-                Ok(o) if o.status.success() && !worktree_cwd.exists() => Ok(()),
-                Ok(o) => Err(worktree_cwd.exists()
-                    && crate::platform::is_transient_git_worktree_remove_error(
-                        &String::from_utf8_lossy(&o.stderr),
-                    )),
-                Err(_) => Err(false),
-            }
-        })
-        .await;
-        if removed {
+        let out = git_cmd_clean(src_repo)
+            .args([
+                "worktree",
+                "remove",
+                "--force",
+                &worktree_cwd.to_string_lossy(),
+            ])
+            .output()
+            .await;
+        if matches!(out, Ok(ref o) if o.status.success()) && !worktree_cwd.exists() {
             return;
         }
     }
-    // Clears Windows read-only bits (`.git/objects/pack/*`) and retries transient sharing
-    // violations with bounded backoff; a single attempt on Unix (unchanged behavior).
     if let Err(err) = crate::platform::remove_dir_all_robust_async(worktree_cwd).await {
         warn!(path = %worktree_cwd.display(), error = %err, "failed to remove worktree directory");
     }
@@ -2952,19 +2886,17 @@ mod tests {
     }
 
     #[test]
-    fn workspace_manifest_supports_optional_command_windows_with_backward_compat() {
+    fn workspace_manifest_supports_structured_command_specs() {
         let json = r#"{
             "worktree": {
                 "setup": {
-                    "command": "./scripts/setup.sh",
-                    "command_windows": ["pwsh -File scripts\\setup.ps1", "npm ci"]
+                    "command": "./scripts/setup.sh"
                 },
                 "teardown": "rm -rf .tmp"
             },
             "scripts": {
                 "dev": {
                     "command": "PORT=3000 npm run dev",
-                    "command_windows": "set PORT=3000 && npm run dev",
                     "type": "service",
                     "port": 3000
                 },
@@ -2975,36 +2907,16 @@ mod tests {
         }"#;
         let parsed: WorkspaceManifest = serde_json::from_str(json).expect("parse manifest");
         assert_eq!(
-            parsed
-                .worktree
-                .setup
-                .clone()
-                .expect("setup")
-                .into_commands_for(false),
+            parsed.worktree.setup.expect("setup").into_commands(),
             vec!["./scripts/setup.sh"]
         );
         assert_eq!(
-            parsed
-                .worktree
-                .setup
-                .clone()
-                .expect("setup")
-                .into_commands_for(true),
-            vec!["pwsh -File scripts\\setup.ps1", "npm ci"]
-        );
-        assert_eq!(
-            parsed
-                .worktree
-                .teardown
-                .clone()
-                .expect("teardown")
-                .into_commands_for(true),
+            parsed.worktree.teardown.expect("teardown").into_commands(),
             vec!["rm -rf .tmp"]
         );
         let dev = parsed.scripts.get("dev").expect("dev");
-        assert_eq!(dev.command_for(false), "PORT=3000 npm run dev");
-        assert_eq!(dev.command_for(true), "set PORT=3000 && npm run dev");
+        assert_eq!(dev.effective_command(), "PORT=3000 npm run dev");
         let test = parsed.scripts.get("test").expect("test");
-        assert_eq!(test.command_for(true), "cargo test");
+        assert_eq!(test.effective_command(), "cargo test");
     }
 }

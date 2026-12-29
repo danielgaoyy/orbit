@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Atomically bump all 18 Orbit release version files (and lockfiles) to X.Y.Z,
+ * Atomically bump all 10 Orbit release version files (and lockfiles) to X.Y.Z,
  * then verify via `scripts/check-version-sync.mjs`.
  *
  * Usage:
@@ -56,8 +56,7 @@ replaceOne(
   `$1${nextVersion}$2`,
 );
 
-// 2. apps/desktop & apps/docs package.json (+ landing-copy.ts)
-updateJsonVersion("apps/desktop/package.json", false);
+// 2. apps/docs package.json (+ landing-copy.ts)
 updateJsonVersion("apps/docs/package.json", false);
 replaceOne(
   "apps/docs/src/data/landing-copy.ts",
@@ -68,41 +67,6 @@ replaceOne(
   "apps/docs/src/data/landing-copy.ts",
   /^(export const ORBIT_VERSION_SHORT = ")v[^"]+(";)$/m,
   `$1v${major}.${minor}$2`,
-);
-
-// 3. Tauri Cargo.toml & tauri.conf.json
-replaceOne(
-  "apps/desktop/src-tauri/Cargo.toml",
-  /(\[package\][\s\S]*?^version\s*=\s*")[^"]+(")/m,
-  `$1${nextVersion}$2`,
-);
-updateJsonVersion("apps/desktop/src-tauri/tauri.conf.json", false);
-
-// 4. Desktop TS fallbacks & smoke-render mocks
-replaceOne(
-  "apps/desktop/src/components/settings/general-section.tsx",
-  /(normalizeSemver\(storeAppVersion\)\s*\?\?\s*")[^"]+(")/,
-  `$1${nextVersion}$2`,
-);
-replaceOne(
-  "apps/desktop/src/lib/ipc/client.ts",
-  /(invokeOrFallback\(\s*"get_app_version"\s*,\s*")[^"]+("\s*\))/,
-  `$1${nextVersion}$2`,
-);
-replaceOne(
-  "apps/desktop/scripts/smoke-render.mjs",
-  /(daemon_version:\s*")[^"]+(")/,
-  `$1${nextVersion}$2`,
-);
-replaceOne(
-  "apps/desktop/scripts/smoke-render.mjs",
-  /(core_version:\s*")[^"]+(")/,
-  `$1${nextVersion}$2`,
-);
-replaceOne(
-  "apps/desktop/scripts/smoke-render.mjs",
-  /(case\s+"get_app_version":\s*\r?\n\s*return\s+")[^"]+(")/,
-  `$1${nextVersion}$2`,
 );
 
 // 5. Android
@@ -160,22 +124,13 @@ replaceOne(
 
 if (!skipLockfiles) {
   console.log("[bump-version] Refreshing npm package-lock.json files...");
-  updateJsonVersion("apps/desktop/package-lock.json", true);
   updateJsonVersion("apps/docs/package-lock.json", true);
 
-  console.log("[bump-version] Refreshing Cargo.lock files via `cargo metadata`...");
+  console.log("[bump-version] Refreshing Cargo.lock via `cargo metadata`...");
   execFileSync("cargo", ["metadata", "--format-version", "1"], {
     cwd: ROOT,
     stdio: "ignore",
   });
-  execFileSync(
-    "cargo",
-    ["metadata", "--manifest-path", "apps/desktop/src-tauri/Cargo.toml", "--format-version", "1"],
-    {
-      cwd: ROOT,
-      stdio: "ignore",
-    },
-  );
 }
 
 execFileSync(process.execPath, [path.join(__dirname, "check-version-sync.mjs")], {

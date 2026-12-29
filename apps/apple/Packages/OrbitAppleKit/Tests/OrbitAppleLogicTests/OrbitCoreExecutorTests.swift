@@ -3,7 +3,7 @@ import OrbitAppleLogic
 #if canImport(os)
 import os
 #else
-private final class OSAllocatedUnfairLock<State>: @unchecked Sendable {
+internal final class OSAllocatedUnfairLock<State>: @unchecked Sendable {
     private let lock = NSLock()
     private var state: State
     init(initialState: State) { self.state = initialState }
@@ -213,7 +213,11 @@ final class OrbitCoreExecutorTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(stackSizeSeen.withLock { $0 }, OrbitCoreExecutor.workerStackSizeBytes)
         XCTAssertTrue(
             hookThreadNames.withLock { names in
+                #if os(Linux)
+                names.contains(where: { $0.hasPrefix("terminalInput.") })
+                #else
                 names.contains(where: { $0.hasPrefix("dev.orbit.core.terminalInput.") })
+                #endif
             },
             "Worker thread init hook must fire on dedicated 2 MiB worker startup"
         )

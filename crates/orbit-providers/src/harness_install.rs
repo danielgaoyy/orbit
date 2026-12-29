@@ -1,6 +1,6 @@
 //! Pure-Rust, security-hardened one-click CLI harness installer & uninstaller targeting Orbit's
-//! user-scoped tools directory (`~/.local/share/orbit/tools` on Unix, `%LOCALAPPDATA%\Orbit\tools`
-//! on Windows, or `<orbit_home>/tools` when an isolated custom `$ORBIT_HOME` is active).
+//! user-scoped tools directory (`~/.local/share/orbit/tools`, or `<orbit_home>/tools` when an
+//! isolated custom `$ORBIT_HOME` is active).
 //!
 //! Security & architectural invariants:
 //! - Clients only pass `harness_id` — every download URL, package name, and extraction recipe is
@@ -10,9 +10,9 @@
 //!   bounded byte caps, cancellation support, and SHA-256 verification whenever published upstream.
 //! - Pure-Rust `.tar.gz` and `.zip` extraction rejects absolute paths, `..` traversal, symlink
 //!   escapes, and decompression bombs.
-//! - By default (`expose_in_local_bin = true`), creates a non-clobbering symlink/wrapper in
-//!   `~/.local/bin` (Unix) or `%USERPROFILE%\.local\bin` (Windows) so the user can also run the
-//!   CLI directly from their own terminal without overwriting any pre-existing user binary.
+//! - By default (`expose_in_local_bin = true`), creates a non-clobbering symlink in
+//!   `~/.local/bin` so the user can also run the CLI directly from their own terminal without
+//!   overwriting any pre-existing user binary.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -31,7 +31,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::acp_registry::{list_acp_agents, resolve_acp_binary_archive};
-use crate::{find_executable, find_executable_in_dirs, invalidate_windows_fresh_path_cache};
+use crate::{find_executable, find_executable_in_dirs};
 
 mod native;
 
@@ -150,28 +150,17 @@ fn now_unix_secs() -> u64 {
 }
 
 fn resolve_user_home_from_env(env_lookup: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        env_lookup("USERPROFILE")
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| env_lookup("HOME").filter(|s| !s.trim().is_empty()))
-            .map(PathBuf::from)
-    }
-    #[cfg(not(windows))]
-    {
-        env_lookup("HOME")
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| env_lookup("USERPROFILE").filter(|s| !s.trim().is_empty()))
-            .map(PathBuf::from)
-    }
+    env_lookup("HOME")
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
 }
 
 /// Resolve the user-scoped Orbit managed tools root directory.
 ///
 /// - When `orbit_home` is the user's standard `~/.orbit` (or omitted), places tools **outside**
-///   `$ORBIT_HOME` (`~/.local/share/orbit/tools` on Unix, `%LOCALAPPDATA%\Orbit\tools` on Windows)
-///   so `$ORBIT_HOME` stays strictly secrets-and-state and OS sandboxes (`/btw`, Seatbelt,
-///   `bubblewrap`) can execute installed CLIs without weakening `$ORBIT_HOME` isolation.
+///   `$ORBIT_HOME` (`~/.local/share/orbit/tools`) so `$ORBIT_HOME` stays strictly secrets-and-state
+///   and OS sandboxes (`/btw`, Seatbelt, `bubblewrap`) can execute installed CLIs without weakening
+///   `$ORBIT_HOME` isolation.
 /// - When an isolated custom `orbit_home` is used (e.g. `--home /tmp/...` or tests), stores tools
 ///   under `<orbit_home>/tools` (which `orbit-shim` sandboxes re-expose strictly read-only) so
 ///   isolated instances never touch the real user's `~/.local/share/orbit/tools`.
@@ -199,31 +188,17 @@ pub(crate) fn orbit_managed_tools_root_with(
         }
     }
 
-    #[cfg(windows)]
-    {
-        if let Some(local_appdata) = env_lookup("LOCALAPPDATA").filter(|s| !s.trim().is_empty()) {
-            return PathBuf::from(local_appdata).join("Orbit").join("tools");
-        }
-        if let Some(uh) = user_home {
-            return uh.join("AppData").join("Local").join("Orbit").join("tools");
-        }
-        PathBuf::from(".orbit-tools")
+    if let Some(xdg) = env_lookup("XDG_DATA_HOME").filter(|s| !s.trim().is_empty()) {
+        return PathBuf::from(xdg).join("orbit").join("tools");
     }
-
-    #[cfg(not(windows))]
-    {
-        if let Some(xdg) = env_lookup("XDG_DATA_HOME").filter(|s| !s.trim().is_empty()) {
-            return PathBuf::from(xdg).join("orbit").join("tools");
-        }
-        if let Some(uh) = user_home {
-            return uh.join(".local").join("share").join("orbit").join("tools");
-        }
-        PathBuf::from(".orbit-tools")
+    if let Some(uh) = user_home {
+        return uh.join(".local").join("share").join("orbit").join("tools");
     }
+    PathBuf::from(".orbit-tools")
 }
 
-/// Return the default user-facing CLI bin directory (`~/.local/bin` on Unix,
-/// `%USERPROFILE%\.local\bin` on Windows) where Orbit places non-clobbering links by default.
+/// Return the default user-facing CLI bin directory (`~/.local/bin`) where Orbit places
+/// non-clobbering links by default.
 pub fn default_user_local_bin_dir(orbit_home: Option<&Path>) -> Option<PathBuf> {
     let env_lookup = |k: &str| std::env::var(k).ok();
     let user_home = resolve_user_home_from_env(&env_lookup)?;
@@ -252,23 +227,15 @@ pub fn managed_tools_search_dirs_with(
     let mut dirs = Vec::new();
     let mut push_root = |root: PathBuf| {
         dirs.push(root.join("bin"));
-        #[cfg(windows)]
-        {
-            dirs.push(root.join("npm-prefix"));
-            dirs.push(root.join("npm-prefix").join("node_modules").join(".bin"));
-        }
-        #[cfg(not(windows))]
-        {
-            dirs.push(root.join("npm-prefix").join("bin"));
-            dirs.push(root.join("npm-prefix").join("node_modules").join(".bin"));
-        }
+        dirs.push(root.join("npm-prefix").join("bin"));
+        dirs.push(root.join("npm-prefix").join("node_modules").join(".bin"));
         // Include newest private Node.js runtime bin so `#!/usr/bin/env node` always resolves.
         let node_root = root.join("runtimes").join("node");
-        if let Some(node_bin) = newest_runtime_bin_dir(&node_root, cfg!(windows)) {
+        if let Some(node_bin) = newest_runtime_bin_dir(&node_root) {
             dirs.push(node_bin);
         }
         let uv_root = root.join("runtimes").join("uv");
-        if let Some(uv_bin) = newest_runtime_bin_dir(&uv_root, true) {
+        if let Some(uv_bin) = newest_runtime_bin_dir(&uv_root) {
             dirs.push(uv_bin);
         }
     };
@@ -298,7 +265,7 @@ pub fn managed_tools_runtime_path_dirs() -> Vec<PathBuf> {
     managed_tools_search_dirs_with(&env_lookup, oh.as_deref())
 }
 
-fn newest_runtime_bin_dir(runtime_root: &Path, flat_on_windows: bool) -> Option<PathBuf> {
+fn newest_runtime_bin_dir(runtime_root: &Path) -> Option<PathBuf> {
     let entries = fs::read_dir(runtime_root).ok()?;
     let mut versions: Vec<PathBuf> = entries
         .flatten()
@@ -307,13 +274,7 @@ fn newest_runtime_bin_dir(runtime_root: &Path, flat_on_windows: bool) -> Option<
         .collect();
     versions.sort();
     let latest = versions.pop()?;
-    if flat_on_windows {
-        if latest.join("bin").is_dir() {
-            Some(latest.join("bin"))
-        } else {
-            Some(latest)
-        }
-    } else if latest.join("bin").is_dir() {
+    if latest.join("bin").is_dir() {
         Some(latest.join("bin"))
     } else {
         Some(latest)
@@ -388,8 +349,6 @@ fn claude_platform_key() -> Option<&'static str> {
         ("macos", "x86_64") => Some("darwin-x64"),
         ("linux", "x86_64") => Some("linux-x64"),
         ("linux", "aarch64") => Some("linux-arm64"),
-        ("windows", "x86_64") => Some("win32-x64"),
-        ("windows", "aarch64") => Some("win32-arm64"),
         _ => None,
     }
 }
@@ -412,8 +371,6 @@ fn opencode_asset_patterns() -> Vec<String> {
             "opencode-linux-arm64.tar.gz".into(),
             "opencode-linux-arm64-musl.tar.gz".into(),
         ],
-        ("windows", "x86_64") => vec!["opencode-windows-x64.zip".into()],
-        ("windows", "aarch64") => vec!["opencode-windows-arm64.zip".into()],
         _ => Vec::new(),
     }
 }
@@ -436,8 +393,6 @@ fn goose_asset_patterns() -> Vec<String> {
             "goose-aarch64-unknown-linux-gnu.tar.gz".into(),
             "goose-aarch64-unknown-linux-musl.tar.gz".into(),
         ],
-        ("windows", "x86_64") => vec!["goose-x86_64-pc-windows-msvc.zip".into()],
-        ("windows", "aarch64") => vec!["goose-aarch64-pc-windows-msvc.zip".into()],
         _ => Vec::new(),
     }
 }
@@ -454,14 +409,6 @@ fn copilot_asset_patterns() -> Vec<String> {
         ],
         ("linux", "x86_64") => vec!["copilot-linux-x64.tar.gz".into()],
         ("linux", "aarch64") => vec!["copilot-linux-arm64.tar.gz".into()],
-        ("windows", "x86_64") => vec![
-            "copilot-win32-x64.zip".into(),
-            "copilot-windows-x64.zip".into(),
-        ],
-        ("windows", "aarch64") => vec![
-            "copilot-win32-arm64.zip".into(),
-            "copilot-windows-arm64.zip".into(),
-        ],
         _ => Vec::new(),
     }
 }
@@ -478,8 +425,6 @@ fn uv_asset_patterns() -> Vec<String> {
             "uv-aarch64-unknown-linux-musl.tar.gz".into(),
             "uv-aarch64-unknown-linux-gnu.tar.gz".into(),
         ],
-        ("windows", "x86_64") => vec!["uv-x86_64-pc-windows-msvc.zip".into()],
-        ("windows", "aarch64") => vec!["uv-aarch64-pc-windows-msvc.zip".into()],
         _ => Vec::new(),
     }
 }
@@ -490,8 +435,6 @@ fn node_platform_archive_suffix() -> Option<(&'static str, &'static str)> {
         ("macos", "x86_64") => Some(("darwin-x64", "tar.gz")),
         ("linux", "x86_64") => Some(("linux-x64", "tar.gz")),
         ("linux", "aarch64") => Some(("linux-arm64", "tar.gz")),
-        ("windows", "x86_64") => Some(("win-x64", "zip")),
-        ("windows", "aarch64") => Some(("win-arm64", "zip")),
         _ => None,
     }
 }
@@ -682,7 +625,7 @@ fn is_safe_package_name(raw: &str) -> bool {
 
 fn has_host_npm_or_managed_node(orbit_home: &Path) -> bool {
     let tools_root = orbit_managed_tools_root(Some(orbit_home));
-    if newest_runtime_bin_dir(&tools_root.join("runtimes").join("node"), cfg!(windows)).is_some() {
+    if newest_runtime_bin_dir(&tools_root.join("runtimes").join("node")).is_some() {
         return true;
     }
     find_executable("npm").is_some()
@@ -690,7 +633,7 @@ fn has_host_npm_or_managed_node(orbit_home: &Path) -> bool {
 
 fn has_host_uv_or_managed_uv(orbit_home: &Path) -> bool {
     let tools_root = orbit_managed_tools_root(Some(orbit_home));
-    if newest_runtime_bin_dir(&tools_root.join("runtimes").join("uv"), true).is_some() {
+    if newest_runtime_bin_dir(&tools_root.join("runtimes").join("uv")).is_some() {
         return true;
     }
     find_executable("uv").is_some()
@@ -965,7 +908,6 @@ pub async fn install_cli_harness(
 
     match result {
         Ok(record) => {
-            invalidate_windows_fresh_path_cache();
             let mut manifest = load_managed_manifest(orbit_home);
             manifest.version = 1;
             manifest.harnesses.insert(norm_id.clone(), record.clone());
@@ -1078,7 +1020,6 @@ pub async fn uninstall_cli_harness(orbit_home: &Path, harness_id: &str) -> Resul
     }
 
     save_managed_manifest(orbit_home, &manifest)?;
-    invalidate_windows_fresh_path_cache();
     info!(harness = %norm_id, "Uninstalled Orbit-managed CLI harness");
     Ok(true)
 }
@@ -1087,38 +1028,19 @@ fn is_orbit_owned_user_link(user_link: &Path, tools_root: &Path, tools_canon: &P
     if !user_link.exists() && fs::symlink_metadata(user_link).is_err() {
         return false;
     }
-    #[cfg(unix)]
-    {
-        if let Ok(target) = fs::read_link(user_link) {
-            let resolved = if target.is_absolute() {
-                target
-            } else {
-                user_link
-                    .parent()
-                    .unwrap_or_else(|| Path::new("/"))
-                    .join(target)
-            };
-            let canon = fs::canonicalize(&resolved).unwrap_or(resolved);
-            return canon.starts_with(tools_root) || canon.starts_with(tools_canon);
-        }
-        false
+    if let Ok(target) = fs::read_link(user_link) {
+        let resolved = if target.is_absolute() {
+            target
+        } else {
+            user_link
+                .parent()
+                .unwrap_or_else(|| Path::new("/"))
+                .join(target)
+        };
+        let canon = fs::canonicalize(&resolved).unwrap_or(resolved);
+        return canon.starts_with(tools_root) || canon.starts_with(tools_canon);
     }
-    #[cfg(windows)]
-    {
-        if let Ok(text) = fs::read_to_string(user_link) {
-            let tools_str = tools_root.to_string_lossy();
-            let canon_str = tools_canon.to_string_lossy();
-            if text.contains("ORBIT-MANAGED-SHIM")
-                && (text.contains(tools_str.as_ref()) || text.contains(canon_str.as_ref()))
-            {
-                return true;
-            }
-        }
-        if let Ok(canon) = fs::canonicalize(user_link) {
-            return canon.starts_with(tools_root) || canon.starts_with(tools_canon);
-        }
-        false
-    }
+    false
 }
 
 fn check_cancelled(cancel_rx: &watch::Receiver<bool>) -> Result<(), String> {
@@ -1338,12 +1260,7 @@ async fn download_verified_file(
     })?;
     let mut hasher = Sha256::new();
     let mut sha512 = matches!(checksum, DownloadChecksum::AntigravitySha512(_)).then(Sha512::new);
-    // Google's Windows asset is a raw executable, not a compressed archive.
-    let byte_limit = if cfg!(windows) && sha512.is_some() {
-        MAX_EXTRACTED_BYTES
-    } else {
-        MAX_ARCHIVE_BYTES as u64
-    };
+    let byte_limit = MAX_ARCHIVE_BYTES as u64;
     let mut downloaded: u64 = 0;
     let mut last_reported_pct = pct_range.0;
 
@@ -1650,17 +1567,6 @@ fn normalize_lexical_path(path: &Path) -> PathBuf {
 }
 
 fn locate_extracted_binary(root: &Path, binary_name: &str) -> Option<PathBuf> {
-    let mut candidates = Vec::with_capacity(3);
-    #[cfg(windows)]
-    {
-        if !binary_name.to_ascii_lowercase().ends_with(".exe") {
-            candidates.push(format!("{binary_name}.exe"));
-        }
-    }
-    candidates.push(binary_name.to_string());
-    #[cfg(windows)]
-    candidates.push(format!("{binary_name}.cmd"));
-
     let mut stack = vec![(root.to_path_buf(), 0usize)];
     let mut fallback_single_exe: Option<PathBuf> = None;
     let mut exe_count = 0usize;
@@ -1684,16 +1590,7 @@ fn locate_extracted_binary(root: &Path, binary_name: &str) -> Option<PathBuf> {
             let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
-            if candidates.iter().any(|c| {
-                #[cfg(windows)]
-                {
-                    fname.eq_ignore_ascii_case(c)
-                }
-                #[cfg(not(windows))]
-                {
-                    fname == c
-                }
-            }) {
+            if fname == binary_name {
                 return Some(path);
             }
             // Match e.g. `codex-aarch64-apple-darwin` -> starts with `<binary_name>-`
@@ -1715,21 +1612,14 @@ fn locate_extracted_binary(root: &Path, binary_name: &str) -> Option<PathBuf> {
 }
 
 fn ensure_executable_permissions(path: &Path) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("failed setting executable bit on {}: {e}", path.display()))?;
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-    }
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+        .map_err(|e| format!("failed setting executable bit on {}: {e}", path.display()))?;
     Ok(())
 }
 
 /// Atomically link `target_exe` into `<tools>/bin/<binary_name>` and optionally create a
-/// non-clobbering link in `~/.local/bin/<binary_name>` (or `%USERPROFILE%\.local\bin`).
+/// non-clobbering link in `~/.local/bin/<binary_name>`.
 fn publish_binary_links(
     orbit_home: &Path,
     tools_root: &Path,
@@ -1741,14 +1631,12 @@ fn publish_binary_links(
     fs::create_dir_all(&bin_dir)
         .map_err(|e| format!("failed creating tools bin dir {}: {e}", bin_dir.display()))?;
 
-    #[cfg(windows)]
-    let previous = get_managed_harness_record(orbit_home, binary_name);
     let bin_link = create_atomic_bin_link(&bin_dir, binary_name, target_exe, true)?;
 
     let user_link = if expose_in_local_bin {
         if let Some(local_bin) = default_user_local_bin_dir(Some(orbit_home)) {
             if fs::create_dir_all(&local_bin).is_ok() {
-                let candidate = link_path_for_binary(&local_bin, binary_name, target_exe);
+                let candidate = link_path_for_binary(&local_bin, binary_name);
                 let tools_canon =
                     fs::canonicalize(tools_root).unwrap_or_else(|_| tools_root.to_path_buf());
                 let exists = candidate.exists() || fs::symlink_metadata(&candidate).is_ok();
@@ -1771,61 +1659,11 @@ fn publish_binary_links(
         None
     };
 
-    #[cfg(windows)]
-    if binary_name == "codex"
-        && bin_link.ends_with("codex.cmd")
-        && let Some(record) = previous
-    {
-        // A legacy .exe takes precedence over .cmd in PATHEXT. Retire only
-        // confirmed hardlinks to the recorded legacy executable.
-        for new_link in std::iter::once(&bin_link).chain(user_link.iter()) {
-            let old = new_link.with_extension("exe");
-            if (old == Path::new(&record.bin_link)
-                || record
-                    .user_bin_link
-                    .as_deref()
-                    .is_some_and(|p| old == Path::new(p)))
-                && same_file::is_same_file(&old, &record.executable_path).unwrap_or(false)
-            {
-                fs::remove_file(&old)
-                    .map_err(|e| format!("Failed to retire old Codex link: {e}"))?;
-            }
-        }
-    }
     Ok((bin_link, user_link))
 }
 
-fn link_path_for_binary(dir: &Path, binary_name: &str, target_exe: &Path) -> PathBuf {
-    #[cfg(windows)]
-    {
-        // A hardlinked codex.exe would look for its helpers next to the
-        // link, outside the package. Use managed wrappers for both CLIs so
-        // user links also follow the current version after an upgrade.
-        if (binary_name == "codex" && target_exe.ends_with("bin/codex.exe"))
-            || (binary_name == "agy" && target_exe.ends_with("agy.exe"))
-        {
-            return dir.join(format!("{binary_name}.cmd"));
-        }
-        let ext = target_exe
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase());
-        match ext.as_deref() {
-            Some("exe") => {
-                if binary_name.to_ascii_lowercase().ends_with(".exe") {
-                    dir.join(binary_name)
-                } else {
-                    dir.join(format!("{binary_name}.exe"))
-                }
-            }
-            _ => dir.join(format!("{binary_name}.cmd")),
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = target_exe;
-        dir.join(binary_name)
-    }
+fn link_path_for_binary(dir: &Path, binary_name: &str) -> PathBuf {
+    dir.join(binary_name)
 }
 
 fn create_atomic_bin_link(
@@ -1834,56 +1672,19 @@ fn create_atomic_bin_link(
     target_exe: &Path,
     overwrite: bool,
 ) -> Result<PathBuf, String> {
-    let dest = link_path_for_binary(dir, binary_name, target_exe);
+    let dest = link_path_for_binary(dir, binary_name);
     if !overwrite && (dest.exists() || fs::symlink_metadata(&dest).is_ok()) {
         return Ok(dest);
     }
 
-    #[cfg(unix)]
-    {
-        let tmp = dir.join(format!(".{binary_name}.link.{}", Uuid::new_v4()));
-        std::os::unix::fs::symlink(target_exe, &tmp)
-            .map_err(|e| format!("failed creating symlink {}: {e}", tmp.display()))?;
-        fs::rename(&tmp, &dest).map_err(|e| {
-            let _ = fs::remove_file(&tmp);
-            format!("failed publishing symlink {}: {e}", dest.display())
-        })?;
-        Ok(dest)
-    }
-
-    #[cfg(windows)]
-    {
-        let is_exe = dest
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
-        if is_exe {
-            let tmp = dir.join(format!(".{binary_name}.tmp.{}.exe", Uuid::new_v4()));
-            if fs::hard_link(target_exe, &tmp).is_err() {
-                fs::copy(target_exe, &tmp)
-                    .map_err(|e| format!("failed staging binary {}: {e}", tmp.display()))?;
-            }
-            let _ = fs::remove_file(&dest);
-            fs::rename(&tmp, &dest).map_err(|e| {
-                let _ = fs::remove_file(&tmp);
-                format!("failed publishing {}: {e}", dest.display())
-            })?;
-        } else {
-            let script = format!(
-                "@echo off\r\nREM ORBIT-MANAGED-SHIM\r\n\"{}\" %*\r\n",
-                target_exe.display()
-            );
-            let tmp = dir.join(format!(".{binary_name}.tmp.{}.cmd", Uuid::new_v4()));
-            fs::write(&tmp, script)
-                .map_err(|e| format!("failed writing Windows shim {}: {e}", tmp.display()))?;
-            let _ = fs::remove_file(&dest);
-            fs::rename(&tmp, &dest).map_err(|e| {
-                let _ = fs::remove_file(&tmp);
-                format!("failed publishing Windows shim {}: {e}", dest.display())
-            })?;
-        }
-        Ok(dest)
-    }
+    let tmp = dir.join(format!(".{binary_name}.link.{}", Uuid::new_v4()));
+    std::os::unix::fs::symlink(target_exe, &tmp)
+        .map_err(|e| format!("failed creating symlink {}: {e}", tmp.display()))?;
+    fs::rename(&tmp, &dest).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("failed publishing symlink {}: {e}", dest.display())
+    })?;
+    Ok(dest)
 }
 
 async fn install_claude_native(
@@ -1919,11 +1720,7 @@ async fn install_claude_native(
         .ok_or_else(|| format!("Claude Code manifest missing checksum for platform `{platform}`"))?
         .to_string();
 
-    let bin_filename = if cfg!(windows) {
-        "claude.exe"
-    } else {
-        "claude"
-    };
+    let bin_filename = "claude";
     let binary_url = format!("{CLAUDE_RELEASES_BASE}/{version}/{platform}/{bin_filename}");
     let staged_bin = staging_dir.join(bin_filename);
     job.stage_detail = Some(format!("Downloading Claude Code v{version}…"));
@@ -2244,12 +2041,7 @@ async fn commit_standalone_binary(
         }
         fs::create_dir_all(&pkg_dir)
             .map_err(|e| format!("failed creating version dir {}: {e}", pkg_dir.display()))?;
-        let bin_fname = if cfg!(windows) && !binary_name.to_ascii_lowercase().ends_with(".exe") {
-            format!("{binary_name}.exe")
-        } else {
-            binary_name.to_string()
-        };
-        let target = pkg_dir.join(bin_fname);
+        let target = pkg_dir.join(binary_name);
         fs::rename(staged_binary, &target)
             .or_else(|_| fs::copy(staged_binary, &target).map(|_| ()))
             .map_err(|e| format!("failed moving binary into package dir: {e}"))?;
@@ -2312,8 +2104,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
 
 fn resolve_npm_binary(orbit_home: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
     let tools_root = orbit_managed_tools_root(Some(orbit_home));
-    if let Some(node_bin_dir) =
-        newest_runtime_bin_dir(&tools_root.join("runtimes").join("node"), cfg!(windows))
+    if let Some(node_bin_dir) = newest_runtime_bin_dir(&tools_root.join("runtimes").join("node"))
         && let Some(npm) = find_executable_in_dirs("npm", std::slice::from_ref(&node_bin_dir))
     {
         return Some((npm, Some(node_bin_dir)));
@@ -2323,7 +2114,7 @@ fn resolve_npm_binary(orbit_home: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
 
 fn resolve_uv_binary(orbit_home: &Path) -> Option<PathBuf> {
     let tools_root = orbit_managed_tools_root(Some(orbit_home));
-    if let Some(uv_bin_dir) = newest_runtime_bin_dir(&tools_root.join("runtimes").join("uv"), true)
+    if let Some(uv_bin_dir) = newest_runtime_bin_dir(&tools_root.join("runtimes").join("uv"))
         && let Some(uv) = find_executable_in_dirs("uv", std::slice::from_ref(&uv_bin_dir))
     {
         return Some(uv);
@@ -2547,7 +2338,7 @@ async fn ensure_managed_uv_runtime(
 
     let runtime_dst = tools_root.join("runtimes").join("uv").join(&tag);
     fs::create_dir_all(&runtime_dst).map_err(|e| format!("mkdir uv runtime failed: {e}"))?;
-    let final_uv = runtime_dst.join(if cfg!(windows) { "uv.exe" } else { "uv" });
+    let final_uv = runtime_dst.join("uv");
     fs::rename(&uv_exe, &final_uv)
         .or_else(|_| fs::copy(&uv_exe, &final_uv).map(|_| ()))
         .map_err(|e| format!("failed committing uv binary: {e}"))?;
@@ -2706,7 +2497,7 @@ async fn install_uv_tool_package(
     let user_bin_link = if expose_in_local_bin {
         if let Some(local_bin) = default_user_local_bin_dir(Some(orbit_home)) {
             if fs::create_dir_all(&local_bin).is_ok() {
-                let candidate = link_path_for_binary(&local_bin, binary_name, &located);
+                let candidate = link_path_for_binary(&local_bin, binary_name);
                 let tools_canon =
                     fs::canonicalize(tools_root).unwrap_or_else(|_| tools_root.to_path_buf());
                 let exists = candidate.exists() || fs::symlink_metadata(&candidate).is_ok();
@@ -2821,22 +2612,9 @@ mod tests {
 
     #[test]
     fn managed_tools_root_stays_outside_default_orbit_home_and_isolates_custom_homes() {
-        let env_map = HashMap::from([
-            ("HOME".to_string(), "/home/alice".to_string()),
-            ("USERPROFILE".to_string(), r"C:\Users\alice".to_string()),
-            (
-                "LOCALAPPDATA".to_string(),
-                r"C:\Users\alice\AppData\Local".to_string(),
-            ),
-        ]);
+        let env_map = HashMap::from([("HOME".to_string(), "/home/alice".to_string())]);
         let lookup = |k: &str| env_map.get(k).cloned();
 
-        #[cfg(windows)]
-        let (default_oh, custom_oh) = (
-            PathBuf::from(r"C:\Users\alice\.orbit"),
-            PathBuf::from(r"C:\Temp\orbit-isolated-test-home"),
-        );
-        #[cfg(not(windows))]
         let (default_oh, custom_oh) = (
             PathBuf::from("/home/alice/.orbit"),
             PathBuf::from("/tmp/orbit-isolated-test-home"),
@@ -2926,7 +2704,7 @@ mod tests {
         ensure_executable_permissions(&pkg_bin).expect("chmod");
 
         // Pre-existing non-Orbit file in local-bin must NOT be clobbered
-        let existing_user = link_path_for_binary(&local_bin, "demo", &pkg_bin);
+        let existing_user = link_path_for_binary(&local_bin, "demo");
         fs::write(&existing_user, b"#!/bin/sh\necho user-owned\n").expect("write user");
 
         let (bin_link, user_link) =

@@ -262,6 +262,7 @@ import {
 import { QuestionDraftCoordinator } from '../components/stage/DecisionDockLogic';
 import { isAgentCardForegroundRunning } from '../components/stage/StageActivityWaveLogic';
 import { mapProviderSubagentStatus } from './OrbitAgentDisplayModel';
+import { OrbitDecodedOvdl, decodeOrbitOvdl } from './OrbitBinaryStageDecoder';
 import { OrbitCoreBridge } from './OrbitCoreBridge';
 import { OrbitVoiceErrorKey, OrbitVoiceInputController } from './OrbitVoiceInput';
 import { orbitLogInfo, orbitLogWarn } from './OrbitLogger';
@@ -11728,6 +11729,85 @@ export class OrbitHarmonyStore {
       orbitLogWarn('OrbitStore', 'renderDiagramJson failed', err as Object);
       return null;
     }
+  }
+
+  private readonly ovdlCache: Map<string, OrbitDecodedOvdl> = new Map<string, OrbitDecodedOvdl>();
+  private readonly ovdlCacheOrder: string[] = [];
+
+  private putOvdlCache(key: string, dl: OrbitDecodedOvdl): void {
+    const idx = this.ovdlCacheOrder.indexOf(key);
+    if (idx >= 0) {
+      this.ovdlCacheOrder.splice(idx, 1);
+    } else if (this.ovdlCacheOrder.length >= 128) {
+      const oldest = this.ovdlCacheOrder.shift();
+      if (oldest !== undefined) {
+        this.ovdlCache.delete(oldest);
+      }
+    }
+    this.ovdlCache.set(key, dl);
+    this.ovdlCacheOrder.push(key);
+  }
+
+  public getCachedOvdl(key: string): OrbitDecodedOvdl | null {
+    return this.ovdlCache.get(key) ?? null;
+  }
+
+  public async compileDiagramOvdl(
+    kind: string,
+    source: string,
+    isDark: boolean,
+    forceRefresh: boolean = false
+  ): Promise<OrbitDecodedOvdl | null> {
+    if (this.bridge === null || !this.bridge.hasNativeBinaryBridge()) {
+      return null;
+    }
+    const cacheKey = `diag|${kind}|${isDark ? 'd' : 'l'}|${source}`;
+    if (!forceRefresh) {
+      const hit = this.ovdlCache.get(cacheKey);
+      if (hit !== undefined) {
+        return hit;
+      }
+    }
+    try {
+      const raw = await this.bridge.compileDiagramOvdlBinary(kind, source, isDark);
+      if (raw === null) {
+        return null;
+      }
+      const decoded = decodeOrbitOvdl(raw);
+      if (decoded !== null && decoded.commands.length > 0) {
+        this.putOvdlCache(cacheKey, decoded);
+        return decoded;
+      }
+    } catch (err) {
+      orbitLogWarn('OrbitStore', 'compileDiagramOvdlBinary failed', err as Object);
+    }
+    return null;
+  }
+
+  public compileMathOvdlSync(
+    latex: string,
+    displayBlock: boolean,
+    isDark: boolean
+  ): OrbitDecodedOvdl | null {
+    if (this.bridge === null || !this.bridge.hasNativeBinaryBridge() || latex.trim().length === 0) {
+      return null;
+    }
+    const cacheKey = `math|${displayBlock ? 'b' : 'i'}|${isDark ? 'd' : 'l'}|${latex}`;
+    const hit = this.ovdlCache.get(cacheKey);
+    if (hit !== undefined) {
+      return hit;
+    }
+    const rgba = isDark ? 0xe2e8f0ff : 0x1e293bff;
+    const raw = this.bridge.compileMathOvdlBinary(latex, displayBlock, 16000, rgba);
+    if (raw === null) {
+      return null;
+    }
+    const decoded = decodeOrbitOvdl(raw);
+    if (decoded !== null && decoded.commands.length > 0) {
+      this.putOvdlCache(cacheKey, decoded);
+      return decoded;
+    }
+    return null;
   }
 
   // --- Wave 7 Parity Actions ---

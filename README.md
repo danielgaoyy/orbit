@@ -60,20 +60,12 @@ Orbit does **not** lock you into one LLM vendor or wrap a single local terminal 
 
 ### 1. Install Orbit
 
-- **Desktop & Mobile Apps**: Download prebuilt installers for macOS (`.dmg`), Linux (`.deb`), Windows (`.msi` / `.exe`), Android (`.apk`), and HarmonyOS (`.hap`) from [GitHub Releases](https://github.com/danielgaoyy/orbit/releases) or the [Download page](https://danielgaoyy.github.io/orbit/download/).
-- **Host CLI / Daemon / Relay (macOS, Linux & Windows Git Bash)**:
+- **macOS Desktop & Mobile Apps**: Download prebuilt installers for macOS Apple Silicon (`.dmg`), iOS (`.ipa` / TestFlight), Android (`.apk`), and HarmonyOS NEXT (`.hap`) from [GitHub Releases](https://github.com/danielgaoyy/orbit/releases) or the [Download page](https://danielgaoyy.github.io/orbit/download/).
+- **Host CLI / Daemon / Relay (macOS & Linux `x86_64` / `aarch64`)**:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/danielgaoyy/orbit/main/deploy/install.sh | sh
 ```
-
-- **Host CLI / Daemon / Relay (Windows PowerShell 5.1 / 7+)**:
-
-```powershell
-irm https://raw.githubusercontent.com/danielgaoyy/orbit/main/deploy/install.ps1 | iex
-```
-
-  Installs `orbit.exe` (`x64` or `arm64`, SHA-256 verified) to `%USERPROFILE%\.local\bin`, updates your User `PATH`, and safely renames aside any running `orbit.exe` during upgrades. Orbit stores host state in `%USERPROFILE%\.orbit` (preserved across Desktop NSIS/MSI upgrades and uninstalls).
 
 > Forks and organizations can override the release repository via `ORBIT_GITHUB_REPO=owner/repo`.
 
@@ -138,20 +130,20 @@ All connection pooling, encryption, SQLite WAL caching, Markdown/GFM parsing, sy
 
 | Platform | Target Baseline | Stack & Bridge | Directory |
 | --- | --- | --- | --- |
-| **Desktop** | macOS (Apple Silicon), Linux (`x64`/`arm64`), Windows (`x64`/`arm64`) | Tauri v2 + React 19 + Base UI + CodeMirror 6 + xterm.js WebGL | [`apps/desktop`](apps/desktop) |
+| **macOS Desktop** | macOS `14.0+` (Apple Silicon) | Native AppKit + SwiftUI + `OrbitAppleKit` + Metal · `OrbitDesktopCore` FFI | [`apps/macos`](apps/macos) |
 | **iOS** | iOS `17.0+` | Swift + SwiftUI + `OrbitAppleKit` + Live Activity · Mozilla UniFFI | [`apps/ios`](apps/ios) |
 | **Android** | Android 10+ (`API 29–36`) | Kotlin 2.1 + Jetpack Compose Material 3 · Mozilla UniFFI | [`apps/android`](apps/android) |
-| **HarmonyOS** | HarmonyOS `7.0+` (`API 26`) | Stage Model + ArkTS + ArkUI V2 · `ohos-rs` N-API | [`apps/harmony`](apps/harmony) |
-| **Host CLI** | macOS, Linux (`x64`/`arm64`), Windows (`x64`/`arm64`) | Single static Rust binary (`daemon` / `shim` / `relay` / CLI) | [`crates/orbit-cli`](crates/orbit-cli) |
+| **HarmonyOS** | HarmonyOS NEXT `7.0+` (`API 26`) | Stage Model + ArkTS + ArkUI V2 · `ohos-rs` N-API | [`apps/harmony`](apps/harmony) |
+| **Host CLI** | macOS (Apple Silicon), Linux (`x64`/`arm64`) | Single static Rust binary (`daemon` / `shim` / `relay` / CLI) | [`crates/orbit-cli`](crates/orbit-cli) |
 
 ---
 
 ## Building from Source
 
-Requires Rust stable (Edition 2024) and Node.js 22+ (for Desktop / Docs). See [CONTRIBUTING.md](CONTRIBUTING.md) for platform SDK prerequisites.
+Requires Rust stable (Edition 2024) and Node.js 22+ (for the bilingual Docs site & asset scripts). See [CONTRIBUTING.md](CONTRIBUTING.md) for platform SDK prerequisites.
 
 <details>
-<summary>Show build commands for Rust Workspace, Desktop, Docs, and Mobile</summary>
+<summary>Show build commands for Rust Workspace, macOS Desktop, Docs, and Mobile</summary>
 
 ```bash
 # Rust workspace (format, strict clippy, full tests)
@@ -159,10 +151,9 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 TMPDIR=/tmp cargo test --workspace -- --test-threads=4
 
-# Desktop app (Tauri v2)
-cd apps/desktop && npm ci && npm test
-npm run tauri dev      # Local dev (auto-discovers 127.0.0.1:6868)
-npm run tauri build    # Native installer (.dmg / .deb / .msi / .exe)
+# Native macOS desktop app (macOS 14+ Apple Silicon)
+./scripts/build-apple-xcframework.sh --platform macos && (cd apps/macos && xcodegen generate)
+swift test --package-path apps/apple/Packages/OrbitAppleKit
 
 # Bilingual documentation site (Astro Starlight + Pagefind)
 (cd apps/docs && npm ci && npm run dev)

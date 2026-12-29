@@ -87,6 +87,7 @@ macro_rules! ohos_req_blocking_json {
 }
 
 mod automation;
+mod binary_stage;
 mod cloud_sync;
 mod command_kernel;
 mod composer;
@@ -238,12 +239,13 @@ fn parse_badges_json(raw: Option<&str>) -> Result<Vec<PromptBadge>, String> {
     parse_opt_vec_json(raw)
 }
 
-/// Pure-Rust JSON facade shared by both host unit tests and the HarmonyOS N-API wrapper.
+/// Pure-Rust JSON & binary hot-path facade shared by both host unit tests and the HarmonyOS N-API wrapper.
 #[derive(Clone)]
 pub struct OhosCoreFacade {
     #[cfg(feature = "perf-hooks")]
     pub(crate) replay: Arc<std::sync::Mutex<crate::replay::Replay>>,
     pub(crate) inner: Arc<OrbitAppCore>,
+    pub(crate) stage_binary_channel: Arc<orbit_ffi_c::OrbitDualPriorityChannel>,
     pub(crate) memory_cwd_by_host_and_id: Arc<Mutex<settings_ext::BoundedMemoryCwdCache>>,
 }
 
@@ -253,6 +255,7 @@ impl OhosCoreFacade {
             inner,
             #[cfg(feature = "perf-hooks")]
             replay: Default::default(),
+            stage_binary_channel: Arc::new(orbit_ffi_c::OrbitDualPriorityChannel::default()),
             memory_cwd_by_host_and_id: Arc::new(Mutex::new(
                 settings_ext::BoundedMemoryCwdCache::default(),
             )),

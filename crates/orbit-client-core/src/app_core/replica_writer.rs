@@ -81,6 +81,9 @@ pub(super) enum ReplicaWriteOp {
     ClearHostReplica {
         host_id: String,
     },
+    ClearHostTimelineReplica {
+        host_id: String,
+    },
     Flush(std::sync::mpsc::SyncSender<()>),
 }
 
@@ -564,6 +567,11 @@ fn execute_replica_batch(store: &OrbitStore, ops: &mut Vec<ReplicaWriteOp>) {
             ReplicaWriteOp::ClearHostReplica { host_id } => {
                 if !host_id.is_empty() {
                     let _ = retry_sqlite_busy(|| store.clear_host_replica(&host_id));
+                }
+            }
+            ReplicaWriteOp::ClearHostTimelineReplica { host_id } => {
+                if !host_id.is_empty() {
+                    let _ = retry_sqlite_busy(|| store.clear_host_timeline_replica(&host_id));
                 }
             }
             ReplicaWriteOp::Flush(done_tx) => {

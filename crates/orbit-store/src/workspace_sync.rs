@@ -1888,26 +1888,7 @@ impl OrbitStore {
         since: DateTime<Utc>,
     ) -> Result<Vec<(String, Option<String>)>, StoreError> {
         let conn = self.read_conn()?;
-        let sql = if cfg!(windows) {
-            "SELECT DISTINCT agent_id, agent_handle
-             FROM workspace_events
-             WHERE workspace_id = ?1
-               AND seq > MAX(
-                   COALESCE((SELECT board_reset_seq FROM workspaces WHERE workspace_id = ?1), 0),
-                   COALESCE((
-                       SELECT MAX(seq) FROM workspace_events
-                       WHERE workspace_id = ?1
-                         AND kind = 'conflict_resolved'
-                         AND (file_path IS NULL OR file_path = '' OR LOWER(file_path) = LOWER(?2))
-                   ), 0)
-               )
-               AND kind = 'file_edited'
-               AND LOWER(file_path) = LOWER(?2)
-               AND agent_id IS NOT NULL
-               AND agent_id != ?3
-               AND created_at >= ?4"
-        } else {
-            "SELECT DISTINCT agent_id, agent_handle
+        let sql = "SELECT DISTINCT agent_id, agent_handle
              FROM workspace_events
              WHERE workspace_id = ?1
                AND seq > MAX(
@@ -1923,8 +1904,7 @@ impl OrbitStore {
                AND file_path = ?2
                AND agent_id IS NOT NULL
                AND agent_id != ?3
-               AND created_at >= ?4"
-        };
+               AND created_at >= ?4";
         let mut stmt = conn.prepare(sql)?;
         let rows = stmt.query_map(
             params![

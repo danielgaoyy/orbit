@@ -7,7 +7,7 @@ on:
 
 # Pull requests cancel superseded runs on the same branch. Pushes to `main` get one group per
 # commit and never cancel in-flight runs, so a `chore(release):` bump pushed right after a
-# feature merge can never cancel that feature commit's Windows / macOS CI.
+# feature merge can never cancel that feature commit's macOS / Android CI.
 concurrency:
   group: ci-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -32,10 +32,6 @@ jobs:
       rust_core: ${{ steps.classify.outputs.rust_core }}
       desktop: ${{ steps.classify.outputs.desktop }}
       docs_site: ${{ steps.classify.outputs.docs_site }}
-      tauri_rust: ${{ steps.classify.outputs.tauri_rust }}
-      windows_rust: ${{ steps.classify.outputs.windows_rust }}
-      windows_packaging: ${{ steps.classify.outputs.windows_packaging }}
-      windows_frontend: ${{ steps.classify.outputs.windows_frontend }}
       ios: ${{ steps.classify.outputs.ios }}
       ios_swift: ${{ steps.classify.outputs.ios_swift }}
       macos_native: ${{ steps.classify.outputs.macos_native }}
@@ -72,16 +68,13 @@ jobs:
           node-version: "24"
       - name: Fast static, governance, version & cross-platform contract guards
         run: |
-          bash -n deploy/install.sh deploy/install-desktop-linux.sh scripts/verify-release-artifacts.sh scripts/package-macos-native.sh scripts/build-apple-xcframework.sh scripts/build-ghostty-xcframework.sh apps/ios/scripts/build-rust-xcframework.sh
-          sh -n deploy/install.sh deploy/install-desktop-linux.sh
-          bash scripts/verify-release-artifacts.sh install-ps1 deploy/install.ps1 scripts/windows-sign.ps1 scripts/windows-release-smoke.ps1
+          bash -n deploy/install.sh scripts/verify-release-artifacts.sh scripts/package-macos-native.sh scripts/build-apple-xcframework.sh scripts/build-ghostty-xcframework.sh apps/ios/scripts/build-rust-xcframework.sh
+          sh -n deploy/install.sh
           bash -n scripts/check-docs-index.sh
           bash scripts/check-docs-index.sh
           python3 -m py_compile scripts/ci-detect-changes.py scripts/prune-gh-caches.py scripts/verify-release-gate.py scripts/test-ci-scripts.py
           python3 scripts/test-ci-scripts.py
           node scripts/check-version-sync.mjs
-          node scripts/check-desktop-guards.mjs
-          node scripts/check-windows-guards.mjs
           node scripts/check-mobile-guards.mjs
           node scripts/check-thin-ui-guards.mjs
           bash scripts/check-ohos-dts-sync.sh --print-count
@@ -109,17 +102,15 @@ jobs:
           shared-key: "orbit-rust-unit"
           save-if: true
           cache-on-failure: true
-      - name: Rust formatting checks (workspace & Tauri desktop crate)
+      - name: Rust formatting checks (workspace)
         if: needs.detect-changes.outputs.rust_core == 'true' || needs.detect-changes.outputs.version_bump_only == 'true'
         run: |
           cargo fmt --all -- --check
-          cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml -- --check
       - name: Version-bump-only manifest check
         if: needs.detect-changes.outputs.version_bump_only == 'true' && needs.detect-changes.outputs.rust_core != 'true'
         run: |
           cargo metadata --format-version 1 --locked >/dev/null
-          cargo metadata --manifest-path apps/desktop/src-tauri/Cargo.toml --format-version 1 --locked >/dev/null
-          echo "Pure release version bump verified (--locked metadata + 18-file sync + all static guards); full unit & E2E suites run on release tag." >> "$GITHUB_STEP_SUMMARY"
+          echo "Pure release version bump verified (--locked metadata + 10-file sync + all static guards); full unit & E2E suites run on release tag." >> "$GITHUB_STEP_SUMMARY"
       - name: Clippy (--workspace --all-targets -D warnings & desktop-ffi)
         if: needs.detect-changes.outputs.rust_core == 'true'
         run: |
@@ -190,58 +181,49 @@ jobs:
           echo "E2E shard '${{ matrix.label }}' finished in ${elapsed}s" >> "$GITHUB_STEP_SUMMARY"
 
   desktop-frontend-build:
+    # Keep exact required branch-protection check name (`Desktop Frontend Typecheck & Build`) per `.github/AGENTS.md`!
     name: Desktop Frontend Typecheck & Build
     needs: detect-changes
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - name: Skip Desktop build when only non-desktop files changed
-        if: needs.detect-changes.outputs.desktop != 'true'
-        run: echo "Skipped Desktop build (no desktop/docs/client-core changes)." >> "$GITHUB_STEP_SUMMARY"
+      - name: Skip Desktop Showcase & Docs build when neither changed
+        if: needs.detect-changes.outputs.desktop != 'true' && needs.detect-changes.outputs.docs_site != 'true'
+        run: echo "Skipped Desktop Showcase & Docs build (no docs/assets/client-core changes)." >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@v4
-        if: needs.detect-changes.outputs.desktop == 'true'
+        if: needs.detect-changes.outputs.desktop == 'true' || needs.detect-changes.outputs.docs_site == 'true'
       - uses: actions/setup-node@v4
-        if: needs.detect-changes.outputs.desktop == 'true'
+        if: needs.detect-changes.outputs.desktop == 'true' || needs.detect-changes.outputs.docs_site == 'true'
         with:
           node-version: "22"
       - name: Restore npm cache (read-only on PRs)
-        if: needs.detect-changes.outputs.desktop == 'true' && github.ref != 'refs/heads/main'
+        if: (needs.detect-changes.outputs.desktop == 'true' || needs.detect-changes.outputs.docs_site == 'true') && github.ref != 'refs/heads/main'
         uses: actions/cache/restore@v4
         with:
           path: ~/.npm
-          key: npm-Linux-${{ hashFiles('apps/desktop/package-lock.json', 'apps/docs/package-lock.json') }}
+          key: npm-Linux-docs-${{ hashFiles('apps/docs/package-lock.json') }}
           restore-keys: |
-            npm-Linux-
+            npm-Linux-docs-
       - name: Restore & save npm cache (main only)
-        if: needs.detect-changes.outputs.desktop == 'true' && github.ref == 'refs/heads/main'
+        if: (needs.detect-changes.outputs.desktop == 'true' || needs.detect-changes.outputs.docs_site == 'true') && github.ref == 'refs/heads/main'
         uses: actions/cache@v4
         with:
           path: ~/.npm
-          key: npm-Linux-${{ hashFiles('apps/desktop/package-lock.json', 'apps/docs/package-lock.json') }}
+          key: npm-Linux-docs-${{ hashFiles('apps/docs/package-lock.json') }}
           restore-keys: |
-            npm-Linux-
-      - name: Install, test, build & runtime smoke check Desktop frontend
-        if: needs.detect-changes.outputs.desktop == 'true'
-        working-directory: apps/desktop
+            npm-Linux-docs-
+      - name: Build Bilingual Showcase + Docs Site
+        if: needs.detect-changes.outputs.desktop == 'true' || needs.detect-changes.outputs.docs_site == 'true'
         run: |
-          npm ci --prefer-offline
-          npm test
-          npm run build
-          npm run test:smoke
-          if [ "${{ needs.detect-changes.outputs.docs_site }}" = "true" ]; then
-            node scripts/build-docs-demo.mjs
-          fi
-      - name: Build Bilingual Showcase & Docs Site (Astro Starlight)
-        if: needs.detect-changes.outputs.docs_site == 'true'
-        working-directory: apps/docs
-        run: |
+          cd apps/docs
           npm ci --prefer-offline
           npm run build
+          test -f dist/desktop-demo/index.html
 
   apple-macos-ci:
-    name: Apple macOS CI (Native & Tauri)
+    name: Apple macOS CI (Native)
     needs: detect-changes
-    if: (needs.detect-changes.outputs.tauri_rust == 'true' || needs.detect-changes.outputs.macos_native == 'true') && needs.detect-changes.outputs.release_bump_push != 'true'
+    if: needs.detect-changes.outputs.macos_native == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
     # Pin `macos-15` (mature arm64 Sequoia fleet with preinstalled Xcode 26.3 + macOS 26 / iOS 26 SDKs)
     # to avoid `macos-latest` (`macos-26`) runner pool queue starvation & 15m unacquired-runner drops.
     runs-on: macos-15
@@ -270,34 +252,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: "orbit-ci-apple-macos"
-          workspaces: |
-            . -> target
-            apps/desktop/src-tauri -> ../../../target
           save-if: true
           cache-on-failure: true
-      - name: Format, Clippy & Test Tauri Desktop Rust crate
-        id: tauri-rust-check
-        if: needs.detect-changes.outputs.tauri_rust == 'true'
-        continue-on-error: true
-        env:
-          CARGO_INCREMENTAL: "0"
-        run: |
-          mkdir -p apps/desktop/dist
-          cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml -- --check
-          cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --lib --bins -- -D warnings
-          cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --lib --bins
       - name: Run OrbitAppleKit SwiftPM Unit Tests & Typecheck OrbitAppleCore (Fresh-Clone Safe, Zero Rust Needed)
         id: apple-kit-tests
-        if: needs.detect-changes.outputs.macos_native == 'true'
         continue-on-error: true
         run: |
           swift test --package-path apps/apple/Packages/OrbitAppleKit
       - name: Ensure XcodeGen installed
-        if: needs.detect-changes.outputs.macos_native == 'true'
         run: brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
       - name: Build & Test Native macOS App (OrbitMacTests + 1,000-Turn Stage Benchmark)
         id: macos-native-tests
-        if: needs.detect-changes.outputs.macos_native == 'true'
         continue-on-error: true
         run: |
           set -euo pipefail
@@ -320,14 +285,12 @@ jobs:
       - name: Verify all executed Apple macOS CI checks passed
         if: always()
         env:
-          TAURI_OUTCOME: ${{ steps.tauri-rust-check.outcome }}
           APPKIT_OUTCOME: ${{ steps.apple-kit-tests.outcome }}
           MACOS_OUTCOME: ${{ steps.macos-native-tests.outcome }}
         run: |
           set -euo pipefail
           failed=0
           for pair in \
-            "tauri-rust-check:${TAURI_OUTCOME}" \
             "apple-kit-tests:${APPKIT_OUTCOME}" \
             "macos-native-tests:${MACOS_OUTCOME}"; do
             label="${pair%%:*}"
@@ -501,136 +464,6 @@ jobs:
           name: ios-simulator-screenshots
           path: /tmp/ios-sim-screenshots
 
-  windows-rust-and-desktop-check:
-    name: Windows Rust Check, Tests & Tauri Desktop Build
-    needs: detect-changes
-    runs-on: windows-latest
-    timeout-minutes: 75
-    env:
-      # Share target dir between workspace and src-tauri + disable debuginfo to cut Windows rust-cache
-      # from ~2.5 GiB to <1 GiB and compile shared crates once.
-      CARGO_TARGET_DIR: ${{ github.workspace }}/target
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
-    steps:
-      - name: Skip Windows check when no Windows-relevant files changed
-        if: (needs.detect-changes.outputs.windows_rust != 'true' && needs.detect-changes.outputs.windows_frontend != 'true') || needs.detect-changes.outputs.release_bump_push == 'true'
-        shell: pwsh
-        run: Write-Output "Skipped Windows Rust & Desktop tests (windows_rust=${{ needs.detect-changes.outputs.windows_rust }}, windows_frontend=${{ needs.detect-changes.outputs.windows_frontend }}, release_bump_push=${{ needs.detect-changes.outputs.release_bump_push }})." | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
-      - name: Exclude build paths from Windows Defender real-time scanning
-        if: (needs.detect-changes.outputs.windows_rust == 'true' || needs.detect-changes.outputs.windows_frontend == 'true') && needs.detect-changes.outputs.release_bump_push != 'true'
-        shell: pwsh
-        run: |
-          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:TEMP, "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup" -ErrorAction SilentlyContinue
-      - uses: actions/checkout@v4
-        if: (needs.detect-changes.outputs.windows_rust == 'true' || needs.detect-changes.outputs.windows_frontend == 'true') && needs.detect-changes.outputs.release_bump_push != 'true'
-      - name: Windows release smoke self-test (powershell.exe)
-        if: needs.detect-changes.outputs.windows_packaging == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
-        run: powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/windows-release-smoke.ps1 -SelfTest
-      - name: Windows release smoke self-test (pwsh)
-        if: needs.detect-changes.outputs.windows_packaging == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
-        run: pwsh -NoProfile -NonInteractive -File scripts/windows-release-smoke.ps1 -SelfTest
-      - uses: actions/setup-node@v4
-        if: needs.detect-changes.outputs.windows_frontend == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
-        with:
-          node-version: "22"
-      - name: Restore & save npm cache (Windows)
-        if: needs.detect-changes.outputs.windows_frontend == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
-        uses: actions/cache@v4
-        with:
-          path: ~/AppData/Local/npm-cache
-          key: npm-Windows-${{ hashFiles('apps/desktop/package-lock.json') }}
-          restore-keys: |
-            npm-Windows-
-      - uses: dtolnay/rust-toolchain@stable
-        if: needs.detect-changes.outputs.windows_rust == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
-        with:
-          components: clippy
-      - name: Configure lld-link on Windows if preinstalled
-        if: needs.detect-changes.outputs.windows_rust == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
-        shell: pwsh
-        run: |
-          $llvmBin = "C:\Program Files\LLVM\bin"
-          if (Test-Path "$llvmBin\lld-link.exe") {
-            "$llvmBin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-            Write-Host "Enabled lld-link from $llvmBin"
-          }
-      - uses: Swatinem/rust-cache@v2
-        if: needs.detect-changes.outputs.windows_rust == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
-        with:
-          shared-key: "orbit-rust-windows-desktop"
-          workspaces: |
-            . -> target
-            apps/desktop/src-tauri -> ../../../target
-          save-if: true
-          cache-on-failure: true
-      - name: Cargo clippy & targeted Windows checks (fast PR path)
-        if: needs.detect-changes.outputs.windows_rust == 'true' && needs.detect-changes.outputs.windows_packaging != 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
-        shell: bash
-        env:
-          CARGO_INCREMENTAL: "0"
-        run: |
-          mkdir -p apps/desktop/dist
-          cargo clippy --workspace --lib --bins -- -D warnings
-          cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --lib --bins -- -D warnings
-          cargo test -p orbit-shim -p orbit-cli --lib -- --test-threads=4 --skip live_devbox_ssh_one_click_e2e
-          cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --lib
-      - name: Cargo clippy (--workspace --all-targets) & cross-platform tests on Windows
-        if: needs.detect-changes.outputs.windows_packaging == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
-        shell: bash
-        env:
-          CARGO_INCREMENTAL: "0"
-        run: |
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace --lib --bins -- --test-threads=4 --skip live_devbox_ssh_one_click_e2e
-          cargo test -p orbit-cli --test e2e_pitfall_regressions
-      - name: Clippy (--all-targets) & unit tests for Tauri Windows crate (updater, notifications, window state)
-        if: needs.detect-changes.outputs.windows_packaging == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
-        shell: bash
-        env:
-          CARGO_INCREMENTAL: "0"
-        run: |
-          mkdir -p apps/desktop/dist
-          cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
-          cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
-      - name: Desktop frontend unit tests on native Windows Node (paths, shortcuts, xterm)
-        if: needs.detect-changes.outputs.windows_frontend == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
-        shell: bash
-        working-directory: apps/desktop
-        run: |
-          npm ci --prefer-offline
-          npm test
-      - name: Windows release-profile Tauri compilation & unsigned NSIS/MSI packaging validation
-        if: needs.detect-changes.outputs.windows_packaging == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
-        shell: bash
-        env:
-          CARGO_INCREMENTAL: "0"
-        run: |
-          set -euo pipefail
-          mkdir -p apps/desktop/dist
-          if [ ! -f apps/desktop/dist/index.html ]; then
-            printf '<!doctype html><title>Orbit CI</title>\n' > apps/desktop/dist/index.html
-          fi
-          # 1. Blocking Windows release-profile check (catches `not(debug_assertions)` release-only bugs before merge).
-          cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml --release
-          # 2. Validate real Tauri v2 NSIS (hooks.nsh macro expansion via makensis) and WiX MSI bundling unsigned.
-          cargo build -p orbit-cli --bin orbit
-          cargo build --manifest-path apps/desktop/src-tauri/Cargo.toml --bin orbit-desktop
-          mkdir -p apps/desktop/src-tauri/binaries
-          cp target/debug/orbit.exe apps/desktop/src-tauri/binaries/orbit-x86_64-pc-windows-msvc.exe
-          (
-            cd apps/desktop
-            npx tauri bundle --debug --bundles nsis,msi --config '{"bundle":{"externalBin":["binaries/orbit"]}}'
-          )
-          NSIS_FILE="$(find "$CARGO_TARGET_DIR/debug/bundle/nsis" -maxdepth 2 -type f -name '*.exe' | head -n 1)"
-          MSI_FILE="$(find "$CARGO_TARGET_DIR/debug/bundle/msi" -maxdepth 2 -type f -name '*.msi' | head -n 1)"
-          if [ -z "$NSIS_FILE" ] || [ -z "$MSI_FILE" ]; then
-            echo "::error::Failed to locate unsigned Windows NSIS/MSI bundles in PR CI"
-            exit 1
-          fi
-          bash scripts/verify-release-artifacts.sh windows-installer "$NSIS_FILE" "$MSI_FILE"
-
   android-build-check:
     name: Native Android UniFFI & Debug APK Build
     needs: detect-changes
@@ -655,14 +488,17 @@ jobs:
           shared-key: "orbit-rust-android"
           save-if: true
           cache-on-failure: true
-      - name: Build Rust UniFFI JNI Libraries (API 29+) & Verify 16KB ELF Alignment
+      - name: Build Rust FastJNI & UniFFI JNI Libraries (API 29+) & Verify 16KB ELF Alignment
         run: |
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             ./apps/android/scripts/build-rust-android.sh --arm64-only --profile ci-sim --skip-bindgen
+            bash scripts/verify-release-artifacts.sh elf-16k apps/android/app/src/main/jniLibs/arm64-v8a/liborbit_ffi_jni.so
             bash scripts/verify-release-artifacts.sh elf-16k apps/android/app/src/main/jniLibs/arm64-v8a/liborbit_ffi_uniffi.so
           else
             ./apps/android/scripts/build-rust-android.sh
+            bash scripts/verify-release-artifacts.sh elf-16k apps/android/app/src/main/jniLibs/arm64-v8a/liborbit_ffi_jni.so
             bash scripts/verify-release-artifacts.sh elf-16k apps/android/app/src/main/jniLibs/arm64-v8a/liborbit_ffi_uniffi.so
+            bash scripts/verify-release-artifacts.sh elf-16k apps/android/app/src/main/jniLibs/x86_64/liborbit_ffi_jni.so
             bash scripts/verify-release-artifacts.sh elf-16k apps/android/app/src/main/jniLibs/x86_64/liborbit_ffi_uniffi.so
           fi
       - name: Run Android JVM Unit Tests, Lint & Assemble Debug APK

@@ -154,6 +154,7 @@ impl OrbitAppCore {
         let mut mesh_online_peers: Vec<String> = Vec::new();
         let mut schedule_vault_refresh = false;
         let mut bump_sidebar_data_rev = false;
+        let mut is_local_host = false;
         let mut deferred_side_question_work: Vec<DeferredSideQuestionWork> = Vec::new();
         let mut replica_ops: Vec<ReplicaWriteOp> = Vec::new();
         let mut ancestor_seeds_to_dirty: Vec<(String, String)> = Vec::new();
@@ -182,6 +183,7 @@ impl OrbitAppCore {
             {
                 return;
             }
+            is_local_host = state.is_local;
             let Some(msg) = try_resolve_simple_rpc(
                 host_id,
                 &state.profile.host_id,
@@ -217,7 +219,8 @@ impl OrbitAppCore {
                     state.supports_command_kernel_v2 = host.supports_command_kernel_v2;
                     state.os_arch = Some(format!("{} / {}", host.os, host.arch));
                     state.available_providers = host.available_providers;
-                    if state.is_local {
+                    if state.is_local && !state.local_timeline_replica_purged {
+                        state.local_timeline_replica_purged = true;
                         local_host_welcomed = true;
                     }
                     let has_pending_relay_override = state.pending_relay_override
@@ -846,6 +849,7 @@ impl OrbitAppCore {
                             .map(|pid| (a.parent_host_id.clone(), pid))
                     });
                     state.agents.remove(&agent_id);
+                    state.local_contiguous_seqs.remove(&agent_id);
                     state.pending_delete_guards.remove(&agent_id);
                     state.pending_archive_guards.remove(&agent_id);
                     state.pending_permissions.retain(|p| p.agent_id != agent_id);
@@ -1323,17 +1327,27 @@ impl OrbitAppCore {
                         rewound_files_restored_cwd = Some(agent.cwd.clone());
                     }
                     state.agents.insert(ag_id.clone(), *agent.clone());
-                    replica_ops.push(ReplicaWriteOp::ReplaceTimeline {
-                        host_id: host_id.to_string(),
-                        agent_id: ag_id.clone(),
-                        events: ordered,
-                        has_older: Some(false),
-                        set_contiguous_seq: is_complete.then_some(agent.latest_seq),
-                    });
-                    replica_ops.push(ReplicaWriteOp::UpsertSingleAgent {
-                        host_id: host_id.to_string(),
-                        agent: *agent,
-                    });
+                    if state.is_local {
+                        if is_complete && agent.latest_seq > 0 {
+                            state
+                                .local_contiguous_seqs
+                                .insert(ag_id.clone(), agent.latest_seq);
+                        } else {
+                            state.local_contiguous_seqs.remove(&ag_id);
+                        }
+                    } else {
+                        replica_ops.push(ReplicaWriteOp::ReplaceTimeline {
+                            host_id: host_id.to_string(),
+                            agent_id: ag_id.clone(),
+                            events: ordered,
+                            has_older: Some(false),
+                            set_contiguous_seq: is_complete.then_some(agent.latest_seq),
+                        });
+                        replica_ops.push(ReplicaWriteOp::UpsertSingleAgent {
+                            host_id: host_id.to_string(),
+                            agent: *agent,
+                        });
+                    }
                     if !is_complete {
                         continue_catchup = Some((ag_id.clone(), last_seq));
                     }
@@ -1454,8 +1468,11 @@ impl OrbitAppCore {
                             for ev in ordered {
                                 coalesce_or_push_timeline(&mut rebuilt, ev);
                             }
-                            let persist_evs: Vec<TimelineEvent> =
-                                rebuilt.iter().filter(|e| e.seq > 0).cloned().collect();
+                            let persist_evs: Vec<TimelineEvent> = if state.is_local {
+                                Vec::new()
+                            } else {
+                                rebuilt.iter().filter(|e| e.seq > 0).cloned().collect()
+                            };
                             *list = rebuilt.into();
                             state.timeline_has_older.insert(agent_id.clone(), true);
                             catchup_has_older_persist = Some(true);
@@ -1470,8 +1487,11 @@ impl OrbitAppCore {
                             } else {
                                 None
                             };
-                            let persist_evs: Vec<TimelineEvent> =
-                                ordered.iter().filter(|e| e.seq > 0).cloned().collect();
+                            let persist_evs: Vec<TimelineEvent> = if state.is_local {
+                                Vec::new()
+                            } else {
+                                ordered.iter().filter(|e| e.seq > 0).cloned().collect()
+                            };
                             let is_backfill = min_incoming_seq.is_some_and(|min_s| {
                                 existing_max_seq > 0 && min_s <= existing_max_seq
                             });
@@ -1531,7 +1551,18 @@ impl OrbitAppCore {
                         }
                         max_seq.filter(|&s| s > 0)
                     };
-                    if persist_tail_jump
+                    if state.is_local {
+                        if persist_tail_jump {
+                            state.local_contiguous_seqs.remove(&agent_id);
+                        }
+                        if let Some(seq) = advance_contiguous_to {
+                            let entry = state
+                                .local_contiguous_seqs
+                                .entry(agent_id.clone())
+                                .or_insert(0);
+                            *entry = (*entry).max(seq);
+                        }
+                    } else if persist_tail_jump
                         || !persist_events.is_empty()
                         || catchup_has_older_persist.is_some()
                         || advance_contiguous_to.is_some()
@@ -1565,40 +1596,56 @@ impl OrbitAppCore {
                     }
                 }
                 WireMessage::TimelineHistoryPage {
+                    request_id,
                     agent_id,
                     events,
                     has_more_older,
-                    ..
                 } => {
-                    state.timeline_loading_older.remove(&agent_id);
-                    state
-                        .pending_timeline_before_requests
-                        .retain(|_, pending_agent| pending_agent != &agent_id);
-                    state
-                        .timeline_has_older
-                        .insert(agent_id.clone(), has_more_older);
-                    if has_more_older {
-                        state.timeline_reached_origin.remove(&agent_id);
+                    // If a dedicated on-demand caller (e.g. `export_agent_transcript`) registered a
+                    // typed oneshot waiter for `request_id`, deliver the page directly without
+                    // mutating `state.timelines` RAM or emitting UI `TimelineChanged` events.
+                    let mut maybe_events = Some(events);
+                    if state
+                        .pending_rpcs
+                        .resolve_with::<(Vec<TimelineEvent>, bool)>(request_id, || {
+                            (maybe_events.take().unwrap_or_default(), has_more_older)
+                        })
+                    {
+                        notify_fleet = false;
                     } else {
-                        state.timeline_reached_origin.insert(agent_id.clone());
-                    }
-                    let history_persist_events: Vec<TimelineEvent> =
-                        events.iter().filter(|e| e.seq > 0).cloned().collect();
-                    replica_ops.push(ReplicaWriteOp::UpsertTimelineHistoryPage {
-                        host_id: host_id.to_string(),
-                        agent_id: agent_id.clone(),
-                        events: history_persist_events,
-                        has_more_older,
-                    });
-                    if !events.is_empty() {
-                        for event in &events {
-                            state.observe_outline_prompt(event);
+                        let events = maybe_events.unwrap_or_default();
+                        state.timeline_loading_older.remove(&agent_id);
+                        state
+                            .pending_timeline_before_requests
+                            .retain(|_, pending_agent| pending_agent != &agent_id);
+                        state
+                            .timeline_has_older
+                            .insert(agent_id.clone(), has_more_older);
+                        if has_more_older {
+                            state.timeline_reached_origin.remove(&agent_id);
+                        } else {
+                            state.timeline_reached_origin.insert(agent_id.clone());
                         }
-                        let list = state.timelines.entry(agent_id.clone()).or_default();
-                        let _ = list.prepend_older(events);
-                        state.mark_stage_dirty(&agent_id, 0, true);
+                        if !state.is_local {
+                            let history_persist_events: Vec<TimelineEvent> =
+                                events.iter().filter(|e| e.seq > 0).cloned().collect();
+                            replica_ops.push(ReplicaWriteOp::UpsertTimelineHistoryPage {
+                                host_id: host_id.to_string(),
+                                agent_id: agent_id.clone(),
+                                events: history_persist_events,
+                                has_more_older,
+                            });
+                        }
+                        if !events.is_empty() {
+                            for event in &events {
+                                state.observe_outline_prompt(event);
+                            }
+                            let list = state.timelines.entry(agent_id.clone()).or_default();
+                            let _ = list.prepend_older(events);
+                            state.mark_stage_dirty(&agent_id, 0, true);
+                        }
+                        push_notify_timeline(agent_id);
                     }
-                    push_notify_timeline(agent_id);
                 }
                 WireMessage::HostRelayConfigured { .. } => {
                     state.pending_relay_override = false;
@@ -1634,7 +1681,7 @@ impl OrbitAppCore {
                         // Timeline was intentionally evicted under memory pressure / LRU cap:
                         // do NOT allocate a 1-event stub in `state.timelines` or advance
                         // `contiguous_seq` (which would mask SQLite history on next visit).
-                        if live_seq > 0 {
+                        if !state.is_local && live_seq > 0 {
                             replica_ops.push(ReplicaWriteOp::UpsertTimelineLive {
                                 host_id: host_id.to_string(),
                                 event: *event,
@@ -1676,7 +1723,8 @@ impl OrbitAppCore {
                             }),
                             _ => None,
                         };
-                        let live_event_to_persist = (live_seq > 0).then(|| event.clone());
+                        let live_event_to_persist =
+                            (!state.is_local && live_seq > 0).then(|| event.clone());
                         let idx = list.coalesce(*event);
                         let mut dirty_idx = dirty_index_for_event(list, idx, &list[idx].payload);
                         let mut force_full_dirty = false;
@@ -1710,10 +1758,18 @@ impl OrbitAppCore {
                         if is_status_changed {
                             state.mark_stage_meta_dirty(&agent_id);
                         }
-                        // Persist post-`session_gen`-validated live event via batched `ReplicaWriter`;
-                        // only advance the persistent contiguous cursor once this connection has
-                        // completed `TimelineCatchup` for `agent_id` so we never jump over a gap.
-                        if let Some(ev_persist) = live_event_to_persist {
+                        // Persist post-`session_gen`-validated live event via batched `ReplicaWriter`
+                        // for remote hosts (`!state.is_local`). Local hosts bypass SQLite double-writes
+                        // and advance `local_contiguous_seqs` in RAM.
+                        if state.is_local {
+                            if live_seq > 0 && state.caught_up_agents.contains(&agent_id) {
+                                let entry = state
+                                    .local_contiguous_seqs
+                                    .entry(agent_id.clone())
+                                    .or_insert(0);
+                                *entry = (*entry).max(live_seq);
+                            }
+                        } else if let Some(ev_persist) = live_event_to_persist {
                             let advance_contiguous = state.caught_up_agents.contains(&agent_id);
                             replica_ops.push(ReplicaWriteOp::UpsertTimelineLive {
                                 host_id: host_id.to_string(),
@@ -3266,13 +3322,21 @@ impl OrbitAppCore {
             self.fetch_git_diff(host_id, &rewound_cwd, None, false);
         }
         for (stale_ag_id, should_resubscribe) in stale_replica_agents {
-            replica_ops.push(ReplicaWriteOp::ReplaceTimeline {
-                host_id: host_id.to_string(),
-                agent_id: stale_ag_id.clone(),
-                events: Vec::new(),
-                has_older: Some(false),
-                set_contiguous_seq: None,
-            });
+            if is_local_host {
+                if let Ok(mut guard) = self.hosts.write()
+                    && let Some(h) = guard.get_mut(host_id)
+                {
+                    h.local_contiguous_seqs.remove(&stale_ag_id);
+                }
+            } else {
+                replica_ops.push(ReplicaWriteOp::ReplaceTimeline {
+                    host_id: host_id.to_string(),
+                    agent_id: stale_ag_id.clone(),
+                    events: Vec::new(),
+                    has_older: Some(false),
+                    set_contiguous_seq: None,
+                });
+            }
             if should_resubscribe {
                 if let Ok(mut guard) = self.hosts.write()
                     && let Some(h) = guard.get_mut(host_id)
@@ -3290,7 +3354,26 @@ impl OrbitAppCore {
                 );
             }
         }
+        if local_host_welcomed {
+            // One-time cleanup of any legacy local `client_replica_events` + `client_timeline_fts`
+            // rows while preserving `client_thread_prefs` (pins/unread watermarks) and lightweight
+            // workspace/agent summaries (instant offline cold-launch sidebar).
+            replica_ops.push(ReplicaWriteOp::ClearHostTimelineReplica {
+                host_id: host_id.to_string(),
+            });
+        }
         for op in replica_ops {
+            if is_local_host
+                && matches!(
+                    op,
+                    ReplicaWriteOp::UpsertTimelineCatchup { .. }
+                        | ReplicaWriteOp::UpsertTimelineHistoryPage { .. }
+                        | ReplicaWriteOp::UpsertTimelineLive { .. }
+                        | ReplicaWriteOp::ReplaceTimeline { .. }
+                )
+            {
+                continue;
+            }
             self.replica_writer.enqueue(op);
         }
         if let Some(new_agent_id) = auto_subscribe_agent {

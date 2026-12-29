@@ -2489,6 +2489,13 @@ body:has(.orbit-landing) .sl-markdown-content { margin-top: 0; }
   color: var(--orbit-ink-secondary);
 }
 
+.orbit-dl-grid-2 {
+  margin-top: 24px !important;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
 .orbit-dl-grid-3 {
   margin-top: 24px !important;
   display: grid;
@@ -2707,7 +2714,7 @@ body:has(.orbit-landing) .sl-markdown-content { margin-top: 0; }
   .hw-iphone18.is-left, .hw-iphone18.is-right { transform: none; }
   .orbit-bento-6 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .b6-card.span-4, .b6-card.span-3, .b6-card.span-2 { grid-column: span 1; }
-  .orbit-compare-head, .orbit-dl-grid-3 { grid-template-columns: 1fr; }
+  .orbit-compare-head, .orbit-dl-grid-2, .orbit-dl-grid-3 { grid-template-columns: 1fr; }
 }
 
 @media (max-width: 900px) {

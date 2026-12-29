@@ -335,7 +335,9 @@ async fn handle_single_request(
     let mut segs = rest.splitn(3, '/');
     let req_token = segs.next().unwrap_or("");
     let ticket_id = segs.next().unwrap_or("");
-    if req_token.len() != expected_token.len() || req_token != expected_token {
+    if expected_token.is_empty()
+        || !orbit_crypto::constant_time_eq(req_token.as_bytes(), expected_token.as_bytes())
+    {
         return write_simple_status(stream, 403, "Forbidden", "forbidden", keep_alive).await;
     }
     let Some(ticket) = server.lookup_ticket(ticket_id) else {

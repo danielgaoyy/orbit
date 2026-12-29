@@ -4,7 +4,6 @@
 //! `unsafe` code: `pid > 1` / `pgid > 1` checks and mandatory `--` option terminators before
 //! negative `-<pgid>` arguments in `/bin/kill` (preventing `procps-ng` `kill(-1, ...)` misparsing).
 
-#[cfg(unix)]
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -20,15 +19,6 @@ use tokio::sync::{Notify, mpsc};
 use crate::frame::ShimSpawnSpec;
 
 pub(crate) const SHIM_SESSION_ENV_KEY: &str = "ORBIT_SHIM_SESSION_ID";
-
-#[cfg(windows)]
-const LAUNCH_ID: &str = "ORBIT_SHIM_LAUNCH_ID";
-#[cfg(windows)]
-const WIN_CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-#[cfg(windows)]
-pub(crate) const WIN_CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-#[cfg(windows)]
-pub(crate) const WIN_CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 static TEST_PARENT_PID_WATCHDOG: AtomicU32 = AtomicU32::new(0);
 
@@ -52,12 +42,6 @@ pub(crate) fn generate_shim_session_marker() -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ShimPidRecord {
     pub(crate) shim_pid: u32,
-    #[cfg(windows)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    shim_start_time: Option<u64>,
-    #[cfg(windows)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    launch_id: Option<String>,
     #[serde(default)]
     pub(crate) child_pid: Option<u32>,
     #[serde(default)]
@@ -80,13 +64,6 @@ pub(crate) fn write_pid_file(
 ) {
     let rec = ShimPidRecord {
         shim_pid,
-        #[cfg(windows)]
-        launch_id: std::env::var(LAUNCH_ID).ok(),
-        #[cfg(windows)]
-        shim_start_time: process_snapshot(shim_pid).as_ref().and_then(|s| {
-            s.process(sysinfo::Pid::from_u32(shim_pid))
-                .map(sysinfo::Process::start_time)
-        }),
         child_pid,
         child_pgid,
         session_marker: session_marker.map(str::to_string),
@@ -114,39 +91,6 @@ pub(crate) fn read_pid_file(socket_path: &Path) -> Option<ShimPidRecord> {
     serde_json::from_str::<ShimPidRecord>(&raw).ok()
 }
 
-/// Parse `tasklist /FI "PID eq <pid>" /NH /FO CSV` stdout to verify PID presence (and optional image prefix).
-#[allow(dead_code)]
-pub(crate) fn parse_windows_tasklist_csv_match(
-    stdout: &str,
-    pid: u32,
-    required_image_prefix: Option<&str>,
-) -> bool {
-    let pid_str = pid.to_string();
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || !trimmed.starts_with('"') {
-            continue;
-        }
-        let mut cols = trimmed.split("\",\"").map(|c| c.trim_matches('"'));
-        let Some(image) = cols.next() else {
-            continue;
-        };
-        let Some(found_pid) = cols.next() else {
-            continue;
-        };
-        if found_pid.trim() == pid_str {
-            if let Some(prefix) = required_image_prefix {
-                return image
-                    .to_ascii_lowercase()
-                    .starts_with(&prefix.to_ascii_lowercase());
-            }
-            return true;
-        }
-    }
-    false
-}
-
-#[cfg(unix)]
 const UNIX_KILL_BINS: [&str; 3] = ["/bin/kill", "/usr/bin/kill", "kill"];
 
 /// Build `pitfall_07`-safe `/bin/kill` arguments targeting a single PID (`pid > 1`, mandatory `--`).
@@ -261,302 +205,8 @@ pub(crate) fn is_orbit_shim_process(pid: u32, socket_path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(windows)]
-pub fn kill_process_tree_sync(pid: u32) {
-    if pid == 0 || pid == std::process::id() {
-        return;
-    }
-    use std::os::windows::process::CommandExt;
-    let pid_str = pid.to_string();
-    let _ = std::process::Command::new("taskkill")
-        .args(["/PID", &pid_str, "/T", "/F"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(WIN_CREATE_NO_WINDOW)
-        .status();
-}
-
-#[cfg(windows)]
-pub async fn kill_process_tree_async(pid: u32) {
-    if pid == 0 || pid == std::process::id() {
-        return;
-    }
-    let pid_str = pid.to_string();
-    let mut cmd = Command::new("taskkill");
-    cmd.args(["/PID", &pid_str, "/T", "/F"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(WIN_CREATE_NO_WINDOW);
-    let _ = cmd.status().await;
-}
-
-/// Destructive cleanup requires a successful process enumeration. If the caller
-/// itself is missing, treat the result as inconclusive and preserve the profile.
-#[cfg(windows)]
-pub fn windows_pid_confirmed_absent(pid: u32) -> bool {
-    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
-    let Ok(mut system) = System::new() else {
-        return false;
-    };
-    let caller = Pid::from_u32(std::process::id());
-    let owner = Pid::from_u32(pid);
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::Some(&[caller, owner]),
-        true,
-        ProcessRefreshKind::nothing(),
-    );
-    system.process(caller).is_some() && system.process(owner).is_none()
-}
-
-#[cfg(windows)]
-pub fn windows_process_start(pid: u32) -> Option<u64> {
-    let start = process_snapshot(pid)?
-        .process(sysinfo::Pid::from_u32(pid))?
-        .start_time();
-    (start != 0).then_some(start)
-}
-
-#[cfg(windows)]
-fn process_snapshot(pid: u32) -> Option<sysinfo::System> {
-    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
-    let mut system = System::new().ok()?;
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::Some(&[Pid::from_u32(pid)]),
-        true,
-        ProcessRefreshKind::nothing()
-            .with_environ(UpdateKind::Always)
-            .with_cmd(UpdateKind::Always)
-            .with_exe(UpdateKind::Always),
-    );
-    Some(system)
-}
-
-/// Returns `true` when a Windows process image filename (from `QueryFullProcessImageNameW` /
-/// `sysinfo::Process::exe()`) matches either `<base_name>.exe` or an exact Orbit rename-aside
-/// backup filename created while a running `orbit.exe` is upgraded in place:
-/// - `orbit.exe.nsisbackup.<pid>.<ticks>[.bak]` (`hooks.nsh`, including negative signed 32-bit
-///   `GetTickCount` values after 24.85 days of uptime)
-/// - `orbit.exe.txbackup.<24-hex>` (Desktop `updater.rs`)
-/// - `orbit.exe.old` / `orbit.exe.old.<pid>[.<8-hex>]` (`stage_runtime`, `install.ps1`, `platform.rs`)
-///
-/// Rejects arbitrary suffixes (such as `orbit.exe.evil.exe`), path separators, and non-`orbit`
-/// backup names so process identity verification stays strictly bounded.
-pub fn matches_windows_executable_name(actual_file_name: &str, base_name: &str) -> bool {
-    if base_name.is_empty()
-        || actual_file_name.contains(['/', '\\'])
-        || base_name.contains(['/', '\\'])
-    {
-        return false;
-    }
-    let expected = format!("{base_name}.exe");
-    if actual_file_name.eq_ignore_ascii_case(&expected) {
-        return true;
-    }
-    if !base_name.eq_ignore_ascii_case("orbit") {
-        return false;
-    }
-    let Some(prefix) = actual_file_name.get(..expected.len()) else {
-        return false;
-    };
-    if !prefix.eq_ignore_ascii_case(&expected) {
-        return false;
-    }
-    let rest = &actual_file_name[expected.len()..];
-    if rest.eq_ignore_ascii_case(".old") {
-        return true;
-    }
-    if let Some(after_old) = rest
-        .get(..5)
-        .filter(|p| p.eq_ignore_ascii_case(".old."))
-        .map(|_| &rest[5..])
-    {
-        return match after_old.split_once('.') {
-            None => !after_old.is_empty() && after_old.bytes().all(|b| b.is_ascii_digit()),
-            Some((pid, suffix)) => {
-                !pid.is_empty()
-                    && pid.bytes().all(|b| b.is_ascii_digit())
-                    && suffix.len() == 8
-                    && suffix.bytes().all(|b| b.is_ascii_hexdigit())
-            }
-        };
-    }
-    if let Some(after_nsis) = rest
-        .get(..12)
-        .filter(|p| p.eq_ignore_ascii_case(".nsisbackup."))
-        .map(|_| &rest[12..])
-    {
-        let core = after_nsis
-            .len()
-            .checked_sub(4)
-            .filter(|&i| {
-                after_nsis.is_char_boundary(i) && after_nsis[i..].eq_ignore_ascii_case(".bak")
-            })
-            .map(|i| &after_nsis[..i])
-            .unwrap_or(after_nsis);
-        let Some((pid, ticks)) = core.split_once('.') else {
-            return false;
-        };
-        let is_nsis_int = |s: &str| {
-            let digits = s.strip_prefix('-').unwrap_or(s);
-            !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
-        };
-        return is_nsis_int(pid) && is_nsis_int(ticks);
-    }
-    if let Some(after_tx) = rest
-        .get(..10)
-        .filter(|p| p.eq_ignore_ascii_case(".txbackup."))
-        .map(|_| &rest[10..])
-    {
-        return after_tx.len() == 24 && after_tx.bytes().all(|b| b.is_ascii_hexdigit());
-    }
-    false
-}
-
-#[cfg(any(windows, test))]
-fn matches_shim_command(exe: &Path, cmd: &[std::ffi::OsString], socket: &Path) -> bool {
-    let [_, subcommand, flag, value] = cmd else {
-        return false;
-    };
-    exe.file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| matches_windows_executable_name(name, "orbit"))
-        && subcommand == "shim"
-        && flag == "--socket"
-        && crate::strip_windows_verbatim_prefix(Path::new(value))
-            == crate::strip_windows_verbatim_prefix(socket)
-}
-
-#[cfg(windows)]
-fn verified_shim(rec: &ShimPidRecord, socket: &Path, terminate: bool) -> bool {
-    let pid = rec.shim_pid;
-    if pid <= 1 || pid == std::process::id() {
-        return false;
-    }
-    // Hold sysinfo's process handle across verification and termination. Never
-    // signal a bare child_pid from disk: closing the shim owns tree teardown.
-    let Some(snapshot) = process_snapshot(pid) else {
-        return false;
-    };
-    let Some(process) = snapshot.process(sysinfo::Pid::from_u32(pid)) else {
-        return false;
-    };
-    let Some(exe) = process.exe() else {
-        return false;
-    };
-    if !process
-        .name()
-        .to_str()
-        .is_some_and(|name| matches_windows_executable_name(name, "orbit"))
-        || !matches_shim_command(exe, process.cmd(), socket)
-    {
-        return false;
-    }
-    // sysinfo reports whole seconds. Match a unique per-spawn value too,
-    // including when Windows recycles a PID inside the same second.
-    if terminate {
-        let Some(id) = rec.launch_id.as_deref().filter(|id| !id.is_empty()) else {
-            return false;
-        };
-        let expected = std::ffi::OsString::from(format!("{LAUNCH_ID}={id}"));
-        if !process.environ().contains(&expected) {
-            return false;
-        }
-    }
-    // Legacy records can protect a live socket from pruning, never authorize a kill.
-    valid_start_time(rec.shim_start_time, process.start_time(), terminate)
-        && (!terminate || process.kill())
-}
-
-#[cfg(any(windows, test))]
-fn valid_start_time(recorded: Option<u64>, actual: u64, terminate: bool) -> bool {
-    match recorded {
-        Some(t) => t > 0 && t == actual,
-        None => !terminate,
-    }
-}
-
-#[cfg(windows)]
-pub(crate) fn is_orbit_shim_process(pid: u32, socket_path: &Path) -> bool {
-    read_pid_file(socket_path)
-        .is_some_and(|rec| rec.shim_pid == pid && verified_shim(&rec, socket_path, false))
-}
-
-/// Prepare limits before spawning so assignment is the first operation on the
-/// live child. Only the supervisor owns the job, including on cancellation.
-#[cfg(windows)]
-pub(crate) struct SessionJob {
-    job: Arc<win32job::Job>,
-    sandboxed: bool,
-}
-
-#[cfg(windows)]
-impl SessionJob {
-    pub(crate) fn new(spec: &ShimSpawnSpec) -> std::io::Result<Self> {
-        use win32job::{ExtendedLimitInfo, Job, PriorityClass};
-        let sandboxed = spec
-            .sandbox
-            .as_ref()
-            .is_some_and(|p| p.mode != orbit_protocol::SandboxMode::Off);
-        let mut limits = ExtendedLimitInfo::new();
-        limits.limit_kill_on_job_close().limit_breakaway_ok();
-        if sandboxed {
-            limits
-                .limit_priority_class(PriorityClass::Normal)
-                .limit_scheduling_class(5);
-        }
-        let job = Job::create_with_limit_info(&limits).map_err(std::io::Error::other)?;
-        Ok(Self {
-            job: Arc::new(job),
-            sandboxed,
-        })
-    }
-
-    pub(crate) fn assign(
-        &self,
-        handle: Option<std::os::windows::io::RawHandle>,
-    ) -> std::io::Result<()> {
-        let handle = handle.ok_or_else(|| std::io::Error::other("missing child process handle"))?;
-        self.job
-            .assign_process(handle as isize)
-            .map_err(std::io::Error::other)
-    }
-
-    // win32job exposes accounting but no active-process setter. Route excess
-    // fan-out through the normal kill path without holding the job across await.
-    pub(crate) fn watch_process_count(&self, kill: mpsc::Sender<()>) {
-        if !self.sandboxed {
-            return;
-        }
-        let job = Arc::downgrade(&self.job);
-        tokio::spawn(async move {
-            const MAX_ACTIVE_PROCESSES: u32 = 256;
-            loop {
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                let Some(current) = job.upgrade() else {
-                    break;
-                };
-                if current
-                    .query_basic_and_io_accounting_info()
-                    .is_ok_and(|stats| stats.active_processes > MAX_ACTIVE_PROCESSES)
-                {
-                    let _ = kill.try_send(());
-                    break;
-                }
-            }
-        });
-    }
-}
-
-#[cfg(not(any(unix, windows)))]
-pub(crate) fn is_orbit_shim_process(_pid: u32, _socket_path: &Path) -> bool {
-    false
-}
-
 /// Collect descendant PIDs of `root_pids` plus any processes carrying `ORBIT_SHIM_SESSION_ID=marker`,
 /// strictly excluding PID `<= 1`, self, and the current process's ancestor chain.
-#[cfg(unix)]
 pub fn collect_descendant_and_marked_pids(root_pids: &[u32], marker: Option<&str>) -> Vec<u32> {
     let self_pid = std::process::id();
     let needle = marker
@@ -777,13 +427,6 @@ pub async fn terminate_child_process_group(
         )
         .await;
     }
-    #[cfg(windows)]
-    {
-        let _ = session_marker;
-        if let Some(pid) = child.id() {
-            kill_process_tree_async(pid).await;
-        }
-    }
     let _ = child.kill().await;
     match tokio::time::timeout(Duration::from_secs(1), child.wait()).await {
         Ok(Ok(status)) => (true, status.code()),
@@ -907,50 +550,28 @@ pub(crate) async fn reap_recorded_shim_pid(rec: &ShimPidRecord, socket_path: &Pa
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     }
-    #[cfg(windows)]
-    {
-        let rec = rec.clone();
-        let socket = socket_path.to_owned();
-        let _ =
-            tokio::task::spawn_blocking(move || reap_recorded_shim_pid_sync(&rec, &socket)).await;
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = (rec, socket_path);
-    }
 }
 
 pub(crate) fn reap_recorded_shim_pid_sync(rec: &ShimPidRecord, socket_path: &Path) {
-    #[cfg(unix)]
-    {
-        if rec.shim_pid <= 1 || rec.shim_pid == std::process::id() {
-            return;
-        }
-        if !is_pid_alive(rec.shim_pid) || !is_orbit_shim_process(rec.shim_pid, socket_path) {
-            return;
-        }
-        let safe_child_pgid = rec
-            .child_pgid
-            .filter(|&pgid| pgid > 1 && pgid != std::process::id() && pgid != rec.shim_pid);
+    if rec.shim_pid <= 1 || rec.shim_pid == std::process::id() {
+        return;
+    }
+    if !is_pid_alive(rec.shim_pid) || !is_orbit_shim_process(rec.shim_pid, socket_path) {
+        return;
+    }
+    let safe_child_pgid = rec
+        .child_pgid
+        .filter(|&pgid| pgid > 1 && pgid != std::process::id() && pgid != rec.shim_pid);
+    if let Some(pgid) = safe_child_pgid {
+        signal_pid_group(pgid, "-TERM");
+    }
+    signal_pid(rec.shim_pid, "-TERM");
+    std::thread::sleep(Duration::from_millis(50));
+    if is_pid_alive(rec.shim_pid) {
         if let Some(pgid) = safe_child_pgid {
-            signal_pid_group(pgid, "-TERM");
+            signal_pid_group(pgid, "-KILL");
         }
-        signal_pid(rec.shim_pid, "-TERM");
-        std::thread::sleep(Duration::from_millis(50));
-        if is_pid_alive(rec.shim_pid) {
-            if let Some(pgid) = safe_child_pgid {
-                signal_pid_group(pgid, "-KILL");
-            }
-            signal_pid(rec.shim_pid, "-KILL");
-        }
-    }
-    #[cfg(windows)]
-    {
-        verified_shim(rec, socket_path, true);
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = (rec, socket_path);
+        signal_pid(rec.shim_pid, "-KILL");
     }
 }
 
@@ -1092,10 +713,7 @@ impl SpawnedChildGuard {
                 signal_pid_group_async(pgid, "-TERM").await;
             }
         }
-        #[cfg(not(windows))]
         let (reaped, _) = terminate_child_process_group(child, None).await;
-        #[cfg(windows)]
-        let reaped = child.kill().await.is_ok();
 
         // Re-read the `.pid` sidecar after terminating the shim in case it finished
         // spawning and recording its provider child right before exiting.
@@ -1166,18 +784,9 @@ pub(crate) fn build_detached_shim_command(
         std_cmd.env("ORBIT_SHIM_WATCHDOG_PID", watchdog_pid.to_string());
     }
 
-    #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         std_cmd.process_group(0);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        std_cmd.env(LAUNCH_ID, generate_shim_session_marker());
-        std_cmd.creation_flags(
-            WIN_CREATE_NEW_PROCESS_GROUP | WIN_CREATE_NO_WINDOW | WIN_CREATE_BREAKAWAY_FROM_JOB,
-        );
     }
 
     std_cmd
@@ -1189,14 +798,7 @@ pub(crate) async fn spawn_detached_process(
 ) -> std::io::Result<tokio::process::Child> {
     let mut cmd = Command::from(build_detached_shim_command(exe, socket));
     cmd.kill_on_drop(false);
-    let first = spawn_command_retrying_busy(&mut cmd).await;
-    #[cfg(windows)]
-    if first.as_ref().is_err_and(retry_without_breakaway) {
-        // Restricted scheduler jobs can deny breakaway. Preserve all other flags and pipes.
-        cmd.creation_flags(WIN_CREATE_NEW_PROCESS_GROUP | WIN_CREATE_NO_WINDOW);
-        return spawn_command_retrying_busy(&mut cmd).await;
-    }
-    first
+    spawn_command_retrying_busy(&mut cmd).await
 }
 
 /// Retry `tokio::process::Command::spawn` on transient `ExecutableFileBusy` (`ETXTBSY`) errors
@@ -1240,28 +842,6 @@ pub fn is_pid_alive(pid: u32) -> bool {
             .stderr(Stdio::null())
             .status()
             .is_ok_and(|s| s.success())
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let filter = format!("PID eq {pid}");
-        std::process::Command::new("tasklist")
-            .args(["/FI", &filter, "/NH", "/FO", "CSV"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(WIN_CREATE_NO_WINDOW)
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .is_some_and(|o| {
-                let stdout = String::from_utf8_lossy(&o.stdout);
-                parse_windows_tasklist_csv_match(&stdout, pid, None)
-            })
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = pid;
-        true
     }
 }
 
@@ -1345,207 +925,5 @@ pub(crate) struct AbortOnDrop(pub(crate) tokio::task::JoinHandle<()>);
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
-    }
-}
-
-#[cfg(any(test, windows))]
-fn retry_without_breakaway(err: &std::io::Error) -> bool {
-    err.raw_os_error() == Some(5)
-}
-
-#[cfg(test)]
-mod windows_policy_tests {
-    use super::*;
-    #[test]
-    fn shim_identity_is_exact_and_creation_time_is_required_for_kill() {
-        let path = Path::new("a b.sock");
-        let exe = Path::new("orbit.exe");
-        let args = ["orbit.exe", "shim", "--socket", "a b.sock"].map(std::ffi::OsString::from);
-        assert!(matches_shim_command(exe, &args, path));
-        assert!(!matches_shim_command(
-            Path::new("orbit-helper.exe"),
-            &args,
-            path
-        ));
-        assert!(!matches_shim_command(exe, &args, Path::new("b.sock")));
-        let daemon = ["orbit.exe", "daemon", "--socket", "a b.sock"].map(std::ffi::OsString::from);
-        assert!(!matches_shim_command(exe, &daemon, path));
-        assert!(valid_start_time(Some(1), 1, true));
-        assert!(!valid_start_time(Some(1), 2, true));
-        assert!(!valid_start_time(Some(0), 0, true));
-        assert!(!valid_start_time(None, 1, true));
-        assert!(valid_start_time(None, 1, false));
-
-        // Surviving shims whose `orbit.exe` image was renamed aside during an upgrade
-        // (NSIS / Desktop updater / install.ps1 / stage_runtime) remain verified.
-        for retired in [
-            "orbit.exe.nsisbackup.7184.210406",
-            "orbit.exe.nsisbackup.7184.-123456.bak",
-            "ORBIT.EXE.TXBACKUP.0123456789ABCDEF01234567",
-            "orbit.exe.old",
-            "orbit.exe.old.4242",
-            "orbit.exe.old.4242.a1b2c3d4",
-        ] {
-            assert!(
-                matches_windows_executable_name(retired, "orbit"),
-                "expected retired image accepted: {retired}"
-            );
-            assert!(
-                matches_shim_command(Path::new(retired), &args, path),
-                "expected surviving shim accepted: {retired}"
-            );
-        }
-        for rejected in [
-            "",
-            "orbit.exe.evil.exe",
-            "orbit.exe.bat",
-            "orbit.exe.old.",
-            "orbit.exe.old.abc",
-            "orbit.exe.old.4242.short",
-            "orbit.exe.old.4242.a1b2c3d4.extra",
-            "orbit.exe.nsisbackup.",
-            "orbit.exe.nsisbackup.7184",
-            "orbit.exe.nsisbackup.7184.-",
-            "orbit.exe.nsisbackup.7184.1.2",
-            "orbit.exe.nsisbackup.7184.1.bak.exe",
-            "orbit.exe.txbackup.short",
-            "orbit.exe.txbackup.0123456789abcdef0123456z",
-        ] {
-            assert!(
-                !matches_windows_executable_name(rejected, "orbit"),
-                "expected invalid name rejected: {rejected}"
-            );
-            assert!(
-                !matches_shim_command(Path::new(rejected), &args, path),
-                "expected invalid shim rejected: {rejected}"
-            );
-        }
-        // `matches_windows_executable_name` operates strictly on bare filenames, never paths.
-        for with_sep in [r"sub\orbit.exe", "sub/orbit.exe"] {
-            assert!(
-                !matches_windows_executable_name(with_sep, "orbit"),
-                "expected path separator rejected: {with_sep}"
-            );
-        }
-        // Non-orbit executables only match exact `<name>.exe` (no backup suffixes).
-        assert!(matches_windows_executable_name(
-            "cloudflared.exe",
-            "cloudflared"
-        ));
-        assert!(!matches_windows_executable_name(
-            "cloudflared.exe.old",
-            "cloudflared"
-        ));
-        assert!(!matches_windows_executable_name(
-            "cloudflared.exe.old.123",
-            "cloudflared"
-        ));
-        assert!(!matches_windows_executable_name(
-            "cloudflared.exe.nsisbackup.1.2",
-            "cloudflared"
-        ));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn renamed_running_orbit_exe_preserves_process_identity() -> std::io::Result<()> {
-        const STAGE_ENV: &str = "ORBIT_TEST_RENAMED_EXE_STAGE";
-        const READY_ENV: &str = "ORBIT_TEST_RENAMED_EXE_READY";
-        const STOP_ENV: &str = "ORBIT_TEST_RENAMED_EXE_STOP";
-        if std::env::var(STAGE_ENV).as_deref() == Ok("sleep") {
-            let ready = PathBuf::from(
-                std::env::var_os(READY_ENV)
-                    .ok_or_else(|| std::io::Error::other("missing ready path"))?,
-            );
-            let stop = PathBuf::from(
-                std::env::var_os(STOP_ENV)
-                    .ok_or_else(|| std::io::Error::other("missing stop path"))?,
-            );
-            std::fs::write(&ready, b"ready")?;
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-            while !stop.exists() && std::time::Instant::now() < deadline {
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
-            return Ok(());
-        }
-
-        struct KillChildGuard(Option<std::process::Child>);
-        impl Drop for KillChildGuard {
-            fn drop(&mut self) {
-                if let Some(mut c) = self.0.take() {
-                    let _ = c.kill();
-                    let _ = c.wait();
-                }
-            }
-        }
-
-        let dir = tempfile::tempdir()?;
-        let active = dir.path().join("orbit.exe");
-        let retired = dir.path().join("orbit.exe.nsisbackup.7184.210406");
-        let ready = dir.path().join("ready");
-        let stop = dir.path().join("stop");
-        std::fs::copy(std::env::current_exe()?, &active)?;
-
-        let child = std::process::Command::new(&active)
-            .args([
-                "--exact",
-                "process::windows_policy_tests::renamed_running_orbit_exe_preserves_process_identity",
-            ])
-            .env(STAGE_ENV, "sleep")
-            .env(READY_ENV, &ready)
-            .env(STOP_ENV, &stop)
-            .spawn()?;
-        let pid = child.id();
-        let mut guard = KillChildGuard(Some(child));
-
-        let wait_ready = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !ready.exists() && std::time::Instant::now() < wait_ready {
-            std::thread::sleep(std::time::Duration::from_millis(25));
-        }
-        assert!(ready.exists(), "copied orbit.exe child failed to start");
-
-        // Rename the running NTFS image in place (matching NSIS_HOOK_PREINSTALL).
-        std::fs::rename(&active, &retired)?;
-
-        let snapshot = process_snapshot(pid).expect("process snapshot");
-        let proc_info = snapshot
-            .process(sysinfo::Pid::from_u32(pid))
-            .expect("live renamed process");
-        let exe_name = proc_info
-            .exe()
-            .and_then(Path::file_name)
-            .and_then(|n| n.to_str())
-            .expect("renamed exe file name");
-        let proc_name = proc_info.name().to_str().expect("process name");
-
-        assert!(
-            exe_name.eq_ignore_ascii_case("orbit.exe.nsisbackup.7184.210406"),
-            "expected QueryFullProcessImageNameW to report renamed image, got: {exe_name}"
-        );
-        assert!(
-            matches_windows_executable_name(exe_name, "orbit"),
-            "renamed exe name must remain verified: {exe_name}"
-        );
-        assert!(
-            matches_windows_executable_name(proc_name, "orbit"),
-            "process name must remain verified: {proc_name}"
-        );
-
-        std::fs::write(&stop, b"stop")?;
-        if let Some(mut c) = guard.0.take() {
-            let status = c.wait()?;
-            assert!(status.success(), "child exit status: {status}");
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn restricted_parent_job_fallback_is_access_denied_only() {
-        for code in [2, 5, 32, 87] {
-            assert_eq!(
-                retry_without_breakaway(&std::io::Error::from_raw_os_error(code)),
-                code == 5
-            );
-        }
     }
 }

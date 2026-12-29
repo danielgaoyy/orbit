@@ -1,0 +1,6 @@
+{
+  global:
+    orbit_*;
+  local:
+    *;
+};

@@ -64,8 +64,7 @@ async fn directory_reply(
 #[tokio::test]
 async fn explicit_home_probe_fails_on_missing_environment_or_failed_worker() {
     let id = Uuid::new_v4();
-    let missing =
-        || crate::platform::resolve_user_home_dir_from(None, None, None, None, cfg!(windows));
+    let missing = || None;
     for reply in [
         directory_reply(id, Some("~".into()), missing).await,
         directory_reply(id, Some("~".into()), || panic!("failed listing worker")).await,

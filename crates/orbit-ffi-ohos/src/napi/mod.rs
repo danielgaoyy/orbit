@@ -1,3 +1,4 @@
+pub mod binary_stage;
 pub mod command_kernel;
 pub mod composer;
 pub mod core;

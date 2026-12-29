@@ -1,0 +1,26 @@
+{
+  "benchmark": "v2_local_pipeline_1000_unique_code_events",
+  "client_avoidable_local_overhead_ms": {
+    "p50": 662.28,
+    "p95": 714.38
+  },
+  "client_replica_double_write_ms": {
+    "p50": 28.4,
+    "p95": 29.32
+  },
+  "daemon_sqlite_write_ms": {
+    "p50": 28.23,
+    "p95": 29.54
+  },
+  "events_per_sample": 1000,
+  "rust_uncached_markdown_syntect_ast_ms": {
+    "p50": 615.54,
+    "p95": 666.13
+  },
+  "samples": 9,
+  "wire_compressed_bytes_per_1000": 440411,
+  "wire_json_zstd_ms": {
+    "p50": 19.42,
+    "p95": 20.06
+  }
+}

@@ -28,11 +28,10 @@ use crate::process::{
 };
 use crate::reject_if_symlink;
 use crate::stdio::STDIO_RING_CAPACITY;
-#[cfg(unix)]
-use crate::transport::validate_unix_socket_path_len;
-use crate::transport::{ShimStream, ShimWriteHalf, connect_shim_stream, ensure_shim_parent_dir};
-#[cfg(not(unix))]
-use crate::transport::{encode_shim_auth_line, read_tcp_endpoint};
+use crate::transport::{
+    ShimStream, ShimWriteHalf, connect_shim_stream, ensure_shim_parent_dir,
+    validate_unix_socket_path_len,
+};
 
 /// Client handle held by `orbit daemon` to interact with a running `orbit shim` over UDS.
 /// Dropping `ShimClient` only disconnects the UDS socket — the supervised child keeps running!
@@ -1564,13 +1563,8 @@ pub async fn probe_existing_shim(socket_path: &Path) -> bool {
     if !socket_path.exists() {
         return false;
     }
-    // On Unix give a loaded shim up to 1.5s across two attempts before giving up; on Windows
-    // loopback TCP a closed port takes ~1-2s of SYN retries before WSAECONNREFUSED.
-    let (timeout, max_attempts) = if cfg!(unix) {
-        (Duration::from_millis(750), 2)
-    } else {
-        (Duration::from_millis(3000), 1)
-    };
+    // Give a loaded shim up to 1.5s across two attempts before giving up.
+    let (timeout, max_attempts) = (Duration::from_millis(750), 2);
     for attempt in 0..max_attempts {
         match tokio::time::timeout(timeout, connect_shim_stream(socket_path)).await {
             Ok(Ok(_stream)) => return true,
@@ -1602,11 +1596,7 @@ pub async fn connect_existing_shim(socket_path: &Path) -> Option<ShimClient> {
     if !socket_path.exists() {
         return None;
     }
-    let timeout = if cfg!(unix) {
-        Duration::from_millis(300)
-    } else {
-        Duration::from_millis(3000)
-    };
+    let timeout = Duration::from_millis(300);
     match tokio::time::timeout(timeout, ShimClient::connect(socket_path)).await {
         Ok(Ok(client)) => Some(client),
         Ok(Err(ShimError::Io(ref err)))
@@ -1634,21 +1624,9 @@ pub fn is_recorded_shim_alive(socket_path: &Path) -> bool {
     if rec.shim_pid == std::process::id() {
         return rec.child_pid.is_some_and(is_pid_alive);
     }
-    #[cfg(unix)]
-    {
-        rec.shim_pid > 1
-            && is_pid_alive(rec.shim_pid)
-            && is_orbit_shim_process(rec.shim_pid, socket_path)
-    }
-    #[cfg(windows)]
-    {
-        rec.shim_pid > 0 && is_orbit_shim_process(rec.shim_pid, socket_path)
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = rec;
-        false
-    }
+    rec.shim_pid > 1
+        && is_pid_alive(rec.shim_pid)
+        && is_orbit_shim_process(rec.shim_pid, socket_path)
 }
 
 /// Three-state reconnect to an already-running Stdio `orbit shim`, requesting only frames with
@@ -1667,11 +1645,7 @@ pub async fn reattach_existing_shim_after(
     }
     let effective_cursor = Some(after_seq.unwrap_or(u64::MAX));
     // Strictly exceeds `connect_with_cursor`'s 800ms internal handshake deadline (R18-01).
-    let timeout = if cfg!(unix) {
-        Duration::from_millis(1500)
-    } else {
-        Duration::from_millis(3000)
-    };
+    let timeout = Duration::from_millis(1500);
     match tokio::time::timeout(
         timeout,
         ShimClient::connect_with_cursor(socket_path, effective_cursor, true),
@@ -1745,7 +1719,6 @@ pub async fn kill_existing_shim(socket_path: &Path) {
 /// Synchronous best-effort kill for a shim socket (safe to call from RAII `Drop` guards in tests).
 pub fn kill_existing_shim_sync(socket_path: &Path) {
     let pid_rec = read_pid_file(socket_path);
-    #[cfg(unix)]
     {
         use std::os::unix::net::UnixStream;
         if let Ok(mut stream) = UnixStream::connect(socket_path) {
@@ -1754,23 +1727,6 @@ pub fn kill_existing_shim_sync(socket_path: &Path) {
             let _ = stream.flush();
             drop(stream);
             std::thread::sleep(Duration::from_millis(30));
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        if let Ok(endpoint) = read_tcp_endpoint(socket_path) {
-            let addr = std::net::SocketAddr::from(([127, 0, 0, 1], endpoint.port));
-            if let Ok(mut stream) =
-                std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200))
-            {
-                let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
-                let auth_line = encode_shim_auth_line(&endpoint.token);
-                let _ = stream.write_all(auth_line.as_bytes());
-                let _ = stream.write_all(b"{\"type\":\"kill\"}\n");
-                let _ = stream.flush();
-                drop(stream);
-                std::thread::sleep(Duration::from_millis(30));
-            }
         }
     }
     if let Some(rec) = pid_rec {
@@ -1834,12 +1790,7 @@ pub async fn cleanup_stale_shim_sockets(shims_dir: &Path) -> usize {
         }
     }
     if !to_probe.is_empty() {
-        let probe_timeout = if cfg!(unix) {
-            Duration::from_millis(150)
-        } else {
-            // Windows loopback TCP SYN retries take ~1-2s before returning WSAECONNREFUSED.
-            Duration::from_millis(3000)
-        };
+        let probe_timeout = Duration::from_millis(150);
         const MAX_CONCURRENT_PROBES: usize = 32;
         let mut join_set = tokio::task::JoinSet::new();
         for path in to_probe {
@@ -1894,7 +1845,6 @@ pub async fn spawn_detached_shim(
             "shim spawn spec exceeds {MAX_SHIM_SPEC_BYTES} byte limit"
         )));
     }
-    #[cfg(unix)]
     validate_unix_socket_path_len(socket_path)?;
     if let Some(parent) = socket_path.parent() {
         ensure_shim_parent_dir(parent)?;
@@ -1912,12 +1862,7 @@ pub async fn spawn_detached_shim(
 
     let _ = std::fs::remove_file(&err_sidecar);
 
-    // Windows cold process + ConPTY startup can exceed 3s under AV scanning.
-    let startup_timeout = if cfg!(windows) {
-        Duration::from_secs(10)
-    } else {
-        Duration::from_secs(5)
-    };
+    let startup_timeout = Duration::from_secs(5);
     let deadline = tokio::time::Instant::now() + startup_timeout;
 
     let mut child_guard = SpawnedChildGuard::new(

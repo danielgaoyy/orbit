@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import OrbitAppleCore
 import OrbitAppleDesign
 
 // MARK: - Real LaTeX / MathML Renderer (24MB Cost-Bounded NSCache + Memory-Pressure Purge)
@@ -152,31 +153,25 @@ public final class OrbitMathLatexRenderer {
             let token = UUID()
             let created = Task<RenderedMath?, Never> { @MainActor [weak self] in
                 guard let self else { return nil }
-                let resolvedMathML = await Self.resolveSanitizedMathML(
-                    latex: trimmed,
-                    providedMathML: mathMl,
-                    isDisplay: isDisplay
-                )
-                guard !Task.isCancelled, let resolvedMathML else {
-                    if self.inFlight[key]?.token == token {
-                        self.inFlight.removeValue(forKey: key)
-                        self.inFlightWaiters.removeValue(forKey: key)
-                    }
-                    return nil
-                }
-
-                let snap = await OrbitOffscreenWebKitSnapshotter.shared.snapshotMathML(
-                    resolvedMathML,
-                    isDisplay: isDisplay,
-                    fontSize: fontSize,
-                    isDark: isDark
-                )
+                let nativeBitmap = await Task.detached(priority: .userInitiated) {
+                    OrbitVectorDisplayListRenderer.renderMathToBitmap(
+                        latex: trimmed,
+                        isDisplay: isDisplay,
+                        fontSize: fontSize,
+                        isDark: isDark,
+                        scale: 2.0
+                    )
+                }.value
                 if self.inFlight[key]?.token == token {
                     self.inFlight.removeValue(forKey: key)
                     self.inFlightWaiters.removeValue(forKey: key)
                 }
-                guard !Task.isCancelled, let snap else { return nil }
-                let rendered = RenderedMath(image: snap.image, logicalSize: snap.logicalSize)
+                guard !Task.isCancelled, let nativeBitmap else { return nil }
+                let nsImg = NSImage(
+                    cgImage: nativeBitmap.cgImage,
+                    size: NSSize(width: nativeBitmap.logicalSize.width, height: nativeBitmap.logicalSize.height)
+                )
+                let rendered = RenderedMath(image: nsImg, logicalSize: nativeBitmap.logicalSize)
                 self.store(rendered, for: key)
                 return rendered
             }

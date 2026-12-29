@@ -12,7 +12,6 @@ pub(super) fn codex_asset_patterns((os, arch): (&str, &str)) -> Vec<String> {
     let suffix = match os {
         "macos" => "apple-darwin",
         "linux" => "unknown-linux-musl",
-        "windows" => "pc-windows-msvc",
         _ => return vec![],
     };
     vec![format!("codex-package-{arch}-{suffix}.tar.gz")]
@@ -43,10 +42,8 @@ fn validate_codex_package(root: &Path, target: &str, version: &str) -> Result<Pa
         .map_err(|e| format!("Missing Codex package manifest: {e}"))?;
     let layout: serde_json::Value = serde_json::from_slice(&metadata)
         .map_err(|e| format!("Invalid Codex package manifest: {e}"))?;
-    let windows = target.ends_with("-windows-msvc");
-    let ext = if windows { ".exe" } else { "" };
-    let entry = format!("bin/codex{ext}");
-    let exec_server = format!("bin/codex-exec-server{ext}");
+    let entry = "bin/codex".to_string();
+    let exec_server = "bin/codex-exec-server".to_string();
     if layout["layoutVersion"] != 1
         || layout["variant"] != "codex"
         || layout["target"] != target
@@ -60,18 +57,14 @@ fn validate_codex_package(root: &Path, target: &str, version: &str) -> Result<Pa
     }
     let mut required = vec![
         entry.clone(),
-        format!("bin/codex-code-mode-host{ext}"),
-        format!("codex-path/rg{ext}"),
+        "bin/codex-code-mode-host".to_string(),
+        "codex-path/rg".to_string(),
     ];
     if layout.get("execServer").is_some() {
         required.push(exec_server);
     }
     if target.contains("-linux-") {
         required.push("codex-resources/bwrap".into());
-    }
-    if windows {
-        required.push("codex-resources/codex-command-runner.exe".into());
-        required.push("codex-resources/codex-windows-sandbox-setup.exe".into());
     }
     for rel in required {
         let path = root.join(&rel);
@@ -116,8 +109,6 @@ pub(super) fn agy_platform(platform: (&str, &str)) -> Option<&'static str> {
         ("macos", "x86_64") => Some("darwin_amd64"),
         ("linux", "x86_64") => Some("linux_amd64"),
         ("linux", "aarch64") => Some("linux_arm64"),
-        ("windows", "x86_64") => Some("windows_amd64"),
-        ("windows", "aarch64") => Some("windows_arm64"),
         _ => None,
     }
 }
@@ -129,10 +120,10 @@ struct AgyRelease {
     sha512: String,
 }
 
-fn parse_agy_release(raw: &str, windows: bool) -> Result<AgyRelease, String> {
+fn parse_agy_release(raw: &str) -> Result<AgyRelease, String> {
     let release: AgyRelease =
         serde_json::from_str(raw).map_err(|e| format!("Invalid agy manifest: {e}"))?;
-    let suffix = if windows { ".exe" } else { ".tar.gz" };
+    let suffix = ".tar.gz";
     if !valid_digest(&release.sha512, 128)
         || release.version.is_empty()
         || !release.version.starts_with(|c: char| c.is_ascii_digit())
@@ -179,12 +170,8 @@ pub(super) async fn install_agy(
         false,
     )
     .await?;
-    let release = parse_agy_release(&raw, cfg!(windows))?;
-    let payload = staging_dir.join(if cfg!(windows) {
-        "agy.exe"
-    } else {
-        "agy.tar.gz"
-    });
+    let release = parse_agy_release(&raw)?;
+    let payload = staging_dir.join("agy.tar.gz");
     job.stage_detail = Some(format!("Downloading Antigravity v{}…", release.version));
     let sha = download_verified_file(
         &release.url,
@@ -197,25 +184,21 @@ pub(super) async fn install_agy(
         false,
     )
     .await?;
-    let exe = if cfg!(windows) {
-        payload
-    } else {
-        job.stage = CliInstallStage::Extracting;
-        job.progress_pct = Some(80);
-        job.stage_detail = Some("Extracting agy…".into());
-        on_progress(job.clone());
-        let dest = staging_dir.join("extracted");
-        tokio::task::spawn_blocking(move || {
-            extract_archive_safe(&payload, &dest)?;
-            let exe = dest.join("antigravity");
-            if !fs::symlink_metadata(&exe).is_ok_and(|m| m.is_file() && m.len() > 0) {
-                return Err("Missing antigravity binary in Google release".to_string());
-            }
-            Ok(exe)
-        })
-        .await
-        .map_err(|e| format!("agy extraction task failed: {e}"))??
-    };
+    job.stage = CliInstallStage::Extracting;
+    job.progress_pct = Some(80);
+    job.stage_detail = Some("Extracting agy…".into());
+    on_progress(job.clone());
+    let dest = staging_dir.join("extracted");
+    let exe = tokio::task::spawn_blocking(move || {
+        extract_archive_safe(&payload, &dest)?;
+        let exe = dest.join("antigravity");
+        if !fs::symlink_metadata(&exe).is_ok_and(|m| m.is_file() && m.len() > 0) {
+            return Err("Missing antigravity binary in Google release".to_string());
+        }
+        Ok(exe)
+    })
+    .await
+    .map_err(|e| format!("agy extraction task failed: {e}"))??;
     check_cancelled(cancel_rx)?;
     ensure_executable_permissions(&exe)?;
     commit_standalone_binary(
@@ -241,11 +224,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn native_plans_cover_all_desktop_targets_and_avoid_standalone_codex() {
+    fn native_plans_cover_supported_unix_targets_and_avoid_standalone_codex() {
         for (os, suffix, agy_os) in [
             ("linux", "unknown-linux-musl", "linux"),
             ("macos", "apple-darwin", "darwin"),
-            ("windows", "pc-windows-msvc", "windows"),
         ] {
             for (arch, agy_arch) in [("x86_64", "amd64"), ("aarch64", "arm64")] {
                 assert_eq!(
@@ -335,33 +317,13 @@ mod tests {
         fs::remove_dir_all(root).expect("clean");
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn native_windows_wrappers_reference_the_installed_package() {
-        let dir = Path::new("tools/bin");
-        for (name, target) in [("codex", "pkg/bin/codex.exe"), ("agy", "pkg/agy.exe")] {
-            assert_eq!(
-                link_path_for_binary(dir, name, Path::new(target)),
-                dir.join(format!("{name}.cmd"))
-            );
-        }
-        assert_eq!(
-            link_path_for_binary(dir, "claude", Path::new("pkg/claude.exe")),
-            dir.join("claude.exe")
-        );
-    }
-
     #[test]
     fn agy_release_requires_google_artifact_and_full_sha512() {
         let manifest = serde_json::json!({
             "version":"1.6.5","url":format!("{AGY_BUCKET}1.6.5-123/linux-x64/cli_linux_x64.tar.gz"),
             "sha512":"ab".repeat(64)
         });
-        assert!(parse_agy_release(&manifest.to_string(), false).is_ok());
-        assert!(parse_agy_release(&manifest.to_string(), true).is_err());
-        let mut exe = manifest.clone();
-        exe["url"] = format!("{AGY_BUCKET}1.6.5-123/windows-arm/cli_windows_arm64.exe").into();
-        assert!(parse_agy_release(&exe.to_string(), true).is_ok());
+        assert!(parse_agy_release(&manifest.to_string()).is_ok());
         for (field, bad) in [
             (
                 "url",
@@ -376,7 +338,7 @@ mod tests {
         ] {
             let mut modified = manifest.clone();
             modified[field] = bad.into();
-            assert!(parse_agy_release(&modified.to_string(), false).is_err());
+            assert!(parse_agy_release(&modified.to_string()).is_err());
         }
     }
 }

@@ -35,28 +35,23 @@ This document defines the mandatory code-integration and release process for Orb
    git worktree add ../orbit-your-topic -b feat/your-topic origin/main
    ```
 2. **Read & sync docs**: Check the routing table in [`AGENTS.md`](../../AGENTS.md) and [`docs/README.md`](../README.md) before editing; update affected docs in the same PR when architecture, contracts, design rules, or CI jobs change.
-3. **Verify locally**: Run the checks covering your change (`bash scripts/check-docs-index.sh`, Rust `fmt`/`clippy`/`test`, Desktop `tsc`/`test`/`build`/`test:smoke`, mobile builds as applicable).
+3. **Verify locally**: Run the checks covering your change (`bash scripts/check-docs-index.sh`, `node scripts/check-version-sync.mjs`, `node scripts/check-thin-ui-guards.mjs`, Rust `fmt`/`clippy`/`test`, `apps/docs` build, and macOS/mobile builds as applicable).
 4. **Open and merge the PR**: Push your branch, open a PR following [`.github/PULL_REQUEST_TEMPLATE.md`](../../.github/PULL_REQUEST_TEMPLATE.md), wait for all required CI checks to turn green, merge into `main`, and remove the temporary branch/worktree.
 
 ---
 
 ## 3. Release Checklist (Two-Stage Gate)
 
-### Stage A — Bump All 18 Version Files via Pull Request
+### Stage A — Bump All 10 Version Files via Pull Request
 
 1. Branch off latest `origin/main`: `git checkout -b chore/release-vX.Y.Z origin/main`.
-2. Run the atomic version-bump script (updates all 18 files, refreshes lockfiles, computes Android/HarmonyOS/iOS/macOS integer build codes as `MAJOR * 1_000_000 + MINOR * 1000 + PATCH`, and runs `node scripts/check-version-sync.mjs`):
+2. Run the atomic version-bump script (updates all 10 release version files, refreshes lockfiles, computes Android/HarmonyOS/iOS/macOS integer build codes as `MAJOR * 1_000_000 + MINOR * 1000 + PATCH`, and runs `node scripts/check-version-sync.mjs`):
    ```bash
    node scripts/bump-version.mjs X.Y.Z
    ```
    Synchronized files verified by `scripts/check-version-sync.mjs`:
-   - `Cargo.toml` (`[workspace.package].version`) & `Cargo.lock`
-   - `apps/desktop/package.json` & `apps/desktop/package-lock.json`
+   - `Cargo.toml` (`[workspace.package].version`) & `Cargo.lock` (`orbit-cli`)
    - `apps/docs/package.json`, `apps/docs/package-lock.json` & `apps/docs/src/data/landing-copy.ts` (`ORBIT_VERSION`, `ORBIT_VERSION_SHORT`)
-   - `apps/desktop/src-tauri/Cargo.toml`, `apps/desktop/src-tauri/Cargo.lock` & `apps/desktop/src-tauri/tauri.conf.json`
-   - `apps/desktop/src/components/settings/general-section.tsx` (fallback display version)
-   - `apps/desktop/src/lib/ipc/client.ts` (`getAppVersion` fallback)
-   - `apps/desktop/scripts/smoke-render.mjs` (mock version strings)
    - `apps/android/app/build.gradle.kts` (`versionCode` & `versionName`)
    - `apps/harmony/AppScope/app.json5` (`versionCode` & `versionName`)
    - `apps/ios/project.yml` (`MARKETING_VERSION` & `CURRENT_PROJECT_VERSION`) & `apps/ios/Sources/Store/OrbitIosStore.swift` (`appShortVersion` fallback)
@@ -74,10 +69,11 @@ This document defines the mandatory code-integration and release process for Orb
    git tag -a vX.Y.Z -m "Release vX.Y.Z"
    git push origin vX.Y.Z
    ```
-3. Monitor [`.github/workflows/release.yml`](../../.github/workflows/release.yml) through asset verification and `SHA256SUMS.txt` publication. All three Apple artifacts build sequentially in a single `build-apple-release` macOS job (sharing `CARGO_TARGET_DIR` and reusing the compiled `orbit` CLI across both DMGs). When Apple TestFlight secrets are configured, `build-apple-release` reuses its already-built iOS `OrbitCoreFFI.xcframework` to cloud-sign and upload to TestFlight in the same job (no extra runner); [`.github/workflows/testflight.yml`](../../.github/workflows/testflight.yml) remains available for manual `workflow_dispatch` uploads. See [`release-signing.md`](release-signing.md) for optional signing credentials.
-4. **Dual-Track macOS Release & Cutover Sequencing** (see [`apple-native-client-rfc.md`](../architecture/apple-native-client-rfc.md)):
-   - Every `v*` release publishes **both** `Orbit-macOS-AppleSilicon.dmg` (Tauri v2, `dev.orbit.desktop`, macOS 11+, carrying the Bridge `LSMinimumSystemVersion >= 14.0` + Team-ID pin gate) and `Orbit-macOS-Native-AppleSilicon.dmg` (Native AppKit/SwiftUI, `dev.orbit.desktop.beta`, macOS 14+, isolated `~/.orbit/macos-client.sqlite`) sequentially inside `build-apple-release`.
-   - Once Developer ID Provisioning Profiles and Sparkle 2 EdDSA keys are ready and at least one Bridge Tauri release has shipped, the Tauri phase of `build-apple-release` can be switched to [`scripts/package-macos-native.sh`](../../scripts/package-macos-native.sh) (`--channel ga`).
+3. Monitor [`.github/workflows/release.yml`](../../.github/workflows/release.yml) through asset verification and `SHA256SUMS.txt` publication:
+   - **Apple (`build-apple-release`)**: Builds `OrbitCoreFFI` + `orbit-cli` on one `macos-latest` runner, packages/signs [`scripts/package-macos-native.sh`](../../scripts/package-macos-native.sh) (`--channel ga`, `Orbit-macOS-AppleSilicon.dmg` + `Orbit-macOS-Native-AppleSilicon.dmg` compatibility alias + `orbit-cli-macos-arm64`), packages `Orbit-iOS-sideload.ipa`, and optionally cloud-signs/uploads to TestFlight when Apple TestFlight secrets are configured ([`.github/workflows/testflight.yml`](../../.github/workflows/testflight.yml) remains available for manual `workflow_dispatch` uploads).
+   - **Linux (`build-linux`)**: Builds zero-dependency static `musl` CLIs (`orbit-cli-linux-x64`, `orbit-cli-linux-arm64`).
+   - **Android (`build-android-apk`) & HarmonyOS (`build-harmony`)**: Builds and verifies `Orbit-Android-*.apk` and `Orbit-HarmonyOS.hap`.
+   - See [`release-signing.md`](release-signing.md) for optional signing credentials.
 
 ---
 
@@ -86,4 +82,4 @@ This document defines the mandatory code-integration and release process for Orb
 If a published release exhibits a blocking defect (such as a startup crash):
 
 1. Mark the GitHub Release as **Pre-release** and prepend a `Yanked / Do Not Use` notice to its title and release notes (**never delete or reuse the original Git tag**).
-2. Fix the root cause on a new branch alongside a minimal regression test (E2E or Chrome CDP Smoke), merge via PR to `main`, and ship `vX.Y.(Z+1)` following Stages A & B.
+2. Fix the root cause on a new branch alongside a minimal regression test, merge via PR to `main`, and ship `vX.Y.(Z+1)` following Stages A & B.

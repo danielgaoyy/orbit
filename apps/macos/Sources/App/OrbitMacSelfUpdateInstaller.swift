@@ -1414,7 +1414,9 @@ public enum OrbitMacSelfUpdateInstaller {
         }
 
         let bundleId = (plist["CFBundleIdentifier"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard bundleId == expectedBundleId else {
+        let bundleIdMatches = bundleId == expectedBundleId
+            || (expectedBundleId == "dev.orbit.desktop.beta" && bundleId == "dev.orbit.desktop")
+        guard bundleIdMatches else {
             throw makeError(
                 "macOS update rejected: bundle identifier mismatch (expected \(expectedBundleId), got \(bundleId.isEmpty ? "none" : bundleId))"
             )

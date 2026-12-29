@@ -150,6 +150,3 @@ mod native;
 pub(crate) use native::OutboxSendError;
 #[cfg(feature = "native")]
 pub use native::*;
-
-#[cfg(all(windows, feature = "native"))]
-pub mod windows_acl;

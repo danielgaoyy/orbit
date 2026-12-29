@@ -144,6 +144,20 @@ pub enum ClientCoreError {
     Transport(String),
 }
 
+impl From<orbit_os_ipc::IpcError> for ClientCoreError {
+    fn from(err: orbit_os_ipc::IpcError) -> Self {
+        if err.is_auth_error() {
+            Self::Unauthorized(err.to_string())
+        } else {
+            match err {
+                orbit_os_ipc::IpcError::HandshakeTimeout => Self::Handshake(err.to_string()),
+                orbit_os_ipc::IpcError::Protocol(p) => Self::Protocol(p),
+                other => Self::Transport(other.to_string()),
+            }
+        }
+    }
+}
+
 impl ClientCoreError {
     /// Returns `true` when opening the client database failed because another Orbit process holds
     /// its exclusive advisory lock.
@@ -918,6 +932,235 @@ pub async fn connect_direct(
     replica: Option<Arc<OrbitStore>>,
 ) -> Result<HostSessionHandle, ClientCoreError> {
     connect_direct_with_host_id("", ws_url, pairing_secret, replica, None).await
+}
+
+/// Connect directly to the local Orbit Daemon over `orbit-os-ipc` (`$ORBIT_HOME/run/daemon.sock`
+/// on macOS/Linux, `\\.\pipe\orbit-daemon-<sha256>` on Windows) using 1-RTT mutual `pairing_secret`
+/// HMAC-SHA256 authentication and zero-Zstd / zero-JSON binary `TimelineBinaryFrame` streaming.
+pub async fn connect_local_ipc_verified(
+    expected_host_id: &str,
+    orbit_home: &std::path::Path,
+    pairing_secret: &str,
+    mesh_id: Option<&str>,
+    app_in_background: Option<Arc<AtomicBool>>,
+) -> Result<HostSessionHandle, ClientCoreError> {
+    let secret = pairing_secret.trim();
+    if secret.is_empty() {
+        return Err(ClientCoreError::Unauthorized(
+            "missing pairing_secret for local IPC authentication".into(),
+        ));
+    }
+    let (mut ipc_reader, mut ipc_writer) =
+        orbit_os_ipc::connect_authenticated(orbit_home, secret).await?;
+
+    let hello = WireMessage::Hello {
+        client_id: Uuid::new_v4().to_string(),
+        client_name: "orbit-client-ipc-v3".into(),
+        protocol_version: PROTOCOL_VERSION,
+        supports_zstd: false,
+        mesh_id: mesh_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        mesh_hosts: None,
+    };
+    tokio::time::timeout(
+        Duration::from_millis(2500),
+        ipc_writer.write_frame(&orbit_os_ipc::IpcFrame::Wire(Box::new(hello))),
+    )
+    .await
+    .map_err(|_| ClientCoreError::Handshake("timed out sending local IPC Hello".into()))??;
+
+    let mut welcome_host: Option<HostInfo> = None;
+    let welcome_deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
+    while welcome_host.is_none() {
+        let remaining = welcome_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(ClientCoreError::Handshake(
+                "timed out waiting for local IPC Welcome".into(),
+            ));
+        }
+        let next_frame = tokio::time::timeout(remaining, ipc_reader.read_frame())
+            .await
+            .map_err(|_| {
+                ClientCoreError::Handshake("timed out waiting for local IPC Welcome".into())
+            })??;
+        match next_frame {
+            Some(orbit_os_ipc::IpcFrame::Wire(wire)) => {
+                if let WireMessage::Welcome { host } = *wire {
+                    welcome_host = Some(*host);
+                }
+            }
+            None => return Err(ClientCoreError::ChannelClosed),
+            _ => {}
+        }
+    }
+
+    if let Some(ref host_info) = welcome_host
+        && !expected_host_id.is_empty()
+        && host_info.host_id != expected_host_id
+    {
+        return Err(ClientCoreError::HostIdentityMismatch {
+            expected: expected_host_id.to_string(),
+            actual: host_info.host_id.clone(),
+        });
+    }
+
+    let (out_tx, mut out_rx) = mpsc::channel::<OutboundPayload>(256);
+    let bus = SessionInboundBus::new(4096);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let shutdown_guard = Arc::new(SessionShutdownGuard::new(shutdown_tx.clone()));
+    let last_rx_ms = Arc::new(AtomicU64::new(unix_ms_now()));
+
+    let ping_tx = out_tx.clone();
+    let mut ping_shutdown = shutdown_rx.clone();
+    let ping_last_rx = Arc::clone(&last_rx_ms);
+    let ping_bg = app_in_background.clone();
+    let idle_threshold_ms = (SESSION_PING_INTERVAL.as_millis() as u64).saturating_mul(7) / 10;
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(SESSION_PING_INTERVAL);
+        interval.tick().await;
+        loop {
+            tokio::select! {
+                res = ping_shutdown.changed() => {
+                    if res.is_err() || *ping_shutdown.borrow() {
+                        break;
+                    }
+                }
+                _ = interval.tick() => {
+                    if ping_bg.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)) {
+                        continue;
+                    }
+                    let now = unix_ms_now();
+                    if now.saturating_sub(ping_last_rx.load(Ordering::Relaxed)) < idle_threshold_ms {
+                        continue;
+                    }
+                    if ping_tx
+                        .send(OutboundPayload::Wire(WireMessage::Ping { ts_ms: now }))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let write_bus = bus.clone();
+    let writer_shutdown_tx = shutdown_tx.clone();
+    let mut writer_shutdown_rx = shutdown_rx.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                res = writer_shutdown_rx.changed() => {
+                    if res.is_err() || *writer_shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                maybe_item = out_rx.recv() => {
+                    let Some(item) = maybe_item else { break; };
+                    let (data, receipt) = item.into_parts();
+                    let write_res = match data {
+                        OutboundFrame::Wire(WireMessage::Ping { ts_ms }) => {
+                            ipc_writer.write_frame(&orbit_os_ipc::IpcFrame::Ping(ts_ms)).await
+                        }
+                        OutboundFrame::Wire(w) => {
+                            ipc_writer.write_frame(&orbit_os_ipc::IpcFrame::Wire(Box::new(w))).await
+                        }
+                        OutboundFrame::Terminal(t) => {
+                            ipc_writer.write_frame(&orbit_os_ipc::IpcFrame::Terminal(t)).await
+                        }
+                    };
+                    if let Err(err) = write_res {
+                        if let Some(receipt) = receipt {
+                            let kind = match err {
+                                orbit_os_ipc::IpcError::Protocol(_) => OutboxSendError::EncodeFailed,
+                                _ => OutboxSendError::TransportFailed,
+                            };
+                            let _ = receipt.send(Err(kind));
+                        }
+                        let _ = writer_shutdown_tx.send(true);
+                        write_bus.deliver_disconnected();
+                        break;
+                    }
+                    if let Some(receipt) = receipt {
+                        let _ = receipt.send(Ok(()));
+                    }
+                }
+            }
+        }
+    });
+
+    let read_bus = bus.clone();
+    let owned_host_id = expected_host_id.to_string();
+    let reader_shutdown_tx = shutdown_tx;
+    let mut reader_shutdown_rx = shutdown_rx;
+    let reader_last_rx = last_rx_ms;
+    let reader_bg = app_in_background;
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                res = reader_shutdown_rx.changed() => {
+                    if res.is_err() || *reader_shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                timed = tokio::time::timeout(SESSION_LIVENESS_TIMEOUT, ipc_reader.read_frame()) => {
+                    match timed {
+                        Ok(Ok(Some(frame))) => {
+                            reader_last_rx.store(unix_ms_now(), Ordering::Relaxed);
+                            match frame {
+                                orbit_os_ipc::IpcFrame::Wire(wire) => {
+                                    read_bus.deliver_wire(*wire);
+                                }
+                                orbit_os_ipc::IpcFrame::TimelineBinary(tb) => {
+                                    if let Some(wire) = tb.into_wire_message() {
+                                        read_bus.deliver_wire(wire);
+                                    }
+                                }
+                                orbit_os_ipc::IpcFrame::Media(media) => {
+                                    read_bus.deliver_media(media);
+                                }
+                                orbit_os_ipc::IpcFrame::Terminal(term) => {
+                                    read_bus.deliver_terminal(term);
+                                }
+                                orbit_os_ipc::IpcFrame::Pong(ts_ms) => {
+                                    read_bus.deliver_wire(WireMessage::Pong { ts_ms });
+                                }
+                                orbit_os_ipc::IpcFrame::Ping(_) => {}
+                            }
+                        }
+                        Ok(Ok(None)) | Ok(Err(_)) => break,
+                        Err(_) => {
+                            if reader_bg.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)) {
+                                continue;
+                            }
+                            tracing::warn!(
+                                host_id = %owned_host_id,
+                                "local OS IPC session liveness timeout; disconnecting"
+                            );
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let _ = reader_shutdown_tx.send(true);
+        read_bus.deliver_disconnected();
+    });
+
+    Ok(HostSessionHandle {
+        mode: HostConnectionState::OnlineDirect,
+        via_ssh_tunnel: false,
+        welcome_host,
+        recovered_relay: None,
+        out_tx,
+        bus,
+        shutdown_guard: Some(shutdown_guard),
+        fleet_workspace_mirror: None,
+        _ssh_tunnel: None,
+    })
 }
 
 /// Connect directly to an Orbit Daemon WebSocket endpoint and verify `Welcome.host_id` matches `expected_host_id`.

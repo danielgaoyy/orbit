@@ -6,7 +6,7 @@ Production static website and documentation center for **Orbit**, built with **A
 
 - **100% EN + zh-CN Bilingual Parity**: English at root (`/`) and Simplified Chinese at `/zh-cn/`, with instant topbar language switching.
 - **Orbital Quiet Precision Editorial Showcase** (`src/components/OrbitLanding.astro` + `src/styles/orbit-theme.css`): Shares Orbit Desktop's OKLCH 258° cool-slate palette, interactive **Personal Agent Fleet Dispatch** topology, embedded interactive desktop demo, differentiation matrix, and copyable quickstart commands.
-- **Single-Source Showcase Screenshots**: `scripts/sync-assets.mjs` automatically copies `docs/assets/orbit-desktop-{dark,light}.png` into `public/images/` during `predev`, `prestart`, and `prebuild`. Refresh the source screenshots reproducibly from the repo root via `node apps/desktop/scripts/capture-showcase-screenshots.mjs`.
+- **Single-Source Showcase & Interactive Demo**: `scripts/sync-assets.mjs` copies `docs/assets/orbit-desktop-{dark,light}.png` into `public/images/`, and `scripts/build-showcase-demo.mjs` builds the standalone interactive desktop preview into `public/desktop-demo/index.html` during `predev`, `prestart`, and `prebuild`.
 
 ## Commands
 

@@ -20,6 +20,7 @@ impl OrbitAppCore {
         };
         let mut mem_events: Vec<TimelineEvent> = Vec::new();
         let mut found_agent = false;
+        let mut local_older_fetch: Option<(crate::HostSessionHandle, u64)> = None;
 
         if let Ok(guard) = self.hosts.read()
             && let Some(host_state) = guard.get(host_id)
@@ -50,6 +51,18 @@ impl OrbitAppCore {
             }
             if let Some(list) = host_state.timelines.get(agent_id) {
                 mem_events = list.events.iter().map(|e| (**e).clone()).collect();
+                if host_state.is_local
+                    && list.min_seq > 1
+                    && let Some(ref sess) = host_state.session
+                {
+                    local_older_fetch = Some((sess.clone(), list.min_seq));
+                }
+            } else if host_state.is_local
+                && let Some(ref sess) = host_state.session
+            {
+                // Unopened or LRU-evicted local conversation: fetch full history on demand
+                // starting from `i64::MAX as u64` directly over local IPC without polluting `state.timelines`.
+                local_older_fetch = Some((sess.clone(), i64::MAX as u64));
             }
         }
 
@@ -104,10 +117,89 @@ impl OrbitAppCore {
         }
 
         // Read the complete persisted local replica timeline so long virtualized conversations export in full.
-        let persisted = self
+        let mut persisted = self
             .store
             .fetch_replica_timeline_all_for_host(host_id, agent_id)
             .map_err(|e| format!("failed to load replica timeline for `{agent_id}`: {e}"))?;
+
+        // For `is_local == true` hosts (which skip `ReplicaWriter` double-writes), fetch any
+        // uncached older history pages on demand directly from the authoritative local daemon via
+        // `pending_rpcs` oneshot correlation (immune to `RecvError::Lagged`, safe from external
+        // Tokio `spawn_blocking` threads, and without polluting `state.timelines` RAM).
+        if persisted.is_empty()
+            && let Some((sess, mut cursor_before)) = local_older_fetch
+            && std::thread::current().name() != Some("orbit-core-worker")
+        {
+            let host_id_owned = host_id.to_string();
+            let agent_id_owned = agent_id.to_string();
+            let mut all_older: Vec<TimelineEvent> = Vec::new();
+            for _ in 0..128 {
+                if cursor_before <= 1 {
+                    break;
+                }
+                let req_id = uuid::Uuid::new_v4();
+                let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+                let registered = match self.hosts.write() {
+                    Ok(mut guard) => match guard.get_mut(&host_id_owned) {
+                        Some(h) if h.session.is_some() => {
+                            h.pending_rpcs
+                                .insert_typed::<(Vec<TimelineEvent>, bool)>(req_id, ack_tx);
+                            true
+                        }
+                        _ => false,
+                    },
+                    Err(_) => false,
+                };
+                if !registered {
+                    break;
+                }
+                let sess_cl = sess.clone();
+                let aid_cl = agent_id_owned.clone();
+                let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+                self.runtime.spawn(async move {
+                    let res = async {
+                        sess_cl
+                            .send_wire(orbit_protocol::WireMessage::FetchTimelineBefore {
+                                request_id: req_id,
+                                agent_id: aid_cl,
+                                before_seq: cursor_before,
+                                limit: 500,
+                            })
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        tokio::time::timeout(std::time::Duration::from_secs(3), ack_rx)
+                            .await
+                            .map_err(|_| "local export page timed out".to_string())?
+                            .map_err(|_| "local export page canceled".to_string())?
+                    }
+                    .await;
+                    let _ = done_tx.send(res);
+                });
+                let page_res = match done_rx.recv_timeout(std::time::Duration::from_millis(3200)) {
+                    Ok(Ok(pair)) => Some(pair),
+                    Ok(Err(_)) | Err(_) => {
+                        if let Ok(mut guard) = self.hosts.write()
+                            && let Some(h) = guard.get_mut(&host_id_owned)
+                        {
+                            h.pending_rpcs.remove(&req_id);
+                        }
+                        None
+                    }
+                };
+                let Some((events, has_more)) = page_res else {
+                    break;
+                };
+                let Some(min_s) = events.iter().filter(|e| e.seq > 0).map(|e| e.seq).min() else {
+                    break;
+                };
+                all_older.extend(events);
+                if !has_more || min_s <= 1 || min_s >= cursor_before {
+                    break;
+                }
+                cursor_before = min_s;
+            }
+            persisted = all_older;
+        }
 
         let combined = merge_persisted_and_memory_timeline(persisted, mem_events);
         Ok((meta, combined))

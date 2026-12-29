@@ -166,25 +166,7 @@ pub fn resolve_path_preserving_symlinks(path: &Path) -> Result<PathBuf, PathReso
 }
 
 pub fn canonicalize_clean(path: &Path) -> std::io::Result<PathBuf> {
-    let canon = std::fs::canonicalize(path)?;
-    Ok(strip_windows_verbatim_prefix(&canon))
-}
-
-fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
-    let raw = path.to_string_lossy();
-    if let Some(unc) = raw
-        .strip_prefix(r"\\?\UNC\")
-        .or_else(|| raw.strip_prefix("//?/UNC/"))
-    {
-        return PathBuf::from(format!(r"\\{unc}"));
-    }
-    if let Some(rest) = raw
-        .strip_prefix(r"\\?\")
-        .or_else(|| raw.strip_prefix("//?/"))
-    {
-        return PathBuf::from(rest);
-    }
-    path.to_path_buf()
+    std::fs::canonicalize(path)
 }
 
 fn canonicalize_deepest_existing_ancestor(path: &Path) -> PathBuf {
@@ -213,9 +195,6 @@ fn canonicalize_deepest_existing_ancestor(path: &Path) -> PathBuf {
 }
 
 fn path_to_normalized_string(path: &Path) -> String {
-    #[cfg(windows)]
-    let raw = path.to_string_lossy().replace('\\', "/");
-    #[cfg(not(windows))]
     let raw = path.to_string_lossy().into_owned();
     if raw.len() > 1 {
         raw.trim_end_matches('/').to_string()

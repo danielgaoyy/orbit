@@ -1,3 +1,5 @@
+import OrbitAppleCore
+import OrbitAppleDesign
 import SwiftUI
 import UIKit
 
@@ -17,6 +19,7 @@ struct MathFormulaBlockView: View {
     @State private var copyResetTask: Task<Void, Never>? = nil
     @State private var showSourceTex = false
     @State private var localLightbox: OrbitLightboxContent? = nil
+    @State private var renderedVectorMath: (key: String, image: UIImage, size: CGSize)? = nil
 
     private var cleanedTex: String {
         tex.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -104,17 +107,46 @@ struct MathFormulaBlockView: View {
             OrbitHairline()
 
             OrbitHorizontalScrollFadeContainer(showsIndicators: true) {
-                Text(displayFormula)
-                    .font(
-                        showSourceTex
-                            ? .system(size: sourceSize, weight: .regular, design: .monospaced)
-                            : .system(size: formattedSize, weight: .medium, design: .serif).italic()
+                let vectorKey = "\(cleanedTex)|\(palette.isDark ? 1 : 0)|\(Int(formattedSize.rounded()))"
+                if !showSourceTex, let vec = renderedVectorMath, vec.key == vectorKey {
+                    Image(uiImage: vec.image)
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: vec.size.width, height: vec.size.height)
+                        .padding(.horizontal, OrbitSpacing.lg)
+                        .padding(.vertical, OrbitSpacing.md)
+                } else {
+                    Text(displayFormula)
+                        .font(
+                            showSourceTex
+                                ? .system(size: sourceSize, weight: .regular, design: .monospaced)
+                                : .system(size: formattedSize, weight: .medium, design: .serif).italic()
+                        )
+                        .foregroundStyle(palette.fgPrimary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, OrbitSpacing.lg)
+                        .padding(.vertical, OrbitSpacing.md)
+                }
+            }
+            .task(id: "\(cleanedTex)|\(palette.isDark ? 1 : 0)|\(Int(formattedSize.rounded()))") {
+                let src = cleanedTex
+                guard !src.isEmpty else { return }
+                let isDark = palette.isDark
+                let key = "\(src)|\(isDark ? 1 : 0)|\(Int(formattedSize.rounded()))"
+                let renderedBmp = await Task.detached(priority: .userInitiated) {
+                    OrbitVectorDisplayListRenderer.renderMathToBitmap(
+                        latex: src,
+                        isDisplay: true,
+                        fontSize: formattedSize,
+                        isDark: isDark,
+                        scale: 3.0
                     )
-                    .foregroundStyle(palette.fgPrimary)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .padding(.horizontal, OrbitSpacing.lg)
-                    .padding(.vertical, OrbitSpacing.md)
+                }.value
+                if !Task.isCancelled, let renderedBmp {
+                    let uiImg = UIImage(cgImage: renderedBmp.cgImage, scale: renderedBmp.backingScale, orientation: .up)
+                    renderedVectorMath = (key: key, image: uiImg, size: renderedBmp.logicalSize)
+                }
             }
             .contentShape(Rectangle())
             .onTapGesture {

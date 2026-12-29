@@ -1913,18 +1913,6 @@ fn resolve_executable_path(cmd: &str) -> Option<PathBuf> {
         }
     }
 
-    #[cfg(windows)]
-    {
-        if let Some(home) = resolve_user_home_dir() {
-            for rel in [".local\\bin", ".cargo\\bin", "AppData\\Roaming\\npm"] {
-                let ep = home.join(rel);
-                if !search_dirs.contains(&ep) {
-                    search_dirs.push(ep);
-                }
-            }
-        }
-    }
-
     for dir in search_dirs {
         if let Some(found) = crate::platform::find_executable_in_dir(&dir, trimmed, |p| p.is_file())
         {

@@ -3102,7 +3102,7 @@ fn read_log_tail_under(path: &Path, max_chars: usize, extra_roots: &[PathBuf]) -
         return None;
     }
     let mut roots = vec![std::env::temp_dir()];
-    if let Some(home) = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) {
+    if let Some(home) = std::env::var_os("HOME") {
         roots.push(PathBuf::from(home).join(".gemini/antigravity"));
     }
     let root = roots

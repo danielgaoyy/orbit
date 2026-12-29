@@ -54,7 +54,6 @@ pub fn resolve_agy_data_dir() -> PathBuf {
         .unwrap_or_else(|| "antigravity-cli".into());
     std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
-        .or_else(|| std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()))
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".gemini")
@@ -241,29 +240,15 @@ pub fn refresh_antigravity_slot_isolation_markers(home: &Path) {
     if std::fs::create_dir_all(&cache_dir).is_ok() {
         let marker = cache_dir.join(AGY_KEYRING_UNAVAILABLE_MARKER);
         let write_marker = |path: &Path| {
-            #[cfg(unix)]
+            use std::os::unix::fs::OpenOptionsExt;
+            if let Ok(file) = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(path)
             {
-                use std::os::unix::fs::OpenOptionsExt;
-                if let Ok(file) = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .mode(0o600)
-                    .open(path)
-                {
-                    let _ = file.set_modified(std::time::SystemTime::now());
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                if let Ok(file) = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .open(path)
-                {
-                    let _ = file.set_modified(std::time::SystemTime::now());
-                }
+                let _ = file.set_modified(std::time::SystemTime::now());
             }
         };
         write_marker(&marker);
@@ -285,10 +270,10 @@ pub fn refresh_antigravity_slot_isolation_markers(home: &Path) {
 /// Apply after the shell snapshot, only to short-lived isolated OAuth commands (`agy login`,
 /// `agy login --status`, `agy -p /usage`, `agy -p /credits`).
 ///
-/// Sets `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` so `agy` 1.5+ bypasses OS Keyring across Linux,
-/// macOS, and Windows without a 1-hour expiry and scopes the unified session flag inside the
-/// slot's `antigravity-cli/` directory; also refreshes `antigravity-keyring-unavailable` for
-/// older `agy` versions and blocks Linux D-Bus Secret Service as defense-in-depth.
+/// Sets `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` so `agy` 1.5+ bypasses OS Keyring across Linux and
+/// macOS without a 1-hour expiry and scopes the unified session flag inside the slot's
+/// `antigravity-cli/` directory; also refreshes `antigravity-keyring-unavailable` for older `agy`
+/// versions and blocks Linux D-Bus Secret Service as defense-in-depth.
 fn cmd_lookup_env(cmd: &tokio::process::Command, key: &str) -> Option<std::ffi::OsString> {
     let key_os = std::ffi::OsStr::new(key);
     for (k, v) in cmd
@@ -312,8 +297,7 @@ pub fn configure_isolated_agy_command(cmd: &mut tokio::process::Command, home: &
     // Preserve host package/toolchain caches before overriding `HOME` so isolated account slots
     // never duplicate multi-GB `.cache/uv`, pip, npm, or cargo caches inside `$ORBIT_HOME/account_slots`,
     // respecting any `shell_snapshot` overrides already populated on `cmd`.
-    let host_home_key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-    if let Some(real_home) = cmd_lookup_env(cmd, host_home_key).map(PathBuf::from)
+    if let Some(real_home) = cmd_lookup_env(cmd, "HOME").map(PathBuf::from)
         && real_home != home
     {
         for (env_key, rel) in [
@@ -331,7 +315,6 @@ pub fn configure_isolated_agy_command(cmd: &mut tokio::process::Command, home: &
         }
     }
     cmd.env("HOME", home)
-        .env("USERPROFILE", home)
         .env(AGY_FORCE_FILE_TOKEN_STORAGE_ENV, "1")
         .env_remove("AGY_ADC_AUTH")
         .env_remove("GEMINI_API_KEY");
@@ -1705,7 +1688,6 @@ pub(super) async fn probe_antigravity_models_in_dir_with_config(
 
     let probe_cwd = std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
-        .or_else(|| std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()))
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
 

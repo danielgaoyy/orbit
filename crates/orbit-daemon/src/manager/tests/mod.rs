@@ -11,9 +11,7 @@ mod fast_mode_orchestrator_tests {
     pub(super) fn ensure_mock_provider_binaries() {
         static INIT: OnceLock<()> = OnceLock::new();
         INIT.get_or_init(|| {
-            let exe = if cfg!(windows) {
-                std::env::current_exe().expect("current test exe")
-            } else if Path::new("/usr/bin/true").exists() {
+            let exe = if Path::new("/usr/bin/true").exists() {
                 PathBuf::from("/usr/bin/true")
             } else {
                 PathBuf::from("/bin/true")

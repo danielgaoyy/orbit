@@ -226,6 +226,12 @@ export class OrbitHarmonyCore {
   static openInMemory(): OrbitHarmonyCore;
   subscribe(callback: (err: Error | null, payloadJson: string) => void): void;
   subscribeCoalesced(minIntervalMs: number, callback: (err: Error | null, payloadJson: string) => void): void;
+  binaryAbiVersion(): number;
+  drainStageBatchPage(): Uint8Array | null;
+  compileDiagramOvdlBinary(kind: string, source: string, isDark: boolean): Promise<Uint8Array>;
+  compileMathOvdlBinary(latex: string, displayBlock: boolean, baseFontMilliPt: number, rgba: number): Uint8Array;
+  highlightUtf8Binary(language: string, initialState: number, code: string): Uint8Array;
+  scanMarkdownBinary(markdown: string, isStreamingTail: boolean): Uint8Array;
   querySlashCommandsJson(reqJson: string): string;
   resolveSlashInputJson(reqJson: string): string;
   suggestWorkspaceVerifyCommand(hostId: string, cwd: string): string | null;

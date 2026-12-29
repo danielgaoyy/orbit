@@ -292,6 +292,8 @@ pub const SANDBOX_CREDENTIAL_PATHS: &[&str] = &[
     "~/.orbit/daemon.json",
     "~/.orbit/config.json",
     "~/.orbit/host-keypair.json",
+    "~/.orbit/run",
+    "~/.orbit/shims",
 ];
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]

@@ -1312,6 +1312,16 @@ impl OrbitStore {
         tx.commit()?;
         Ok(())
     }
+    /// Purge only replicated timeline events and FTS5 rows for `host_id` while preserving
+    /// `client_thread_prefs` (pins/unread watermarks), `client_replica_workspaces`, and
+    /// `client_replica_agents` (offline cold-launch sidebar metadata).
+    pub fn clear_host_timeline_replica(&self, host_id: &str) -> Result<(), StoreError> {
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        search::delete_replica_fts_and_events_for_host(&tx, host_id)?;
+        tx.commit()?;
+        Ok(())
+    }
     pub fn clear_host_replica(&self, host_id: &str) -> Result<(), StoreError> {
         let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;

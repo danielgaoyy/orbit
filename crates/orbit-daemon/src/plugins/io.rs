@@ -11,10 +11,9 @@ use orbit_protocol::valid_plugin_relative_path;
 
 use crate::{goals::validate_and_pin_http_health_url, mcp_servers::is_blocked_ssrf_ip};
 
-/// Additional cross-platform safety check layered atop `valid_plugin_relative_path`: rejects
-/// Windows trailing dots/spaces (e.g. `.git.`), reserved DOS device names (`CON`, `NUL`,
-/// `COM1`..`COM9`, `LPT1`..`LPT9`, with or without extensions), and Windows-illegal characters.
-fn is_cross_platform_safe_plugin_path(name: &str) -> bool {
+/// Additional safety check layered atop `valid_plugin_relative_path`: rejects
+/// trailing dots/spaces (e.g. `.git.`), reserved device names, and illegal control/path characters.
+fn is_safe_plugin_path(name: &str) -> bool {
     if !valid_plugin_relative_path(name) {
         return false;
     }
@@ -85,14 +84,6 @@ pub(super) fn open_root(canonical: &Path) -> Result<Dir> {
         match part {
             std::path::Component::Normal(name) => {
                 dir = dir.open_dir_nofollow(name)?;
-                #[cfg(windows)]
-                {
-                    use cap_std::fs::MetadataExt;
-                    ensure!(
-                        dir.dir_metadata()?.file_attributes() & 0x400 == 0,
-                        "plugin root contains a reparse point"
-                    );
-                }
             }
             std::path::Component::Prefix(_) | std::path::Component::RootDir => (),
             _ => anyhow::bail!("noncanonical plugin root"),
@@ -102,10 +93,7 @@ pub(super) fn open_root(canonical: &Path) -> Result<Dir> {
 }
 
 pub(super) fn read_relative(root: &Dir, name: &str, cap: usize) -> Result<Vec<u8>> {
-    ensure!(
-        is_cross_platform_safe_plugin_path(name),
-        "invalid relative file path"
-    );
+    ensure!(is_safe_plugin_path(name), "invalid relative file path");
     let mut dir = root.try_clone()?;
     let mut parts = name.split('/');
     let file_name = parts.next_back().context("missing file name")?;
@@ -132,13 +120,6 @@ pub(crate) fn open_log(root: &Path, relative: &Path) -> Option<std::fs::File> {
             return None;
         };
         dir = dir.open_dir_nofollow(component).ok()?;
-        #[cfg(windows)]
-        {
-            use cap_std::fs::MetadataExt;
-            if dir.dir_metadata().ok()?.file_attributes() & 0x400 != 0 {
-                return None;
-            }
-        }
     }
     open_regular(&dir, name).ok()
 }
@@ -155,30 +136,20 @@ fn open_regular(dir: &Dir, file_name: &std::ffi::OsStr) -> Result<std::fs::File>
     let file = file.into_std();
     let meta = file.metadata()?;
     ensure!(meta.is_file(), "expected regular file");
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        ensure!(meta.file_attributes() & 0x400 == 0, "reparse file");
-    }
     Ok(file)
 }
 
-#[cfg(any(unix, windows))]
+#[cfg(unix)]
 #[test]
 fn log_opener_rejects_substituted_links() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path().canonicalize()?;
     std::fs::create_dir(root.join("real"))?;
     std::fs::write(root.join("real/a.log"), "ok")?;
-    #[cfg(windows)]
-    junction::create(root.join("real"), root.join("link"))?;
-    #[cfg(unix)]
     std::os::unix::fs::symlink("real", root.join("link"))?;
-    #[cfg(unix)]
     std::os::unix::fs::symlink("real/a.log", root.join("a.log"))?;
     assert!(open_log(&root, Path::new("real/a.log")).is_some());
     assert!(open_log(&root, Path::new("link/a.log")).is_none());
-    #[cfg(unix)]
     assert!(open_log(&root, Path::new("a.log")).is_none());
     Ok(())
 }
@@ -242,9 +213,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cross_platform_plugin_path_rejects_windows_trailing_dots_and_reserved_names() {
-        assert!(is_cross_platform_safe_plugin_path("src/lib.rs"));
-        assert!(is_cross_platform_safe_plugin_path("Cargo.toml"));
+    fn safe_plugin_path_rejects_trailing_dots_and_reserved_names() {
+        assert!(is_safe_plugin_path("src/lib.rs"));
+        assert!(is_safe_plugin_path("Cargo.toml"));
         for bad in [
             ".git./config",
             ".GIT/config",
@@ -256,10 +227,7 @@ mod tests {
             "src/a:b.txt",
             "src/a?b.txt",
         ] {
-            assert!(
-                !is_cross_platform_safe_plugin_path(bad),
-                "`{bad}` must be rejected"
-            );
+            assert!(!is_safe_plugin_path(bad), "`{bad}` must be rejected");
         }
     }
 
@@ -272,12 +240,6 @@ mod tests {
         let canon_real = crate::platform::canonicalize_clean(&real).expect("canon");
         open_root(&canon_real).expect("real dir passes");
         assert!(open_root(&canon_real.join("..")).is_err());
-        #[cfg(windows)]
-        {
-            let link = dir.path().join("junction");
-            junction::create(&real, &link).expect("junction");
-            assert!(open_root(&link.join("child")).is_err());
-        }
 
         #[cfg(unix)]
         {

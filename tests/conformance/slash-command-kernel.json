@@ -1,0 +1,300 @@
+[
+  {
+    "id": "slash_kernel_01",
+    "input": "/plan design zero-copy ABI",
+    "query_prefix": "plan",
+    "top_suggestion_names": [
+      "/plan",
+      "/mode",
+      "/grill-me",
+      "/committee"
+    ],
+    "resolved_action_kind": "send_prompt"
+  },
+  {
+    "id": "slash_kernel_02",
+    "input": "/grill-me architecture tradeoffs",
+    "query_prefix": "grill",
+    "top_suggestion_names": [
+      "/grill-me"
+    ],
+    "resolved_action_kind": "send_prompt"
+  },
+  {
+    "id": "slash_kernel_03",
+    "input": "/goal finish all 4 phases with zero regressions",
+    "query_prefix": "goal",
+    "top_suggestion_names": [
+      "/goal"
+    ],
+    "resolved_action_kind": "send_prompt"
+  },
+  {
+    "id": "slash_kernel_04",
+    "input": "/review",
+    "query_prefix": "rev",
+    "top_suggestion_names": [
+      "/review",
+      "/rewind",
+      "/cmd:review",
+      "/committee",
+      "/browser"
+    ],
+    "resolved_action_kind": "send_prompt"
+  },
+  {
+    "id": "slash_kernel_05",
+    "input": "/review --staged",
+    "query_prefix": "review",
+    "top_suggestion_names": [
+      "/review",
+      "/cmd:review",
+      "/committee",
+      "/browser",
+      "/skill:orbit-advisor"
+    ],
+    "resolved_action_kind": "send_prompt"
+  },
+  {
+    "id": "slash_kernel_06",
+    "input": "/review --branch main",
+    "query_prefix": "review",
+    "top_suggestion_names": [
+      "/review",
+      "/cmd:review",
+      "/committee",
+      "/browser",
+      "/skill:orbit-advisor"
+    ],
+    "resolved_action_kind": "send_prompt"
+  },
+  {
+    "id": "slash_kernel_07",
+    "input": "/review --commit HEAD~1",
+    "query_prefix": "review",
+    "top_suggestion_names": [
+      "/review",
+      "/cmd:review",
+      "/committee",
+      "/browser",
+      "/skill:orbit-advisor"
+    ],
+    "resolved_action_kind": "send_prompt"
+  },
+  {
+    "id": "slash_kernel_08",
+    "input": "/cmd:review custom override",
+    "query_prefix": "cmd:",
+    "top_suggestion_names": [
+      "/cmd:review",
+      "/deploy"
+    ],
+    "resolved_action_kind": "send_prompt"
+  },
+  {
+    "id": "slash_kernel_09",
+    "input": "/deploy production",
+    "query_prefix": "dep",
+    "top_suggestion_names": [
+      "/deploy",
+      "/advisor",
+      "/skill:orbit-advisor"
+    ],
+    "resolved_action_kind": "send_prompt"
+  },
+  {
+    "id": "slash_kernel_10",
+    "input": "/skill:orbit-advisor check slab alignment",
+    "query_prefix": "skill:",
+    "top_suggestion_names": [
+      "/skill:orbit-advisor"
+    ],
+    "resolved_action_kind": "send_prompt"
+  },
+  {
+    "id": "slash_kernel_11",
+    "input": "/mcp:github:triage orbit",
+    "query_prefix": "mcp:",
+    "top_suggestion_names": [
+      "/github:triage"
+    ],
+    "resolved_action_kind": "send_prompt"
+  },
+  {
+    "id": "slash_kernel_12",
+    "input": "/provider:vim",
+    "query_prefix": "prov",
+    "top_suggestion_names": [
+      "/vim",
+      "/plan"
+    ],
+    "resolved_action_kind": "send_prompt"
+  },
+  {
+    "id": "slash_kernel_13",
+    "input": "/compact keep ABI layout --then continue phase 2",
+    "query_prefix": "comp",
+    "top_suggestion_names": [
+      "/compact",
+      "/compact-and",
+      "/arena",
+      "/new"
+    ],
+    "resolved_action_kind": "compact"
+  },
+  {
+    "id": "slash_kernel_14",
+    "input": "/btw why is OrbitRecordHeaderC 64 bytes?",
+    "query_prefix": "btw",
+    "top_suggestion_names": [
+      "/btw"
+    ],
+    "resolved_action_kind": "ask_btw"
+  },
+  {
+    "id": "slash_kernel_15",
+    "input": "/loop @every 45s check CI status",
+    "query_prefix": "loop",
+    "top_suggestion_names": [
+      "/loop"
+    ],
+    "resolved_action_kind": "loop_action"
+  },
+  {
+    "id": "slash_kernel_16",
+    "input": "/loop 5m check build",
+    "query_prefix": "loop",
+    "top_suggestion_names": [
+      "/loop"
+    ],
+    "resolved_action_kind": "loop_action"
+  },
+  {
+    "id": "slash_kernel_17",
+    "input": "/monitor cargo test --workspace",
+    "query_prefix": "mon",
+    "top_suggestion_names": [
+      "/monitor",
+      "/doctor"
+    ],
+    "resolved_action_kind": "error"
+  },
+  {
+    "id": "slash_kernel_18",
+    "input": "/rewind 2",
+    "query_prefix": "rew",
+    "top_suggestion_names": [
+      "/rewind",
+      "/review",
+      "/cmd:review"
+    ],
+    "resolved_action_kind": "rewind"
+  },
+  {
+    "id": "slash_kernel_19",
+    "input": "/fork --worktree experiment-winrust",
+    "query_prefix": "fork",
+    "top_suggestion_names": [
+      "/fork"
+    ],
+    "resolved_action_kind": "fork"
+  },
+  {
+    "id": "slash_kernel_20",
+    "input": "/model claude-opus-5-5",
+    "query_prefix": "mod",
+    "top_suggestion_names": [
+      "/mode",
+      "/model",
+      "/fast",
+      "/committee",
+      "/advisor"
+    ],
+    "resolved_action_kind": "set_model"
+  },
+  {
+    "id": "slash_kernel_21",
+    "input": "/effort high",
+    "query_prefix": "eff",
+    "top_suggestion_names": [
+      "/effort"
+    ],
+    "resolved_action_kind": "set_effort"
+  },
+  {
+    "id": "slash_kernel_22",
+    "input": "/fast",
+    "query_prefix": "fast",
+    "top_suggestion_names": [
+      "/fast"
+    ],
+    "resolved_action_kind": "set_fast_mode"
+  },
+  {
+    "id": "slash_kernel_23",
+    "input": "/arena compare Direct2D vs Metal",
+    "query_prefix": "are",
+    "top_suggestion_names": [
+      "/arena"
+    ],
+    "resolved_action_kind": "open_panel"
+  },
+  {
+    "id": "slash_kernel_24",
+    "input": "/learn always run check-docs-index.sh",
+    "query_prefix": "lea",
+    "top_suggestion_names": [
+      "/learn",
+      "/new"
+    ],
+    "resolved_action_kind": "open_panel"
+  },
+  {
+    "id": "slash_kernel_25",
+    "input": "/context",
+    "query_prefix": "con",
+    "top_suggestion_names": [
+      "/context",
+      "/compact-and",
+      "/committee",
+      "/advisor",
+      "/terminal"
+    ],
+    "resolved_action_kind": "open_panel"
+  },
+  {
+    "id": "slash_kernel_26",
+    "input": "/doctor",
+    "query_prefix": "doc",
+    "top_suggestion_names": [
+      "/doctor"
+    ],
+    "resolved_action_kind": "open_panel"
+  },
+  {
+    "id": "slash_kernel_27",
+    "input": "\\/plan literal escaped slash",
+    "query_prefix": "",
+    "top_suggestion_names": [
+      "/plan",
+      "/goal",
+      "/review",
+      "/btw",
+      "/compact"
+    ],
+    "resolved_action_kind": "not_slash"
+  },
+  {
+    "id": "slash_kernel_28",
+    "input": "plain prompt without slash",
+    "query_prefix": "",
+    "top_suggestion_names": [
+      "/plan",
+      "/goal",
+      "/review",
+      "/btw",
+      "/compact"
+    ],
+    "resolved_action_kind": "not_slash"
+  }
+]

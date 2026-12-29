@@ -217,115 +217,46 @@ struct OrbitMacSidebarView: View {
 
             OrbitMacNativeSidebarSeparator()
 
-            // 2. Truly Virtualized Flat Mission-Control Body (Single LazyVStack + Native Overlay Scrollbar)
-            ScrollViewReader { scrollProxy in
-                ScrollView(.vertical, showsIndicators: true) {
-                    LazyVStack(alignment: .leading, spacing: sizing.rowSpacing) {
-                        ForEach(displayFlatRows) { row in
-                            let isDragged = inlineDragController.isRowDragged(row)
-                            let isSettling = inlineDragController.isRowSettling(row)
-                            let isProjectHeaderDrag: Bool = {
-                                if case .projectHeader = row { return true }
-                                return false
-                            }()
-                            let isProjectBlockChild: Bool = {
-                                guard isDragged, !isProjectHeaderDrag,
-                                      case .projectBlock = inlineDragController.session?.kind else {
-                                    return false
-                                }
-                                return true
-                            }()
-                            let isCrossScopeTarget = inlineDragController.isCrossScopeHighlightRow(row)
-                            let rowOffsetY = inlineDragController.rowOffsetY(for: row)
-                            let cornerRadius: CGFloat = {
-                                switch row {
-                                case .workspaceEmptyHint, .projectEmptyFiltered, .projectShowMore, .projectShowLess:
-                                    return sizing.secondaryCornerRadius
-                                default:
-                                    return sizing.rowCornerRadius
-                                }
-                            }()
-
+            // 2. Pure AppKit `NSOutlineView` (`.sourceList`, fixed 28pt cell reuse, `< 0.02ms` single-row reload)
+            let targetScrollKey: String? = {
+                if store.ui.isSidebarFilterOpen, let focused = store.ui.sidebarKeyboardFocusedKey {
+                    return focused
+                }
+                if let scope = store.activeScope {
+                    return OrbitMacSidebarPresentation.threadKey(hostId: scope.hostId, agentId: scope.agentId)
+                }
+                return nil
+            }()
+            ZStack(alignment: .bottom) {
+                OrbitMacSidebarOutlineRepresentable(
+                    rows: displayFlatRows,
+                    palette: palette,
+                    sizing: sizing,
+                    renameTarget: store.ui.inlineRenameTarget,
+                    scrollToKey: targetScrollKey,
+                    scrollNonce: store.sidebarScrollToSelectedNonce,
+                    router: actionRouter,
+                    buildHostedRow: { row in
+                        AnyView(
                             flatRowView(
                                 row,
                                 sizing: sizing,
                                 structuralIndex: structuralIndex,
                                 palette: palette
                             )
-                            .id(row.id)
-                            .background {
-                                if isProjectBlockChild {
-                                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                                        .fill(palette.elevated.opacity(0.96))
-                                }
-                            }
-                            .orbitLiveSwapLiftSurface(
-                                isDragged: isDragged && !isProjectBlockChild,
-                                isSettling: isSettling,
-                                cornerRadius: cornerRadius,
-                                palette: palette
-                            )
-                            .overlay {
-                                if isCrossScopeTarget {
-                                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                                        .strokeBorder(palette.accentSky, lineWidth: 1.5)
-                                        .background(
-                                            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                                                .fill(palette.accentSky.opacity(0.09))
-                                        )
-                                        .allowsHitTesting(false)
-                                }
-                            }
-                            .offset(y: rowOffsetY)
-                            .zIndex(isDragged ? (isProjectHeaderDrag ? 11 : 10) : 0)
-                            .animation(
-                                isDragged
-                                    ? nil
-                                    : OrbitMotion.resolve(
-                                        OrbitLiveSwapMath.neighborSpring,
-                                        reduceMotion: reduceMotion
-                                    ),
-                                value: inlineDragController.session?.overIndex
-                            )
-                            .animation(
-                                isDragged
-                                    ? nil
-                                    : OrbitMotion.resolve(
-                                        OrbitLiveSwapMath.neighborSpring,
-                                        reduceMotion: reduceMotion
-                                    ),
-                                value: inlineDragController.session?.crossScopeTarget
-                            )
-                        }
+                            .environment(\.orbitPalette, palette)
+                        )
                     }
-                    .padding(.horizontal, sizing.horizontalOuterPadding)
-                    .padding(.top, 10)
-                    .padding(.bottom, 12)
-                }
-                .orbitGlassScrollEdgeEffect(.vertical)
-                .onChange(of: store.sidebarScrollToSelectedNonce, initial: true) { _, _ in
-                    guard let scope = store.activeScope else { return }
-                    let targetKey = OrbitMacSidebarPresentation.threadKey(hostId: scope.hostId, agentId: scope.agentId)
-                    DispatchQueue.main.async {
-                        scrollProxy.scrollTo(targetKey, anchor: .center)
-                    }
-                }
-                .onChange(of: store.ui.sidebarKeyboardFocusedKey) { _, focusedKey in
-                    guard let focusedKey, store.ui.isSidebarFilterOpen else { return }
-                    DispatchQueue.main.async {
-                        scrollProxy.scrollTo(focusedKey, anchor: .center)
-                    }
-                }
-                .safeAreaInset(edge: .bottom, spacing: 0) {
-                    // 3. Floating Liquid Glass Sidebar Footer isolated in a child View so updater status ticks never re-run buildFlatRows
-                    OrbitMacSidebarFooterView(
-                        store: store,
-                        palette: palette,
-                        sizing: sizing,
-                        onOpenSettings: onOpenSettings
-                    )
-                    .orbitContextMenuBlocker()
-                }
+                )
+
+                // 3. Floating Liquid Glass Sidebar Footer isolated in a child View so updater status ticks never re-run buildFlatRows
+                OrbitMacSidebarFooterView(
+                    store: store,
+                    palette: palette,
+                    sizing: sizing,
+                    onOpenSettings: onOpenSettings
+                )
+                .orbitContextMenuBlocker()
             }
         }
         .background {

@@ -6,8 +6,6 @@ use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
-use crate::strip_windows_verbatim_prefix;
-
 use orbit_protocol::{
     PlanApprovalAction, PlanApprovalPayload, SessionMode, build_plan_resolution_message,
     extract_codex_proposed_plan, extract_plan_approval_from_tool_input, extract_plan_title,
@@ -67,20 +65,9 @@ fn unix_o_nofollow_flag() -> Option<i32> {
 }
 
 fn resolve_home_dir() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        std::env::var_os("USERPROFILE")
-            .filter(|v| !v.is_empty())
-            .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()))
-            .map(PathBuf::from)
-    }
-    #[cfg(not(windows))]
-    {
-        std::env::var_os("HOME")
-            .filter(|v| !v.is_empty())
-            .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
-            .map(PathBuf::from)
-    }
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
 }
 
 /// Derive account-slot plan directories from a session's `extra_env` (`CLAUDE_CONFIG_DIR` and
@@ -94,7 +81,7 @@ pub fn extra_plan_roots_from_session_env(extra_env: &HashMap<String, String>) ->
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        roots.push(strip_windows_verbatim_prefix(Path::new(claude_cfg)).join("plans"));
+        roots.push(Path::new(claude_cfg).join("plans"));
     }
     if let Some(gemini_dir) = extra_env
         .get("ORBIT_AGY_GEMINI_DIR")
@@ -102,7 +89,7 @@ pub fn extra_plan_roots_from_session_env(extra_env: &HashMap<String, String>) ->
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let clean = strip_windows_verbatim_prefix(Path::new(gemini_dir));
+        let clean = Path::new(gemini_dir);
         roots.push(clean.join("antigravity-cli").join("brain"));
         roots.push(clean.join("antigravity").join("brain"));
     }
@@ -110,7 +97,7 @@ pub fn extra_plan_roots_from_session_env(extra_env: &HashMap<String, String>) ->
 }
 
 fn expand_tilde(raw: &str) -> PathBuf {
-    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix(r"~\"))
+    if let Some(rest) = raw.strip_prefix("~/")
         && let Some(home) = resolve_home_dir()
     {
         return home.join(rest);
@@ -136,16 +123,7 @@ struct AllowedRoot {
 }
 
 fn normalize_root_key(path: &Path) -> String {
-    let clean = strip_windows_verbatim_prefix(path);
-    let raw = clean.to_string_lossy();
-    #[cfg(windows)]
-    {
-        raw.to_ascii_lowercase()
-    }
-    #[cfg(not(windows))]
-    {
-        raw.into_owned()
-    }
+    path.to_string_lossy().into_owned()
 }
 
 fn allowed_plan_root_entries(
@@ -155,12 +133,10 @@ fn allowed_plan_root_entries(
 ) -> Vec<AllowedRoot> {
     let mut roots: Vec<AllowedRoot> = Vec::new();
     let mut push_root = |raw: PathBuf| {
-        let clean_raw = strip_windows_verbatim_prefix(&raw);
-        if has_parent_dir_traversal(&clean_raw) {
+        if has_parent_dir_traversal(&raw) {
             return;
         }
-        if let Ok(canon_raw) = std::fs::canonicalize(&clean_raw) {
-            let canonical = strip_windows_verbatim_prefix(&canon_raw);
+        if let Ok(canonical) = std::fs::canonicalize(&raw) {
             if !canonical.is_dir() {
                 return;
             }
@@ -169,29 +145,24 @@ fn allowed_plan_root_entries(
                 .iter()
                 .any(|r: &AllowedRoot| normalize_root_key(&r.canonical) == key)
             {
-                roots.push(AllowedRoot {
-                    raw: clean_raw,
-                    canonical,
-                });
+                roots.push(AllowedRoot { raw, canonical });
             }
         }
     };
 
-    let clean_ws = strip_windows_verbatim_prefix(workspace_cwd);
-    if clean_ws.is_absolute() {
-        push_root(clean_ws);
-    } else if let Ok(abs) = std::env::current_dir().map(|cwd| cwd.join(&clean_ws)) {
+    if workspace_cwd.is_absolute() {
+        push_root(workspace_cwd.to_path_buf());
+    } else if let Ok(abs) = std::env::current_dir().map(|cwd| cwd.join(workspace_cwd)) {
         push_root(abs);
     }
 
     if let Some(home_dir) = home {
-        let clean_home = strip_windows_verbatim_prefix(home_dir);
         for rel in [
             ".claude/plans",
             ".gemini/antigravity/brain",
             ".gemini/antigravity-cli/brain",
         ] {
-            push_root(clean_home.join(rel));
+            push_root(home_dir.join(rel));
         }
     }
 
@@ -207,8 +178,6 @@ fn allowed_plan_root_entries(
 /// Strictly permit plan file reads/writes ONLY inside the agent workspace root, dedicated
 /// provider plan directories (`~/.claude/plans`, `~/.gemini/antigravity/brain`,
 /// `~/.gemini/antigravity-cli/brain`), and explicitly supplied account-slot `extra_roots`.
-/// Strips Windows `\\?\` verbatim prefixes so canonical and non-canonical Windows paths match
-/// cleanly without bypassing containment.
 pub fn allowed_plan_roots_with_extra(
     workspace_cwd: &Path,
     home: Option<&Path>,
@@ -230,29 +199,10 @@ fn allowed_plan_roots(workspace_cwd: &Path) -> Vec<AllowedRoot> {
 }
 
 fn strip_prefix_clean(root_prefix: &Path, candidate: &Path) -> Option<PathBuf> {
-    let clean_root = strip_windows_verbatim_prefix(root_prefix);
-    let clean_cand = strip_windows_verbatim_prefix(candidate);
-    if let Ok(rel) = clean_cand.strip_prefix(&clean_root) {
-        return Some(rel.to_path_buf());
-    }
-    #[cfg(windows)]
-    {
-        let root_str = clean_root.to_string_lossy();
-        let cand_str = clean_cand.to_string_lossy();
-        let root_norm = root_str
-            .replace('/', "\\")
-            .trim_end_matches('\\')
-            .to_ascii_lowercase();
-        let cand_norm = cand_str.replace('/', "\\");
-        let cand_lower = cand_norm.to_ascii_lowercase();
-        if let Some(rest) = cand_lower.strip_prefix(&root_norm)
-            && (rest.starts_with('\\') || rest.is_empty())
-        {
-            let tail = cand_norm[root_norm.len()..].trim_start_matches('\\');
-            return Some(PathBuf::from(tail));
-        }
-    }
-    None
+    candidate
+        .strip_prefix(root_prefix)
+        .ok()
+        .map(Path::to_path_buf)
 }
 
 /// Verify that every path component under `root_prefix` is a normal entry (no symlinks,
@@ -261,9 +211,8 @@ fn verify_no_symlink_components_under_root(
     root_prefix: &Path,
     candidate: &Path,
 ) -> Option<PathBuf> {
-    let clean_root = strip_windows_verbatim_prefix(root_prefix);
-    let rel = strip_prefix_clean(&clean_root, candidate)?;
-    let mut current = clean_root;
+    let rel = strip_prefix_clean(root_prefix, candidate)?;
+    let mut current = root_prefix.to_path_buf();
     let mut saw_normal = false;
     for comp in rel.components() {
         match comp {
@@ -296,29 +245,28 @@ fn resolve_checked_plan_path_with_extra_roots(
     if trimmed.is_empty() {
         return None;
     }
-    let expanded = strip_windows_verbatim_prefix(&expand_tilde(trimmed));
+    let expanded = expand_tilde(trimmed);
     if has_parent_dir_traversal(&expanded) {
         return None;
     }
-    let clean_ws = strip_windows_verbatim_prefix(workspace_cwd);
     let candidate = if expanded.is_absolute() {
         expanded
     } else {
-        clean_ws.join(expanded)
+        workspace_cwd.join(expanded)
     };
     if !has_allowed_plan_extension(&candidate) {
         return None;
     }
 
     let home = resolve_home_dir();
-    let roots = allowed_plan_root_entries(&clean_ws, home.as_deref(), extra_plan_roots);
+    let roots = allowed_plan_root_entries(workspace_cwd, home.as_deref(), extra_plan_roots);
     for root in &roots {
         let verified = verify_no_symlink_components_under_root(&root.canonical, &candidate)
             .or_else(|| verify_no_symlink_components_under_root(&root.raw, &candidate));
         let Some(verified_path) = verified else {
             continue;
         };
-        let canonical = strip_windows_verbatim_prefix(&std::fs::canonicalize(&verified_path).ok()?);
+        let canonical = std::fs::canonicalize(&verified_path).ok()?;
         if strip_prefix_clean(&root.canonical, &canonical).is_none()
             || !has_allowed_plan_extension(&canonical)
         {
@@ -502,23 +450,13 @@ pub fn write_edited_plan_file_safe_with_extra_roots(
         }
     };
     let unchanged_identity = {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            !parent_meta_after.file_type().is_symlink()
-                && parent_meta_after.is_dir()
-                && !target_meta_after.file_type().is_symlink()
-                && target_meta_after.is_file()
-                && target_meta_after.dev() == target_meta_before.dev()
-                && target_meta_after.ino() == target_meta_before.ino()
-        }
-        #[cfg(not(unix))]
-        {
-            !parent_meta_after.file_type().is_symlink()
-                && parent_meta_after.is_dir()
-                && !target_meta_after.file_type().is_symlink()
-                && target_meta_after.is_file()
-        }
+        use std::os::unix::fs::MetadataExt;
+        !parent_meta_after.file_type().is_symlink()
+            && parent_meta_after.is_dir()
+            && !target_meta_after.file_type().is_symlink()
+            && target_meta_after.is_file()
+            && target_meta_after.dev() == target_meta_before.dev()
+            && target_meta_after.ino() == target_meta_before.ino()
     };
     if !unchanged_identity {
         let _ = std::fs::remove_file(&tmp_path);

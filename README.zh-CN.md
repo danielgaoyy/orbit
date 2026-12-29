@@ -60,20 +60,12 @@ Orbit **不**把你绑定在单一模型厂商，也不只是给本地终端套�
 
 ### 1. 安装 Orbit
 
-- **桌面端与移动端安装包**：前往 [GitHub Releases](https://github.com/danielgaoyy/orbit/releases) 或 [下载页](https://danielgaoyy.github.io/orbit/zh-cn/download/) 下载 macOS（`.dmg`）、Linux（`.deb`）、Windows（`.msi` / `.exe`）、Android（`.apk`）与 HarmonyOS（`.hap`）。
-- **宿主 CLI / Daemon / Relay（macOS、Linux 与 Windows Git Bash）**：
+- **macOS 原生桌面端与移动端安装包**：前往 [GitHub Releases](https://github.com/danielgaoyy/orbit/releases) 或 [下载页](https://danielgaoyy.github.io/orbit/zh-cn/download/) 下载 macOS Apple Silicon（`.dmg`）、iOS（`.ipa` / TestFlight）、Android（`.apk`）与 HarmonyOS NEXT（`.hap`）。
+- **宿主 CLI / Daemon / Relay（macOS 与 Linux `x86_64` / `aarch64`）**：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/danielgaoyy/orbit/main/deploy/install.sh | sh
 ```
-
-- **宿主 CLI / Daemon / Relay（Windows PowerShell 5.1 / 7+）**：
-
-```powershell
-irm https://raw.githubusercontent.com/danielgaoyy/orbit/main/deploy/install.ps1 | iex
-```
-
-  自动识别 `x64` / `arm64`、校验 `SHA256SUMS.txt`、将 `orbit.exe` 安装到 `%USERPROFILE%\.local\bin` 并写入用户 `PATH`（升级时会安全重命名正在运行的 `orbit.exe` 以保留活跃会话）。宿主数据位于 `%USERPROFILE%\.orbit`，Desktop NSIS/MSI 升级与卸载均不会删除该目录。
 
 > Fork 或企业内网可通过 `ORBIT_GITHUB_REPO=owner/repo` 覆盖发布源。
 
@@ -138,20 +130,20 @@ flowchart TB
 
 | 平台 | 支持基线 | 技术栈与桥接方式 | 目录 |
 | --- | --- | --- | --- |
-| **Desktop** | macOS（Apple Silicon）、Linux（`x64`/`arm64`）、Windows（`x64`/`arm64`） | Tauri v2 + React 19 + Base UI + CodeMirror 6 + xterm.js WebGL | [`apps/desktop`](apps/desktop) |
+| **macOS Desktop** | macOS `14.0+`（Apple Silicon） | 原生 AppKit + SwiftUI + `OrbitAppleKit` + Metal · `OrbitDesktopCore` FFI | [`apps/macos`](apps/macos) |
 | **iOS** | iOS `17.0+` | Swift + SwiftUI + `OrbitAppleKit` + Live Activity · Mozilla UniFFI | [`apps/ios`](apps/ios) |
 | **Android** | Android 10+（`API 29–36`） | Kotlin 2.1 + Jetpack Compose Material 3 · Mozilla UniFFI | [`apps/android`](apps/android) |
-| **HarmonyOS** | HarmonyOS `7.0+`（`API 26`） | Stage 模型 + ArkTS + ArkUI V2 · `ohos-rs` N-API | [`apps/harmony`](apps/harmony) |
-| **Host CLI** | macOS、Linux（`x64`/`arm64`）、Windows（`x64`/`arm64`） | 单一静态 Rust 二进制（`daemon` / `shim` / `relay` / CLI） | [`crates/orbit-cli`](crates/orbit-cli) |
+| **HarmonyOS** | HarmonyOS NEXT `7.0+`（`API 26`） | Stage 模型 + ArkTS + ArkUI V2 · `ohos-rs` N-API | [`apps/harmony`](apps/harmony) |
+| **Host CLI** | macOS（Apple Silicon）、Linux（`x64`/`arm64`） | 单一静态 Rust 二进制（`daemon` / `shim` / `relay` / CLI） | [`crates/orbit-cli`](crates/orbit-cli) |
 
 ---
 
 ## 从源码构建
 
-需要 Rust 稳定版（Edition 2024）与 Node.js 22+（Desktop / Docs）。移动端 SDK 依赖见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+需要 Rust 稳定版（Edition 2024）与 Node.js 22+（文档站与资产脚本）。各端原生 SDK 依赖见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 <details>
-<summary>展开查看 Rust Workspace、Desktop、文档站与移动端构建命令</summary>
+<summary>展开查看 Rust Workspace、macOS 原生桌面端、文档站与移动端构建命令</summary>
 
 ```bash
 # Rust Workspace（格式化、严格 Clippy 与全量单测）
@@ -159,10 +151,9 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 TMPDIR=/tmp cargo test --workspace -- --test-threads=4
 
-# 桌面端（Tauri v2）
-cd apps/desktop && npm ci && npm test
-npm run tauri dev      # 本地开发（自动发现 127.0.0.1:6868）
-npm run tauri build    # 打包原生安装器（.dmg / .deb / .msi / .exe）
+# 原生 macOS 桌面端（macOS 14+ Apple Silicon）
+./scripts/build-apple-xcframework.sh --platform macos && (cd apps/macos && xcodegen generate)
+swift test --package-path apps/apple/Packages/OrbitAppleKit
 
 # 双语官网与文档中心（Astro Starlight + Pagefind）
 (cd apps/docs && npm ci && npm run dev)

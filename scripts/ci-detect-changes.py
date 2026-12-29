@@ -2,8 +2,9 @@
 """Deterministic path & change classifier for GitHub Actions CI.
 
 Computes exact scope booleans (`docs_only`, `version_bump_only`, `release_bump_push`,
-`rust_core`, `desktop`, `tauri_rust`, `windows_rust`, `windows_frontend`, `ios`, `android`,
-`bindings_sync`) and writes them to `$GITHUB_OUTPUT` (or stdout when run locally).
+`rust_core`, `desktop`, `docs_site`, `ios`, `ios_swift`, `macos_native`, `android`,
+`android_app`, `harmony_app`, `bindings_sync`) and writes them to `$GITHUB_OUTPUT`
+(or stdout when run locally).
 """
 
 from __future__ import annotations
@@ -17,17 +18,9 @@ import sys
 VERSION_BUMP_FILES = {
     "Cargo.toml",
     "Cargo.lock",
-    "apps/desktop/package.json",
-    "apps/desktop/package-lock.json",
     "apps/docs/package.json",
     "apps/docs/package-lock.json",
     "apps/docs/src/data/landing-copy.ts",
-    "apps/desktop/src-tauri/Cargo.toml",
-    "apps/desktop/src-tauri/Cargo.lock",
-    "apps/desktop/src-tauri/tauri.conf.json",
-    "apps/desktop/src/components/settings/general-section.tsx",
-    "apps/desktop/src/lib/ipc/client.ts",
-    "apps/desktop/scripts/smoke-render.mjs",
     "apps/android/app/build.gradle.kts",
     "apps/harmony/AppScope/app.json5",
     "apps/ios/project.yml",
@@ -41,12 +34,6 @@ RELEASE_NOTES_FILES = {
 
 SENSITIVE_VERSION_FILES = {
     "Cargo.toml",
-    "apps/desktop/src-tauri/Cargo.toml",
-    # Also carries Windows NSIS/MSI bundle config: only pure `"version"` edits may skip Windows CI.
-    "apps/desktop/src-tauri/tauri.conf.json",
-    "apps/desktop/src/components/settings/general-section.tsx",
-    "apps/desktop/src/lib/ipc/client.ts",
-    "apps/desktop/scripts/smoke-render.mjs",
     "apps/docs/src/data/landing-copy.ts",
     # Also wires OrbitAppleKit packages, XCFramework links, and deployment targets: only pure version bumps may skip Apple CI.
     "apps/ios/project.yml",
@@ -55,34 +42,11 @@ SENSITIVE_VERSION_FILES = {
 }
 
 VERSION_LINE_RE = re.compile(
-    r'(version\s*=\s*"\d+\.\d+\.\d+"|"version":\s*"\d+\.\d+\.\d+",?\s*$|daemon_version:\s*"\d+\.\d+\.\d+"|core_version:\s*"\d+\.\d+\.\d+"|'
-    r'return\s+"\d+\.\d+\.\d+"|get_app_version",\s*"\d+\.\d+\.\d+"|normalizeSemver\(storeAppVersion\)\s*\?\?\s*"\d+\.\d+\.\d+"|'
+    r'(version\s*=\s*"\d+\.\d+\.\d+"|"version":\s*"\d+\.\d+\.\d+",?\s*$|'
     r'CFBundleShortVersionString"\]\s+as\?\s+String\s+\?\?\s+"\d+\.\d+\.\d+"|'
     r'MARKETING_VERSION:\s*"\d+\.\d+\.\d+"|CURRENT_PROJECT_VERSION:\s*"\d+"|'
     r'export const ORBIT_VERSION\s*=\s*"v\d+\.\d+\.\d+";|export const ORBIT_VERSION_SHORT\s*=\s*"v\d+\.\d+";)'
 )
-
-# Release-coupled Windows packaging / installer / signing files. Editing any of these must
-# always run the native Windows CI job (and the macOS Tauri job where Tauri config is shared),
-# because they otherwise only execute for real inside `release.yml` on tag pushes.
-WINDOWS_RELEASE_COUPLED_FILES = {
-    ".github/workflows/release.yml",
-    "apps/desktop/src-tauri/tauri.conf.json",
-    "scripts/verify-release-artifacts.sh",
-    "scripts/windows-sign.ps1",
-    "scripts/windows-release-smoke.ps1",
-    "scripts/windows-daemon-roles.txt",
-    "scripts/check-windows-guards.mjs",
-    "deploy/install.ps1",
-    "apps/desktop/package.json",
-    "apps/desktop/package-lock.json",
-}
-WINDOWS_RELEASE_COUPLED_PREFIXES = ("apps/desktop/src-tauri/windows/",)
-
-TAURI_RELEASE_COUPLED_FILES = {
-    ".github/workflows/release.yml",
-    "apps/desktop/src-tauri/tauri.conf.json",
-}
 
 
 def run_cmd(args: list[str]) -> str:
@@ -196,10 +160,6 @@ def main() -> int:
             "rust_core": "false" if release_bump_push else "true",
             "desktop": "true",
             "docs_site": "true",
-            "tauri_rust": "false" if release_bump_push else "true",
-            "windows_rust": "false" if release_bump_push else "true",
-            "windows_packaging": "false" if release_bump_push else "true",
-            "windows_frontend": "false" if release_bump_push else "true",
             "ios": "false" if release_bump_push else "true",
             "ios_swift": "false" if release_bump_push else "true",
             "macos_native": "false" if release_bump_push else "true",
@@ -224,10 +184,6 @@ def main() -> int:
                 "rust_core": "true",
                 "desktop": "true",
                 "docs_site": "true",
-                "tauri_rust": "true",
-                "windows_rust": "true",
-                "windows_packaging": "true",
-                "windows_frontend": "true",
                 "ios": "true",
                 "ios_swift": "true",
                 "macos_native": "true",
@@ -245,10 +201,6 @@ def main() -> int:
                 "rust_core": "false",
                 "desktop": "true",
                 "docs_site": "true",
-                "tauri_rust": "false",
-                "windows_rust": "false",
-                "windows_packaging": "false",
-                "windows_frontend": "false",
                 "ios": "false",
                 "ios_swift": "false",
                 "macos_native": "false",
@@ -266,10 +218,6 @@ def main() -> int:
                 "rust_core": "false",
                 "desktop": "true" if has_docs_site else "false",
                 "docs_site": "true" if has_docs_site else "false",
-                "tauri_rust": "false",
-                "windows_rust": "false",
-                "windows_packaging": "false",
-                "windows_frontend": "false",
                 "ios": "false",
                 "ios_swift": "false",
                 "macos_native": "false",
@@ -286,10 +234,6 @@ def main() -> int:
                 "rust_core": "false",
                 "desktop": "true",
                 "docs_site": "true",
-                "tauri_rust": "false",
-                "windows_rust": "false",
-                "windows_packaging": "false",
-                "windows_frontend": "false",
                 "ios": "false",
                 "ios_swift": "false",
                 "macos_native": "false",
@@ -323,54 +267,29 @@ def main() -> int:
             docs_site = matches_any(
                 files,
                 ("apps/docs/",),
-                {"apps/desktop/scripts/build-docs-demo.mjs"},
+                {"docs/assets/orbit-desktop-dark.png", "docs/assets/orbit-desktop-light.png"},
             )
-            desktop = ci_touched or docs_site or matches_any(
+            desktop = ci_touched or matches_any(
                 files,
                 (
-                    "apps/desktop/",
+                    "apps/docs/",
+                    "assets/",
                     "crates/orbit-client-core/",
+                    "crates/orbit-engine/",
+                    "crates/orbit-ffi-c/",
+                    "crates/orbit-syntax/",
+                    "crates/orbit-os-ipc/",
                     "crates/orbit-protocol/",
                 ),
                 {
                     "Cargo.toml",
                     "Cargo.lock",
-                    "scripts/check-desktop-guards.mjs",
                     "scripts/check-version-sync.mjs",
-                },
-            )
-            tauri_rust = matches_any(
-                files,
-                ("apps/desktop/src-tauri/",),
-                TAURI_RELEASE_COUPLED_FILES,
-            )
-            windows_packaging = (
-                matches_any(
-                    files,
-                    ("apps/desktop/src-tauri/", "crates/orbit-shim/", "crates/orbit-cli/src/service/")
-                    + WINDOWS_RELEASE_COUPLED_PREFIXES,
-                    WINDOWS_RELEASE_COUPLED_FILES,
-                )
-                or any("windows" in f.lower() for f in files)
-            )
-            windows_rust = ci_touched or windows_packaging or matches_any(
-                files,
-                ("crates/", "apps/desktop/src-tauri/") + WINDOWS_RELEASE_COUPLED_PREFIXES,
-                {"Cargo.toml", "Cargo.lock"} | WINDOWS_RELEASE_COUPLED_FILES,
-            )
-            windows_frontend = matches_any(
-                files,
-                ("apps/desktop/src/", "apps/desktop/scripts/"),
-                {
-                    "apps/desktop/package.json",
-                    "apps/desktop/package-lock.json",
-                    "scripts/check-desktop-guards.mjs",
-                    "scripts/check-windows-guards.mjs",
                 },
             )
             ios_swift = matches_any(
                 files,
-                ("apps/ios/", "apps/apple/"),
+                ("apps/ios/", "apps/apple/", "assets/"),
                 {"scripts/build-apple-xcframework.sh"},
             )
             ios = ci_touched or ios_swift or matches_any(
@@ -392,6 +311,7 @@ def main() -> int:
                 (
                     "apps/macos/",
                     "apps/apple/",
+                    "assets/",
                     "crates/orbit-ffi-uniffi/",
                     "crates/orbit-uniffi-bindgen/",
                 ),
@@ -408,7 +328,7 @@ def main() -> int:
             )
             android_app = matches_any(
                 files,
-                ("apps/android/",),
+                ("apps/android/", "assets/"),
                 {
                     "scripts/gen-mobile-avatars.mjs",
                     "scripts/gen-android-lucide-icons.mjs",
@@ -417,6 +337,9 @@ def main() -> int:
             android = ci_touched or android_app or matches_any(
                 files,
                 (
+                    "crates/orbit-ffi-jni/",
+                    "crates/orbit-ffi-c/",
+                    "crates/orbit-syntax/",
                     "crates/orbit-ffi-uniffi/",
                     "crates/orbit-uniffi-bindgen/",
                 ),
@@ -430,7 +353,13 @@ def main() -> int:
             )
             harmony_app = matches_any(
                 files,
-                ("apps/harmony/", "crates/orbit-ffi-ohos/"),
+                (
+                    "apps/harmony/",
+                    "crates/orbit-ffi-ohos/",
+                    "crates/orbit-ffi-c/",
+                    "crates/orbit-syntax/",
+                    "assets/",
+                ),
                 {
                     ".github/workflows/harmony-ci.yml",
                     "scripts/check-ohos-dts-sync.sh",
@@ -446,6 +375,9 @@ def main() -> int:
                 (
                     "crates/orbit-ffi-uniffi/",
                     "crates/orbit-uniffi-bindgen/",
+                    "crates/orbit-ffi-c/",
+                    "crates/orbit-engine/",
+                    "crates/orbit-syntax/",
                     "crates/orbit-client-core/",
                     "crates/orbit-protocol/",
                     "apps/apple/Packages/OrbitAppleKit/Sources/OrbitCoreFFI/",
@@ -461,10 +393,6 @@ def main() -> int:
                 "rust_core": "true" if rust_core else "false",
                 "desktop": "true" if desktop else "false",
                 "docs_site": "true" if docs_site else "false",
-                "tauri_rust": "true" if tauri_rust else "false",
-                "windows_rust": "true" if windows_rust else "false",
-                "windows_packaging": "true" if windows_packaging else "false",
-                "windows_frontend": "true" if windows_frontend else "false",
                 "ios": "true" if ios else "false",
                 "ios_swift": "true" if ios_swift else "false",
                 "macos_native": "true" if macos_native else "false",

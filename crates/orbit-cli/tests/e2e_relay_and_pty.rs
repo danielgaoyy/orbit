@@ -122,23 +122,17 @@ async fn full_stack_e2ee_relay_allowlist_git_and_pty_integration() {
     };
     let term_id = terminal.terminal_id;
 
-    let pty_cmd: Vec<u8> = if cfg!(windows) {
-        b"echo ORBIT_E2EE_PTY_OK\r\n".to_vec()
-    } else {
-        b"printf 'ORBIT_E2EE_PTY_OK\\n'\n".to_vec()
-    };
+    let pty_cmd: Vec<u8> = b"printf 'ORBIT_E2EE_PTY_OK\\n'\n".to_vec();
     session
         .send_terminal(TerminalBinaryFrame::Input {
             slot,
-            data: pty_cmd.clone(),
+            data: pty_cmd,
         })
         .await
         .expect("send pty input");
 
     let mut collected = String::new();
-    let pty_deadline =
-        tokio::time::Instant::now() + Duration::from_secs(if cfg!(windows) { 25 } else { 10 });
-    let mut last_resend = tokio::time::Instant::now();
+    let pty_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let mut dsr_answered = false;
     while tokio::time::Instant::now() < pty_deadline {
         if let Ok(Ok(ev)) =
@@ -162,15 +156,6 @@ async fn full_stack_e2ee_relay_allowlist_git_and_pty_integration() {
             if collected.contains("ORBIT_E2EE_PTY_OK") {
                 break;
             }
-        }
-        if cfg!(windows) && last_resend.elapsed() >= Duration::from_secs(2) {
-            last_resend = tokio::time::Instant::now();
-            let _ = session
-                .send_terminal(TerminalBinaryFrame::Input {
-                    slot,
-                    data: pty_cmd.clone(),
-                })
-                .await;
         }
     }
 

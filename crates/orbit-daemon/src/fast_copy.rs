@@ -24,8 +24,6 @@ pub enum CopyMethod {
     ApfsClone,
     /// Linux Btrfs/XFS `FICLONE` copy-on-write (`cp --reflink=always`).
     LinuxReflink,
-    /// Windows ReFS Dev Drive `FSCTL_DUPLICATE_EXTENTS_TO_FILE` copy-on-write (`reflink-copy`).
-    WindowsReflink,
     /// Standard byte copy fallback (cross-volume, non-CoW filesystem, or unsupported platform).
     Standard,
 }
@@ -329,12 +327,6 @@ pub fn link_or_clone_dir(
                     return Ok(LinkOrCloneOutcome::Symlinked);
                 }
             }
-            #[cfg(windows)]
-            {
-                if create_windows_dir_link(&canon_src, dst).is_ok() {
-                    return Ok(LinkOrCloneOutcome::Symlinked);
-                }
-            }
             let method = copy_dir_cow_within(&canon_src, &canon_src, dst)?;
             Ok(LinkOrCloneOutcome::Cloned(method))
         }
@@ -413,61 +405,7 @@ fn copy_file_cow_validated(canon_src: &Path, dst: &Path) -> anyhow::Result<CopyM
     Ok(CopyMethod::Standard)
 }
 
-/// Create a Windows directory link at `dst` targeting `target_dir`: prefers an NTFS junction
-/// (works without Administrator privileges or Developer Mode!) and falls back to `symlink_dir`.
-#[cfg(windows)]
-pub(crate) fn create_windows_dir_link(target_dir: &Path, dst: &Path) -> std::io::Result<()> {
-    let clean_target = crate::platform::strip_windows_verbatim_prefix(target_dir);
-    let long_dst = crate::platform::windows_long_path(dst);
-    if let Ok(meta) = std::fs::symlink_metadata(&long_dst)
-        && crate::platform::metadata_is_link_or_reparse_point(&meta)
-    {
-        let _ = junction::delete(&long_dst)
-            .or_else(|_| std::fs::remove_dir(&long_dst))
-            .or_else(|_| std::fs::remove_file(&long_dst));
-    }
-    if junction::create(&clean_target, &long_dst).is_ok() {
-        return Ok(());
-    }
-    std::os::windows::fs::symlink_dir(&clean_target, &long_dst)
-}
-
-/// Copy a file on Windows using ReFS Dev Drive CoW reflink when supported, falling back cleanly
-/// to standard byte copy (handling existing destination overwrites and >240 char paths).
-/// Returns `Ok(true)` if a true CoW reflink occurred, `Ok(false)` on standard copy.
-#[cfg(windows)]
-fn copy_file_windows_cow(src: &Path, dst: &Path) -> std::io::Result<bool> {
-    let long_src = crate::platform::windows_long_path(src);
-    let long_dst = crate::platform::windows_long_path(dst);
-    // `reflink_or_copy` returns `AlreadyExists` without overwriting when `dst` exists.
-    if std::fs::symlink_metadata(&long_dst).is_err() {
-        match reflink_copy::reflink_or_copy(&long_src, &long_dst) {
-            Ok(None) => return Ok(true),
-            Ok(Some(_)) => return Ok(false),
-            Err(_) => {}
-        }
-    }
-    std::fs::copy(&long_src, &long_dst)?;
-    Ok(false)
-}
-
-#[cfg(target_os = "windows")]
-fn copy_file_cow_validated(canon_src: &Path, dst: &Path) -> anyhow::Result<CopyMethod> {
-    let reflunk = copy_file_windows_cow(canon_src, dst).with_context(|| {
-        format!(
-            "windows file copy failed: {} -> {}",
-            canon_src.display(),
-            dst.display()
-        )
-    })?;
-    Ok(if reflunk {
-        CopyMethod::WindowsReflink
-    } else {
-        CopyMethod::Standard
-    })
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn copy_file_cow_validated(canon_src: &Path, dst: &Path) -> anyhow::Result<CopyMethod> {
     std::fs::copy(canon_src, dst).with_context(|| {
         format!(
@@ -571,22 +509,7 @@ fn copy_dir_cow_validated(
     Ok(CopyMethod::Standard)
 }
 
-#[cfg(target_os = "windows")]
-fn copy_dir_cow_validated(
-    canon_src: &Path,
-    dst: &Path,
-    _dst_existed: bool,
-    allowed_root: &Path,
-) -> anyhow::Result<CopyMethod> {
-    let any_reflink = copy_dir_standard_with_stats(canon_src, dst, allowed_root)?;
-    Ok(if any_reflink {
-        CopyMethod::WindowsReflink
-    } else {
-        CopyMethod::Standard
-    })
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn copy_dir_cow_validated(
     canon_src: &Path,
     dst: &Path,
@@ -598,23 +521,7 @@ fn copy_dir_cow_validated(
 }
 
 /// Safe pure-Rust recursive directory copy fallback.
-///
-/// On Windows:
-/// - Applies internal `\\?\` long-path prefixing for deep (>240 char) trees while keeping clean
-///   paths at API boundaries.
-/// - Materializes directory links with ancestor cycle detection.
-/// - Uses `reflink_copy::reflink_or_copy` for ReFS Dev Drive CoW acceleration.
-#[cfg_attr(target_os = "windows", allow(dead_code))]
 pub(crate) fn copy_dir_standard(src: &Path, dst: &Path, allowed_root: &Path) -> anyhow::Result<()> {
-    let _ = copy_dir_standard_with_stats(src, dst, allowed_root)?;
-    Ok(())
-}
-
-fn copy_dir_standard_with_stats(
-    src: &Path,
-    dst: &Path,
-    allowed_root: &Path,
-) -> anyhow::Result<bool> {
     let mut ancestors = std::collections::HashSet::new();
     copy_tree(src, dst, allowed_root, &mut ancestors)
 }
@@ -624,7 +531,7 @@ fn copy_tree(
     dst: &Path,
     allowed_root: &Path,
     ancestors: &mut std::collections::HashSet<PathBuf>,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<()> {
     let canonical = crate::platform::canonicalize_clean(src)?;
     anyhow::ensure!(
         ancestors.insert(canonical.clone()),
@@ -632,21 +539,17 @@ fn copy_tree(
         src.display()
     );
     validate_dst_not_symlink(dst)?;
-    let long_src = crate::platform::windows_long_path(src);
-    let long_dst = crate::platform::windows_long_path(dst);
-    std::fs::create_dir_all(&long_dst)
+    std::fs::create_dir_all(dst)
         .with_context(|| format!("failed to create directory: {}", dst.display()))?;
 
-    let mut any_reflink = false;
-    let entries = std::fs::read_dir(&long_src)
+    let entries = std::fs::read_dir(src)
         .with_context(|| format!("failed to read directory: {}", src.display()))?;
     for entry_res in entries {
         let entry = entry_res
             .with_context(|| format!("failed to read directory entry in {}", src.display()))?;
         let entry_path = entry.path();
         let dst_entry = dst.join(entry.file_name());
-        let long_entry = crate::platform::windows_long_path(&entry_path);
-        let sym_meta = std::fs::symlink_metadata(&long_entry)
+        let sym_meta = std::fs::symlink_metadata(&entry_path)
             .with_context(|| format!("failed to stat {}", entry_path.display()))?;
         let ft = sym_meta.file_type();
 
@@ -668,67 +571,35 @@ fn copy_tree(
                     )
                 })?;
             }
-            #[cfg(windows)]
+            #[cfg(not(unix))]
             {
                 if resolved.is_dir() {
-                    // Materialize directory links, keeping the copy independent even
-                    // when a link points outside this subtree but inside allowed_root.
-                    any_reflink |= copy_tree(&resolved, &dst_entry, allowed_root, ancestors)?;
-                } else if resolved.is_file() {
-                    validate_dst_not_symlink(&dst_entry)?;
-                    any_reflink |=
-                        copy_file_windows_cow(&resolved, &dst_entry).with_context(|| {
-                            format!(
-                                "failed to copy symlinked file {} -> {}",
-                                entry_path.display(),
-                                dst_entry.display()
-                            )
-                        })?;
-                }
-            }
-            #[cfg(not(any(unix, windows)))]
-            {
-                if resolved.is_dir() {
-                    any_reflink |= copy_tree(&resolved, &dst_entry, allowed_root, ancestors)?;
+                    copy_tree(&resolved, &dst_entry, allowed_root, ancestors)?;
                 } else if resolved.is_file() {
                     std::fs::copy(&resolved, &dst_entry)?;
                 }
             }
         } else if ft.is_dir() {
-            any_reflink |= copy_tree(&entry_path, &dst_entry, allowed_root, ancestors)?;
+            copy_tree(&entry_path, &dst_entry, allowed_root, ancestors)?;
         } else if ft.is_file() {
             validate_dst_not_symlink(&dst_entry)?;
-            #[cfg(windows)]
-            {
-                any_reflink |=
-                    copy_file_windows_cow(&entry_path, &dst_entry).with_context(|| {
-                        format!(
-                            "failed to copy file {} -> {}",
-                            entry_path.display(),
-                            dst_entry.display()
-                        )
-                    })?;
-            }
-            #[cfg(not(windows))]
-            {
-                std::fs::copy(&entry_path, &dst_entry).with_context(|| {
-                    format!(
-                        "failed to copy file {} -> {}",
-                        entry_path.display(),
-                        dst_entry.display()
-                    )
-                })?;
-            }
+            std::fs::copy(&entry_path, &dst_entry).with_context(|| {
+                format!(
+                    "failed to copy file {} -> {}",
+                    entry_path.display(),
+                    dst_entry.display()
+                )
+            })?;
         }
     }
 
     // Apply directory permissions after copying entries so read-only (`0o555`) directories
     // can be populated before their write bit is stripped.
-    if let Ok(meta) = std::fs::metadata(&long_src) {
-        let _ = std::fs::set_permissions(&long_dst, meta.permissions());
+    if let Ok(meta) = std::fs::metadata(src) {
+        let _ = std::fs::set_permissions(dst, meta.permissions());
     }
     ancestors.remove(&canonical);
-    Ok(any_reflink)
+    Ok(())
 }
 
 // --- Path Traversal & Symlink Escape Guards ---
@@ -747,8 +618,7 @@ fn reject_invalid_path(path: &Path, label: &str) -> anyhow::Result<()> {
 }
 
 fn validate_dst_not_symlink(dst: &Path) -> anyhow::Result<()> {
-    let long_dst = crate::platform::windows_long_path(dst);
-    if let Ok(meta) = std::fs::symlink_metadata(&long_dst)
+    if let Ok(meta) = std::fs::symlink_metadata(dst)
         && crate::platform::metadata_is_link_or_reparse_point(&meta)
     {
         anyhow::bail!(
@@ -762,15 +632,13 @@ fn validate_dst_not_symlink(dst: &Path) -> anyhow::Result<()> {
 /// Recursively inspect every entry in `dir` (without following directory symlinks) and ensure
 /// no symlink resolves outside `allowed_root` or forms a cycle.
 pub(crate) fn validate_tree_no_escape(allowed_root: &Path, dir: &Path) -> anyhow::Result<()> {
-    let long_dir = crate::platform::windows_long_path(dir);
-    let entries = std::fs::read_dir(&long_dir)
+    let entries = std::fs::read_dir(dir)
         .with_context(|| format!("failed to scan directory: {}", dir.display()))?;
     for entry_res in entries {
         let entry =
             entry_res.with_context(|| format!("failed to read entry in {}", dir.display()))?;
         let path = entry.path();
-        let long_path = crate::platform::windows_long_path(&path);
-        let sym_meta = std::fs::symlink_metadata(&long_path)
+        let sym_meta = std::fs::symlink_metadata(&path)
             .with_context(|| format!("failed to stat {}", path.display()))?;
         let ft = sym_meta.file_type();
         if crate::platform::metadata_is_link_or_reparse_point(&sym_meta) {
@@ -910,7 +778,7 @@ fn lexical_normalize(path: &Path) -> PathBuf {
     out
 }
 
-#[cfg(any(test, windows))]
+#[cfg(test)]
 pub(crate) fn materialize_directory(src: &Path, dst: &Path, root: &Path) -> anyhow::Result<()> {
     let parent = dst.parent().context("missing copy parent")?;
     let stage = tempfile::Builder::new()
@@ -966,7 +834,7 @@ mod tests {
         #[cfg(not(target_os = "macos"))]
         assert!(matches!(
             method,
-            CopyMethod::LinuxReflink | CopyMethod::WindowsReflink | CopyMethod::Standard
+            CopyMethod::LinuxReflink | CopyMethod::Standard
         ));
 
         assert_eq!(
@@ -1058,7 +926,7 @@ mod tests {
         #[cfg(not(target_os = "macos"))]
         assert!(matches!(
             method1,
-            CopyMethod::LinuxReflink | CopyMethod::WindowsReflink | CopyMethod::Standard
+            CopyMethod::LinuxReflink | CopyMethod::Standard
         ));
 
         assert_eq!(
@@ -1239,24 +1107,4 @@ mod tests {
         assert_eq!(copied_content.as_deref(), Some("read-only-content"));
         assert_eq!(dst_mode, Some(0o555));
     }
-}
-
-#[cfg(all(test, windows))]
-#[test]
-fn isolated_junction_copy_and_cycle() -> anyhow::Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let src = tmp.path().join("src");
-    let dst = tmp.path().join("dst");
-    let real = src.join("real");
-    std::fs::create_dir_all(&real)?;
-    std::fs::write(real.join("a"), "original")?;
-    junction::create(&real, src.join("alias"))?;
-    let root = crate::platform::canonicalize_clean(&src)?;
-    copy_dir_standard(&src, &dst, &root)?;
-    std::fs::write(dst.join("alias/a"), "changed")?;
-    assert_eq!(std::fs::read_to_string(real.join("a"))?, "original");
-    junction::create(&src, real.join("cycle"))?;
-    assert!(copy_dir_standard(&src, &tmp.path().join("cycle-copy"), &root).is_err());
-    junction::delete(real.join("cycle"))?;
-    Ok(())
 }

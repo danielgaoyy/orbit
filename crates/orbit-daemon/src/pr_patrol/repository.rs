@@ -24,11 +24,7 @@ pub(super) async fn command(
     limit: usize,
 ) -> Result<Vec<u8>> {
     let task = async {
-        #[cfg_attr(not(windows), allow(unused_mut))]
-        let mut cmd = Command::new(program);
-        #[cfg(windows)]
-        cmd.creation_flags(crate::platform::WIN_CREATE_NO_WINDOW);
-        let mut child = cmd
+        let mut child = Command::new(program)
             .args(args)
             .current_dir(dir)
             .env("GIT_LITERAL_PATHSPECS", "1")
@@ -175,13 +171,9 @@ async fn resolve_git_objects_dir(root: &Path) -> Result<PathBuf> {
 }
 
 fn format_alternates_entry(objects_dir: &Path) -> Result<String> {
-    let raw = objects_dir
+    let normalized = objects_dir
         .to_str()
         .context("Git objects path is not valid UTF-8")?;
-    #[cfg(windows)]
-    let normalized = raw.strip_prefix(r"\\?\").unwrap_or(raw).replace('\\', "/");
-    #[cfg(not(windows))]
-    let normalized = raw.to_string();
     ensure!(
         !normalized.chars().any(|c| matches!(c, '\n' | '\r' | '\0')),
         "Invalid control character in Git objects path"

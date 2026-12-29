@@ -108,6 +108,34 @@ public final class OrbitStageSelectionController {
         }
     }
 
+    /// `O(1)` streaming tail fast-path: updates only the final block's text & `totalGlobalUtf16Length`
+    /// without allocating or scanning `0 ..< count - 1`.
+    public func updateTailBlock(blockKey: String, plainText: String, markdownText: String) {
+        guard let lastIdx = blocks.indices.last, blocks[lastIdx].blockKey == blockKey else {
+            return
+        }
+        let prevStart = blocks[lastIdx].globalUtf16Start
+        let updated = OrbitStageSelectableBlock(
+            blockKey: blockKey,
+            plainText: plainText,
+            markdownText: markdownText,
+            globalUtf16Start: prevStart
+        )
+        blocks[lastIdx] = updated
+        totalGlobalUtf16Length = updated.globalUtf16End
+        if let sel = selection {
+            var anchor = sel.anchor
+            var focus = sel.focus
+            if anchor.blockKey == blockKey && anchor.utf16Offset > updated.utf16Length {
+                anchor = OrbitStageSelectionPoint(blockKey: blockKey, utf16Offset: updated.utf16Length)
+            }
+            if focus.blockKey == blockKey && focus.utf16Offset > updated.utf16Length {
+                focus = OrbitStageSelectionPoint(blockKey: blockKey, utf16Offset: updated.utf16Length)
+            }
+            selection = OrbitStageSelectionRange(anchor: anchor, focus: focus)
+        }
+    }
+
     public func clearSelection() {
         selection = nil
     }

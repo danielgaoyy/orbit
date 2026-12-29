@@ -86,7 +86,6 @@ pub(crate) fn probe_provider_readiness_with(
 fn resolve_home_dir() -> Option<PathBuf> {
     env::var_os("HOME")
         .filter(|h| !h.is_empty())
-        .or_else(|| env::var_os("USERPROFILE").filter(|h| !h.is_empty()))
         .map(PathBuf::from)
 }
 
@@ -732,20 +731,15 @@ fn probe_provider_auth_status(
 pub enum HintTargetOs {
     MacOs,
     Linux,
-    Windows,
 }
 
 impl HintTargetOs {
     pub const fn current() -> Self {
-        #[cfg(target_os = "windows")]
-        {
-            Self::Windows
-        }
         #[cfg(target_os = "macos")]
         {
             Self::MacOs
         }
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        #[cfg(not(target_os = "macos"))]
         {
             Self::Linux
         }
@@ -753,39 +747,9 @@ impl HintTargetOs {
 }
 
 /// Return OS-appropriate `(install_hint, login_hint)` onboarding commands for `kind`.
-/// Windows never recommends `brew install` or `curl ... | bash`; Linux never recommends
-/// macOS-centric `brew install`.
+/// Linux never recommends macOS-centric `brew install`.
 pub fn provider_hints_for_os(kind: ProviderKind, os: HintTargetOs) -> (&'static str, &'static str) {
     match os {
-        HintTargetOs::Windows => match kind {
-            ProviderKind::ClaudeCode => (
-                "irm https://claude.ai/install.ps1 | iex",
-                "claude auth login",
-            ),
-            ProviderKind::Codex => ("npm install -g @openai/codex", "codex login"),
-            ProviderKind::Antigravity => (
-                "irm https://antigravity.google/cli/install.ps1 | iex",
-                "agy login",
-            ),
-            ProviderKind::GeminiCli => ("npm install -g @google/gemini-cli", "gemini"),
-            ProviderKind::CursorAgent => (
-                "irm 'https://cursor.com/install?win32=true' | iex",
-                "cursor-agent login",
-            ),
-            ProviderKind::OpenCode => ("npm install -g opencode-ai", "opencode auth login"),
-            ProviderKind::Copilot => ("npm install -g @github/copilot", "copilot login"),
-            ProviderKind::Goose => (
-                "irm https://github.com/aaif-goose/goose/releases/download/stable/download_cli.ps1 | iex",
-                "goose configure",
-            ),
-            ProviderKind::Pi => ("npm install -g @mariozechner/pi-coding-agent", "pi"),
-            ProviderKind::Kimi => ("uv tool install kimi-cli", "kimi login"),
-            ProviderKind::Cline => ("npm install -g cline", "cline auth"),
-            ProviderKind::MistralVibe => ("uv tool install mistral-vibe", "vibe"),
-            ProviderKind::Augment => ("npm install -g @augmentcode/auggie", "auggie login"),
-            ProviderKind::Dsh => ("npm install -g @deepseek-ai/dsh", "dsh"),
-            ProviderKind::Acp => ("", ""),
-        },
         HintTargetOs::MacOs => match kind {
             ProviderKind::ClaudeCode => (
                 "curl -fsSL https://claude.ai/install.sh | bash",
@@ -848,126 +812,8 @@ pub(crate) fn provider_hints(kind: ProviderKind) -> (&'static str, &'static str)
     provider_hints_for_os(kind, HintTargetOs::current())
 }
 
-fn parse_windows_batch_pi_override(text: &str) -> Option<String> {
-    for raw_line in text.lines() {
-        let trimmed = raw_line.trim().trim_start_matches('@').trim();
-        if trimmed.is_empty()
-            || trimmed.starts_with("::")
-            || (trimmed.len() >= 3
-                && trimmed
-                    .get(..3)
-                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("rem"))
-                && trimmed
-                    .get(3..)
-                    .is_some_and(|s| s.starts_with(char::is_whitespace)))
-        {
-            continue;
-        }
-        // Ignore conditional fallback guards like `if not defined PI_CODING_AGENT_DIR set ...`
-        if trimmed.len() >= 3
-            && trimmed
-                .get(..2)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("if"))
-            && trimmed
-                .get(2..)
-                .is_some_and(|s| s.starts_with(char::is_whitespace))
-        {
-            continue;
-        }
-        if trimmed.len() < 4
-            || !trimmed
-                .get(..3)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("set"))
-        {
-            continue;
-        }
-        let after_set = trimmed.get(3..)?;
-        if !after_set.starts_with(char::is_whitespace) {
-            continue;
-        }
-        let rest = after_set.trim_start();
-        let (quoted, assignment) = if let Some(inner) = rest.strip_prefix('"') {
-            (true, inner)
-        } else {
-            (false, rest)
-        };
-        let Some((key, raw_val)) = assignment.split_once('=') else {
-            continue;
-        };
-        if !key.trim().eq_ignore_ascii_case("PI_CODING_AGENT_DIR") {
-            continue;
-        }
-        let val_part = if quoted {
-            raw_val.split('"').next().unwrap_or(raw_val)
-        } else {
-            raw_val.split(['&', '|']).next().unwrap_or(raw_val)
-        };
-        let clean = val_part
-            .trim()
-            .trim_matches('"')
-            .trim_matches('\'')
-            .trim()
-            .to_string();
-        let upper = clean.to_ascii_uppercase();
-        if !clean.is_empty()
-            && !upper.contains("%PI_CODING_AGENT_DIR%")
-            && !upper.contains("!PI_CODING_AGENT_DIR!")
-        {
-            return Some(clean);
-        }
-    }
-    None
-}
-
-fn parse_powershell_pi_override(text: &str) -> Option<String> {
-    for raw_line in text.lines() {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        // Ignore conditional fallback guards like `if (-not $env:PI_CODING_AGENT_DIR) { ... }`
-        if trimmed.len() >= 3
-            && trimmed
-                .get(..2)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("if"))
-            && trimmed
-                .get(2..)
-                .is_some_and(|s| s.starts_with(|c: char| c.is_whitespace() || c == '('))
-        {
-            continue;
-        }
-        let prefix = "$env:PI_CODING_AGENT_DIR";
-        if trimmed.len() <= prefix.len()
-            || !trimmed
-                .get(..prefix.len())
-                .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
-        {
-            continue;
-        }
-        let after_var = trimmed.get(prefix.len()..)?.trim_start();
-        let Some(raw_rhs) = after_var.strip_prefix('=') else {
-            continue;
-        };
-        let rhs = raw_rhs.trim_start();
-        let extracted = if let Some(inner) = rhs.strip_prefix('"') {
-            inner.split('"').next().unwrap_or(inner)
-        } else if let Some(inner) = rhs.strip_prefix('\'') {
-            inner.split('\'').next().unwrap_or(inner)
-        } else {
-            rhs.split(['#', ';']).next().unwrap_or(rhs)
-        };
-        let clean = extracted.trim().to_string();
-        let lower = clean.to_ascii_lowercase();
-        if !clean.is_empty() && !lower.contains("$env:pi_coding_agent_dir") {
-            return Some(clean);
-        }
-    }
-    None
-}
-
-/// Inspect a `pi` executable path for a shell or Windows wrapper (`.sh` / POSIX `#!`, `.cmd` / `.bat`,
-/// or `.ps1`) that unconditionally sets `PI_CODING_AGENT_DIR=...`, overriding per-slot `extra_env`
-/// isolation.
+/// Inspect a `pi` executable path for a shell wrapper (`.sh` / POSIX `#!`) that unconditionally
+/// sets `PI_CODING_AGENT_DIR=...`, overriding per-slot `extra_env` isolation.
 ///
 /// Returns `Some(exported_dir)` when such an override is detected so Orbit refuses to treat
 /// the wrapper-pinned install as multi-account capable instead of silently sharing one auth store.
@@ -978,16 +824,6 @@ pub fn detect_pi_wrapper_override(executable: &Path) -> Option<String> {
     file.take(16 * 1024).read_to_end(&mut buf).ok()?;
     let raw_text = std::str::from_utf8(&buf).ok()?;
     let text = raw_text.strip_prefix('\u{feff}').unwrap_or(raw_text);
-
-    let ext_lower = executable
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase);
-    match ext_lower.as_deref() {
-        Some("cmd" | "bat") => return parse_windows_batch_pi_override(text),
-        Some("ps1") => return parse_powershell_pi_override(text),
-        _ => {}
-    }
 
     if !text.starts_with("#!") {
         return None;
@@ -1358,21 +1194,10 @@ mod tests {
         dir
     }
 
-    #[cfg(unix)]
     fn make_exec(path: &Path) {
         use std::os::unix::fs::PermissionsExt;
         std::fs::write(path, "#!/bin/sh\nexit 0\n").expect("write exec");
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-    }
-
-    #[cfg(not(unix))]
-    fn make_exec(path: &Path) {
-        let target = if path.extension().is_none() {
-            path.with_extension("cmd")
-        } else {
-            path.to_path_buf()
-        };
-        std::fs::write(target, "@echo off\r\necho ok\r\n").expect("write exec");
     }
 
     #[test]
@@ -1667,104 +1492,8 @@ mod tests {
     }
 
     #[test]
-    fn detect_pi_wrapper_override_handles_windows_cmd_bat_and_ps1_wrappers() {
-        let tmp = make_temp_dir("pi_win_wrappers");
-
-        let cmd_unquoted = tmp.join("pi-unquoted.cmd");
-        std::fs::write(
-            &cmd_unquoted,
-            "@echo off\r\nset PI_CODING_AGENT_DIR=C:\\custom\\pi-agent\r\nnode cli.js %*\r\n",
-        )
-        .expect("write cmd");
-        assert_eq!(
-            detect_pi_wrapper_override(&cmd_unquoted).as_deref(),
-            Some(r"C:\custom\pi-agent")
-        );
-
-        let bat_quoted = tmp.join("pi-quoted.bat");
-        std::fs::write(
-            &bat_quoted,
-            "\u{feff}@ECHO OFF\r\nREM Custom wrapper\r\n@SET \"PI_CODING_AGENT_DIR=C:\\Users\\Alice Smith\\pi\"\r\nnode cli.js %*\r\n",
-        )
-        .expect("write bat");
-        assert_eq!(
-            detect_pi_wrapper_override(&bat_quoted).as_deref(),
-            Some(r"C:\Users\Alice Smith\pi")
-        );
-
-        // Conditional fallback and self-referencing passthrough must NOT trigger false positives
-        let cmd_conditional = tmp.join("pi-conditional.cmd");
-        std::fs::write(
-            &cmd_conditional,
-            "@echo off\r\nif not defined PI_CODING_AGENT_DIR set PI_CODING_AGENT_DIR=C:\\default\\pi\r\nnode cli.js %*\r\n",
-        )
-        .expect("write conditional cmd");
-        assert_eq!(detect_pi_wrapper_override(&cmd_conditional), None);
-
-        let cmd_passthrough = tmp.join("pi-pass.cmd");
-        std::fs::write(
-            &cmd_passthrough,
-            "@echo off\r\nset PI_CODING_AGENT_DIR=%PI_CODING_AGENT_DIR%\r\nnode cli.js %*\r\n",
-        )
-        .expect("write pass cmd");
-        assert_eq!(detect_pi_wrapper_override(&cmd_passthrough), None);
-
-        // PowerShell `.ps1` wrappers
-        let ps1_pinned = tmp.join("pi-pinned.ps1");
-        std::fs::write(
-            &ps1_pinned,
-            "# Pin Pi dir\r\n$env:PI_CODING_AGENT_DIR = \"C:\\Users\\Alice Smith\\pi-ps1\"\r\n& node cli.js @args\r\n",
-        )
-        .expect("write ps1");
-        assert_eq!(
-            detect_pi_wrapper_override(&ps1_pinned).as_deref(),
-            Some(r"C:\Users\Alice Smith\pi-ps1")
-        );
-
-        let ps1_single_quoted = tmp.join("pi-single.ps1");
-        std::fs::write(
-            &ps1_single_quoted,
-            "$env:pi_coding_agent_dir='D:\\pi_dir'\r\n",
-        )
-        .expect("write ps1 single");
-        assert_eq!(
-            detect_pi_wrapper_override(&ps1_single_quoted).as_deref(),
-            Some(r"D:\pi_dir")
-        );
-
-        let ps1_conditional = tmp.join("pi-cond.ps1");
-        std::fs::write(
-            &ps1_conditional,
-            "if (-not $env:PI_CODING_AGENT_DIR) { $env:PI_CODING_AGENT_DIR = 'C:\\default' }\r\n",
-        )
-        .expect("write ps1 cond");
-        assert_eq!(detect_pi_wrapper_override(&ps1_conditional), None);
-
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn provider_hints_for_os_never_recommends_brew_or_curl_bash_on_windows() {
+    fn provider_hints_for_os_separates_macos_and_linux_hints() {
         for &kind in ProviderKind::native_all() {
-            let (win_install, win_login) = provider_hints_for_os(kind, HintTargetOs::Windows);
-            assert!(
-                !win_install.is_empty(),
-                "Windows install hint missing for {kind:?}"
-            );
-            assert!(
-                !win_login.is_empty(),
-                "Windows login hint missing for {kind:?}"
-            );
-            let lower = win_install.to_ascii_lowercase();
-            assert!(
-                !lower.contains("brew install"),
-                "Windows install hint for {kind:?} must never recommend brew: {win_install}"
-            );
-            assert!(
-                !lower.contains("curl ") && !lower.contains("| bash") && !lower.contains("| sh"),
-                "Windows install hint for {kind:?} must never recommend curl | bash: {win_install}"
-            );
-
             let (mac_install, mac_login) = provider_hints_for_os(kind, HintTargetOs::MacOs);
             assert!(
                 !mac_install.is_empty(),
@@ -1789,14 +1518,6 @@ mod tests {
             );
         }
 
-        // Spot-check specific Windows vs macOS vs Linux differences and accurate login commands
-        assert_eq!(
-            provider_hints_for_os(ProviderKind::Antigravity, HintTargetOs::Windows),
-            (
-                "irm https://antigravity.google/cli/install.ps1 | iex",
-                "agy login"
-            )
-        );
         assert_eq!(
             provider_hints_for_os(ProviderKind::Antigravity, HintTargetOs::MacOs),
             ("brew install antigravity-cli", "agy login")
@@ -1809,10 +1530,6 @@ mod tests {
             )
         );
         assert_eq!(
-            provider_hints_for_os(ProviderKind::OpenCode, HintTargetOs::Windows).0,
-            "npm install -g opencode-ai"
-        );
-        assert_eq!(
             provider_hints_for_os(ProviderKind::OpenCode, HintTargetOs::MacOs).0,
             "brew install opencode"
         );
@@ -1821,24 +1538,9 @@ mod tests {
             "curl -fsSL https://opencode.ai/install | bash"
         );
         assert_eq!(
-            provider_hints_for_os(ProviderKind::CursorAgent, HintTargetOs::Windows).0,
-            "irm 'https://cursor.com/install?win32=true' | iex"
-        );
-        assert_eq!(
             provider_hints_for_os(ProviderKind::CursorAgent, HintTargetOs::MacOs).0,
             "curl https://cursor.com/install -fsS | bash"
         );
-    }
-}
-
-#[test]
-fn unicode_wrapper_prefixes() {
-    for c in ["中", "あ", "🔑"] {
-        for i in 0..=25 {
-            let line = format!("{}{c} abc", "x".repeat(i));
-            assert_eq!(parse_windows_batch_pi_override(&line), None);
-            assert_eq!(parse_powershell_pi_override(&line), None);
-        }
     }
 }
 

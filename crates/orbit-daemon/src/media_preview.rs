@@ -1271,14 +1271,9 @@ fn find_ffmpeg_binary() -> Option<&'static Path> {
     static FFMPEG_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
     FFMPEG_PATH
         .get_or_init(|| {
-            let exe_name = if cfg!(windows) {
-                "ffmpeg.exe"
-            } else {
-                "ffmpeg"
-            };
             if let Some(path_var) = std::env::var_os("PATH") {
                 for dir in std::env::split_paths(&path_var) {
-                    let cand = dir.join(exe_name);
+                    let cand = dir.join("ffmpeg");
                     if cand.is_file() {
                         return Some(cand);
                     }

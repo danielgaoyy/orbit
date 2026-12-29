@@ -57,6 +57,8 @@ struct StageTurnStreamView: View {
     @State private var scrollOwnerToken: UInt64 = 0
     @State private var previousOldestLoadedSeq: UInt64 = 0
     @State private var cachedActivityWaveSummary: OrbitStageActivitySummary? = nil
+    @State private var collectionScrollBottomNonce: UInt64 = 0
+    @State private var collectionScrollBottomAnimated: Bool = false
 
     private let bottomAnchorId = "bottom_anchor"
 
@@ -190,58 +192,53 @@ struct StageTurnStreamView: View {
                 : OrbitSpacing.sm + trailingDockClearance
 
             ScrollViewReader { proxy in
-                ScrollView(.vertical, showsIndicators: true) {
-                    StageFlattenedRowsList(
-                        sessionKey: sessionKey,
-                        rows: rows,
-                        rowsVersion: rowsVersion,
-                        activeCwd: activeCwd,
-                        selectedHostId: selectedHostId,
-                        isHostOnline: isHostOnline,
-                        isActiveAgentTurnBusy: isActiveAgentTurnBusy,
-                        expandAllWorkGroupsByDefault: expandAllWorkGroupsByDefault,
-                        expandFirstStepByDefault: expandFirstStepByDefault,
-                        expandFirstTurnByDefault: expandFirstTurnByDefault,
-                        livePendingPermissionIds: livePendingPermissionIds,
-                        hostDisplayNames: hostDisplayNames,
-                        delegatedPromptContext: delegatedPromptContext,
-                        activityWaveSummary: cachedActivityWaveSummary,
-                        isActivityWaveInteractive: isActivityWaveInteractive,
-                        hasOlderHistory: hasOlderHistory,
-                        isLoadingOlderTurns: isLoadingOlder,
-                        topPadding: contentTopPadding,
-                        bottomAnchorHeight: bottomAnchorHeight,
-                        bottomAnchorId: bottomAnchorId,
-                        actions: turnActions,
-                        expansionStore: expansionStore,
-                        scrollController: scrollController,
-                        onLoadEarlier: {
-                            onTriggerOlderPrefetch(true)
-                        },
-                        onTapActivityWave: onTapActivityWave,
-                        onRequestRewind: onRequestRewind,
-                        onOpenImageGallery: onOpenImageGallery
-                    )
-                    .equatable()
-                }
-                .environment(\.orbitManualDisclosureHandler, disclosureHandler)
-                .modifier(StageScrollInsetsModifier(top: topInset, bottom: trailingDockClearance))
-                .modifier(
-                    StageScrollObserverModifier(
-                        controller: scrollController,
-                        onScrolledFromTopChanged: onScrolledFromTopChanged
-                    )
+                OrbitIosCollectionStageView(
+                    sessionKey: sessionKey,
+                    rows: rows,
+                    rowsVersion: rowsVersion,
+                    prependCommitVersion: stageState.prependCommitVersion,
+                    activeCwd: activeCwd,
+                    selectedHostId: selectedHostId,
+                    isHostOnline: isHostOnline,
+                    isActiveAgentTurnBusy: isActiveAgentTurnBusy,
+                    expandAllWorkGroupsByDefault: expandAllWorkGroupsByDefault,
+                    expandFirstStepByDefault: expandFirstStepByDefault,
+                    expandFirstTurnByDefault: expandFirstTurnByDefault,
+                    livePendingPermissionIds: livePendingPermissionIds,
+                    hostDisplayNames: hostDisplayNames,
+                    delegatedPromptContext: delegatedPromptContext,
+                    activityWaveSummary: cachedActivityWaveSummary,
+                    isActivityWaveInteractive: isActivityWaveInteractive,
+                    hasOlderHistory: hasOlderHistory,
+                    isLoadingOlderTurns: isLoadingOlder,
+                    topInset: topInset,
+                    bottomInset: trailingDockClearance,
+                    palette: palette,
+                    actions: turnActions,
+                    expansionStore: expansionStore,
+                    scrollController: scrollController,
+                    onLoadEarlier: {
+                        onTriggerOlderPrefetch(true)
+                    },
+                    onPullToRefresh: {
+                        scrollController.isPullToRefreshActive = true
+                        scrollController.cancelPrependRestore()
+                        defer { scrollController.isPullToRefreshActive = false }
+                        await onPullToRefresh()
+                    },
+                    onTapActivityWave: onTapActivityWave,
+                    onRequestRewind: onRequestRewind,
+                    onOpenImageGallery: onOpenImageGallery,
+                    onScrolledFromTopChanged: onScrolledFromTopChanged,
+                    scrollToBottomNonce: collectionScrollBottomNonce,
+                    scrollToBottomAnimated: collectionScrollBottomAnimated,
+                    pendingScrollTargetTurnKey: $pendingScrollTargetTurnKey,
+                    wasPinnedToBottom: $wasPinnedToBottom,
+                    isBottomAnchorMounted: $isBottomAnchorMounted
                 )
+                .environment(\.orbitManualDisclosureHandler, disclosureHandler)
                 .frame(width: outerGeo.size.width, height: outerGeo.size.height)
-                .accessibilityIdentifier("orbit.stage.scrollView")
                 .orbitSoftScrollEdgeEffect()
-                .scrollDismissesKeyboard(.interactively)
-                .refreshable {
-                    scrollController.isPullToRefreshActive = true
-                    scrollController.cancelPrependRestore()
-                    defer { scrollController.isPullToRefreshActive = false }
-                    await onPullToRefresh()
-                }
                 .onAppear {
                     updateRowProjection(currentProjectionInput)
                     recomputeActivityWave()
@@ -295,16 +292,9 @@ struct StageTurnStreamView: View {
                     }
                 }
                 .onChange(of: pendingScrollTargetTurnKey) { _, targetKey in
-                    guard let key = targetKey else { return }
-                    pendingScrollTargetTurnKey = nil
-                    wasPinnedToBottom = false
+                    guard targetKey != nil else { return }
                     scrollController.cancelBottomFollow()
                     scrollController.cancelPrependRestore()
-                    let targetRowId = OrbitStageRowBuilder.firstRowId(forTurnKey: key, in: stageState.cachedFlattenedRows) ?? key
-                    let anim: Animation? = reduceMotion ? nil : .easeInOut(duration: 0.2)
-                    withAnimation(anim) {
-                        proxy.scrollTo(targetRowId, anchor: .center)
-                    }
                 }
                 .onChange(of: stageState.agentStage?.latestSeq) {
                     scheduleBottomFollow(proxy: proxy)
@@ -314,13 +304,8 @@ struct StageTurnStreamView: View {
                     onCancelOlderPrefetch()
                     wasPinnedToBottom = true
                     isBottomAnchorMounted = true
-                    scrollController.startJumpToBottom(animated: !reduceMotion) {
-                        if !scrollController.hasVisibleTailContent,
-                           let lastRowId = stageState.cachedFlattenedRows.last?.id {
-                            proxy.scrollTo(lastRowId, anchor: .bottom)
-                        }
-                        proxy.scrollTo(bottomAnchorId, anchor: .bottom)
-                    }
+                    collectionScrollBottomAnimated = !reduceMotion
+                    collectionScrollBottomNonce &+= 1
                 }
                 .onChange(of: rowsVersion) {
                     scheduleBottomFollow(proxy: proxy)
@@ -426,13 +411,8 @@ struct StageTurnStreamView: View {
                                 onCancelOlderPrefetch()
                                 wasPinnedToBottom = true
                                 isBottomAnchorMounted = true
-                                scrollController.startJumpToBottom(animated: !reduceMotion) {
-                                    if !scrollController.hasVisibleTailContent,
-                                       let lastRowId = stageState.cachedFlattenedRows.last?.id {
-                                        proxy.scrollTo(lastRowId, anchor: .bottom)
-                                    }
-                                    proxy.scrollTo(bottomAnchorId, anchor: .bottom)
-                                }
+                                collectionScrollBottomAnimated = !reduceMotion
+                                collectionScrollBottomNonce &+= 1
                             }
                             .transition(
                                 reduceMotion

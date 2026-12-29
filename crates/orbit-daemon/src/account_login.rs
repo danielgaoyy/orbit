@@ -147,11 +147,6 @@ impl AccountLoginManager {
         #[cfg(not(test))]
         let agy_override: Option<PathBuf> = None;
 
-        validate_windows_service_login_context(
-            crate::platform::is_windows_service_context(),
-            remote_mode,
-        )?;
-
         let (program, args, env_overrides, initial_needs_code, pipe_stdin) = if provider
             == ProviderKind::Acp
         {
@@ -245,12 +240,6 @@ impl AccountLoginManager {
 
         // Prepend browser-interceptor shim directory to PATH and set BROWSER so CLIs never open
         // a broken browser under an isolated HOME; instead they emit `ORBIT_AUTH_URL=<url>`.
-        #[cfg(windows)]
-        cmd.env(
-            "BROWSER",
-            crate::platform::strip_windows_verbatim_prefix(&std::env::current_exe()?),
-        )
-        .env("ORBIT_INTERNAL_BROWSER_INTERCEPT", "1");
         #[cfg(unix)]
         if let Some(ref dir) = shim_dir {
             cmd.env("BROWSER", dir.join("orbit-open-url"));
@@ -287,7 +276,6 @@ impl AccountLoginManager {
             }
         };
         let child_pid = child.id();
-        let mut child_job = crate::platform::assign_child_to_kill_on_close_job(&child);
 
         let mut child_stdin = child.stdin.take();
         let child_stdout = child.stdout.take();
@@ -381,7 +369,6 @@ impl AccountLoginManager {
                 tokio::select! {
                     biased;
                     _ = &mut cancel_rx => {
-                        drop(child_job.take());
                         if let Some(pid) = child_pid {
                             crate::platform::terminate_process_tree_async(pid).await;
                         }
@@ -420,7 +407,6 @@ impl AccountLoginManager {
                         }
                     }
                     _ = &mut timeout => {
-                        drop(child_job.take());
                         if let Some(pid) = child_pid {
                             crate::platform::terminate_process_tree_async(pid).await;
                         }
@@ -430,7 +416,6 @@ impl AccountLoginManager {
                     }
                 }
             };
-            drop(child_job.take());
 
             cleanup_shim_dir(shim_dir.as_deref());
 
@@ -1083,71 +1068,22 @@ fn build_login_command(
     }
 }
 
-/// Reject interactive local-browser sign-in when Orbit Daemon runs under a non-interactive
-/// Windows Service account (`NT AUTHORITY\LocalService`, `NetworkService`, `SYSTEM`), where
-/// Session 0 cannot launch a user desktop browser. Remote/device-code flows remain allowed.
-fn validate_windows_service_login_context(
-    is_service_context: bool,
-    remote_mode: bool,
-) -> anyhow::Result<()> {
-    if is_service_context && !remote_mode {
-        anyhow::bail!(
-            "Orbit Daemon is running in a non-interactive Windows Service session (LocalService/SYSTEM) and cannot open a local desktop browser. Retry with remote/device-code sign-in or run Orbit Daemon under your interactive user account (Task Scheduler)."
-        );
-    }
-    Ok(())
-}
-
-/// Resolve a CLI binary (`gcloud`, etc.) using `PATHEXT`-aware lookup on Windows (finding
-/// `gcloud.cmd` / `gcloud.exe`) as well as standard `PATH` & Google Cloud SDK install locations.
+/// Resolve a CLI binary (`gcloud`, etc.) from `PATH`.
 fn which_binary(name: &str) -> Option<PathBuf> {
     if let Some(found) = orbit_providers::find_executable(name) {
         return Some(found);
     }
-    #[cfg_attr(not(windows), allow(unused_mut))]
-    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+    let dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).collect())
         .unwrap_or_default();
-    #[cfg(windows)]
-    {
-        for env_key in ["LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"] {
-            if let Some(base) = std::env::var_os(env_key).filter(|v| !v.is_empty()) {
-                dirs.push(
-                    PathBuf::from(base)
-                        .join("Google")
-                        .join("Cloud SDK")
-                        .join("google-cloud-sdk")
-                        .join("bin"),
-                );
-            }
-        }
-    }
-    which_binary_in_dirs(
-        name,
-        &dirs,
-        cfg!(windows),
-        std::env::var("PATHEXT").ok().as_deref(),
-    )
+    which_binary_in_dirs(name, &dirs)
 }
 
-fn which_binary_in_dirs(
-    name: &str,
-    dirs: &[PathBuf],
-    windows: bool,
-    pathext: Option<&str>,
-) -> Option<PathBuf> {
+fn which_binary_in_dirs(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
     for dir in dirs {
-        if windows {
-            for cand in crate::platform::windows_executable_candidates(dir, name, pathext) {
-                if cand.is_file() {
-                    return Some(cand);
-                }
-            }
-        } else {
-            let cand = dir.join(name);
-            if cand.is_file() {
-                return Some(cand);
-            }
+        let cand = dir.join(name);
+        if cand.is_file() {
+            return Some(cand);
         }
     }
     None
@@ -1468,33 +1404,7 @@ fi
     }
 
     #[test]
-    fn which_binary_in_dirs_resolves_windows_gcloud_cmd_via_pathext() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let gcloud_cmd = dir.path().join("gcloud.cmd");
-        std::fs::write(&gcloud_cmd, b"@echo off\r\n").expect("write gcloud.cmd");
-        // Extensionless POSIX shim next to gcloud.cmd: Windows PATHEXT must pick gcloud.cmd first.
-        std::fs::write(dir.path().join("gcloud"), b"#!/bin/sh\n").expect("write posix shim");
-
-        let found = which_binary_in_dirs(
-            "gcloud",
-            &[dir.path().to_path_buf()],
-            true,
-            Some(".COM;.EXE;.BAT;.CMD"),
-        );
-        assert_eq!(found, Some(gcloud_cmd));
-    }
-
-    #[test]
-    fn windows_service_context_blocks_local_browser_login_and_allows_remote_mode() {
-        assert!(validate_windows_service_login_context(true, false).is_err());
-        assert!(validate_windows_service_login_context(true, true).is_ok());
-        assert!(validate_windows_service_login_context(false, false).is_ok());
-        #[cfg(windows)]
-        assert!(
-            create_browser_interceptor_dir(Path::new("."), "test")
-                .expect("native")
-                .is_none()
-        );
+    fn parse_auth_url_extracts_orbit_auth_url_marker() {
         assert_eq!(
             parse_auth_url_from_line(
                 "ORBIT_AUTH_URL=https://accounts.google.com/o/oauth2/auth?x=1"

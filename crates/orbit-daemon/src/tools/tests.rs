@@ -2921,11 +2921,7 @@ fn create_agent_mcp_schema_hides_preset_wall_clock_max_duration_secs() {
 
 #[tokio::test]
 async fn subagent_depth_guard_enforces_limit_and_allows_unlimited_zero() {
-    let exe = if cfg!(windows) {
-        std::path::PathBuf::from("C:\\Windows\\System32\\cmd.exe")
-    } else {
-        std::path::PathBuf::from("/bin/true")
-    };
+    let exe = std::path::PathBuf::from("/bin/true");
     orbit_providers::set_provider_executable_override(ProviderKind::ClaudeCode, exe);
 
     let tmp_home = std::env::temp_dir().join(format!(
@@ -3162,11 +3158,7 @@ fn effective_system_prompt_injects_reactive_orbit_contract_only_for_antigravity_
 
 #[tokio::test]
 async fn async_dispatch_tools_return_accurate_notify_and_non_polling_next_step() {
-    let exe = if cfg!(windows) {
-        std::path::PathBuf::from("C:\\Windows\\System32\\cmd.exe")
-    } else {
-        std::path::PathBuf::from("/bin/true")
-    };
+    let exe = std::path::PathBuf::from("/bin/true");
     orbit_providers::set_provider_executable_override(ProviderKind::ClaudeCode, exe);
 
     let tmp_home = std::env::temp_dir().join(format!(

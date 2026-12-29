@@ -491,6 +491,16 @@ struct OrbitMacStageConversationView: View {
             return gaps
         }()
         let isLastTurnStreamingWithoutFooter = !compactMode && !currentSlots.isEmpty && foregroundRunning
+        let _ = {
+            if shouldWindowLongTranscript && placeholderHeights.count == currentSlots.count && turnTopGaps.count == currentSlots.count {
+                turnAnchorRegistry.syncFenwickBaseline(
+                    turnKeys: currentSlots.map(\.key),
+                    heights: placeholderHeights,
+                    topGaps: turnTopGaps,
+                    leadingTopOffset: compactMode ? 14 : 20
+                )
+            }
+        }()
 
         VStack(spacing: 0) {
             ZStack(alignment: .top) {

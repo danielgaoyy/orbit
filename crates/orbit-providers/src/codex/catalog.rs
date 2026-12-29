@@ -17,7 +17,6 @@ fn resolve_codex_home_dir() -> PathBuf {
         .unwrap_or_else(|_| {
             std::env::var_os("HOME")
                 .filter(|h| !h.is_empty())
-                .or_else(|| std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()))
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("."))
                 .join(".codex")

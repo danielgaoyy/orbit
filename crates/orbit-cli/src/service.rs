@@ -1,17 +1,8 @@
-#[cfg(any(windows, test))]
-mod windows;
-use std::fs;
-#[cfg(not(windows))]
-use std::fs::File;
+use std::fs::{self, File};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
-#[cfg(windows)]
-pub(crate) use windows::{
-    ElevationRequiredError,
-    native::{dispatch, lifecycle},
-};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceRole {
@@ -383,17 +374,6 @@ pub async fn install_and_start_service(
     expected_port: u16,
     expected_host_id: Option<&str>,
 ) -> anyhow::Result<String> {
-    install_supervised(role, home_dir, expected_port, expected_host_id, false).await
-}
-pub async fn install_supervised(
-    role: ServiceRole,
-    home_dir: &Path,
-    expected_port: u16,
-    expected_host_id: Option<&str>,
-    service: bool,
-) -> anyhow::Result<String> {
-    #[cfg(not(windows))]
-    anyhow::ensure!(!service, "--service selects the Windows SCM supervisor");
     fs::create_dir_all(home_dir.join("logs"))?;
     let exe = resolve_self_exe()?;
     let service_path_env = build_service_path_env();
@@ -407,15 +387,8 @@ pub async fn install_supervised(
         install_macos_launch_agent(role, &exe, home_dir, &service_path_env)?;
         format!("launchd ({})", role.launchd_label())
     } else {
-        #[cfg(windows)]
-        {
-            windows::native::install(role, &exe, home_dir, service)?
-        }
-        #[cfg(not(windows))]
-        {
-            start_detached_pid_service(role, &exe, home_dir, &service_path_env)?;
-            format!("background daemon ({})", role.pid_file(home_dir).display())
-        }
+        start_detached_pid_service(role, &exe, home_dir, &service_path_env)?;
+        format!("background daemon ({})", role.pid_file(home_dir).display())
     };
 
     let probe_target = if matches!(role, ServiceRole::Daemon) {
@@ -431,11 +404,7 @@ pub async fn install_supervised(
             .unwrap_or_else(|| SocketAddr::from((Ipv4Addr::LOCALHOST, expected_port)))
     };
 
-    let health_timeout = if cfg!(windows) {
-        Duration::from_secs(20)
-    } else {
-        Duration::from_secs(4)
-    };
+    let health_timeout = Duration::from_secs(4);
     if !wait_until_healthy_for_host_addr(probe_target, expected_host_id, health_timeout).await {
         anyhow::bail!(
             "{} did not pass identity health check on {} (check logs in {})",
@@ -453,17 +422,6 @@ pub async fn install_supervised(
 
 /// Stop a background `daemon` or `relay` service if running.
 pub fn stop_service(role: ServiceRole, home_dir: &Path) -> anyhow::Result<StopOutcome> {
-    #[cfg(windows)]
-    {
-        windows::native::stop(role, home_dir)
-    }
-    #[cfg(not(windows))]
-    {
-        stop_unix_service(role, home_dir)
-    }
-}
-#[cfg(not(windows))]
-fn stop_unix_service(role: ServiceRole, home_dir: &Path) -> anyhow::Result<StopOutcome> {
     let use_os_supervisor = is_default_orbit_home(home_dir);
     if use_os_supervisor && cfg!(target_os = "linux") && has_user_systemd() {
         let unit = format!("{}.service", role.unit_name());
@@ -485,7 +443,6 @@ fn stop_unix_service(role: ServiceRole, home_dir: &Path) -> anyhow::Result<StopO
     stop_pid_file_process(&role.pid_file(home_dir))
 }
 
-#[cfg_attr(windows, allow(dead_code))]
 fn strip_deleted_exe_suffix(path: &Path, check_exists: impl Fn(&Path) -> bool) -> PathBuf {
     if check_exists(path) {
         return path.to_path_buf();
@@ -503,11 +460,7 @@ fn strip_deleted_exe_suffix(path: &Path, check_exists: impl Fn(&Path) -> bool) -
 
 pub(crate) fn resolve_self_exe() -> anyhow::Result<PathBuf> {
     let cur = std::env::current_exe()?;
-    #[cfg(not(windows))]
     let cur = strip_deleted_exe_suffix(&cur, |p| p.exists());
-    #[cfg(windows)]
-    let cur = orbit_daemon::platform::canonicalize_clean(&cur)?;
-    #[cfg(not(windows))]
     if let Some(user_home) = resolve_user_home() {
         let exe_name = "orbit";
         let stable_symlink = user_home.join(".local").join("bin").join(exe_name);
@@ -531,8 +484,6 @@ fn build_service_path_env() -> String {
         for rel in [".local/bin", ".cargo/bin", ".npm-global/bin"] {
             push_unique(home.join(rel));
         }
-        #[cfg(windows)]
-        push_unique(home.join("AppData").join("Roaming").join("npm"));
     }
     #[cfg(unix)]
     for fixed in [
@@ -719,8 +670,7 @@ fn is_transient_launch_agent_path(path: &Path) -> bool {
 }
 
 fn sanitize_launch_agent_path_env(path_env: &str) -> String {
-    // LaunchAgent plists always target macOS POSIX `PATH` (`:`-delimited), so split and join
-    // explicitly on `:` instead of host `std::env::split_paths` (which uses `;` on Windows).
+    // LaunchAgent plists target macOS POSIX `PATH` (`:`-delimited).
     let mut entries: Vec<String> = Vec::new();
     for raw_part in path_env.split(':') {
         let trimmed = raw_part.trim();
@@ -907,7 +857,6 @@ fn install_macos_launch_agent(
     }
 }
 
-#[cfg(not(windows))]
 fn start_detached_pid_service(
     role: ServiceRole,
     exe: &Path,
@@ -938,11 +887,6 @@ fn start_detached_pid_service(
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0000_0200 | 0x0800_0000);
     }
 
     let child = cmd.spawn()?;
@@ -994,10 +938,6 @@ pub(crate) fn pid_matches_command(pid: u32, expected_needles: &[&str]) -> bool {
         }
         let raw = String::from_utf8_lossy(&out.stdout);
         cmdline_matches_process(&raw, expected_needles)
-    }
-    #[cfg(windows)]
-    {
-        windows::native::discover(pid, expected_needles)
     }
 }
 
@@ -1092,13 +1032,6 @@ fn parse_pid(raw: &str) -> Option<(u32, Option<u64>)> {
 }
 
 pub(crate) fn write_pid(path: &Path, pid: u32) -> anyhow::Result<()> {
-    #[cfg(windows)]
-    let record = format!(
-        "{pid}:{}\n",
-        windows::native::process_start(pid)
-            .ok_or_else(|| anyhow::anyhow!("cannot determine process creation time"))?
-    );
-    #[cfg(not(windows))]
     let record = format!("{pid}\n");
     let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
     fs::write(&tmp, record)?;
@@ -1167,34 +1100,15 @@ pub(crate) fn stop_pid_file_process(pid_file: &Path) -> anyhow::Result<StopOutco
                     std::thread::sleep(Duration::from_millis(100));
                 }
             }
-            #[cfg(windows)]
-            {
-                anyhow::ensure!(
-                    windows::native::stop_verified(pid_file, pid_num, _start, needles),
-                    "cannot verify or stop PID {pid_num}. Stop the matching process as its owner or Administrator and retry"
-                );
-            }
-        } else {
-            #[cfg(windows)]
-            if let Some((pid, _)) = parse_pid(&raw) {
-                anyhow::ensure!(
-                    orbit_shim::windows_pid_confirmed_absent(pid),
-                    "PID {pid} is still running with unverified identity. Check the requested home before retrying"
-                );
-            }
         }
-        #[cfg(windows)]
-        verify_lock_released(pid_file)?;
         if fs::read_to_string(pid_file).ok().as_ref() == Some(&raw) {
             fs::remove_file(pid_file)?;
         }
     }
-    #[cfg(windows)]
-    verify_lock_released(pid_file)?;
     Ok(outcome)
 }
 
-#[cfg(any(test, windows))]
+#[cfg(test)]
 fn verify_lock_released(pid_file: &Path) -> anyhow::Result<()> {
     if pid_file.file_name().is_some_and(|v| v == "daemon.pid") {
         match fs::OpenOptions::new()
@@ -1225,41 +1139,7 @@ fn held_daemon_lock_blocks_supervisor_removal() -> anyhow::Result<()> {
 }
 
 fn replace_executable_safely(tmp: &Path, dst: &Path) -> std::io::Result<()> {
-    #[cfg(windows)]
-    {
-        if let Some(parent) = dst.parent()
-            && let Some(stem) = dst.file_stem().and_then(|s| s.to_str())
-        {
-            let stale_prefix = format!("{stem}.exe.old.");
-            if let Ok(entries) = fs::read_dir(parent) {
-                for entry in entries.flatten() {
-                    let name = entry.file_name();
-                    if name.to_string_lossy().starts_with(&stale_prefix) {
-                        let _ = fs::remove_file(entry.path());
-                    }
-                }
-            }
-        }
-        let backup = if dst.exists() {
-            let b = dst.with_extension(format!("exe.old.{}", std::process::id()));
-            let _ = fs::remove_file(&b);
-            fs::rename(dst, &b)?;
-            Some(b)
-        } else {
-            None
-        };
-        if let Err(err) = fs::rename(tmp, dst) {
-            if let Some(ref b) = backup {
-                let _ = fs::rename(b, dst);
-            }
-            return Err(err);
-        }
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    {
-        fs::rename(tmp, dst)
-    }
+    fs::rename(tmp, dst)
 }
 
 pub fn default_daemon_listen() -> SocketAddr {
@@ -1368,8 +1248,6 @@ fn release_asset(os: &str, arch: &str) -> anyhow::Result<&'static str> {
         ("linux", "x86_64") => "orbit-cli-linux-x64",
         ("linux", "aarch64") => "orbit-cli-linux-arm64",
         ("macos", "aarch64") => "orbit-cli-macos-arm64",
-        ("windows", "x86_64") => "orbit-windows-x86_64.exe",
-        ("windows", "aarch64") => "orbit-windows-aarch64.exe",
         (os, arch) => anyhow::bail!("unsupported auto-upgrade platform: {os}/{arch}"),
     })
 }
@@ -1459,7 +1337,6 @@ pub async fn self_upgrade_cli(
     let asset_name = release_asset(std::env::consts::OS, std::env::consts::ARCH)?;
 
     let raw_exe = std::env::current_exe()?;
-    #[cfg(not(windows))]
     let raw_exe = strip_deleted_exe_suffix(&raw_exe, |p| p.exists());
     let target_exe = orbit_daemon::platform::canonicalize_clean(&raw_exe)?;
     let parent_dir = target_exe
@@ -1908,20 +1785,6 @@ mod tests {
         assert!(!missing_path.exists());
 
         server.abort();
-    }
-
-    #[test]
-    fn windows_release_assets_are_architecture_specific() -> anyhow::Result<()> {
-        assert_eq!(
-            release_asset("windows", "aarch64")?,
-            "orbit-windows-aarch64.exe"
-        );
-        assert_eq!(
-            release_asset("windows", "x86_64")?,
-            "orbit-windows-x86_64.exe"
-        );
-        assert!(release_asset("windows", "x86").is_err());
-        Ok(())
     }
 
     #[test]

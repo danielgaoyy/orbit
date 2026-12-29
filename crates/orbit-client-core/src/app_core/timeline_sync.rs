@@ -12,7 +12,7 @@ use super::notifications::CoreNotification;
 use super::state::HostMemoryState;
 
 impl OrbitAppCore {
-    fn replica_contiguous_seq_for_host(&self, host_id: &str, agent_id: &str) -> u64 {
+    fn store_replica_contiguous_seq_for_host(&self, host_id: &str, agent_id: &str) -> u64 {
         let scoped = self
             .store
             .get_replica_contiguous_seq_for_host(host_id, agent_id)
@@ -24,6 +24,30 @@ impl OrbitAppCore {
                 .get_replica_contiguous_seq_for_host("", agent_id)
                 .unwrap_or(0)
         }
+    }
+
+    fn replica_contiguous_seq_for_host_state(&self, h: &HostMemoryState, agent_id: &str) -> u64 {
+        if h.is_local {
+            // Never fall through to SQLite (or legacy `host_id = ""` rows) for `is_local == true`
+            // hosts: an absent or cleared `local_contiguous_seqs` entry (e.g. after rewind /
+            // `timeline_epoch` reset) must return `0` so catchup starts cleanly from authoritative `orbit.db`.
+            return h.local_contiguous_seqs.get(agent_id).copied().unwrap_or(0);
+        }
+        self.store_replica_contiguous_seq_for_host(&h.profile.host_id, agent_id)
+    }
+
+    /// Caller MUST NOT hold `self.hosts.write()` (use `safe_catchup_since_seq_for_host_state`
+    /// when `HostMemoryState` is already borrowed under `self.hosts`).
+    fn replica_contiguous_seq_for_host(&self, host_id: &str, agent_id: &str) -> u64 {
+        let local_seq = self.hosts.read().ok().and_then(|guard| {
+            let h = guard.get(host_id)?;
+            h.is_local
+                .then(|| h.local_contiguous_seqs.get(agent_id).copied().unwrap_or(0))
+        });
+        if let Some(seq) = local_seq {
+            return seq;
+        }
+        self.store_replica_contiguous_seq_for_host(host_id, agent_id)
     }
 
     fn replica_timeline_before_for_host(
@@ -64,6 +88,21 @@ impl OrbitAppCore {
                 .unwrap_or(false)
     }
 
+    pub(super) fn safe_catchup_since_seq_for_host_state(
+        &self,
+        h: &HostMemoryState,
+        agent_id: &str,
+        mem_max_seq: u64,
+    ) -> u64 {
+        let contiguous_seq = self.replica_contiguous_seq_for_host_state(h, agent_id);
+        if contiguous_seq == 0 {
+            0
+        } else {
+            contiguous_seq.min(mem_max_seq)
+        }
+    }
+
+    /// Caller MUST NOT hold `self.hosts.write()`.
     pub(super) fn safe_catchup_since_seq_for_host(
         &self,
         host_id: &str,
@@ -84,7 +123,6 @@ impl OrbitAppCore {
         &self,
         h: &HostMemoryState,
     ) -> Vec<(String, u64)> {
-        let host_id = &h.profile.host_id;
         let mut agent_ids: HashSet<&str> = HashSet::new();
         for aid in h.timelines.keys() {
             if !aid.starts_with("opt_") {
@@ -107,7 +145,7 @@ impl OrbitAppCore {
                 let mem_max_seq = h.timelines.get(aid).map_or(0, |evs| evs.max_seq);
                 (
                     aid.to_string(),
-                    self.safe_catchup_since_seq_for_host(host_id, aid, mem_max_seq),
+                    self.safe_catchup_since_seq_for_host_state(h, aid, mem_max_seq),
                 )
             })
             .collect()
@@ -140,8 +178,7 @@ impl OrbitAppCore {
                 if remote_seq <= local_seq {
                     return None;
                 }
-                let since_seq =
-                    core.safe_catchup_since_seq_for_host(&host_id, &agent_id, local_seq);
+                let since_seq = core.safe_catchup_since_seq_for_host_state(h, &agent_id, local_seq);
                 h.caught_up_agents.remove(&agent_id);
                 if since_seq == 0 {
                     h.pending_tail_catchups.insert(agent_id.clone());
@@ -378,5 +415,61 @@ impl OrbitAppCore {
             },
         );
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Utc;
+    use orbit_protocol::{TimelineEvent, TimelinePayload};
+
+    use crate::app_core::OrbitAppCore;
+    use crate::app_core::state::HostMemoryState;
+    use crate::viewmodel::{HostConnectionState, HostRouteMode, SavedHostProfile};
+
+    #[test]
+    fn collect_timeline_resubscriptions_under_hosts_write_lock_reads_local_zero_replica_cursor() {
+        let core = OrbitAppCore::open_in_memory().expect("open core");
+        {
+            let mut guard = core.hosts.write().expect("hosts write lock");
+            let mut mem = HostMemoryState::new(SavedHostProfile {
+                host_id: "h_local".into(),
+                hostname: "local".into(),
+                custom_name: None,
+                ssh_alias: None,
+                route_mode: HostRouteMode::Auto,
+                remote_daemon_port: 6868,
+                custom_direct_endpoint: None,
+                daemon_pubkey_b64: "pk".into(),
+                direct_endpoints: vec![],
+                relay_url: None,
+                pairing_secret: String::new(),
+                pairing_secret_updated_at_ms: 0,
+                mesh_participate: true,
+                state: HostConnectionState::OnlineDirect,
+            });
+            mem.is_local = true;
+            mem.subscribed_timelines.insert("ag1".into());
+            mem.local_contiguous_seqs.insert("ag1".into(), 7);
+            let list = mem.timelines.entry("ag1".into()).or_default();
+            list.prepend_older(vec![TimelineEvent {
+                seq: 9,
+                epoch: 1,
+                agent_id: "ag1".into(),
+                turn_id: None,
+                timestamp: Utc::now(),
+                payload: TimelinePayload::AssistantMessage {
+                    item_id: "m1".into(),
+                    text: "ok".into(),
+                    streaming: false,
+                },
+            }]);
+            guard.insert("h_local".into(), mem);
+
+            // Must execute strictly while `guard` (`core.hosts.write()`) is held without re-entrant deadlock.
+            let h = guard.get("h_local").expect("h_local");
+            let resubs = core.collect_timeline_resubscriptions(h);
+            assert_eq!(resubs, vec![("ag1".to_string(), 7)]);
+        }
     }
 }

@@ -12,7 +12,7 @@ description: orbit 单二进制完整子命令速查、14 个 Rust Crate 与 6 �
 | 命令 | 说明 |
 | --- | --- |
 | `orbit doctor [--bundle PATH]` | 检查身份密钥、内核沙箱状态、中继连通性与本机已安装的 AI CLI；`--bundle` 导出脱敏诊断包（守护进程未启动时同样可用）。 |
-| `orbit daemon up \| status \| restart \| down` | 管理本机持久化守护进程（默认监听 `127.0.0.1:6868`，Windows 支持 `--service` 注册 SCM 服务）。 |
+| `orbit daemon up \| status \| restart \| down` | 管理本机持久化守护进程（默认监听 `127.0.0.1:6868`，macOS 由 `launchd` 托管，Linux 由 `systemd --user` 托管）。 |
 | `orbit relay up \| tunnel \| allow \| status \| down` | 启动与管理 `< 6 MB` 自托管零知识中继（`up` 公网 TCP，`tunnel` 零入站端口 Cloudflare Tunnel）。 |
 | `orbit use-relay [HOST:PORT \| SSH_ALIAS]` | 挂载中继地址、经 `~/.ssh/config` 自动部署中继，或加 `--clear` 切回局域网/Tailscale 直连。 |
 | `orbit pair [--rotate-secret]` | 输出多机 `orbit://pair/...` 配对码与终端二维码；`--rotate-secret` 轮换密钥并断开现有 E2EE 会话。 |
@@ -62,7 +62,8 @@ orbit/
 │   ├── orbit-ffi-ohos/        # ohos-rs N-API 绑定导出（HarmonyOS 7+）
 │   └── orbit-cli/             # 单一静态多角色二进制
 └── apps/
-    ├── desktop/               # Tauri v2、React 19、CodeMirror 6、xterm
+    ├── apple/                 # 共享 OrbitAppleKit SwiftPM 包
+    ├── macos/                 # 原生 macOS 14+ AppKit + SwiftUI + Metal 桌面端
     ├── ios/                   # Swift + SwiftUI + Live Activity
     ├── android/               # Kotlin 2.1 + Jetpack Compose Material 3
     ├── harmony/               # Stage 模型 + ArkTS + ArkUI V2

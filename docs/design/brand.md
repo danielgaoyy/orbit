@@ -6,7 +6,7 @@ Orbit's brand mark is **"Sliced O"**: a bold circular ring intersected by a `-28
 
 | File | Purpose |
 | --- | --- |
-| `orbit-app-icon.svg` | Desktop app icon for macOS / Windows / Linux (824 px rounded squircle inside a 1024 px canvas with shadow and edge highlight) |
+| `orbit-app-icon.svg` | Rounded squircle app icon (824 px inside a 1024 px canvas with shadow and edge highlight) for macOS Desktop and legacy Android launchers |
 | `orbit-app-icon-fullbleed.svg` | Full-bleed opaque square cropped by iOS, Android, and HarmonyOS launchers |
 | `orbit-mark.svg` | Flat `currentColor` mark shared by the docs site (`OrbitMark.astro`) and favicon |
 | `orbit-mark-dark.svg` / `orbit-mark-light.svg` | Fixed-color marks for dark and light backgrounds |
@@ -20,16 +20,12 @@ All SVGs are generated parametrically by [`scripts/brand/generate-brand-svgs.py`
 ```bash
 python3 scripts/brand/generate-brand-svgs.py docs/assets/brand
 (cd apps/docs && npm ci) && node scripts/brand/render-icons.mjs
-
-# Desktop .icns / .ico (tauri icon writes to a temp directory; copy only icon.icns and icon.ico)
-(cd apps/desktop && npx tauri icon src-tauri/icons/app-icon-1024.png -o /tmp/orbit-tauri-icons)
-cp /tmp/orbit-tauri-icons/icon.{icns,ico} apps/desktop/src-tauri/icons/
 ```
 
-`render-icons.mjs` outputs Tauri PNGs / Windows Store tiles, `apps/desktop/public/orbit-logo.png` (reused by the Web PWA), Android `mipmap-*`, HarmonyOS `app_icon` / `startIcon`, iOS `AppIcon.appiconset` (alpha-stripped per `Contents.json`), and `apps/desktop/src-tauri/icons/tray-template@2x.png`.
+`render-icons.mjs` outputs Android `mipmap-*`, HarmonyOS `app_icon` / `startIcon`, and iOS `AppIcon.appiconset` (alpha-stripped per `Contents.json`).
 
 ## 3. macOS Menu Bar Template Rules
 
-- `apps/desktop/src-tauri/src/tray.rs` loads `include_image!("./icons/tray-template@2x.png")` with `icon_as_template(true)` on macOS; Linux and Windows continue to use the full-color window icon.
+- `apps/macos` renders the menu bar status item as a template image (`isTemplate = true`) so AppKit tints it automatically across light and dark menu bars.
 - Template images must contain only pure black + alpha at `36 px` height (`18 pt @2x`), tightly cropped to match macOS status-bar optical height.
 - The satellite separates from the ring via a cutout stroke so it remains legible in monochrome.

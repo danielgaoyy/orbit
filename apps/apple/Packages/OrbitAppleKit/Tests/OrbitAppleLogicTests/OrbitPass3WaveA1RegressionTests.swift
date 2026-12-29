@@ -1,7 +1,9 @@
 import Foundation
 import Observation
 import OrbitAppleLogic
+#if canImport(os)
 import os
+#endif
 import XCTest
 
 final class OrbitPass3WaveA1RegressionTests: XCTestCase {
@@ -280,7 +282,7 @@ final class OrbitPass3WaveA1RegressionTests: XCTestCase {
 
     func testPluginMarkdownLinearOOfNAndAnsiEcma48AndColonSgr() {
         // 1. ReDoS immunity on adversarial unclosed link / bracket inputs (must complete in milliseconds).
-        let start = CFAbsoluteTimeGetCurrent()
+        let start = Date().timeIntervalSinceReferenceDate
         let unclosedLink = "[link](" + String(repeating: "a", count: 50_000)
         let unclosedTokens = OrbitPluginUiSafety.tokenizeSafeMarkdownLine(unclosedLink)
         XCTAssertEqual(unclosedTokens, [.text(unclosedLink)])
@@ -290,7 +292,7 @@ final class OrbitPass3WaveA1RegressionTests: XCTestCase {
 
         let manyBrackets = String(repeating: "[", count: 50_000)
         XCTAssertEqual(OrbitPluginUiSafety.tokenizeSafeMarkdownLine(manyBrackets), [.text(manyBrackets)])
-        let elapsed = CFAbsoluteTimeGetCurrent() - start
+        let elapsed = Date().timeIntervalSinceReferenceDate - start
         XCTAssertLessThan(elapsed, 1.0, "Linear tokenizer took \(elapsed)s; expected < 1s")
 
         // Balanced-paren URLs still tokenize accurately.

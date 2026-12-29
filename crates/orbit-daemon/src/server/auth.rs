@@ -50,8 +50,6 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
     enforce_unix_permissions(dir, 0o700)?;
-    #[cfg(windows)]
-    crate::platform::harden_private_dir(dir)?;
     Ok(())
 }
 

@@ -10,7 +10,9 @@
     "~/.orbit/pairing-secret",
     "~/.orbit/daemon.json",
     "~/.orbit/config.json",
-    "~/.orbit/host-keypair.json"
+    "~/.orbit/host-keypair.json",
+    "~/.orbit/run",
+    "~/.orbit/shims"
   ],
   "mode": "workspace_write",
   "writable_roots": []

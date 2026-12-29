@@ -89,6 +89,8 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.orbit.android.R
+import dev.orbit.android.ffi.OrbitDecodedOvdl
+import dev.orbit.android.ffi.OrbitFastJniBridge
 import dev.orbit.android.ui.theme.OrbitColors
 import dev.orbit.android.ui.theme.OrbitLucideIcon
 import dev.orbit.android.ui.theme.OrbitLucideIcons
@@ -97,7 +99,9 @@ import dev.orbit.android.ui.theme.OrbitSpacing
 import dev.orbit.android.ui.theme.OrbitTheme
 import dev.orbit.android.ui.theme.OrbitTypographyScale
 import dev.orbit.android.ui.theme.orbitHorizontalScrollDrawerArbitration
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import uniffi.orbit_ffi_uniffi.FfiDiagramKind
 import uniffi.orbit_ffi_uniffi.FfiHighlightedLine
 import uniffi.orbit_ffi_uniffi.FfiHighlightedToken
@@ -1260,6 +1264,34 @@ private fun MathBlockSurface(
         val displayMath = remember(block.unicodeFallback, block.tex) {
             block.unicodeFallback?.trim()?.takeIf { it.isNotEmpty() } ?: block.tex.trim()
         }
+        val mathArgb = textColor.toArgb()
+        // Collision-free cache key using full LaTeX source (no 32-bit hashCode() collisions).
+        val mathOvdlKey = remember(block.tex, mathArgb) {
+            "math|$mathArgb|${block.tex}"
+        }
+        var mathOvdl by remember(stateKey, mathOvdlKey) {
+            mutableStateOf<OrbitDecodedOvdl?>(OrbitOvdlDisplayCache.get(mathOvdlKey))
+        }
+        LaunchedEffect(mathOvdlKey) {
+            if (mathOvdl != null) return@LaunchedEffect
+            OrbitOvdlDisplayCache.get(mathOvdlKey)?.let { cached ->
+                mathOvdl = cached
+                return@LaunchedEffect
+            }
+            val compiled = withContext(Dispatchers.Default) {
+                OrbitFastJniBridge.compileMathToOvdl(
+                    latex = block.tex,
+                    displayMode = true,
+                    baseFontPt = 16f,
+                    argbColor = mathArgb,
+                )
+            }
+            if (compiled != null && compiled.commands.isNotEmpty()) {
+                OrbitOvdlDisplayCache.put(mathOvdlKey, compiled)
+                mathOvdl = compiled
+            }
+        }
+        val readyMathOvdl = mathOvdl
         val mathBodyStyle = if (!block.unicodeFallback.isNullOrBlank()) typography.body else typography.code
         Box(
             modifier = Modifier
@@ -1279,7 +1311,15 @@ private fun MathBlockSurface(
                 .horizontalScroll(scrollState)
                 .padding(horizontal = OrbitSpacing.md, vertical = OrbitSpacing.sm),
         ) {
-            if (enableSelection) {
+            if (readyMathOvdl != null && readyMathOvdl.commands.isNotEmpty()) {
+                OrbitOvdlComposeCanvas(
+                    displayList = readyMathOvdl,
+                    contentDescriptionText = displayMath,
+                    modifier = Modifier
+                        .width(readyMathOvdl.widthPt.coerceIn(48f, 2400f).dp)
+                        .height(readyMathOvdl.heightPt.coerceIn(24f, 640f).dp),
+                )
+            } else if (enableSelection) {
                 SelectionContainer {
                     Text(
                         text = displayMath,

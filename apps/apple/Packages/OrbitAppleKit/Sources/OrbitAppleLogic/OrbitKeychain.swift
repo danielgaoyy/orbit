@@ -1,5 +1,14 @@
 import Foundation
+#if canImport(Security)
 import Security
+#else
+public typealias OSStatus = Int32
+private let errSecSuccess: OSStatus = 0
+private let errSecParam: OSStatus = -50
+private let errSecItemNotFound: OSStatus = -25300
+private let errSecDuplicateItem: OSStatus = -25299
+private let errSecMissingEntitlement: OSStatus = -34018
+#endif
 
 // MARK: - Hardware Keychain Master Key & Stable Device Identity
 
@@ -65,7 +74,7 @@ public struct OrbitKeychainPolicy: Equatable, Hashable, Sendable {
 
 /// Manages the 32-byte AES-256 master key protecting `orbit-store` SQLite secrets
 /// inside Apple Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`).
-public final class OrbitKeychain: @unchecked Sendable {
+public final class OrbitKeychain: Sendable {
     public static let shared = OrbitKeychain()
 
     public static let masterKeyByteCount = 32
@@ -225,6 +234,7 @@ public final class OrbitKeychain: @unchecked Sendable {
     }
 
     public static func generateRandomBytes(count: Int) throws -> Data {
+        #if canImport(Security)
         var bytes = Data(count: count)
         let status: OSStatus = bytes.withUnsafeMutableBytes { rawBuf in
             guard let ptr = rawBuf.baseAddress else { return errSecParam }
@@ -234,10 +244,19 @@ public final class OrbitKeychain: @unchecked Sendable {
             throw OrbitKeychainError.csprngFailed(status)
         }
         return bytes
+        #else
+        var rng = SystemRandomNumberGenerator()
+        var bytes = Data(capacity: count)
+        for _ in 0..<count {
+            bytes.append(UInt8.random(in: .min ... .max, using: &rng))
+        }
+        return bytes
+        #endif
     }
 
     // MARK: - Keychain Primitives
 
+    #if canImport(Security)
     private func baseQuery(account: String) -> [CFString: Any] {
         var query: [CFString: Any] = [
             kSecClass: kSecClassGenericPassword,
@@ -316,6 +335,19 @@ public final class OrbitKeychain: @unchecked Sendable {
             throw OrbitKeychainError.keychainStatus(status)
         }
     }
+    #else
+    private func readKeychainData(account _: String) throws -> Data? {
+        throw OrbitKeychainError.keychainStatus(errSecMissingEntitlement)
+    }
+
+    private func addKeychainDataIfAbsent(_: Data, account _: String) throws -> (data: Data, newlyAdded: Bool) {
+        throw OrbitKeychainError.keychainStatus(errSecMissingEntitlement)
+    }
+
+    private func writeKeychainData(_: Data, account _: String) throws {
+        throw OrbitKeychainError.keychainStatus(errSecMissingEntitlement)
+    }
+    #endif
 
     // MARK: - Protected File Fallback (Unsigned Sandbox / Unit Test Only)
 
@@ -364,7 +396,16 @@ public final class OrbitKeychain: @unchecked Sendable {
                 throw error
             }
             #endif
+            #if os(Linux)
+            // swift-corelibs-foundation's `replaceItemAt` requires `targetURL` to exist on Linux.
+            if fm.fileExists(atPath: targetURL.path) {
+                _ = try fm.replaceItemAt(targetURL, withItemAt: tempURL, backupItemName: nil, options: [])
+            } else {
+                try fm.moveItem(at: tempURL, to: targetURL)
+            }
+            #else
             _ = try fm.replaceItemAt(targetURL, withItemAt: tempURL, backupItemName: nil, options: [])
+            #endif
         } catch {
             try? fm.removeItem(at: tempURL)
             throw error

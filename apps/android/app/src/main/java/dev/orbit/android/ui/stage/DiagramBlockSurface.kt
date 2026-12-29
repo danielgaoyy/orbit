@@ -95,6 +95,8 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import dev.orbit.android.R
+import dev.orbit.android.ffi.OrbitDecodedOvdl
+import dev.orbit.android.ffi.OrbitFastJniBridge
 import dev.orbit.android.ui.theme.OrbitLucideIcon
 import dev.orbit.android.ui.theme.OrbitLucideIcons
 import dev.orbit.android.ui.theme.OrbitPalette
@@ -1415,6 +1417,15 @@ internal fun DiagramBlockSurface(
                 val targetHeight = (maxWidth / aspectRatio).coerceIn(130.dp, 400.dp)
                 val targetWidthPx = with(density) { maxWidth.toPx().roundToInt().coerceIn(240, 1440) }
                 val targetHeightPx = with(density) { targetHeight.toPx().roundToInt().coerceIn(135, 1080) }
+                val ovdlKey = remember(cacheKey, colors.isDark) {
+                    "$cacheKey|ovdl|${if (colors.isDark) 1 else 0}"
+                }
+                var ovdlDisplayList by remember(stateKey, kind, colors.isDark) {
+                    mutableStateOf<OrbitDecodedOvdl?>(OrbitOvdlDisplayCache.get(ovdlKey))
+                }
+                var ovdlForKey by remember(stateKey, kind, colors.isDark) {
+                    mutableStateOf(if (ovdlDisplayList != null) ovdlKey else null)
+                }
                 val bitmapKey = remember(cacheKey, targetWidthPx, targetHeightPx) {
                     OrbitDiagramBitmapCache.buildBitmapKey(cacheKey, targetWidthPx, targetHeightPx)
                 }
@@ -1426,13 +1437,41 @@ internal fun DiagramBlockSurface(
                     mutableStateOf(if (rasterBitmap != null) bitmapKey else null)
                 }
                 var isRasterizing by remember(stateKey, kind, colors.isDark) {
-                    mutableStateOf(rasterBitmap == null)
+                    mutableStateOf(ovdlDisplayList == null && rasterBitmap == null)
                 }
                 var rasterFailed by remember(bitmapKey) {
                     mutableStateOf(false)
                 }
 
-                LaunchedEffect(bitmapKey, svg, colors.isDark, fgHex, rasterRetryNonce) {
+                LaunchedEffect(bitmapKey, ovdlKey, svg, colors.isDark, fgHex, rasterRetryNonce) {
+                    if (rasterRetryNonce == 0) {
+                        OrbitOvdlDisplayCache.get(ovdlKey)?.let { hit ->
+                            ovdlDisplayList = hit
+                            ovdlForKey = ovdlKey
+                            isRasterizing = false
+                            rasterFailed = false
+                            return@LaunchedEffect
+                        }
+                    } else {
+                        ovdlDisplayList = null
+                        ovdlForKey = null
+                    }
+                    if (!isStreaming || (ovdlDisplayList == null && rasterBitmap == null)) {
+                        isRasterizing = true
+                    }
+                    rasterFailed = false
+                    // Fast path (Native v3): Off-main-thread lazy JNI load + Zero-WebView `OVDL` v1 compile.
+                    val compiledOvdl = withContext(Dispatchers.Default) {
+                        OrbitFastJniBridge.compileSvgToOvdl(svg, colors.isDark)
+                    }
+                    if (compiledOvdl != null && compiledOvdl.commands.isNotEmpty()) {
+                        OrbitOvdlDisplayCache.put(ovdlKey, compiledOvdl)
+                        ovdlDisplayList = compiledOvdl
+                        ovdlForKey = ovdlKey
+                        isRasterizing = false
+                        rasterFailed = false
+                        return@LaunchedEffect
+                    }
                     if (rasterRetryNonce == 0) {
                         OrbitDiagramBitmapCache.getMemory(bitmapKey)?.let { hit ->
                             rasterBitmap = hit
@@ -1458,13 +1497,17 @@ internal fun DiagramBlockSurface(
                         fgHex = fgHex,
                     )
                     if (bmp != null) {
+                        ovdlDisplayList = null
+                        ovdlForKey = null
                         rasterBitmap = bmp
                         rasterForKey = bitmapKey
                         isRasterizing = false
                         rasterFailed = false
-                    } else if (isStreaming && rasterBitmap != null && rasterForKey != null) {
+                    } else if (isStreaming && ((ovdlDisplayList != null && ovdlForKey != null) || (rasterBitmap != null && rasterForKey != null))) {
                         isRasterizing = false
                     } else {
+                        ovdlDisplayList = null
+                        ovdlForKey = null
                         rasterBitmap = null
                         rasterForKey = null
                         isRasterizing = false
@@ -1472,8 +1515,28 @@ internal fun DiagramBlockSurface(
                     }
                 }
 
+                val readyOvdl = ovdlDisplayList
                 val readyBitmap = rasterBitmap
                 when {
+                    readyOvdl != null -> {
+                        // Pure hardware-accelerated Android Canvas vector replay (`OVDL` v1, 0 WebViews).
+                        OrbitOvdlComposeCanvas(
+                            displayList = readyOvdl,
+                            contentDescriptionText = headerTitle,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(targetHeight)
+                                .clip(RoundedCornerShape(OrbitRadius.md))
+                                .clickable(
+                                    role = Role.Button,
+                                    onClickLabel = expandLabel,
+                                ) {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    showFullscreen = true
+                                },
+                        )
+                    }
+
                     readyBitmap != null -> {
                         // Pure native Compose Image inside LazyColumn — ZERO WebViews in Stage (`H-18`).
                         Image(

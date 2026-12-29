@@ -27,6 +27,7 @@ unwrap_used = "warn"
 
 [dependencies]
 orbit-client-core.workspace = true
+orbit-ffi-c.workspace = true
 orbit-protocol.workspace = true
 chrono.workspace = true
 serde = { workspace = true, optional = true }

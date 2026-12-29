@@ -99,10 +99,17 @@ extension OrbitMacAppDelegate: NSMenuItemValidation {
     }
 
     func applyGlobalHotkeyPreset(_ preset: OrbitGlobalHotkeyPreset) {
-        OrbitMacMainMenu.syncQuickDispatchShortcut(in: NSApp.mainMenu, preset: preset)
-        hotkeyController.register(preset: preset) { [weak self] in
+        let hasExplicitStoredPreset = UserDefaults.standard.string(forKey: "orbit.macos.globalHotkeyPreset") != nil
+        let effectivePreset = hotkeyController.registerWithInputMethodFallback(
+            preset: preset,
+            hasUserCustomizedPreset: hasExplicitStoredPreset
+        ) { [weak self] in
             self?.toggleQuickPromptPanel(nil)
         }
+        if effectivePreset != preset && !hasExplicitStoredPreset {
+            preferences.globalHotkeyPreset = effectivePreset
+        }
+        OrbitMacMainMenu.syncQuickDispatchShortcut(in: NSApp.mainMenu, preset: effectivePreset)
     }
 
     func installMenuBarHUD() {

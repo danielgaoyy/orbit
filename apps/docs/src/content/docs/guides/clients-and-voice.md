@@ -1,6 +1,6 @@
 ---
 title: Four Native Clients & Offline Voice
-description: One pure-Rust client core powering Desktop, iOS (+ Live Activity), Android, and HarmonyOS 7+, plus binary Range media streaming, detached raw PTYs, and local offline voice input.
+description: One pure-Rust client core powering macOS Native Desktop, iOS (+ Live Activity), Android, and HarmonyOS NEXT, plus binary Range media streaming, detached raw PTYs, and local offline voice input.
 ---
 
 Orbit refuses to duplicate state machines, protocol parsers, or diff engines across client codebases. **All domain logic lives once in pure Rust (`orbit-client-core` + `orbit-store`)**, while thin native interfaces focus strictly on platform ergonomics and 120 Hz rendering.
@@ -9,10 +9,10 @@ Orbit refuses to duplicate state machines, protocol parsers, or diff engines acr
 
 | Client | UI Stack | Bridge to Rust Core | Platform Highlights |
 | --- | --- | --- | --- |
-| **Desktop** (macOS / Linux / Windows) | Tauri v2 + React 19 + Tailwind v4 + Base UI + `@xterm/xterm` WebGL | In-process Tauri IPC + typed channels | 3-pane GPU layout, CodeMirror 6 + LSP + FIM, system tray, QR pairing, `en`/`zh-CN`/`ja` i18n |
-| **iOS (`16.4+`)** | Native Swift + SwiftUI | Mozilla UniFFI (`OrbitCoreFFI.xcframework`) | Full multi-host sidebar, **Live Activity / Dynamic Island** progress, native haptics & media player |
-| **Android (`API 29–36`)** | Kotlin 2.1 + Jetpack Compose Material 3 | Mozilla UniFFI JNI/JNA bindings | Edge-to-edge Material 3, multi-host sidebar, Chrome Custom Tabs link routing, instant approvals |
-| **HarmonyOS (`7.0+ / API 26`)** | Stage Model + ArkTS + ArkUI V2 | `ohos-rs` (`napi-ohos`) `liborbit_ohos.so` | Virtualized 120 Hz lists, cached native SVG diagrams, native media streaming, full Contract v2 parity |
+| **macOS Desktop (`14.0+`, Apple Silicon)** | Native AppKit + SwiftUI + `OrbitAppleKit` + Metal terminal | `OrbitDesktopCore` (`OrbitCoreFFI.xcframework`) | 120 Hz CoreText Stage, native 3-pane layout, LSP + FIM editor, menu bar tray, QR pairing, `en`/`zh-CN`/`ja` i18n |
+| **iOS (`17.0+`)** | Native Swift + SwiftUI + `OrbitAppleKit` | Mozilla UniFFI (`OrbitCoreFFI.xcframework`) | Full multi-host sidebar, **Live Activity / Dynamic Island** progress, native haptics & media player |
+| **Android (`API 29–36`)** | Kotlin 2.1 + Jetpack Compose Material 3 | Mozilla UniFFI JNI bindings | Edge-to-edge Material 3, multi-host sidebar, Chrome Custom Tabs link routing, instant approvals |
+| **HarmonyOS NEXT (`7.0+ / API 26`)** | Stage Model + ArkTS + ArkUI V2 | `ohos-rs` (`napi-ohos`) `liborbit_ohos.so` | Virtualized 120 Hz lists, cached native SVG diagrams, native media streaming, full Contract v2 parity |
 
 ## High-performance reactive dataflow
 
@@ -27,7 +27,7 @@ Orbit refuses to duplicate state machines, protocol parsers, or diff engines acr
 Orbit treats remote shell access as a first-class sibling to AI agents:
 
 - Managed by `orbit shim` via `portable-pty` and modeled in Rust Core with a VT100 screen grid and dirty-row deltas.
-- Desktop streams raw binary frames directly into `@xterm/xterm` WebGL with OSC 133 command markers, search, multi-slot tabs, and detached floating terminal windows.
+- macOS Desktop streams raw binary frames directly into its native GPU/CoreText terminal (`FfiTerminalByteStream`) with OSC 133 command markers, search, and multi-slot tabs.
 - Mobile clients render synchronized terminal buffers and quick-key bars. Because every PTY runs inside a detached `orbit shim`, restarting `orbit daemon` or switching from Wi-Fi to 5G never interrupts running builds or `tmux` sessions.
 
 ## Local Offline Voice Input

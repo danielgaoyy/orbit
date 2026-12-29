@@ -1,4 +1,6 @@
+#if canImport(CoreGraphics)
 import CoreGraphics
+#endif
 import Foundation
 
 // MARK: - Stage Live Activity Wave (Desktop `stage-activity-wave-model.ts` Parity)

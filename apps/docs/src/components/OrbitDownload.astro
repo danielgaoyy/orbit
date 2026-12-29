@@ -18,18 +18,10 @@ const allReleasesUrl = "https://github.com/danielgaoyy/orbit/releases";
 const checksumsUrl = `${releaseBase}/SHA256SUMS.txt`;
 
 const macDmg = `${releaseBase}/Orbit-macOS-AppleSilicon.dmg`;
-const winExe = `${releaseBase}/Orbit-Windows-x64-setup.exe`;
-const winArm64Msi = `${releaseBase}/Orbit-Windows-arm64.msi`;
-const winMsi = `${releaseBase}/Orbit-Windows-x64.msi`;
-const winArm64Exe = `${releaseBase}/Orbit-Windows-arm64-setup.exe`;
-const linuxDebX64 = `${releaseBase}/Orbit-Linux-x64.deb`;
-const linuxDebArm64 = `${releaseBase}/Orbit-Linux-arm64.deb`;
 
 const cliMacArm64 = `${releaseBase}/orbit-cli-macos-arm64`;
 const cliLinuxX64 = `${releaseBase}/orbit-cli-linux-x64`;
 const cliLinuxArm64 = `${releaseBase}/orbit-cli-linux-arm64`;
-const cliWinX64 = `${releaseBase}/orbit-windows-x86_64.exe`;
-const cliWinArm64 = `${releaseBase}/orbit-windows-aarch64.exe`;
 
 const iosIpa = `${releaseBase}/Orbit-iOS-sideload.ipa`;
 const harmonyHap = `${releaseBase}/Orbit-HarmonyOS.hap`;
@@ -41,28 +33,17 @@ const cliTabs = [
     label: isZh ? "macOS / Linux" : "macOS / Linux",
     cmd: "curl -fsSL https://raw.githubusercontent.com/danielgaoyy/orbit/main/deploy/install.sh | sh",
     hint: isZh
-      ? "自动识别架构（亦支持 Windows Git Bash）并校验 SHA-256，单静态二进制零 Node / Python 依赖。"
-      : "Auto-detects architecture (also works in Windows Git Bash) and verifies SHA-256. Single static binary — zero Node or Python runtime.",
-  },
-  {
-    id: "install-win",
-    prompt: "PS>",
-    label: isZh ? "Windows (PowerShell)" : "Windows (PowerShell)",
-    cmd: "irm https://raw.githubusercontent.com/danielgaoyy/orbit/main/deploy/install.ps1 | iex",
-    hint: isZh
-      ? "兼容 Windows PowerShell 5.1 与 PowerShell 7+：自动识别 x64 / ARM64、校验 SHA-256、安全替换运行中的二进制并写入用户 PATH。随后运行：orbit daemon up; orbit pair"
-      : "Works in Windows PowerShell 5.1 & PowerShell 7+: auto-detects x64 / ARM64, verifies SHA-256, safely upgrades running binaries, and updates user PATH. Next: orbit daemon up; orbit pair",
+      ? "自动识别 macOS (Apple Silicon) 与 Linux (x86_64 / aarch64) 并校验 SHA-256，单静态二进制零 Node / Python 依赖。"
+      : "Auto-detects macOS (Apple Silicon) and Linux (x86_64 / aarch64) and verifies SHA-256. Single static binary — zero Node or Python runtime.",
   },
   {
     id: "pair",
     prompt: "$",
-    promptWin: "PS>",
     label: isZh ? "启动并配对" : "Start & Pair",
     cmd: "orbit daemon up && orbit pair",
-    cmdWin: "orbit daemon up; orbit pair",
     hint: isZh
-      ? "默认仅绑定本机回环 127.0.0.1:6868，生成二维码供手机或桌面端秒连（PowerShell 5.1 请使用分号 ; 分隔命令）。"
-      : "Binds loopback 127.0.0.1:6868 by default and prints a Noise E2EE pairing QR for mobile & desktop (uses ';' on Windows PowerShell 5.1).",
+      ? "默认仅绑定本机回环 127.0.0.1:6868，生成二维码供手机或 macOS 桌面端秒连。"
+      : "Binds loopback 127.0.0.1:6868 by default and prints a Noise E2EE pairing QR for mobile & macOS desktop.",
   },
 ];
 
@@ -71,36 +52,32 @@ const copy = isZh
       badgeTag: ORBIT_VERSION,
       badgeText: "查看最新 Release Notes",
       title: "下载 Orbit",
-      subtitle: "覆盖桌面与移动端的原生客户端，以及零外部依赖的单静态 Rust 宿主二进制。",
+      subtitle: "macOS 原生桌面端、三端原生移动应用，以及面向 macOS 与 Linux 的零依赖单静态 Rust 宿主二进制。",
       dlNeutral: "下载 Orbit",
       dlMac: "下载 macOS 版 (Apple Silicon)",
-      dlWin: "下载 Windows 版 (x64)",
-      dlLinux: "下载 Linux 版 (.deb x64)",
+      dlLinux: "安装 Linux 宿主 CLI",
       dlMobile: "跳转移动端下载",
       allReleases: "查看全部版本",
       recommended: "当前设备推荐",
-      desktopTitle: "桌面端应用",
-      desktopSub: "基于 Tauri v2 与共享 Rust 引擎构建，120Hz 原生渲染，内置多主机编排、分屏终端、CodeMirror 6 与 Orbit Patrol。",
-      macNote: "macOS 13+ · Apple Silicon (arm64)",
-      macAlt: "首次启动若遇 Gatekeeper 提示，请查看 Release 说明执行 xattr 放行。",
-      winNote: "Windows 10 / 11 · x64 & ARM64",
-      winAlt: "提供用户态 NSIS (.exe)、企业静默 .msi 与 ARM64 安装包；如遇 SmartScreen 提示请先核对 SHA256SUMS.txt。",
-      linuxNote: "Debian / Ubuntu · x64 & arm64",
-      linuxAlt: "同时支持 ARM64 Debian 包与纯静态 musl CLI。",
-      cliTitle: "宿主 CLI 与 Daemon（单静态 Rust 二进制）",
+      desktopTitle: "macOS 原生桌面端 & Linux 宿主二进制",
+      desktopSub: "macOS 桌面端基于纯血 AppKit、SwiftUI 与 Metal 构建（120Hz 原生渲染）；Linux 专注零外部运行时依赖的纯静态 musl 宿主二进制。",
+      macNote: "macOS 14+ · Apple Silicon (arm64) · Native AppKit / Metal",
+      macAlt: "内置 orbit CLI sidecar；首次启动若遇 Gatekeeper 提示，请查看 Release 说明执行 xattr 放行。",
+      linuxNote: "Linux · x86_64 & aarch64 · 纯静态 musl CLI",
+      linuxAlt: "零 glibc / Node.js / Python 运行时依赖，适配任何发行版、构建机与云端裸金属 GPU 节点。",
+      cliTitle: "宿主 CLI 与 Daemon（macOS & Linux 单静态二进制）",
       cliSub: "在任何 Mac Studio、Linux 构建机或裸 GPU 服务器上一条命令即可就绪，内聚 daemon、setsid shim、blind relay 与 doctor。",
       copyIdle: "复制",
       copyDone: "已复制",
       copyFallback: "按 ⌘C 复制",
-      copyFallbackWin: "按 Ctrl+C 复制",
       directBins: "直接下载静态二进制：",
       mobileTitle: "原生移动端客户端",
-      mobileSub: "一套纯 Rust ViewModel 驱动全端，支持灵动岛、折叠屏自适应、离线语音与 Noise E2EE 直连 / 盲中继。",
+      mobileSub: "一套纯 Rust 内核驱动全端，支持灵动岛、折叠屏自适应、离线语音与 Noise E2EE 直连 / 盲中继。",
       iosDesc: "SwiftUI 原生 · 灵动岛 Live Activity · APNs 推送 · Keychain 硬件主密钥。",
       iosCta: "下载 iOS IPA",
       androidDesc: "Jetpack Compose · 折叠屏双栏自适应 · FCM · Android Keystore 加密。",
       androidCta: "前往 Releases 获取 APK",
-      harmonyDesc: "ArkTS V2 · 折叠屏悬停态 · HUKS 硬件主密钥 · 完整原生 N-API 绑定。",
+      harmonyDesc: "HarmonyOS NEXT · ArkUI V2 · 折叠屏悬停态 · HUKS 硬件主密钥 · 原生 N-API 绑定。",
       harmonyCta: "下载 HarmonyOS HAP",
       verifyTitle: "校验与快速上手",
       verifySha: "下载 SHA256SUMS.txt 校验文件",
@@ -111,36 +88,32 @@ const copy = isZh
       badgeTag: ORBIT_VERSION,
       badgeText: "View latest release notes",
       title: "Download Orbit",
-      subtitle: "Native apps for every screen, plus one zero-dependency static Rust binary for your hosts.",
+      subtitle: "Native macOS desktop and mobile apps, plus one zero-dependency static Rust binary for macOS & Linux hosts.",
       dlNeutral: "Download Orbit",
       dlMac: "Download for macOS (Apple Silicon)",
-      dlWin: "Download for Windows (x64)",
-      dlLinux: "Download for Linux (.deb x64)",
+      dlLinux: "Install Linux Host CLI",
       dlMobile: "Jump to Mobile Clients",
       allReleases: "All Releases on GitHub",
       recommended: "Recommended",
-      desktopTitle: "Desktop Apps",
-      desktopSub: "Built with Tauri v2 and the shared Rust core. 120Hz native chrome with fleet orchestration, split PTY, CodeMirror 6, and Orbit Patrol.",
-      macNote: "macOS 13+ · Apple Silicon (arm64)",
-      macAlt: "First launch ad-hoc note & xattr command included in release notes.",
-      winNote: "Windows 10 / 11 · x64 & ARM64",
-      winAlt: "Includes per-user NSIS (.exe), enterprise .msi, and ARM64 builds; verify SHA256SUMS.txt if SmartScreen prompts.",
-      linuxNote: "Debian / Ubuntu · x64 & arm64",
-      linuxAlt: "Native .deb packages plus zero-glibc musl static CLI for any distro.",
-      cliTitle: "Host CLI & Daemon (Single Static Binary)",
+      desktopTitle: "macOS Native Desktop & Linux Static Host CLI",
+      desktopSub: "macOS Desktop is built with native AppKit, SwiftUI, and Metal for 120Hz responsiveness; Linux ships as a zero-dependency static musl host binary.",
+      macNote: "macOS 14+ · Apple Silicon (arm64) · Native AppKit / Metal",
+      macAlt: "Bundles the orbit CLI sidecar; first-launch ad-hoc note & xattr command included in release notes.",
+      linuxNote: "Linux · x86_64 & aarch64 · Zero-glibc Static musl CLI",
+      linuxAlt: "Zero Node.js, Python, or libc runtime dependencies — drops cleanly onto any distro, CI runner, or GPU server.",
+      cliTitle: "Host CLI & Daemon (macOS & Linux Static Binary)",
       cliSub: "Ready on any Mac Studio, Linux build server, or bare GPU box in one command — bundles daemon, setsid shim, blind relay, and doctor.",
       copyIdle: "Copy",
       copyDone: "Copied",
       copyFallback: "Press ⌘C",
-      copyFallbackWin: "Press Ctrl+C",
       directBins: "Direct static binaries:",
       mobileTitle: "Native Mobile Clients",
-      mobileSub: "One pure-Rust ViewModel powers every surface — Dynamic Island, foldables, offline Whisper voice, and Noise E2EE failover.",
+      mobileSub: "One pure-Rust core powers every surface — Dynamic Island, foldables, offline Whisper voice, and Noise E2EE failover.",
       iosDesc: "Native SwiftUI · Dynamic Island Live Activity · APNs push · Keychain master key.",
       iosCta: "Download iOS IPA",
       androidDesc: "Jetpack Compose · Foldable split-screen · FCM push · Android Keystore.",
       androidCta: "Get APK on Releases",
-      harmonyDesc: "Native ArkTS V2 · Foldable posture support · HUKS master key · native N-API core.",
+      harmonyDesc: "HarmonyOS NEXT · Native ArkUI V2 · Foldable posture · HUKS master key · N-API core.",
       harmonyCta: "Download HarmonyOS HAP",
       verifyTitle: "Verify & Get Started",
       verifySha: "Download SHA256SUMS.txt",
@@ -171,11 +144,9 @@ const copy = isZh
             href="#desktop-downloads"
             data-os-download
             data-href-mac={macDmg}
-            data-href-win={winExe}
-            data-href-linux={linuxDebX64}
+            data-href-linux="#cli-downloads"
             data-href-mobile="#mobile-downloads"
             data-label-mac={copy.dlMac}
-            data-label-win={copy.dlWin}
             data-label-linux={copy.dlLinux}
             data-label-mobile={copy.dlMobile}
           >
@@ -203,7 +174,7 @@ const copy = isZh
     </div>
   </section>
 
-  <!-- 1. DESKTOP APPS (macOS / Windows / Linux) -->
+  <!-- 1. DESKTOP APP (macOS Native) & LINUX STATIC CLI -->
   <section class="orbit-section orbit-dl-section" id="desktop-downloads">
     <div class="orbit-wrap">
       <div class="orbit-dl-head">
@@ -211,14 +182,14 @@ const copy = isZh
         <p class="orbit-dl-sub">{copy.desktopSub}</p>
       </div>
 
-      <div class="orbit-dl-grid-3">
+      <div class="orbit-dl-grid-2">
         <article class="orbit-dl-card" data-os-card="mac">
           <div class="orbit-dl-card-top">
             <div class="orbit-dl-os-title">
               <svg class="orbit-dl-os-ico" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
                 <path d="M13.6 10.6c0-1.9 1.6-2.9 1.7-3-.9-1.4-2.4-1.6-2.9-1.6-1.2-.1-2.4.7-3 .7-.6 0-1.6-.7-2.6-.7-1.3 0-2.6.8-3.3 2-1.4 2.4-.4 6 1 8 .7 1 1.5 2.1 2.5 2 1 0 1.4-.6 2.6-.6 1.2 0 1.5.6 2.6.6 1.1 0 1.8-1 2.4-2 .8-1.1 1.1-2.2 1.1-2.3 0 0-2.1-.8-2.1-3.1ZM11.7 4.7c.6-.7 1-1.6.9-2.6-.8 0-1.8.6-2.4 1.3-.5.6-1 1.6-.8 2.5.9.1 1.8-.5 2.3-1.2Z" />
               </svg>
-              <h3>macOS</h3>
+              <h3>macOS Desktop</h3>
             </div>
             <span class="orbit-dl-rec" data-os-badge hidden>{copy.recommended}</span>
           </div>
@@ -235,37 +206,6 @@ const copy = isZh
           <p class="orbit-dl-footnote">{copy.macAlt}</p>
         </article>
 
-        <article class="orbit-dl-card" data-os-card="win">
-          <div class="orbit-dl-card-top">
-            <div class="orbit-dl-os-title">
-              <svg class="orbit-dl-os-ico" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
-                <path d="M2.5 4.3 9.2 3.4v6.2H2.5V4.3Zm7.6-1 7.4-1v7.3h-7.4V3.3ZM2.5 10.5h6.7v6.2l-6.7-.9v-5.3Zm7.6 0h7.4v7.2l-7.4-1v-6.2Z" />
-              </svg>
-              <h3>Windows</h3>
-            </div>
-            <span class="orbit-dl-rec" data-os-badge hidden>{copy.recommended}</span>
-          </div>
-          <p class="orbit-dl-spec">{copy.winNote}</p>
-          <div class="orbit-dl-card-actions">
-            <a class="orbit-btn orbit-btn-secondary orbit-btn-sm" href={winExe}>
-              <span>Setup Installer x64 (.exe)</span>
-            </a>
-            <a class="orbit-dl-link" href={winArm64Exe}>
-              <span>ARM64 (.exe)</span>
-              <span aria-hidden="true">↓</span>
-            </a>
-            <a class="orbit-dl-link" href={winMsi}>
-              <span>Enterprise x64 (.msi)</span>
-              <span aria-hidden="true">↓</span>
-            </a>
-            <a class="orbit-dl-link" href={winArm64Msi}>
-              <span>Enterprise ARM64 (.msi)</span>
-              <span aria-hidden="true">↓</span>
-            </a>
-          </div>
-          <p class="orbit-dl-footnote">{copy.winAlt}</p>
-        </article>
-
         <article class="orbit-dl-card" data-os-card="linux">
           <div class="orbit-dl-card-top">
             <div class="orbit-dl-os-title">
@@ -273,17 +213,17 @@ const copy = isZh
                 <rect x="2.8" y="3.5" width="14.4" height="13" rx="2.4" stroke="currentColor" stroke-width="1.5" />
                 <path d="M6.2 8.2 8.8 10.4 6.2 12.6M10.4 12.6h3.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
               </svg>
-              <h3>Linux</h3>
+              <h3>Linux Host CLI</h3>
             </div>
             <span class="orbit-dl-rec" data-os-badge hidden>{copy.recommended}</span>
           </div>
           <p class="orbit-dl-spec">{copy.linuxNote}</p>
           <div class="orbit-dl-card-actions">
-            <a class="orbit-btn orbit-btn-secondary orbit-btn-sm" href={linuxDebX64}>
-              <span>Ubuntu / Debian x64 (.deb)</span>
+            <a class="orbit-btn orbit-btn-secondary orbit-btn-sm" href={cliLinuxX64}>
+              <span>orbit-cli-linux-x64 (static musl)</span>
             </a>
-            <a class="orbit-dl-link" href={linuxDebArm64}>
-              <span>ARM64 (.deb)</span>
+            <a class="orbit-dl-link" href={cliLinuxArm64}>
+              <span>orbit-cli-linux-arm64 (static musl)</span>
               <span aria-hidden="true">↓</span>
             </a>
           </div>
@@ -310,9 +250,7 @@ const copy = isZh
                 class="orbit-seg-btn"
                 data-cli-tab={t.id}
                 data-cli-cmd={t.cmd}
-                data-cli-cmd-win={t.cmdWin ?? ""}
                 data-cli-prompt={t.prompt}
-                data-cli-prompt-win={t.promptWin ?? t.prompt}
                 data-cli-hint={t.hint}
                 aria-pressed={idx === 0 ? "true" : "false"}
               >
@@ -333,7 +271,6 @@ const copy = isZh
             data-label-idle={copy.copyIdle}
             data-label-done={copy.copyDone}
             data-label-fallback={copy.copyFallback}
-            data-label-fallback-win={copy.copyFallbackWin}
           >
             {copy.copyIdle}
           </button>
@@ -346,14 +283,12 @@ const copy = isZh
           <a href={cliLinuxX64}>linux-x64 (musl)</a>
           <a href={cliLinuxArm64}>linux-arm64 (musl)</a>
           <a href={cliMacArm64}>macos-arm64</a>
-          <a href={cliWinX64}>windows-x64.exe</a>
-          <a href={cliWinArm64}>windows-arm64.exe</a>
         </div>
       </div>
     </div>
   </section>
 
-  <!-- 3. MOBILE & ZERO-KNOWLEDGE WEB CLIENTS -->
+  <!-- 3. NATIVE MOBILE CLIENTS -->
   <section class="orbit-section orbit-dl-section" id="mobile-downloads">
     <div class="orbit-wrap">
       <div class="orbit-dl-head">
@@ -361,7 +296,7 @@ const copy = isZh
         <p class="orbit-dl-sub">{copy.mobileSub}</p>
       </div>
 
-      <div class="orbit-dl-grid-4">
+      <div class="orbit-dl-grid-3">
         <article class="orbit-dl-mini-card">
           <div class="orbit-dl-mini-tag">SwiftUI · Live Activity</div>
           <h3>iOS</h3>
@@ -383,8 +318,8 @@ const copy = isZh
         </article>
 
         <article class="orbit-dl-mini-card">
-          <div class="orbit-dl-mini-tag">ArkTS V2 · Foldables</div>
-          <h3>HarmonyOS 7+ (API 26)</h3>
+          <div class="orbit-dl-mini-tag">ArkUI V2 · Foldables</div>
+          <h3>HarmonyOS NEXT (API 26)</h3>
           <p>{copy.harmonyDesc}</p>
           <a class="orbit-dl-link" href={harmonyHap}>
             <span>{copy.harmonyCta}</span>
@@ -426,7 +361,7 @@ const copy = isZh
     const platform = detectClientPlatform();
     hydrateOsDownloadButtons(root, platform);
 
-    const desktopOs = platform === "mobile" ? "" : platform;
+    const desktopOs = platform === "mac" || platform === "linux" ? platform : "";
     root.querySelectorAll<HTMLElement>("[data-os-card]").forEach((card) => {
       const match = Boolean(desktopOs && card.dataset.osCard === desktopOs);
       card.classList.toggle("is-recommended", match);
@@ -446,16 +381,11 @@ const copy = isZh
       const promptEl = cliRoot.querySelector<HTMLElement>("[data-cli-prompt-out]");
       const hintEl = cliRoot.querySelector<HTMLElement>("[data-cli-hint-out]");
       const copyBtn = cliRoot.querySelector<HTMLButtonElement>("[data-dl-copy]");
-      const isWin = platform === "win";
-
-      if (isWin && copyBtn?.dataset.labelFallbackWin) {
-        copyBtn.dataset.labelFallback = copyBtn.dataset.labelFallbackWin;
-      }
 
       const activateTab = (tab: HTMLButtonElement) => {
         tabs.forEach((t) => t.setAttribute("aria-pressed", t === tab ? "true" : "false"));
-        const cmd = (isWin && tab.dataset.cliCmdWin) ? tab.dataset.cliCmdWin : tab.dataset.cliCmd;
-        const prompt = (isWin && tab.dataset.cliPromptWin) ? tab.dataset.cliPromptWin : (tab.dataset.cliPrompt || "$");
+        const cmd = tab.dataset.cliCmd;
+        const prompt = tab.dataset.cliPrompt || "$";
         if (codeEl && cmd) codeEl.textContent = cmd;
         if (promptEl) promptEl.textContent = prompt;
         if (hintEl && tab.dataset.cliHint) hintEl.textContent = tab.dataset.cliHint;
@@ -464,11 +394,6 @@ const copy = isZh
       tabs.forEach((tab) => {
         tab.addEventListener("click", () => activateTab(tab));
       });
-
-      // Auto-select the platform-native CLI install tab from navigator.userAgent / platform.
-      const preferredTabId = isWin ? "install-win" : "install-unix";
-      const preferredTab = cliRoot.querySelector<HTMLButtonElement>(`[data-cli-tab="${preferredTabId}"]`);
-      if (preferredTab) activateTab(preferredTab);
 
       const flashLabel = (btn: HTMLButtonElement, text: string) => {
         btn.textContent = text;

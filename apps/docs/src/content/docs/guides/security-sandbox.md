@@ -36,7 +36,6 @@ Configure `sandbox_policy` in `$ORBIT_HOME/config.json` (or from **Settings → 
 - **Platform enforcement**:
   - **macOS**: Native Seatbelt (`sandbox-exec`) kernel profiles.
   - **Linux**: `bubblewrap` (`bwrap`) user and network namespaces with isolated loopback forwarding.
-  - **Windows**: Strips credential environment variables and binds workspace-local temp directories (cooperative filesystem/network policy).
 - Run `orbit doctor` on any host to inspect the active sandbox backend and kernel enforcement status.
 
 ### Default-on `/btw` side-session sandbox

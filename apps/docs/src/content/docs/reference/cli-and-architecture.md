@@ -12,7 +12,7 @@ All commands live inside the single static `orbit` binary (`crates/orbit-cli`).
 | Command | Purpose |
 | --- | --- |
 | `orbit doctor [--bundle PATH]` | Inspect host identity keys, kernel sandbox enforcement, relay status, and detected AI CLIs; `--bundle` exports a redacted diagnostic JSON bundle (even on a stopped host). |
-| `orbit daemon up \| status \| restart \| down` | Manage the host-local persistent daemon (`127.0.0.1:6868` by default; supports `--service` for Windows SCM). |
+| `orbit daemon up \| status \| restart \| down` | Manage the host-local persistent daemon (`127.0.0.1:6868` by default, supervised via `launchd` on macOS or `systemd --user` on Linux). |
 | `orbit relay up \| tunnel \| allow \| status \| down` | Run a self-hosted `< 6 MB` zero-knowledge Relay (public TCP via `up` or zero-inbound-port Cloudflare Tunnel via `tunnel`). |
 | `orbit use-relay [HOST:PORT \| SSH_ALIAS]` | Attach to a relay, auto-provision over `~/.ssh/config`, or `--clear` to revert to direct LAN/Tailscale. |
 | `orbit pair [--rotate-secret]` | Print a multi-host `orbit://pair/...` URI and terminal QR code; `--rotate-secret` rotates credentials and disconnects active E2EE sessions. |
@@ -62,7 +62,8 @@ orbit/
 │   ├── orbit-ffi-ohos/        # ohos-rs N-API bindings (HarmonyOS 7+)
 │   └── orbit-cli/             # Single static multi-role binary
 └── apps/
-    ├── desktop/               # Tauri v2, React 19, CodeMirror 6, xterm
+    ├── apple/                 # Shared OrbitAppleKit SwiftPM package
+    ├── macos/                 # Native macOS 14+ AppKit + SwiftUI + Metal desktop app
     ├── ios/                   # Swift + SwiftUI + Live Activity
     ├── android/               # Kotlin 2.1 + Jetpack Compose Material 3
     ├── harmony/               # Stage Model + ArkTS + ArkUI V2

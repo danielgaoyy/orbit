@@ -1,6 +1,6 @@
 ---
 title: 四端原生客户端与离线语音
-description: 一套纯 Rust 内核驱动 Desktop、iOS（含灵动岛）、Android 与 HarmonyOS 7+，支持二进制 Range 流式媒体、不死 PTY 终端与本地离线语音输入。
+description: 一套纯 Rust 内核驱动 macOS 原生桌面端、iOS（含灵动岛）、Android 与 HarmonyOS NEXT，支持二进制 Range 流式媒体、不死 PTY 终端与本地离线语音输入。
 ---
 
 Orbit 拒绝在各端客户端里重复维护状态机、协议解析和 Diff 引擎。**所有领域逻辑唯一收敛于纯 Rust（`orbit-client-core` + `orbit-store`）**，薄原生界面专注于平台交互质感与 120 Hz 丝滑渲染。
@@ -9,10 +9,10 @@ Orbit 拒绝在各端客户端里重复维护状态机、协议解析和 Diff �
 
 | 客户端 | 界面技术栈 | 与 Rust 内核桥接方式 | 平台亮点 |
 | --- | --- | --- | --- |
-| **Desktop**（macOS / Linux / Windows） | Tauri v2 + React 19 + Tailwind v4 + Base UI + `@xterm/xterm` WebGL | 进程内 Tauri IPC + 强类型 Channel 流 | GPU 三栏布局、CodeMirror 6 + LSP + FIM、系统托盘、二维码配对、`en`/`zh-CN`/`ja` 三语 |
-| **iOS（`16.4+`）** | 原生 Swift + SwiftUI | Mozilla UniFFI（`OrbitCoreFFI.xcframework`） | 全机群多主机侧栏、**Live Activity 灵动岛**实时进度、原生触觉与音视频预览 |
-| **Android（`API 29–36`）** | Kotlin 2.1 + Jetpack Compose Material 3 | Mozilla UniFFI JNI/JNA 强类型绑定 | Material 3 沉浸式布局、全机群侧栏、Chrome Custom Tabs 外部链接路由与即时审批通知 |
-| **HarmonyOS（`7.0+ / API 26`）** | Stage 模型 + ArkTS + ArkUI V2 | `ohos-rs`（`napi-ohos`）`liborbit_ohos.so` | 120 Hz 虚拟化列表、原生缓存 SVG 图表、原生流式媒体与完整 Contract v2 对齐 |
+| **macOS Desktop（`14.0+`，Apple Silicon）** | 原生 AppKit + SwiftUI + `OrbitAppleKit` + Metal 终端 | `OrbitDesktopCore`（`OrbitCoreFFI.xcframework`） | 120 Hz CoreText Stage、原生三栏布局、LSP + FIM 编辑器、菜单栏托盘、二维码配对、`en`/`zh-CN`/`ja` 三语 |
+| **iOS（`17.0+`）** | 原生 Swift + SwiftUI + `OrbitAppleKit` | Mozilla UniFFI（`OrbitCoreFFI.xcframework`） | 全机群多主机侧栏、**Live Activity 灵动岛**实时进度、原生触觉与音视频预览 |
+| **Android（`API 29–36`）** | Kotlin 2.1 + Jetpack Compose Material 3 | Mozilla UniFFI JNI 强类型绑定 | Material 3 沉浸式布局、全机群侧栏、Chrome Custom Tabs 外部链接路由与即时审批通知 |
+| **HarmonyOS NEXT（`7.0+ / API 26`）** | Stage 模型 + ArkTS + ArkUI V2 | `ohos-rs`（`napi-ohos`）`liborbit_ohos.so` | 120 Hz 虚拟化列表、原生缓存 SVG 图表、原生流式媒体与完整 Contract v2 对齐 |
 
 ## 高性能响应式数据流
 
@@ -27,7 +27,7 @@ Orbit 拒绝在各端客户端里重复维护状态机、协议解析和 Diff �
 Orbit 将远程交互式 Shell 与 AI 代理置于同等地位：
 
 - 由 `orbit shim` 通过 `portable-pty` 托管，并在 Rust 内核以 VT100 屏幕网格与脏行增量建模。
-- 桌面端将原始二进制帧直通 `@xterm/xterm` WebGL，支持 OSC 133 命令锚点、搜索、多槽位标签页与独立悬浮终端窗。
+- macOS 原生桌面端将原始二进制帧直通原生 GPU / CoreText 终端（`FfiTerminalByteStream`），支持 OSC 133 命令锚点、搜索与多槽位标签页。
 - 移动端提供清晰的同步终端缓冲区与快捷按键栏。由于所有 PTY 运行于独立 `orbit shim`，重启 `orbit daemon` 或手机从 Wi-Fi 切换至 5G 均不会打断正在跑的构建或 `tmux` 会话。
 
 ## 本地离线语音输入

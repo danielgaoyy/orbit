@@ -9,7 +9,7 @@ In addition to [`../AGENTS.md`](../AGENTS.md) and [`docs/architecture/client-bri
 2. **Never Commit Local Signing Paths**:
    - DevEco Studio writes machine-local signing paths into `build-profile.json5`. Always inspect `git diff` before committing; CI strips signing configs via `scripts/strip-signing.py` per [`docs/engineering/release-signing.md`](../../docs/engineering/release-signing.md).
 3. **No `<Web>` Inside Virtualized Lists**:
-   - Never embed ArkWeb `<Web>` inside `List` / `Repeat` / Stage conversation rows or sidebar rows. Render diagrams via cached native `Image` (`OrbitDiagramSvgCache`), and mount the single lazy `OrbitWebviewHost` (`javaScriptAccess(false)`) only inside the full-screen Lightbox (`OrbitModalContentRouter`).
+   - Never embed ArkWeb `<Web>` inside `List` / `Repeat` / Stage conversation rows or sidebar rows. Render Mermaid/Graphviz/SVG diagrams and 2D TeX/LaTeX Math blocks directly via zero-JSON binary `OVDL` v1 vector display lists (`compileDiagramOvdlBinary` / `compileMathOvdlBinary` -> native `CanvasRenderingContext2D` in `OrbitOvdlCanvasView.ets`, with `OrbitDiagramSvgCache` retained only as fallback), and mount the single lazy `OrbitWebviewHost` (`javaScriptAccess(false)`) only inside the full-screen Lightbox (`OrbitModalContentRouter`).
    - Route external web links through `OrbitExternalLinkLogic` + `openExternalLinkSmart` (AppLinking probe first, fallback to dedicated `OrbitExternalBrowserOverlay` with persisted cookies, isolated from `modalRoute` and `OrbitWebviewHost`).
    - Render inline images/video/audio with native ArkUI `Image` / `Video` streaming from loopback HTTP Range URLs (`resolveMediaUrlJson`), never `<Web>`.
 4. **HarmonyOS Store & Modal Isolation**:

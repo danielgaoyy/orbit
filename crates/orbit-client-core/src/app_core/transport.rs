@@ -587,6 +587,38 @@ impl OrbitAppCore {
         let race_peer_bridge = has_direct_bridge || !target_has_relay;
 
         let connect_fut = async {
+            // Localhost binary IPC fast-path (RFC §3.1): prefer 1-RTT `pairing_secret` HMAC
+            // authenticated Unix Domain Socket with zero Zstd and zero JSON timeline streaming,
+            // falling back cleanly to loopback WS only if the local daemon predates v3 IPC.
+            if is_local_host
+                && !matches!(
+                    profile.route_mode,
+                    HostRouteMode::SshTunnel | HostRouteMode::RelayOnly
+                )
+                && let Some(orbit_dir) = self.effective_local_orbit_home()
+                && orbit_os_ipc::local_ipc_endpoint_candidate_exists(&orbit_dir)
+            {
+                on_phase(HostConnectionState::ConnectingDirect);
+                match crate::native::connect_local_ipc_verified(
+                    host_id,
+                    &orbit_dir,
+                    &profile.pairing_secret,
+                    Some(&active_mesh),
+                    Some(Arc::clone(&self.app_in_background)),
+                )
+                .await
+                {
+                    Ok(handle) => return Ok(handle),
+                    Err(err) if err.is_auth_error() => return Err(err),
+                    Err(err) => {
+                        tracing::debug!(
+                            host_id = %host_id,
+                            error = %err,
+                            "local OS IPC dial unavailable; falling back to loopback WebSocket"
+                        );
+                    }
+                }
+            }
             if !is_local_host
                 && profile.route_mode != HostRouteMode::DirectOnly
                 && has_online_bridge
@@ -1368,7 +1400,7 @@ impl OrbitAppCore {
             let owned_id = host_id.to_string();
             self.runtime.spawn(async move {
                 let mut refreshed_disk = false;
-                if let Some(orbit_dir) = crate::desktop_ops::resolve_orbit_home_dir() {
+                if let Some(orbit_dir) = heal_core.effective_local_orbit_home() {
                     let fresh_port = read_local_daemon_port(&orbit_dir);
                     let fresh_secret = read_local_daemon_pairing_secret_in(&orbit_dir);
                     let mut maybe_stored = None;
@@ -1414,7 +1446,7 @@ impl OrbitAppCore {
                         .await
                         .is_ok()
                 {
-                    if let Some(orbit_dir) = crate::desktop_ops::resolve_orbit_home_dir() {
+                    if let Some(orbit_dir) = heal_core.effective_local_orbit_home() {
                         let fresh_port = read_local_daemon_port(&orbit_dir);
                         let fresh_secret = read_local_daemon_pairing_secret_in(&orbit_dir);
                         let mut maybe_stored = None;

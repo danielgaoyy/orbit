@@ -23,6 +23,8 @@ SKIP_BINDGEN=0
 OUT_XCFRAMEWORK="$REPO_ROOT/apps/apple/Frameworks/OrbitCoreFFI.xcframework"
 OUT_SWIFT_DIR="$REPO_ROOT/apps/apple/Packages/OrbitAppleKit/Sources/OrbitCoreFFI"
 OUT_C_DIR="$REPO_ROOT/apps/apple/Packages/OrbitAppleKit/Sources/orbit_ffi_uniffiFFI/include"
+OUT_ENGINE_C_DIR="$REPO_ROOT/apps/apple/Packages/OrbitAppleKit/Sources/OrbitEngineCFFI/include"
+GHOSTTY_XCFRAMEWORK="$REPO_ROOT/apps/apple/Frameworks/GhosttyKit.xcframework"
 IOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-17.0}"
 MACOS_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
 
@@ -156,17 +158,71 @@ else
   echo "Skipping uniffi-bindgen (--skip-bindgen); reusing checked-in Swift/C bindings."
 fi
 
+# Keep Direct C-ABI header synchronized in OrbitAppleKit/Sources/OrbitEngineCFFI/include/.
+mkdir -p "$OUT_ENGINE_C_DIR"
+cp "$REPO_ROOT/crates/orbit-ffi-c/include/orbit_engine.h" "$OUT_ENGINE_C_DIR/orbit_engine.h"
+
 XCFRAMEWORK_ARGS=()
+EXPORT_LIST_TMP="$(mktemp)"
+cat > "$EXPORT_LIST_TMP" <<'EOF'
+_orbit_*
+_uniffi_orbit_ffi_uniffi_*
+_ffi_orbit_ffi_uniffi_*
+EOF
 for target in "${TARGETS[@]}"; do
+  lib_path="$TARGET_BASE/$target/$PROFILE_DIR/liborbit_ffi_uniffi.a"
+  # Localize internal third-party C symbols (`_sqlite3_*`, `_ZSTD_*`, etc.) inside the static
+  # archive on Darwin so linking alongside `GhosttyKit.xcframework` or system dylibs never collides.
+  if command -v xcrun >/dev/null 2>&1 && xcrun --find nmedit >/dev/null 2>&1; then
+    xcrun nmedit -s "$EXPORT_LIST_TMP" "$lib_path" 2>/dev/null || true
+  fi
+  # Verify Direct C-ABI entrypoints from `orbit-ffi-c` are linked into the unified static archive.
+  if command -v nm >/dev/null 2>&1; then
+    for req_sym in _orbit_abi_version _orbit_channel_drain_pages _orbit_channel_push_raw_record _orbit_syntax_compile_svg_ovdl _orbit_syntax_compile_math_ovdl; do
+      if ! nm -gU "$lib_path" 2>/dev/null | grep -q "$req_sym"; then
+        rm -f "$EXPORT_LIST_TMP"
+        echo "error: Direct C-ABI symbol $req_sym missing from $lib_path" >&2
+        exit 1
+      fi
+    done
+  fi
   XCFRAMEWORK_ARGS+=(
-    -library "$TARGET_BASE/$target/$PROFILE_DIR/liborbit_ffi_uniffi.a"
+    -library "$lib_path"
   )
 done
+rm -f "$EXPORT_LIST_TMP"
 
 rm -rf "$OUT_XCFRAMEWORK"
 mkdir -p "$(dirname "$OUT_XCFRAMEWORK")"
 xcodebuild -create-xcframework \
   "${XCFRAMEWORK_ARGS[@]}" \
   -output "$OUT_XCFRAMEWORK"
+
+# RFC §4.1 / §5.3: Run automatic strong global symbol-collision audit when GhosttyKit.xcframework is present.
+if [ -d "$GHOSTTY_XCFRAMEWORK" ] && command -v nm >/dev/null 2>&1; then
+  GHOSTTY_LIB="$(find "$GHOSTTY_XCFRAMEWORK" -path '*macos*' -name '*.a' | head -n 1 || true)"
+  ORBIT_MAC_LIB="$(find "$OUT_XCFRAMEWORK" -path '*macos*' -name '*.a' | head -n 1 || true)"
+  if [ -n "$GHOSTTY_LIB" ] && [ -f "$GHOSTTY_LIB" ] && [ -n "$ORBIT_MAC_LIB" ] && [ -f "$ORBIT_MAC_LIB" ]; then
+    TMP_G="$(mktemp)"
+    TMP_O="$(mktemp)"
+    extract_strong_defined_globals() {
+      nm -gUm "$1" 2>/dev/null \
+        | grep -v 'weak external' \
+        | awk '{print $NF}' \
+        | grep -Ev '^___(u?(div|mod|mul)|extend|trunc|fix|float)' \
+        | sort -u
+    }
+    extract_strong_defined_globals "$GHOSTTY_LIB" > "$TMP_G"
+    extract_strong_defined_globals "$ORBIT_MAC_LIB" > "$TMP_O"
+    COLLISIONS="$(comm -12 "$TMP_G" "$TMP_O" || true)"
+    rm -f "$TMP_G" "$TMP_O"
+    if [ -n "$COLLISIONS" ]; then
+      echo "error: colliding strong global C symbols between GhosttyKit and OrbitCoreFFI:" >&2
+      printf '%s\n' "$COLLISIONS" | head -n 40 >&2
+      exit 1
+    fi
+    echo "Verified zero strong global symbol collisions between OrbitCoreFFI.xcframework and GhosttyKit.xcframework."
+  fi
+fi
 
 echo "Built $OUT_XCFRAMEWORK (platform=$PLATFORM, ios=$IOS_DEPLOYMENT_TARGET+, macos=$MACOS_DEPLOYMENT_TARGET+, profile=$CARGO_PROFILE, features=desktop-ffi)"

@@ -179,7 +179,7 @@ pub struct WarmSideLaunchConfig {
     /// Whether this side session belongs to an existing conversation vs a draft new session.
     pub has_parent_agent: bool,
     /// Extra provider account-slot environment variables (e.g. `CODEX_HOME`, `CLAUDE_CONFIG_DIR`,
-    /// `PI_CODING_AGENT_DIR`, `HOME`/`USERPROFILE`, `AGY_CLI_FORCE_FILE_TOKEN_STORAGE`) inherited
+    /// `PI_CODING_AGENT_DIR`, `HOME`, `AGY_CLI_FORCE_FILE_TOKEN_STORAGE`) inherited
     /// from the parent conversation's active account slot (`W-P1-29`).
     pub env: HashMap<String, String>,
     /// Deterministic read-only gate evaluated for every tool / permission callback.

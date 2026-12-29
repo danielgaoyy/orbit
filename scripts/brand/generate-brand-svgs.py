@@ -39,7 +39,7 @@ DEFS = '''    <linearGradient id="orbit-bg" x1="0" y1="100" x2="0" y2="924" grad
     <filter id="orbit-soft" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="24"/></filter>'''
 
 mac = f'''<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
-  <!-- Orbit app icon (macOS / Windows / Linux): 824px squircle on a 1024 canvas per Apple's icon grid. -->
+  <!-- Orbit app icon (macOS Desktop & Android squircle): 824px squircle on a 1024 canvas per Apple's icon grid. -->
   <defs>
 {DEFS}
     <linearGradient id="orbit-rim" x1="0" y1="100" x2="0" y2="924" gradientUnits="userSpaceOnUse">

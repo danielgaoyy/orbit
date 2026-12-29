@@ -348,6 +348,34 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     std::hint::black_box(diff) == 0
 }
 
+/// Pure-Rust RFC 2104 `HMAC-SHA256` with automatic key-pad zeroization (`Zeroizing<[u8; 64]>`).
+pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    let mut key_block = Zeroizing::new([0u8; 64]);
+    if key.len() > 64 {
+        let hashed = Sha256::digest(key);
+        key_block[..32].copy_from_slice(&hashed);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut ipad = Zeroizing::new([0x36u8; 64]);
+    let mut opad = Zeroizing::new([0x5cu8; 64]);
+    for i in 0..64 {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(*ipad);
+    inner.update(message);
+    let inner_digest = Zeroizing::new(<[u8; 32]>::from(inner.finalize()));
+
+    let mut outer = Sha256::new();
+    outer.update(*opad);
+    outer.update(*inner_digest);
+    outer.finalize().into()
+}
+
 /// Pairing payload encoded into QR codes for instant mobile onboarding across multiple hosts.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PairingOffer {
@@ -1517,5 +1545,35 @@ mod tests {
         let last_idx = tampered.len() - 1;
         tampered[last_idx] ^= 0x55;
         assert!(daemon_ch.open_record(&tampered).is_err());
+    }
+
+    #[test]
+    fn hmac_sha256_matches_rfc4231_vectors_including_long_keys() {
+        let to_hex = |bytes: &[u8]| -> String {
+            let mut s = String::with_capacity(bytes.len() * 2);
+            for b in bytes {
+                use std::fmt::Write as _;
+                let _ = write!(s, "{b:02x}");
+            }
+            s
+        };
+
+        // RFC 4231 Test Case 2: key = "Jefe", data = "what do ya want for nothing?"
+        let mac2 = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
+        assert_eq!(
+            to_hex(&mac2),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+
+        // RFC 4231 Test Case 6: 131-byte key (> 64-byte block size)
+        let long_key = [0xaau8; 131];
+        let mac6 = hmac_sha256(
+            &long_key,
+            b"Test Using Larger Than Block-Size Key - Hash Key First",
+        );
+        assert_eq!(
+            to_hex(&mac6),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
     }
 }

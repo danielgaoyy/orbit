@@ -10,7 +10,7 @@ body:
       options:
         - Orbit CLI / Daemon
         - Orbit Relay / E2EE Transport
-        - Desktop App (macOS / Linux / Windows)
+        - macOS Desktop App (Native AppKit)
         - Mobile Apps (iOS / Android / HarmonyOS)
         - Provider Driver / ACP Registry
         - Protocol / Multi-Host Orchestration

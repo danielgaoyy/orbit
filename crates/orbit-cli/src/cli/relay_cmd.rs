@@ -279,21 +279,7 @@ pub async fn cmd_relay(home_dir: PathBuf, json_mode: bool, args: RelayArgs) -> a
                 if let Some(method) = reload_relay_live_sighup(&home_dir) {
                     (true, Some(method))
                 } else {
-                    #[cfg(windows)]
-                    {
-                        let mgr = install_and_start_service(
-                            ServiceRole::Relay,
-                            &home_dir,
-                            persisted.listen_addr.port(),
-                            None,
-                        )
-                        .await?;
-                        (true, Some(mgr))
-                    }
-                    #[cfg(not(windows))]
-                    {
-                        (false, None)
-                    }
+                    (false, None)
                 }
             } else {
                 (false, None)
@@ -561,31 +547,12 @@ pub async fn cmd_relay(home_dir: PathBuf, json_mode: bool, args: RelayArgs) -> a
     Ok(())
 }
 
-// Some releases ship only an x64 build, supported by Windows on ARM emulation.
-#[cfg(any(windows, test))]
-fn cloudflared_windows_asset<'a>(
-    assets: &'a [serde_json::Value],
-    arch: &str,
-) -> Option<&'a serde_json::Value> {
-    [arch, "amd64"].into_iter().find_map(|a| {
-        let name = format!("cloudflared-windows-{a}.exe");
-        assets.iter().find(|item| item["name"] == name)
-    })
-}
-
 async fn ensure_cloudflared_binary() -> anyhow::Result<PathBuf> {
     if let Some(path_os) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_os).filter(|d| d.is_absolute()) {
-            #[cfg(windows)]
-            let candidates = orbit_providers::windows_executable_candidates(
-                &dir,
-                "cloudflared",
-                std::env::var("PATHEXT").ok().as_deref(),
-            );
-            #[cfg(not(windows))]
-            let candidates = [dir.join("cloudflared")];
-            if let Some(file) = candidates.into_iter().find(|p| p.is_file()) {
-                return Ok(file);
+            let candidate = dir.join("cloudflared");
+            if candidate.is_file() {
+                return Ok(candidate);
             }
         }
     }
@@ -593,7 +560,7 @@ async fn ensure_cloudflared_binary() -> anyhow::Result<PathBuf> {
         .ok_or_else(|| anyhow::anyhow!("cannot resolve user home directory for cloudflared"))?;
     let bin_dir = home.join(".local/bin");
     std::fs::create_dir_all(&bin_dir)?;
-    let target = bin_dir.join(format!("cloudflared{}", std::env::consts::EXE_SUFFIX));
+    let target = bin_dir.join("cloudflared");
     if target.is_file() {
         return Ok(target);
     }
@@ -606,45 +573,6 @@ async fn ensure_cloudflared_binary() -> anyhow::Result<PathBuf> {
     let os = std::env::consts::OS;
     let client = http_client()?;
     match os {
-        #[cfg(windows)]
-        "windows" => {
-            use sha2::{Digest, Sha256};
-            let release: serde_json::Value = client
-                .get("https://api.github.com/repos/cloudflare/cloudflared/releases/latest")
-                .timeout(Duration::from_secs(30))
-                .send()
-                .await?
-                .error_for_status()?
-                .json()
-                .await?;
-            let assets = release["assets"]
-                .as_array()
-                .ok_or_else(|| anyhow::anyhow!("missing cloudflared release assets"))?;
-            let asset = cloudflared_windows_asset(assets, arch)
-                .ok_or_else(|| anyhow::anyhow!("no compatible cloudflared Windows asset"))?;
-            let url = asset["browser_download_url"]
-                .as_str()
-                .filter(|url| {
-                    url.starts_with("https://github.com/cloudflare/cloudflared/releases/download/")
-                })
-                .ok_or_else(|| anyhow::anyhow!("invalid cloudflared URL"))?;
-            let bytes = client
-                .get(url)
-                .timeout(Duration::from_secs(90))
-                .send()
-                .await?
-                .error_for_status()?
-                .bytes()
-                .await?;
-            anyhow::ensure!(
-                asset["digest"] == format!("sha256:{:x}", Sha256::digest(&bytes)),
-                "cloudflared release checksum missing or invalid"
-            );
-            let temp = target.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-            std::fs::write(&temp, bytes)?;
-            std::fs::rename(temp, &target)?;
-            Ok(target)
-        }
         "linux" => {
             let url = format!(
                 "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-{arch}"
@@ -725,11 +653,6 @@ fn start_cloudflare_tunnel_service(
     let _ = std::fs::remove_file(home_dir.join(quick_tunnel::READY_FILE));
     let _ = std::fs::write(&log_path, "");
 
-    #[cfg(windows)]
-    if env_path.exists() {
-        std::fs::remove_file(&env_path)?;
-    }
-    #[cfg(not(windows))]
     if let Some(tok) = tunnel_token {
         std::fs::write(&env_path, format!("TUNNEL_TOKEN={tok}\n"))?;
         #[cfg(unix)]
@@ -850,11 +773,6 @@ fn start_cloudflare_tunnel_service(
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0000_0200 | 0x0800_0000);
-    }
     let mut child = cmd.spawn()?;
     if let Err(e) = write_pid(&pid_path, child.id()) {
         let _ = child.kill();
@@ -906,20 +824,6 @@ async fn wait_for_trycloudflare_host(path: &Path) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn windows_cloudflared_prefers_native_assets_and_falls_back_on_arm() {
-        let amd = serde_json::json!({"name":"cloudflared-windows-amd64.exe"});
-        let arm = serde_json::json!({"name":"cloudflared-windows-arm64.exe"});
-        let assets = [amd.clone(), arm.clone()];
-        assert_eq!(cloudflared_windows_asset(&assets, "arm64"), Some(&arm));
-        assert_eq!(cloudflared_windows_asset(&assets, "amd64"), Some(&amd));
-        assert_eq!(
-            cloudflared_windows_asset(std::slice::from_ref(&amd), "arm64"),
-            Some(&amd)
-        );
-        assert_eq!(cloudflared_windows_asset(&[arm], "amd64"), None);
-    }
 
     #[test]
     fn validate_relay_pubkey_rejects_garbage_and_accepts_valid_32byte_key() {

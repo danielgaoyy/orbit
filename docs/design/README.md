@@ -1,6 +1,6 @@
 # Orbit Design & Motion Constitution
 
-Cross-platform UX, visual craft, and motion standards for `apps/desktop`, `apps/ios`, `apps/android`, and `apps/harmony`.
+Cross-platform UX, visual craft, and motion standards for `apps/macos`, `apps/ios`, `apps/android`, and `apps/harmony`.
 
 ---
 
@@ -41,11 +41,11 @@ Audit by **state change**, never by component list. For every transition—**app
 Before modifying any UI, layout, token, or animation under `apps/`:
 
 1. Read [`docs/design/desktop-design-system.md`](desktop-design-system.md) (Desktop tokens, typography, motion tokens, and spatial contracts).
-2. On **Desktop (`apps/desktop`)**, compose existing primitives in `src/components/ui/` (React 19 + Tailwind v4 + Base UI `@base-ui/react` + Lucide + `@xterm/xterm`). Default copy uses restrained English (`en.ts`) with strict 100% key/placeholder parity in `zh-CN.ts` and `ja.ts` (`i18n.test.ts`).
+2. On **macOS Desktop (`apps/macos` + `OrbitAppleKit`)**, compose shared AppKit / SwiftUI primitives under `OrbitAppleDesign` and `apps/macos/Sources/`. Canonical copy uses restrained English (`assets/i18n/locales/en.ts`) with strict 100% key/placeholder parity in `zh-CN.ts` and `ja.ts`.
 3. On **Mobile (`apps/ios`, `apps/android`, `apps/harmony`)**, follow native platform ergonomics (SwiftUI / Compose M3 / ArkUI V2) while preserving the same information architecture and principles above.
 4. Keep business logic out of views—follow [`docs/architecture/client-bridge.md`](../architecture/client-bridge.md) so `orbit-client-core` remains the single source of truth.
 
 ### Pre-Submit Verification
-- **Desktop**: `cd apps/desktop && npx tsc -p tsconfig.app.json --noEmit && node --experimental-strip-types --test "src/**/*.test.ts" && npm run build && npm run test:smoke` (`consoleErrors=0`).
+- **macOS / AppleKit**: `swift test --package-path apps/apple/Packages/OrbitAppleKit` + `xcodegen generate` (if structure changed).
 - **iOS**: `xcodegen generate` (if structure changed) + `OrbitMobileLogicTests`.
 - **Android / HarmonyOS**: Run the checks in the respective directory's `AGENTS.md`.

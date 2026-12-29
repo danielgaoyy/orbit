@@ -18,6 +18,8 @@ import {
   guardClickAgainstDrawerSwipe
 } from '../shell/DrawerGestureLogic';
 import { OrbitDiagramSvgCache } from './DiagramSvgCache';
+import { OrbitDecodedOvdl } from '../../model/OrbitBinaryStageDecoder';
+import { OrbitOvdlCanvasView } from './OrbitOvdlCanvasView';
 import { CodeHighlightBox } from './RichMarkdownView';
 
 /**
@@ -98,6 +100,7 @@ export struct DiagramBlockView {
   @Param isStreaming: boolean = false;
 
   @Local renderedView: RenderDiagramViewDto | null = null;
+  @Local ovdlDisplayList: OrbitDecodedOvdl | null = null;
   @Local svgFilePath: string = '';
   @Local renderFailed: boolean = false;
   @Local isLoading: boolean = true;
@@ -147,6 +150,7 @@ export struct DiagramBlockView {
       return;
     }
     this.renderedView = null;
+    this.ovdlDisplayList = null;
     this.svgFilePath = '';
     this.renderFailed = false;
     this.isLoading = true;
@@ -182,8 +186,9 @@ export struct DiagramBlockView {
       if (this.tryHydrateFromMemCacheSync(true)) {
         return;
       }
-      // Clear stale SVG from a previous agent/source immediately so it never lingers across switches.
+      // Clear stale OVDL/SVG from a previous agent/source immediately so it never lingers across switches.
       this.renderedView = null;
+      this.ovdlDisplayList = null;
       this.svgFilePath = '';
       this.renderFailed = false;
       this.errorCaptionExpanded = false;
@@ -208,6 +213,7 @@ export struct DiagramBlockView {
     this.lastInputSignature = '';
     this.lastRenderedIsDark = null;
     this.renderedView = null;
+    this.ovdlDisplayList = null;
     this.svgFilePath = '';
     this.isLoading = false;
     this.isRetrying = false;
@@ -250,6 +256,7 @@ export struct DiagramBlockView {
       return false;
     }
     this.renderedView = memHit.view;
+    this.ovdlDisplayList = null;
     this.svgFilePath = memHit.filePath;
     this.isLoading = false;
     this.isRetrying = false;
@@ -310,6 +317,7 @@ export struct DiagramBlockView {
         }
         if (fileStillExists) {
           this.renderedView = memHit.view;
+          this.ovdlDisplayList = null;
           this.svgFilePath = memHit.filePath;
           this.lastRenderedIsDark = isDark;
           this.renderFailed = false;
@@ -328,6 +336,7 @@ export struct DiagramBlockView {
         ) {
           if (sourceChanged && !preservePriorPreview) {
             this.renderedView = null;
+            this.ovdlDisplayList = null;
             this.svgFilePath = '';
           }
           this.isLoading = true;
@@ -339,6 +348,7 @@ export struct DiagramBlockView {
           }
           if (rewritten !== null && rewritten.length > 0) {
             this.renderedView = memHit.view;
+            this.ovdlDisplayList = null;
             this.svgFilePath = rewritten;
             this.lastRenderedIsDark = isDark;
             this.renderFailed = false;
@@ -362,6 +372,7 @@ export struct DiagramBlockView {
       // Clear stale preview on initial mount or recycled row swap so Image/Lightbox never flash
       // another row's SVG; preserve prior preview during idle debounced edits & theme swaps.
       this.renderedView = null;
+      this.ovdlDisplayList = null;
       this.svgFilePath = '';
     }
     this.isLoading = true;
@@ -374,6 +385,31 @@ export struct DiagramBlockView {
       svgCache.invalidateEntry(prevSvg, themeKey);
     }
 
+    // Fast path (Native v3): Zero-JSON, zero-disk-IO `OVDL` v1 Canvas 2D vector compilation.
+    const compiledOvdl = await this.store.compileDiagramOvdl(
+      this.diagramKind,
+      this.diagramSource,
+      isDark,
+      forceRetry
+    );
+    if (curSeq !== this.requestSeq) {
+      return;
+    }
+    if (compiledOvdl !== null && compiledOvdl.commands.length > 0) {
+      this.ovdlDisplayList = compiledOvdl;
+      this.renderedView = null;
+      this.svgFilePath = '';
+      this.lastRenderedIsDark = isDark;
+      this.renderFailed = false;
+      this.errorCaptionExpanded = false;
+      if (forceRetry || sourceChanged) {
+        this.viewMode = 'diagram';
+      }
+      this.isLoading = false;
+      this.isRetrying = false;
+      return;
+    }
+
     const view = await this.store.renderDiagram(
       this.diagramKind,
       this.diagramSource,
@@ -383,6 +419,7 @@ export struct DiagramBlockView {
     if (curSeq !== this.requestSeq) {
       return;
     }
+    this.ovdlDisplayList = null;
     if (
       view !== null &&
       view.error === null &&
@@ -465,6 +502,9 @@ export struct DiagramBlockView {
 
   @Computed
   get hasRenderableImage(): boolean {
+    if (!this.renderFailed && this.ovdlDisplayList !== null && this.ovdlDisplayList.commands.length > 0) {
+      return true;
+    }
     return (
       !this.renderFailed &&
       this.svgFilePath.length > 0 &&
@@ -477,6 +517,10 @@ export struct DiagramBlockView {
 
   @Computed
   get clampedAspectRatio(): number {
+    if (this.ovdlDisplayList !== null && this.ovdlDisplayList.heightPt > 0 && this.ovdlDisplayList.widthPt > 0) {
+      const ovdlRatio = this.ovdlDisplayList.widthPt / Math.max(1, this.ovdlDisplayList.heightPt);
+      return Math.max(0.45, Math.min(2.8, ovdlRatio));
+    }
     if (this.renderedView === null || this.renderedView.height <= 0 || this.renderedView.width <= 0) {
       return 16 / 9;
     }
@@ -502,17 +546,41 @@ export struct DiagramBlockView {
   }
 
   private openLightbox(): void {
-    const svg = this.renderedView?.svg ?? '';
-    if (svg.length === 0) {
+    const existingSvg = this.renderedView?.svg ?? '';
+    if (existingSvg.length > 0) {
+      this.store.openDiagramViewerModal(
+        this.diagramKind,
+        this.diagramLanguage,
+        this.diagramSource,
+        existingSvg,
+        this.headerLabel
+      );
       return;
     }
-    this.store.openDiagramViewerModal(
-      this.diagramKind,
-      this.diagramLanguage,
-      this.diagramSource,
-      svg,
-      this.headerLabel
-    );
+    const seqAtTap = this.requestSeq;
+    const isDarkAtTap = this.store.palette.isDark;
+    const kindAtTap = this.diagramKind;
+    const langAtTap = this.diagramLanguage;
+    const sourceAtTap = this.diagramSource;
+    const labelAtTap = this.headerLabel;
+    void this.store
+      .renderDiagram(kindAtTap, sourceAtTap, isDarkAtTap, false)
+      .then((view: RenderDiagramViewDto | null): void => {
+        if (seqAtTap !== this.requestSeq) {
+          return;
+        }
+        const svg = view?.svg ?? '';
+        if (svg.length > 0) {
+          this.renderedView = view;
+          this.store.openDiagramViewerModal(
+            kindAtTap,
+            langAtTap,
+            sourceAtTap,
+            svg,
+            labelAtTap
+          );
+        }
+      });
   }
 
   @Builder
@@ -753,15 +821,24 @@ export struct DiagramBlockView {
 
       if (this.viewMode === 'diagram' && this.hasRenderableImage) {
         Column() {
-          Image(`file://${this.svgFilePath}`)
+          if (this.ovdlDisplayList !== null) {
+            Column() {
+              OrbitOvdlCanvasView({ displayList: this.ovdlDisplayList })
+            }
             .width('100%')
             .aspectRatio(this.clampedAspectRatio)
             .constraintSize({ minHeight: 130, maxHeight: 400 })
-            .objectFit(ImageFit.Contain)
-            .draggable(false)
-            .onError((): void => {
-              this.handleImageLoadError();
-            })
+          } else {
+            Image(`file://${this.svgFilePath}`)
+              .width('100%')
+              .aspectRatio(this.clampedAspectRatio)
+              .constraintSize({ minHeight: 130, maxHeight: 400 })
+              .objectFit(ImageFit.Contain)
+              .draggable(false)
+              .onError((): void => {
+                this.handleImageLoadError();
+              })
+          }
         }
         .width('100%')
         .padding(OrbitTokens.SPACE_MD)
@@ -772,8 +849,8 @@ export struct DiagramBlockView {
           $r(
             'app.string.diagram_ready_summary',
             this.headerLabel,
-            this.renderedView?.width ?? 0,
-            this.renderedView?.height ?? 0
+            Math.round(this.ovdlDisplayList?.widthPt ?? this.renderedView?.width ?? 0),
+            Math.round(this.ovdlDisplayList?.heightPt ?? this.renderedView?.height ?? 0)
           )
         )
         .onClick((): void => {

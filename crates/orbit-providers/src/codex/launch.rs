@@ -25,7 +25,6 @@ pub(crate) fn resolve_default_codex_home() -> PathBuf {
         .unwrap_or_else(|| {
             std::env::var_os("HOME")
                 .filter(|h| !h.is_empty())
-                .or_else(|| std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()))
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("."))
                 .join(".codex")

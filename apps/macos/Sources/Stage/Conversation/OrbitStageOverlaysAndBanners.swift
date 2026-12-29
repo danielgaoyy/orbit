@@ -1,5 +1,6 @@
 import AppKit
 import OrbitAppleDesign
+import OrbitAppleLogic
 import SwiftUI
 
 // MARK: - Stage Overlays, Live Stall Banner, Compact Decision Footer & Turn Anchor Registry
@@ -856,7 +857,46 @@ final class OrbitStageTurnHeightCache {
 @MainActor
 final class OrbitMacStageTurnAnchorRegistry {
     private(set) var framesByKey: [String: CGRect] = [:]
+    private(set) var fenwickTree = OrbitFenwickLayoutTree()
+    private(set) var fenwickTurnKeys: [String] = []
+    private var fenwickIndexByKey: [String: Int] = [:]
+    private(set) var fenwickTopOffset: CGFloat = 20
     var onFrameUpdated: ((String, CGRect) -> Void)?
+
+    /// Synchronizes estimated/cached turn heights & top gaps into an `O(log N)` Fenwick tree
+    /// whenever the ordered turn roster changes so `OrbitStageViewportWindowPlanner` performs
+    /// `O(log N)` binary lifting even across 2,000+ unmounted offscreen turns.
+    func syncFenwickBaseline(
+        turnKeys: [String],
+        heights: [CGFloat],
+        topGaps: [CGFloat],
+        leadingTopOffset: CGFloat
+    ) {
+        guard turnKeys.count == heights.count, turnKeys.count == topGaps.count else { return }
+        fenwickTopOffset = max(0, leadingTopOffset)
+        if turnKeys == fenwickTurnKeys && fenwickTree.count == turnKeys.count {
+            return
+        }
+        fenwickTurnKeys = turnKeys
+        var indexMap: [String: Int] = Dictionary(minimumCapacity: turnKeys.count)
+        var resolvedHeights: [Double] = []
+        var trailingGaps: [Double] = []
+        resolvedHeights.reserveCapacity(turnKeys.count)
+        trailingGaps.reserveCapacity(turnKeys.count)
+        for i in 0..<turnKeys.count {
+            let key = turnKeys[i]
+            indexMap[key] = i
+            let h = framesByKey[key]?.height ?? heights[i]
+            resolvedHeights.append(Double(max(1, h)))
+            let nextGap = (i + 1 < topGaps.count) ? topGaps[i + 1] : 0
+            trailingGaps.append(Double(max(0, nextGap)))
+        }
+        if let firstGap = topGaps.first, firstGap > 0 {
+            fenwickTopOffset += firstGap
+        }
+        fenwickIndexByKey = indexMap
+        fenwickTree.rebuild(heights: resolvedHeights, gaps: trailingGaps)
+    }
 
     func update(turnKey: String, frame: CGRect) {
         guard frame.height > 0 else { return }
@@ -866,6 +906,9 @@ final class OrbitMacStageTurnAnchorRegistry {
             return
         }
         framesByKey[turnKey] = frame
+        if let idx = fenwickIndexByKey[turnKey], idx < fenwickTree.count {
+            _ = fenwickTree.updateSlot(at: idx, height: Double(frame.height))
+        }
         onFrameUpdated?(turnKey, frame)
     }
 
@@ -875,6 +918,9 @@ final class OrbitMacStageTurnAnchorRegistry {
 
     func removeAll() {
         framesByKey.removeAll(keepingCapacity: true)
+        fenwickTurnKeys.removeAll(keepingCapacity: true)
+        fenwickIndexByKey.removeAll(keepingCapacity: true)
+        fenwickTree.rebuild(heights: [], gaps: [])
     }
 
     func prune(keeping validKeys: Set<String>) {

@@ -1,0 +1,4 @@
+module OrbitEngineCFFI {
+    header "orbit_engine.h"
+    export *
+}

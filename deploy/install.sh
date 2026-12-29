@@ -1,12 +1,10 @@
 #!/bin/sh
-# Universal 1-line Orbit CLI / Daemon / Relay installer for Linux, macOS, and Windows (Git Bash / MSYS2 / Cygwin).
+# Universal 1-line Orbit CLI / Daemon / Relay installer for Linux and macOS.
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/danielgaoyy/orbit/main/deploy/install.sh | sh
 # Optional overrides:
 #   ORBIT_GITHUB_REPO=owner/repo  (default: danielgaoyy/orbit)
-#   ORBIT_VERSION=0.9.5           (default: latest GitHub release)
-# Note: On Windows PowerShell, prefer:
-#   irm https://raw.githubusercontent.com/danielgaoyy/orbit/main/deploy/install.ps1 | iex
+#   ORBIT_VERSION=0.17.0          (default: latest GitHub release)
 
 set -eu
 
@@ -27,45 +25,21 @@ fi
 
 OS="$(uname -s)"
 ARCH="$(uname -m)"
-IS_WINDOWS=0
 BIN_NAME="orbit"
-FALLBACK_ASSET=""
 
-case "${OS}" in
-  MINGW*|MSYS*|CYGWIN*)
-    IS_WINDOWS=1
-    BIN_NAME="orbit.exe"
-    WIN_ARCH="${PROCESSOR_ARCHITEW6432:-${PROCESSOR_ARCHITECTURE:-${ARCH}}}"
-    case "${WIN_ARCH}" in
-      ARM64|arm64|aarch64)
-        ASSET="orbit-windows-aarch64.exe"
-        FALLBACK_ASSET="orbit-windows-x86_64.exe"
-        ;;
-      AMD64|amd64|x86_64|x64|EM64T)
-        ASSET="orbit-windows-x86_64.exe"
-        ;;
-      *)
-        echo "Unsupported Windows architecture: ${OS}/${WIN_ARCH}. Please build from source with 'cargo build --release -p orbit-cli'." >&2
-        exit 1
-        ;;
-    esac
+case "${OS}-${ARCH}" in
+  Linux-x86_64|Linux-amd64)
+    ASSET="orbit-cli-linux-x64"
+    ;;
+  Linux-aarch64|Linux-arm64)
+    ASSET="orbit-cli-linux-arm64"
+    ;;
+  Darwin-arm64|Darwin-aarch64)
+    ASSET="orbit-cli-macos-arm64"
     ;;
   *)
-    case "${OS}-${ARCH}" in
-      Linux-x86_64|Linux-amd64)
-        ASSET="orbit-cli-linux-x64"
-        ;;
-      Linux-aarch64|Linux-arm64)
-        ASSET="orbit-cli-linux-arm64"
-        ;;
-      Darwin-arm64|Darwin-aarch64)
-        ASSET="orbit-cli-macos-arm64"
-        ;;
-      *)
-        echo "Unsupported platform: ${OS}/${ARCH}. Please build from source with 'cargo build --release -p orbit-cli'." >&2
-        exit 1
-        ;;
-    esac
+    echo "Unsupported platform: ${OS}/${ARCH}. Orbit CLI supports Linux (x86_64/aarch64) and macOS (Apple Silicon arm64)." >&2
+    exit 1
     ;;
 esac
 
@@ -159,16 +133,6 @@ curl -fsSLg --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-t
 
 EXPECTED_SHA256="$(lookup_sha256 "${ASSET}" || true)"
 if ! printf '%s' "${EXPECTED_SHA256}" | grep -Eq '^[0-9a-f]{64}$'; then
-  if [ -n "${FALLBACK_ASSET}" ]; then
-    echo "Release ${TAG} has no ${ASSET}; falling back to ${FALLBACK_ASSET} ..." >&2
-    ASSET="${FALLBACK_ASSET}"
-    URL="${RELEASE_BASE}/${ASSET}"
-    GZ_ASSET="${ASSET}.gz"
-    GZ_URL="${RELEASE_BASE}/${GZ_ASSET}"
-    EXPECTED_SHA256="$(lookup_sha256 "${ASSET}" || true)"
-  fi
-fi
-if ! printf '%s' "${EXPECTED_SHA256}" | grep -Eq '^[0-9a-f]{64}$'; then
   echo "Error: valid SHA-256 entry for ${ASSET} not found in ${SUMS_URL}" >&2
   exit 1
 fi
@@ -208,33 +172,12 @@ echo "[✓] Verified SHA-256 checksum for ${ASSET} (${ACTUAL_SHA256})"
 
 chmod 755 "${TMP_BIN}"
 TARGET_BIN="${INSTALL_DIR}/${BIN_NAME}"
-
-if [ "${IS_WINDOWS}" = "1" ]; then
-  # Best-effort cleanup of renamed images from earlier upgrades whose processes have exited.
-  for stale in "${INSTALL_DIR}"/orbit.exe.old.*; do
-    [ -e "${stale}" ] && rm -f "${stale}" 2>/dev/null || true
-  done
-  if [ -e "${TARGET_BIN}" ]; then
-    # Windows forbids overwriting a running executable, but allows renaming it aside.
-    OLD_BIN="${INSTALL_DIR}/orbit.exe.old.$$"
-    mv -f "${TARGET_BIN}" "${OLD_BIN}"
-    if ! mv -f "${TMP_BIN}" "${TARGET_BIN}"; then
-      mv -f "${OLD_BIN}" "${TARGET_BIN}" 2>/dev/null || true
-      echo "Error: failed to install ${TARGET_BIN}" >&2
-      exit 1
-    fi
-    rm -f "${OLD_BIN}" 2>/dev/null || true
-  else
-    mv -f "${TMP_BIN}" "${TARGET_BIN}"
-  fi
-else
-  mv -f "${TMP_BIN}" "${TARGET_BIN}"
-fi
+mv -f "${TMP_BIN}" "${TARGET_BIN}"
 
 INSTALLED_VER="$("${TARGET_BIN}" --version)"
 
 # Create /usr/local/bin/orbit symlink on Unix only when absent (never overwrite an existing file or symlink).
-if [ "${IS_WINDOWS}" != "1" ] && [ -d /usr/local/bin ] && [ ! -e /usr/local/bin/orbit ] && [ ! -L /usr/local/bin/orbit ]; then
+if [ -d /usr/local/bin ] && [ ! -e /usr/local/bin/orbit ] && [ ! -L /usr/local/bin/orbit ]; then
   if [ -w /usr/local/bin ]; then
     ln -s "${TARGET_BIN}" /usr/local/bin/orbit
   else
@@ -266,7 +209,7 @@ resolve_canonical_path() {
 }
 
 GLOBAL_SYMLINK_ACTIVE=0
-if [ "${IS_WINDOWS}" != "1" ] && [ -L /usr/local/bin/orbit ]; then
+if [ -L /usr/local/bin/orbit ]; then
   RESOLVED_GLOBAL="$(resolve_canonical_path /usr/local/bin/orbit 2>/dev/null || true)"
   RESOLVED_LOCAL="$(resolve_canonical_path "${TARGET_BIN}" 2>/dev/null || true)"
   if [ -n "${RESOLVED_GLOBAL}" ] && [ "${RESOLVED_GLOBAL}" = "${RESOLVED_LOCAL}" ]; then
@@ -283,18 +226,13 @@ case ":${PATH}:" in
       echo "[✓] Installed orbit -> ${TARGET_BIN} (symlinked at /usr/local/bin/orbit; ${INSTALLED_VER})"
     else
       echo "[✓] Installed orbit -> ${TARGET_BIN} (${INSTALLED_VER})"
-      if [ "${IS_WINDOWS}" = "1" ]; then
-        echo "    Add to Git Bash PATH: export PATH=\"\$HOME/.local/bin:\$PATH\""
-        echo "    Or run deploy/install.ps1 in PowerShell to register %USERPROFILE%\\.local\\bin in your Windows User PATH."
-      else
-        RC_FILE="~/.profile"
-        case "${SHELL:-}" in
-          */zsh)  RC_FILE="~/.zshrc" ;;
-          */bash) RC_FILE="~/.bashrc" ;;
-        esac
-        echo "    Add to PATH (persists across shells):"
-        echo "      echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ${RC_FILE} && export PATH=\"\$HOME/.local/bin:\$PATH\""
-      fi
+      RC_FILE="~/.profile"
+      case "${SHELL:-}" in
+        */zsh)  RC_FILE="~/.zshrc" ;;
+        */bash) RC_FILE="~/.bashrc" ;;
+      esac
+      echo "    Add to PATH (persists across shells):"
+      echo "      echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ${RC_FILE} && export PATH=\"\$HOME/.local/bin:\$PATH\""
     fi
     ;;
 esac

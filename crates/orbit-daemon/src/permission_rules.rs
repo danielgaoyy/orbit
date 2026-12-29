@@ -1357,48 +1357,18 @@ fn is_within_canonical_root(raw_dir: &str, canon_project: &str) -> bool {
 }
 
 fn normalize_path_separators(raw: &str) -> String {
-    #[cfg(windows)]
-    let normalized = raw.replace('\\', "/");
-    #[cfg(not(windows))]
-    let normalized = raw.to_string();
-    if normalized.len() > 1 {
-        normalized.trim_end_matches('/').to_string()
+    if raw.len() > 1 {
+        raw.trim_end_matches('/').to_string()
     } else {
-        normalized
+        raw.to_string()
     }
-}
-
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
-fn normalize_windows_glob_separators(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            if let Some(&next) = chars.peek()
-                && matches!(next, '\\' | '*' | '?' | '[' | ']')
-            {
-                out.push('\\');
-                out.push(next);
-                let _ = chars.next();
-                continue;
-            }
-            out.push('/');
-        } else {
-            out.push(ch);
-        }
-    }
-    out
 }
 
 fn normalize_glob_pattern_separators(raw: &str) -> String {
-    #[cfg(windows)]
-    let normalized = normalize_windows_glob_separators(raw);
-    #[cfg(not(windows))]
-    let normalized = raw.to_string();
-    if normalized.len() > 1 {
-        normalized.trim_end_matches('/').to_string()
+    if raw.len() > 1 {
+        raw.trim_end_matches('/').to_string()
     } else {
-        normalized
+        raw.to_string()
     }
 }
 
@@ -2734,14 +2704,6 @@ mod tests {
         )
         .expect("should derive escaped rule");
         assert_eq!(derived.pattern, r"src/report_\*_\[1\].txt");
-        assert_eq!(
-            normalize_windows_glob_separators(&derived.pattern),
-            r"src/report_\*_\[1\].txt"
-        );
-        assert_eq!(
-            normalize_windows_glob_separators(r"src\sub\report_\*_\[1\].txt"),
-            r"src/sub/report_\*_\[1\].txt"
-        );
 
         let rule = make_rule(
             "r_special",

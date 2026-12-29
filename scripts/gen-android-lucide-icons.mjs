@@ -2,7 +2,7 @@
 /**
  * Generate Android XML VectorDrawables (`ic_lucide_*.xml`) and `OrbitLucideIcons.kt`
  * directly from the canonical filled-outline Lucide SVGs
- * (`apps/android/icon-sources/lucide/ic_lucide_*.svg`).
+ * (`assets/icons/lucide/ic_lucide_*.svg`).
  *
  * Usage:
  *   node scripts/gen-android-lucide-icons.mjs          # write VectorDrawables & OrbitLucideIcons.kt
@@ -13,7 +13,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
-const LUCIDE_SVG_DIR = join(ROOT, 'apps/android/icon-sources/lucide');
+const LUCIDE_SVG_DIR = join(ROOT, 'assets/icons/lucide');
 const ANDROID_DRAWABLE_DIR = join(ROOT, 'apps/android/app/src/main/res/drawable');
 const ANDROID_KT_PATH = join(
   ROOT,

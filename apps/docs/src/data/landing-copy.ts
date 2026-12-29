@@ -83,7 +83,6 @@ export interface LandingCopy {
     subtitle: string;
     dlNeutral: string;
     dlMac: string;
-    dlWin: string;
     dlLinux: string;
     dlMobile: string;
     viewGithub: string;
@@ -232,12 +231,11 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
           "一个 Personal Agent 统一驱动你所有 Mac、Linux 与 GPU 服务器上的 Claude Code、Codex、Antigravity、Pi 与 34+ 编程代理，高危操作在手机或 Slack 一键拍板。",
         dlNeutral: "下载 Orbit",
         dlMac: "下载 Mac 版",
-        dlWin: "下载 Windows 版",
-        dlLinux: "下载 Linux 版",
+        dlLinux: "安装 Linux 宿主 CLI",
         dlMobile: "查看全平台下载",
         viewGithub: "在 GitHub 查看",
         metaLine: "MIT / Apache-2.0 免费开源 · 直接复用现有 Claude / Codex 订阅",
-        alsoFor: "支持 Apple Silicon · Windows · Linux · iOS · Android · HarmonyOS",
+        alsoFor: "支持 macOS (Apple Silicon 原生桌面) · Linux CLI · iOS · Android · HarmonyOS NEXT",
       },
       pa: {
         title: "一个 Personal Agent，统筹全部主机",
@@ -411,8 +409,8 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
             sub: "原生键盘扩展条（ESC / TAB / CTRL / ^C）",
           },
         ],
-        platformStrip: "统一原生体验覆盖 iOS (SwiftUI) · Android (Jetpack Compose) · HarmonyOS 7+ (ArkTS V2)",
-        alsoLink: "同时提供 macOS · Windows · Linux 原生桌面端",
+        platformStrip: "统一原生体验覆盖 iOS (SwiftUI) · Android (Jetpack Compose) · HarmonyOS NEXT (ArkUI V2)",
+        alsoLink: "同时提供 macOS 原生桌面端（AppKit + Metal）与 Linux 静态 CLI",
       },
       bento: {
         title: "Agent-first，硬核底层全栈原生",
@@ -542,7 +540,7 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
             quote:
               "团队可编辑的 .orbit/memory/*.md 通过 SQLite FTS5 + RRF 在本地跨引擎共享，一次记录项目约定，Claude Code、Codex 与 ACP 代理同步遵循。",
             role: "跨引擎项目记忆沉淀",
-            setup: "macOS + Linux + Windows 跨平台协作",
+            setup: "macOS + Linux 多主机跨平台协作",
             tag: "Memory",
             avatarBg: "#1c2b20",
             avatarAccent: "#4ade80",
@@ -573,7 +571,7 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
           { capability: "常驻 Personal Agent 跨主机串联多个专长 Agent（编码 → 审码 → 验收）", orbit: "多步接力", others: "—" },
           { capability: "零公网 IP Slack / Discord / 飞书双向长连接审批", orbit: "✓", others: "—" },
           { capability: "独立 setsid shim，热升级 daemon 永不杀运行中的 Agent", orbit: "✓", others: "—" },
-          { capability: "桌面 + 移动全原生客户端（macOS / Win / Linux / iOS / Android / 鸿蒙）", orbit: "4 大原生端", others: "仅桌面端" },
+          { capability: "桌面 + 移动全原生客户端（macOS / iOS / Android / HarmonyOS NEXT）", orbit: "4 大原生端", others: "仅桌面端" },
           { capability: "单一静态 Rust 多主机编排二进制（零 Node.js / Python 运行时）", orbit: "✓", others: "—" },
           { capability: "Noise_NKpsk0 端到端加密与自托管零知识盲中继", orbit: "<6MB 中继", others: "明文云中转" },
           { capability: "OS 内核沙箱（Seatbelt / bubblewrap）+ Ed25519 防篡改审计链", orbit: "✓", others: "—" },
@@ -609,18 +607,18 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
           },
           {
             q: "Orbit 免费且开源吗？支持哪些操作系统与移动端？",
-            a: "Orbit 采用 MIT OR Apache-2.0 双协议完全开源免费。宿主 CLI/Daemon 与桌面端支持 macOS（Apple Silicon）、Linux（x64/arm64）与 Windows；移动端原生覆盖 iOS、Android 与 HarmonyOS 7+（API 26）。",
+            a: "Orbit 采用 MIT OR Apache-2.0 双协议完全开源免费。原生桌面端面向 macOS 14+（Apple Silicon，纯 AppKit/SwiftUI/Metal 构建）；单静态宿主 CLI/Daemon/Relay 支持 macOS（Apple Silicon）与 Linux（x64/arm64）；移动端原生覆盖 iOS、Android 与 HarmonyOS NEXT（7+ / API 26）。",
           },
         ],
       },
       cta: {
         title: "获取 Orbit",
-        subtitle: "MIT / Apache-2.0 免费开源。原生桌面端与全端移动客户端，几分钟内把你的所有机器连成一个统一工作区。",
+        subtitle: "MIT / Apache-2.0 免费开源。原生 macOS 桌面端、Linux 静态 CLI 与全端移动客户端，几分钟内把你的所有机器连成一个统一工作区。",
         readDocs: "阅读快速上手",
-        alsoFor: "同时支持 Apple Silicon · Windows · Linux · iOS · Android · HarmonyOS",
+        alsoFor: "支持 macOS (Apple Silicon) · Linux 静态 CLI · iOS · Android · HarmonyOS NEXT",
       },
       footer: {
-        blurb: "多主机 AI 编码代理控制平面。免费开源，支持 macOS、Windows、Linux、iOS、Android 与 HarmonyOS。",
+        blurb: "多主机 AI 编码代理控制平面。免费开源，支持 macOS、Linux、iOS、Android 与 HarmonyOS NEXT。",
         cols: [
           {
             title: "产品",
@@ -682,12 +680,11 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
         "One Personal Agent drives Claude Code, Codex, Antigravity, Pi, and 34+ coding agents across your Mac, Linux servers, and cloud GPUs. Approve risky steps from your phone or Slack.",
       dlNeutral: "Download Orbit",
       dlMac: "Download for Mac",
-      dlWin: "Download for Windows",
-      dlLinux: "Download for Linux",
+      dlLinux: "Install Linux Host CLI",
       dlMobile: "All Platform Downloads",
       viewGithub: "View on GitHub",
       metaLine: "Free & open source (MIT / Apache-2.0) · Bring your own Claude or Codex subscription",
-      alsoFor: "Also on Windows, Linux, iOS, Android, and HarmonyOS",
+      alsoFor: "Also on Linux (static CLI), iOS, Android, and HarmonyOS NEXT",
     },
     pa: {
       title: "One Personal Agent for your entire fleet",
@@ -864,8 +861,8 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
           sub: "Full remote shell with native ESC / TAB / CTRL bar",
         },
       ],
-      platformStrip: "Shared native experience across iOS (SwiftUI) · Android (Jetpack Compose) · HarmonyOS 7+ (ArkTS V2)",
-      alsoLink: "Also native on macOS · Windows · Linux desktop",
+      platformStrip: "Shared native experience across iOS (SwiftUI) · Android (Jetpack Compose) · HarmonyOS NEXT (ArkUI V2)",
+      alsoLink: "Also native on macOS Desktop (AppKit + Metal) & Linux static CLI",
     },
     bento: {
       title: "Agent-first, end to end.",
@@ -995,7 +992,7 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
           quote:
             "Team-editable .orbit/memory/*.md files index locally with SQLite FTS5 + RRF so architectural rules persist across Claude Code, Codex, and ACP agents.",
           role: "Cross-Engine Shared Memory",
-          setup: "macOS + Linux + Windows cross-builds",
+          setup: "macOS + Linux multi-host fleet",
           tag: "Memory",
           avatarBg: "#1c2b20",
           avatarAccent: "#4ade80",
@@ -1026,7 +1023,7 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
         { capability: "One Personal Agent chaining multi-agent handoffs (build → review → verify)", orbit: "3-stage chain", others: "—" },
         { capability: "Zero-public-IP Slack, Discord & Lark/Feishu long connections", orbit: "✓", others: "—" },
         { capability: "Detached setsid orbit shim survives daemon hot upgrades", orbit: "✓", others: "—" },
-        { capability: "Native desktop & mobile apps (Desktop, iOS, Android, HarmonyOS)", orbit: "4 native apps", others: "Desktop only" },
+        { capability: "Native desktop & mobile apps (macOS, iOS, Android, HarmonyOS NEXT)", orbit: "4 native apps", others: "Desktop only" },
         { capability: "Single static Rust multi-host control binary (zero Node / Python runtime)", orbit: "✓", others: "—" },
         { capability: "End-to-end Noise_NKpsk0 encryption with self-hosted blind relay", orbit: "<6MB relay", others: "Plaintext cloud" },
         { capability: "OS kernel sandbox (Seatbelt / bwrap) + Ed25519 audit chain", orbit: "✓", others: "—" },
@@ -1062,18 +1059,18 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
         },
         {
           q: "Is Orbit free and open source? Which platforms are supported?",
-          a: "Yes — Orbit is dual-licensed under MIT OR Apache-2.0. The static host binary and desktop app support macOS (Apple Silicon), Linux (x64/arm64), and Windows; native mobile clients cover iOS, Android, and HarmonyOS 7+ (API 26).",
+          a: "Yes — Orbit is dual-licensed under MIT OR Apache-2.0. The native desktop app targets macOS 14+ (Apple Silicon, built with AppKit, SwiftUI, and Metal); the static host CLI/daemon/relay runs on macOS (Apple Silicon) and Linux (x64/arm64); native mobile clients cover iOS, Android, and HarmonyOS NEXT (7+ / API 26).",
         },
       ],
     },
     cta: {
       title: "Get Orbit",
-      subtitle: "Free and open source (MIT / Apache-2.0). Native desktop & mobile apps to connect every machine you own into one workspace.",
+      subtitle: "Free and open source (MIT / Apache-2.0). Native macOS desktop, Linux static CLI, and mobile apps to connect every machine you own into one workspace.",
       readDocs: "Read the Quickstart",
-      alsoFor: "Also on Apple Silicon · Windows · Linux · iOS · Android · HarmonyOS",
+      alsoFor: "Available for macOS (Apple Silicon) · Linux Static CLI · iOS · Android · HarmonyOS NEXT",
     },
     footer: {
-      blurb: "The multi-host agent control plane. Free and open source for macOS, Windows, Linux, iOS, Android, and HarmonyOS.",
+      blurb: "The multi-host agent control plane. Free and open source for macOS, Linux, iOS, Android, and HarmonyOS NEXT.",
       cols: [
         {
           title: "Product",

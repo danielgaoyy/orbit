@@ -46,6 +46,12 @@ use conversions::{
     BridgeSubscriber, ffi_err, ffi_res, ffi_res_vec, ffi_vec, opt_trimmed, parse_provider,
 };
 
+// Re-export Direct C-ABI entrypoints (`orbit_abi_version`, `orbit_channel_*`, `orbit_syntax_*`)
+// from `orbit-ffi-c` so `liborbit_ffi_uniffi.a` inside `OrbitCoreFFI.xcframework` carries all
+// Native v3 Direct C-ABI symbols in a single unified Rust static archive (zero duplicate `rust_std`
+// symbols during Phase 2-3 before UniFFI retires in Phase 4).
+pub use orbit_ffi_c::ffi::*;
+
 uniffi::setup_scaffolding!();
 
 // Root-namespace UniFFI declarations are organized into domain files and included at the crate

@@ -776,24 +776,13 @@ async fn read_repo_source_meta(pool_dir: &Path) -> Option<PathBuf> {
 
 async fn discard_standby_worktree(source_cwd: Option<&Path>, standby_dir: &Path) {
     if let Some(src) = source_cwd {
-        let _ = crate::platform::retry_with_windows_backoff_async(|| async {
-            let out = git_cmd(src)
-                .arg("worktree")
-                .arg("remove")
-                .arg("--force")
-                .arg(standby_dir)
-                .output()
-                .await;
-            match out {
-                Ok(o) if o.status.success() => Ok(()),
-                Ok(o) => Err(path_exists_async(standby_dir).await
-                    && crate::platform::is_transient_git_worktree_remove_error(
-                        &String::from_utf8_lossy(&o.stderr),
-                    )),
-                Err(_) => Err(false),
-            }
-        })
-        .await;
+        let _ = git_cmd(src)
+            .arg("worktree")
+            .arg("remove")
+            .arg("--force")
+            .arg(standby_dir)
+            .output()
+            .await;
     }
     if path_exists_async(standby_dir).await {
         let _ = crate::platform::remove_dir_all_robust_async(standby_dir).await;

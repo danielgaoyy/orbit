@@ -38,6 +38,8 @@ import {
   handleOrbitHorizontalWillScroll
 } from '../shell/DrawerGestureLogic';
 import { DiagramBlockView } from './DiagramBlockView';
+import { OrbitDecodedOvdl } from '../../model/OrbitBinaryStageDecoder';
+import { OrbitOvdlCanvasView } from './OrbitOvdlCanvasView';
 import {
   InlineDefaultColorKind,
   buildOrGetCodeStyledString,
@@ -59,10 +61,39 @@ export struct OrbitMathBlockCard {
   private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
   private readonly mathHScroller: Scroller = new Scroller();
   private lastBlockKey: string = '';
+  private mathReqSeq: number = 0;
+  @Local private mathOvdl: OrbitDecodedOvdl | null = null;
 
   @Computed
   get rawLatexSource(): string {
     return this.block.mathTex.length > 0 ? this.block.mathTex : this.block.plainText;
+  }
+
+  private refreshMathOvdl(): void {
+    const tex = this.rawLatexSource.trim();
+    if (tex.length === 0) {
+      this.mathOvdl = null;
+      return;
+    }
+    const isDark = this.store.palette.isDark;
+    const cacheKey = `math|b|${isDark ? 'd' : 'l'}|${tex}`;
+    const cached = this.store.getCachedOvdl(cacheKey);
+    if (cached !== null) {
+      this.mathOvdl = cached;
+      return;
+    }
+    this.mathOvdl = null;
+    this.mathReqSeq += 1;
+    const seq = this.mathReqSeq;
+    setTimeout((): void => {
+      if (seq !== this.mathReqSeq) {
+        return;
+      }
+      const compiled = this.store.compileMathOvdlSync(tex, true, isDark);
+      if (seq === this.mathReqSeq) {
+        this.mathOvdl = compiled;
+      }
+    }, 0);
   }
 
   private openFormulaLightbox(): void {
@@ -75,6 +106,11 @@ export struct OrbitMathBlockCard {
 
   aboutToAppear(): void {
     this.lastBlockKey = this.block.blockKey;
+    this.refreshMathOvdl();
+  }
+
+  aboutToRecycle(): void {
+    this.mathReqSeq += 1;
   }
 
   aboutToReuse(): void {
@@ -87,9 +123,10 @@ export struct OrbitMathBlockCard {
         // Ignore when scroller is detached during recycle.
       }
     }
+    this.refreshMathOvdl();
   }
 
-  @Monitor('block')
+  @Monitor('block', 'store.palette')
   onMathBlockChanged(_mon: IMonitor): void {
     const nextKey = this.block.blockKey;
     if (nextKey !== this.lastBlockKey) {
@@ -100,10 +137,11 @@ export struct OrbitMathBlockCard {
         // Ignore when scroller is detached during recycle.
       }
     }
+    this.refreshMathOvdl();
   }
 
   build() {
-    if (this.block.mathUnicode.length > 0) {
+    if (this.mathOvdl !== null || this.block.mathUnicode.length > 0) {
       Column() {
         Row({ space: OrbitTokens.SPACE_XS }) {
           Text($r('app.string.math_block_label'))
@@ -160,12 +198,23 @@ export struct OrbitMathBlockCard {
         })
 
         Scroll(this.mathHScroller) {
-          Text(this.block.mathUnicode)
-            .attributeModifier(orbitTextMono(ORBIT_COLOR.fgPrimary))
-            .fontFeature('"tnum" 1')
-            .lineHeight(`${OrbitTokens.LINE_HEIGHT_CODE}fp`)
+          if (this.mathOvdl !== null) {
+            Row() {
+              Column() {
+                OrbitOvdlCanvasView({ displayList: this.mathOvdl })
+              }
+              .width(Math.min(2400, Math.max(64, this.mathOvdl.widthPt)))
+              .height(Math.min(640, Math.max(28, this.mathOvdl.heightPt)))
+            }
             .padding(OrbitTokens.SPACE_MD)
-            .copyOption(CopyOptions.LocalDevice)
+          } else {
+            Text(this.block.mathUnicode)
+              .attributeModifier(orbitTextMono(ORBIT_COLOR.fgPrimary))
+              .fontFeature('"tnum" 1')
+              .lineHeight(`${OrbitTokens.LINE_HEIGHT_CODE}fp`)
+              .padding(OrbitTokens.SPACE_MD)
+              .copyOption(CopyOptions.LocalDevice)
+          }
         }
         .align(Alignment.TopStart)
         .scrollable(ScrollDirection.Horizontal)

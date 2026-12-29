@@ -532,59 +532,13 @@ async fn connect_existing_shim_does_not_unlink_on_non_refused_timeout() {
     let _ = std::fs::remove_file(&sock_path);
     let _listener = ShimListener::bind(&sock_path).await.expect("bind listener");
 
-    #[cfg(unix)]
     assert!(probe_existing_shim(&sock_path).await);
-    #[cfg(not(unix))]
-    let _ = probe_existing_shim(&sock_path).await;
     assert!(
         sock_path.exists(),
         "live socket must remain on disk after non-refused timeout"
     );
 
     let _ = std::fs::remove_file(&sock_path);
-}
-
-#[test]
-fn windows_tcp_endpoint_descriptor_and_auth_handshake_roundtrip() {
-    let dir = std::env::temp_dir().join(format!("orbit_win_ep_test_{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
-    let ep_path = dir.join("agent.sock");
-
-    let token = generate_shim_auth_token();
-    assert_eq!(token.len(), 64);
-    let ep = ShimTcpEndpoint {
-        port: 49152,
-        token: token.clone(),
-    };
-    write_tcp_endpoint_atomic(&ep_path, &ep).expect("write endpoint");
-    let loaded = read_tcp_endpoint(&ep_path).expect("read endpoint");
-    assert_eq!(loaded, ep);
-
-    let line = encode_shim_auth_line(&token);
-    assert!(verify_shim_auth_line(&line, &token));
-    assert!(!verify_shim_auth_line(&line, "wrong-token"));
-    assert!(!verify_shim_auth_line("{\"type\":\"kill\"}", &token));
-
-    let ack = encode_shim_auth_ack_line();
-    assert!(verify_shim_auth_ack_line(ack));
-    assert!(!verify_shim_auth_ack_line("{\"auth_ok\":false}\n"));
-    assert!(!verify_shim_auth_ack_line("HTTP/1.1 400 Bad Request\r\n"));
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn windows_tasklist_csv_parser_matches_pid_and_image_prefix() {
-    let csv = "\"orbit.exe\",\"4242\",\"Console\",\"1\",\"18,432 K\"\r\n\"notepad.exe\",\"9999\",\"Console\",\"1\",\"4,000 K\"\r\n";
-    assert!(parse_windows_tasklist_csv_match(csv, 4242, None));
-    assert!(parse_windows_tasklist_csv_match(csv, 4242, Some("orbit")));
-    assert!(!parse_windows_tasklist_csv_match(csv, 9999, Some("orbit")));
-    assert!(!parse_windows_tasklist_csv_match(csv, 1234, None));
-    assert!(!parse_windows_tasklist_csv_match(
-        "INFO: No tasks are running which match the specified criteria.\r\n",
-        4242,
-        None
-    ));
 }
 
 #[cfg(unix)]
@@ -631,30 +585,16 @@ async fn pty_shim_echoes_output_over_shim_ipc() {
     std::fs::create_dir_all(&tmp).expect("mkdir tmp");
     let sock_path = tmp.join("pty_echo.sock");
 
-    let (program, args) = if cfg!(windows) {
-        (
-            "cmd.exe".to_string(),
-            vec![
-                "/C".to_string(),
-                "echo ORBIT_SHIM_PTY_OK & ping -n 4 127.0.0.1 >NUL".to_string(),
-            ],
-        )
-    } else {
-        (
-            "/bin/sh".to_string(),
-            vec![
-                "-c".to_string(),
-                "echo ORBIT_SHIM_PTY_OK; sleep 3".to_string(),
-            ],
-        )
-    };
     let spec = ShimSpawnSpec {
         sandbox: None,
         egress_proxy_url: None,
         shim_id: "pty_echo_test".into(),
         mode: ShimMode::Pty { cols: 80, rows: 24 },
-        program,
-        args,
+        program: "/bin/sh".to_string(),
+        args: vec![
+            "-c".to_string(),
+            "echo ORBIT_SHIM_PTY_OK; sleep 3".to_string(),
+        ],
         cwd: tmp.clone(),
         env: HashMap::new(),
         cleanup_paths: Vec::new(),
@@ -676,7 +616,6 @@ async fn pty_shim_echoes_output_over_shim_ipc() {
     let mut client = client.expect("connect to in-process pty shim");
 
     let mut collected = String::new();
-    let mut answered_dsr = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     while tokio::time::Instant::now() < deadline {
         match tokio::time::timeout(Duration::from_millis(250), client.rx.recv()).await {
@@ -684,11 +623,6 @@ async fn pty_shim_echoes_output_over_shim_ipc() {
             | Ok(Some(ShimFrame::PtySnapshot { data_b64 })) => {
                 if let Ok(bytes) = B64.decode(data_b64) {
                     let chunk = String::from_utf8_lossy(&bytes);
-                    if !answered_dsr && chunk.contains("\x1b[6n") {
-                        // Windows ConPTY waits for a CPR response to its initial DSR query.
-                        let _ = client.write_pty_input(b"\x1b[1;1R").await;
-                        answered_dsr = true;
-                    }
                     collected.push_str(&chunk);
                     if collected.contains("ORBIT_SHIM_PTY_OK") {
                         break;
@@ -699,19 +633,8 @@ async fn pty_shim_echoes_output_over_shim_ipc() {
             _ => {}
         }
     }
-    #[cfg(not(windows))]
-    {
-        let _ = client.kill().await;
-        let _ = tokio::time::timeout(Duration::from_secs(3), shim_task).await;
-    }
-    #[cfg(windows)]
-    assert!(
-        matches!(
-            tokio::time::timeout(Duration::from_secs(8), shim_task).await,
-            Ok(Ok(Ok(())))
-        ),
-        "ConPTY failed to exit after cmd.exe completed"
-    );
+    let _ = client.kill().await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), shim_task).await;
     let _ = std::fs::remove_dir_all(&tmp);
 
     assert!(
@@ -719,157 +642,6 @@ async fn pty_shim_echoes_output_over_shim_ipc() {
         "expected PTY shim output, got: {:?}",
         collected
     );
-}
-
-#[test]
-fn initial_conpty_dsr_filter_handles_split_probes_and_preserves_later_tui_queries() {
-    use crate::pty::InitialConPtyDsrFilter;
-
-    // 1. Single-chunk startup DSR is stripped and triggers CPR, while surrounding bytes survive.
-    let mut filter = InitialConPtyDsrFilter::new();
-    let (out, cpr) = filter.feed(b"\x1b[?9001h\x1b[6nPS C:\\> ");
-    assert!(cpr);
-    assert_eq!(out, b"\x1b[?9001hPS C:\\> ");
-    // Subsequent interactive TUI DSR queries are passed through untouched without sending CPR.
-    let (out2, cpr2) = filter.feed(b"tui\x1b[6n");
-    assert!(!cpr2);
-    assert_eq!(out2, b"tui\x1b[6n");
-
-    // 2. DSR split across read boundaries (`\x1b[` + `6n`) is detected and stripped cleanly.
-    let mut split = InitialConPtyDsrFilter::new();
-    let (a, cpr_a) = split.feed(b"pre\x1b[");
-    assert!(!cpr_a);
-    assert_eq!(a, b"pre");
-    let (b, cpr_b) = split.feed(b"6npost\x1b[6n");
-    assert!(cpr_b);
-    assert_eq!(b, b"post\x1b[6n");
-
-    // 3. Non-DSR escape split (`\x1b[` + `2J`) is flushed intact, and partial ESC flushes on EOF.
-    let mut non_dsr = InitialConPtyDsrFilter::new();
-    let (c, cpr_c) = non_dsr.feed(b"\x1b[");
-    assert!(!cpr_c);
-    assert!(c.is_empty());
-    let (d, cpr_d) = non_dsr.feed(b"2Jok\x1b");
-    assert!(!cpr_d);
-    assert_eq!(d, b"\x1b[2Jok");
-    assert_eq!(non_dsr.finish(), b"\x1b");
-
-    // 4. Once startup scan budget expires without DSR, later TUI `\x1b[6n` is never intercepted.
-    let mut budget = InitialConPtyDsrFilter::new();
-    let padding = vec![b'x'; 520];
-    let (p_out, p_cpr) = budget.feed(&padding);
-    assert!(!p_cpr);
-    assert_eq!(p_out.len(), 520);
-    let (late_out, late_cpr) = budget.feed(b"\x1b[6n");
-    assert!(!late_cpr);
-    assert_eq!(late_out, b"\x1b[6n");
-
-    // 5. Detection at offsets 509..=513 is invariant to read boundaries across every split point.
-    for offset in 509..=513 {
-        let expected_intercept = offset <= 512;
-        let mut stream = vec![b'p'; offset];
-        stream.extend_from_slice(b"\x1b[6nTAIL");
-
-        for split_at in 0..=stream.len() {
-            let mut f = InitialConPtyDsrFilter::new();
-            let (out1, cpr1) = f.feed(&stream[..split_at]);
-            let (out2, cpr2) = f.feed(&stream[split_at..]);
-            let tail = f.finish();
-            let mut all_out = Vec::new();
-            all_out.extend_from_slice(&out1);
-            all_out.extend_from_slice(&out2);
-            all_out.extend_from_slice(&tail);
-
-            assert_eq!(
-                cpr1 || cpr2,
-                expected_intercept,
-                "offset={offset} split_at={split_at}"
-            );
-            assert!(!(cpr1 && cpr2), "CPR must trigger at most once");
-            if expected_intercept {
-                let mut expected_out = vec![b'p'; offset];
-                expected_out.extend_from_slice(b"TAIL");
-                assert_eq!(all_out, expected_out, "offset={offset} split_at={split_at}");
-            } else {
-                assert_eq!(all_out, stream, "offset={offset} split_at={split_at}");
-            }
-        }
-    }
-}
-
-#[test]
-fn pty_write_queue_delivers_priority_cpr_ahead_of_saturated_early_input() {
-    use crate::pty::{CONPTY_CPR_RESPONSE, PtyWriteQueue};
-
-    let queue = PtyWriteQueue::new(2);
-    assert!(queue.try_push_normal(b"early-1".to_vec()).is_ok());
-    assert!(queue.try_push_normal(b"early-2".to_vec()).is_ok());
-    // Normal lane is completely saturated and enforces backpressure.
-    assert_eq!(
-        queue.try_push_normal(b"overflow".to_vec()),
-        Err(Some(b"overflow".to_vec()))
-    );
-
-    // Startup CPR still enqueues non-blockingly and preempts queued normal writes.
-    assert!(queue.push_priority(CONPTY_CPR_RESPONSE.to_vec()));
-    assert_eq!(
-        queue.recv_next_blocking(),
-        Some(CONPTY_CPR_RESPONSE.to_vec())
-    );
-    assert_eq!(queue.recv_next_blocking(), Some(b"early-1".to_vec()));
-    assert_eq!(queue.recv_next_blocking(), Some(b"early-2".to_vec()));
-
-    queue.close();
-    assert_eq!(queue.recv_next_blocking(), None);
-    assert!(!queue.push_priority(CONPTY_CPR_RESPONSE.to_vec()));
-    assert_eq!(queue.try_push_normal(b"after-close".to_vec()), Err(None));
-}
-
-#[test]
-fn pty_write_queue_startup_gate_holds_early_writes_for_cpr_and_releases_on_fallback_or_signal() {
-    use crate::pty::{CONPTY_CPR_RESPONSE, PtyWriteQueue};
-
-    // 1. Active consumer thread + early normal write before CPR arrives:
-    //    the startup gate prevents the consumer from entering a blocking write on the early
-    //    input, so CPR is delivered strictly FIRST once detected.
-    let gated = PtyWriteQueue::new_with_startup_gate(8, Duration::from_secs(5));
-    assert!(gated.try_push_normal(b"early-burst".to_vec()).is_ok());
-    let consumer_queue = Arc::clone(&gated);
-    let consumer = std::thread::spawn(move || {
-        let first = consumer_queue.recv_next_blocking();
-        let second = consumer_queue.recv_next_blocking();
-        (first, second)
-    });
-    // Give the consumer thread time to observe the early normal write while gated.
-    std::thread::sleep(Duration::from_millis(40));
-    assert!(gated.push_priority(CONPTY_CPR_RESPONSE.to_vec()));
-    let (first, second) = consumer.join().expect("consumer thread");
-    assert_eq!(first, Some(CONPTY_CPR_RESPONSE.to_vec()));
-    assert_eq!(second, Some(b"early-burst".to_vec()));
-
-    // 2. Bounded fallback timeout releases early writes when no startup probe ever arrives.
-    let timeout_q = PtyWriteQueue::new_with_startup_gate(8, Duration::from_millis(60));
-    assert!(timeout_q.try_push_normal(b"after-timeout".to_vec()).is_ok());
-    let started = std::time::Instant::now();
-    assert_eq!(
-        timeout_q.recv_next_blocking(),
-        Some(b"after-timeout".to_vec())
-    );
-    assert!(started.elapsed() >= Duration::from_millis(40));
-
-    // 3. Explicit `release_startup_gate` unblocks immediately without waiting for timeout.
-    let signal_q = PtyWriteQueue::new_with_startup_gate(8, Duration::from_secs(5));
-    assert!(signal_q.try_push_normal(b"after-release".to_vec()).is_ok());
-    let q_bg = Arc::clone(&signal_q);
-    let started = std::time::Instant::now();
-    let handle = std::thread::spawn(move || q_bg.recv_next_blocking());
-    std::thread::sleep(Duration::from_millis(25));
-    signal_q.release_startup_gate();
-    assert_eq!(
-        handle.join().expect("signal consumer"),
-        Some(b"after-release".to_vec())
-    );
-    assert!(started.elapsed() < Duration::from_secs(2));
 }
 
 #[test]
@@ -905,30 +677,16 @@ async fn pty_shim_headless_outputs_without_client_cpr() {
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).expect("mkdir tmp");
     let sock_path = tmp.join("pty_headless.sock");
-    let (program, args) = if cfg!(windows) {
-        (
-            "cmd.exe".into(),
-            vec![
-                "/C".into(),
-                "echo ORBIT_SHIM_HEADLESS_OK & ping -n 4 127.0.0.1 >NUL".into(),
-            ],
-        )
-    } else {
-        (
-            "/bin/sh".into(),
-            vec![
-                "-c".into(),
-                "printf 'ORBIT_SHIM_HEADLESS_OK\\n'; sleep 3".into(),
-            ],
-        )
-    };
     let spec = ShimSpawnSpec {
         sandbox: None,
         egress_proxy_url: None,
         shim_id: "pty_headless_test".into(),
         mode: ShimMode::Pty { cols: 80, rows: 24 },
-        program,
-        args,
+        program: "/bin/sh".into(),
+        args: vec![
+            "-c".into(),
+            "printf 'ORBIT_SHIM_HEADLESS_OK\\n'; sleep 3".into(),
+        ],
         cwd: tmp.clone(),
         env: HashMap::new(),
         cleanup_paths: Vec::new(),
@@ -949,8 +707,6 @@ async fn pty_shim_headless_outputs_without_client_cpr() {
     }
     let mut client = client.expect("connect to in-process headless pty shim");
 
-    // Deliberately NEVER send `\x1b[1;1R` from the client: `run_pty_shim` must unblock ConPTY
-    // autonomously so headless CLI / MCP terminals work without an attached xterm frontend.
     let mut collected = String::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     while tokio::time::Instant::now() < deadline {
@@ -968,30 +724,13 @@ async fn pty_shim_headless_outputs_without_client_cpr() {
             _ => {}
         }
     }
-    #[cfg(not(windows))]
-    {
-        let _ = client.kill().await;
-        let _ = tokio::time::timeout(Duration::from_secs(3), shim_task).await;
-    }
-    #[cfg(windows)]
-    assert!(
-        matches!(
-            tokio::time::timeout(Duration::from_secs(8), shim_task).await,
-            Ok(Ok(Ok(())))
-        ),
-        "headless ConPTY shim failed to exit after cmd.exe completed"
-    );
+    let _ = client.kill().await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), shim_task).await;
     let _ = std::fs::remove_dir_all(&tmp);
 
     assert!(
         collected.contains("ORBIT_SHIM_HEADLESS_OK"),
-        "expected headless PTY output without client CPR, got: {:?}",
-        collected
-    );
-    #[cfg(windows)]
-    assert!(
-        !collected.contains("\x1b[6n"),
-        "startup ConPTY DSR query must be stripped from scrollback/output, got: {:?}",
+        "expected headless PTY output, got: {:?}",
         collected
     );
 }
@@ -4656,37 +4395,6 @@ sys.stdout.flush()
 
 #[test]
 fn main_sandbox_preserves_provider_access_and_scoped_mcp() {
-    use crate::sandbox::trusted_session_value;
-    assert!(trusted_session_value(
-        "ORBIT_SERVER",
-        "ws://127.0.0.1:6868/ws"
-    ));
-    assert!(!trusted_session_value(
-        "orbit_server",
-        "ws://user:password@127.0.0.1:6868/ws"
-    ));
-    assert!(!trusted_session_value(
-        "ORBIT_RELAY_URL",
-        "wss://example.com?token=x"
-    ));
-    for key in [
-        "anthropic_api_key",
-        "OPENAI_API_KEY",
-        "CODEX_API_KEY",
-        "GEMINI_API_KEY",
-        "GOOGLE_API_KEY",
-        "CLAUDE_CODE_OAUTH_TOKEN",
-        "GOOGLE_APPLICATION_CREDENTIALS",
-        "VERTEX_API_KEY",
-        "ANTHROPIC_AUTH_TOKEN",
-        "OPENAI_ORG_ID",
-        "OPENAI_BASE_URL",
-        "ANTHROPIC_BASE_URL",
-        "ORBIT_MCP_TOKEN",
-        "ORBIT_SHIM_SESSION_ID",
-    ] {
-        assert!(crate::sandbox::allowed_session_env(key), "{key}");
-    }
     for key in [
         "OPENAI_API_KEY",
         "ANTHROPIC_API_KEY",
@@ -4699,13 +4407,6 @@ fn main_sandbox_preserves_provider_access_and_scoped_mcp() {
         "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"
     ));
     for key in [
-        "orbit_pairing_secret",
-        "ORBIT_HOST_KEYPAIR",
-        "ORBIT_FLEET_TOKEN",
-    ] {
-        assert!(!crate::sandbox::allowed_session_env(key));
-    }
-    for key in [
         "GITHUB_TOKEN",
         "AWS_SECRET_ACCESS_KEY",
         "ORBIT_RELAY_URL",
@@ -4717,106 +4418,6 @@ fn main_sandbox_preserves_provider_access_and_scoped_mcp() {
     }
 }
 
-#[cfg(windows)]
-#[test]
-fn windows_scratch_lifetime_and_utf8_defaults() -> std::io::Result<()> {
-    let cwd = tempfile::tempdir()?;
-    let plan = crate::sandbox::SandboxCommand::prepare(
-        "cmd.exe".as_ref(),
-        vec![],
-        cwd.path(),
-        Some(&orbit_protocol::SandboxPolicy::default()),
-        None,
-    )?;
-    let scratch = plan
-        .env
-        .iter()
-        .find(|(k, _)| k == "TEMP")
-        .map(|(_, v)| PathBuf::from(v))
-        .ok_or_else(|| std::io::Error::other("missing TEMP"))?;
-    assert!(scratch.is_dir());
-    assert!(!scratch.starts_with(cwd.path()));
-    assert!(!cwd.path().join(".orbit-scratch").exists());
-    assert!(!crate::probe_sandbox_support().kernel_enforced);
-    drop(plan);
-    assert!(!scratch.exists());
-    assert!(
-        crate::pty::build_pty_env_pairs("cmd", &Default::default())
-            .contains(&("PYTHONUTF8".into(), "1".into()))
-    );
-    Ok(())
-}
-
-#[cfg(windows)]
-#[tokio::test]
-async fn dropping_session_job_terminates_child_and_descendant()
--> Result<(), Box<dyn std::error::Error>> {
-    use std::process::Stdio;
-    use tokio::io::AsyncReadExt;
-    let spec = ShimSpawnSpec {
-        program: "cmd.exe".into(),
-        args: vec![],
-        shim_id: "job".into(),
-        mode: ShimMode::Stdio,
-        cwd: std::env::temp_dir(),
-        env: HashMap::new(),
-        sandbox: Some(Default::default()),
-        egress_proxy_url: None,
-        cleanup_paths: vec![],
-    };
-    let job = SessionJob::new(&spec)?;
-    let mut child = tokio::process::Command::new(&spec.program)
-        .args(["/d", "/q"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .creation_flags(WIN_CREATE_NO_WINDOW)
-        .spawn()?;
-    job.assign(child.raw_handle())?;
-    let mut stdin = child.stdin.take().ok_or("missing stdin")?;
-    let mut stdout = child.stdout.take().ok_or("missing stdout")?;
-    // Wait for the grandchild's first reply. Its inherited writer keeps the
-    // pipe alive if teardown kills only cmd.exe.
-    stdin.write_all(b"ping.exe -n 30 127.0.0.1\r\n").await?;
-    let mut buf = Vec::new();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !buf.windows(9).any(|v| v == b"127.0.0.1") {
-            if stdout.read_buf(&mut buf).await? == 0 {
-                return Err(std::io::Error::other("early EOF"));
-            }
-        }
-        Ok(())
-    })
-    .await??;
-    drop(job);
-    tokio::time::timeout(Duration::from_secs(3), child.wait()).await??;
-    tokio::time::timeout(Duration::from_secs(3), stdout.read_to_end(&mut buf)).await??;
-    Ok(())
-}
-
-#[cfg(windows)]
-#[test]
-fn private_paths_reject_junction_ancestors() -> std::io::Result<()> {
-    use std::os::windows::process::CommandExt;
-    let dir = tempfile::tempdir()?;
-    let real = dir.path().join("real");
-    ensure_private_dir(&real)?;
-    ensure_private_dir(&real)?;
-    let link = dir.path().join("link");
-    assert!(
-        std::process::Command::new("cmd.exe")
-            .current_dir(dir.path())
-            .args(["/d", "/c", "mklink", "/J", "link", "real"])
-            .creation_flags(WIN_CREATE_NO_WINDOW)
-            .output()?
-            .status
-            .success()
-    );
-    assert!(ensure_private_dir(&link).is_err());
-    assert!(reject_if_symlink(&link.join("file")).is_err());
-    Ok(())
-}
-
 #[test]
 fn pid_sidecar_is_replaceable_and_legacy_records_are_readable() -> std::io::Result<()> {
     let dir = tempfile::tempdir()?;
@@ -4826,65 +4427,6 @@ fn pid_sidecar_is_replaceable_and_legacy_records_are_readable() -> std::io::Resu
     write_pid_file(&socket, std::process::id(), None, None, None);
     let record = read_pid_file(&socket).ok_or_else(|| std::io::Error::other("missing pid"))?;
     assert_eq!(record.shim_pid, std::process::id());
-    #[cfg(windows)]
-    assert!(std::fs::read_to_string(pid_file_path(&socket))?.contains("shim_start_time"));
-    Ok(())
-}
-
-#[cfg(windows)]
-#[test]
-fn credentials_scrubbed_in_every_sandbox_mode() -> std::io::Result<()> {
-    use orbit_protocol::{SandboxMode, SandboxPolicy};
-    for mode in [
-        SandboxMode::Off,
-        SandboxMode::WorkspaceWrite,
-        SandboxMode::StrictReadOnly,
-    ] {
-        let policy = SandboxPolicy {
-            mode,
-            ..Default::default()
-        };
-        let plan = crate::sandbox::SandboxCommand::prepare(
-            "orbit.exe".as_ref(),
-            vec![],
-            &std::env::current_dir()?,
-            Some(&policy),
-            None,
-        )?;
-        let mut cmd = tokio::process::Command::new("orbit.exe");
-        let keys = [
-            "ORBIT_SYNC_PASSPHRASE",
-            "ORBIT_DEVICE_LINK_URI",
-            "ORBIT_SERVER",
-            "ORBIT_RELAY_URL",
-            "ORBIT_PAIRING_SECRET",
-            "ORBIT_MCP_TOKEN",
-            "OPENAI_API_KEY",
-            "ANTHROPIC_API_KEY",
-        ];
-        for key in keys {
-            cmd.env(key, "host");
-        }
-        plan.apply_env(&mut cmd);
-        cmd.env("ORBIT_SERVER", "ws://127.0.0.1:6868/ws")
-            .env("OPENAI_API_KEY", "slot");
-        for key in keys {
-            let value = cmd
-                .as_std()
-                .get_envs()
-                .find(|(k, _)| *k == key)
-                .and_then(|(_, v)| v)
-                .and_then(|v| v.to_str());
-            assert_eq!(
-                value,
-                match key {
-                    "ORBIT_SERVER" => Some("ws://127.0.0.1:6868/ws"),
-                    "OPENAI_API_KEY" => Some("slot"),
-                    _ => None,
-                }
-            );
-        }
-    }
     Ok(())
 }
 
@@ -4900,10 +4442,6 @@ fn session_children_exclude_inherited_credentials() -> Result<(), Box<dyn std::e
         "ORBIT_RELAY_URL",
         "ORBIT_SERVER",
         "ORBIT_UNKNOWN",
-        #[cfg(windows)]
-        "AWS_PROFILE",
-        #[cfg(windows)]
-        "GOOGLE_CLOUD_LOCATION",
     ];
     let exe = std::env::current_exe()?;
     let args = [
@@ -4939,25 +4477,7 @@ fn session_children_exclude_inherited_credentials() -> Result<(), Box<dyn std::e
         SandboxMode::WorkspaceWrite,
         SandboxMode::StrictReadOnly,
     ] {
-        let policy = orbit_protocol::SandboxPolicy {
-            mode,
-            ..Default::default()
-        };
         let mut cmd = tokio::process::Command::new(&exe);
-        #[cfg(windows)]
-        let plan = crate::sandbox::SandboxCommand::prepare_scoped(
-            exe.as_os_str(),
-            vec![],
-            dir.path(),
-            Some(&policy),
-            None,
-            (None, None),
-            Some(dir.path()),
-        )?;
-        #[cfg(windows)]
-        plan.apply_env(&mut cmd);
-        #[cfg(not(windows))]
-        let _ = (&dir, &policy);
         crate::sandbox::scrub_session_env(&mut cmd);
         cmd.args(args)
             .env("TEST_ENV_STAGE", "child")
@@ -4969,32 +4489,18 @@ fn session_children_exclude_inherited_credentials() -> Result<(), Box<dyn std::e
         cmd.args(args);
         cmd.cwd(dir.path());
         crate::pty::scrub_pty_env(&mut cmd);
-        #[cfg(windows)]
-        for (key, value) in &plan.env {
-            cmd.env(key, value);
-        }
         cmd.env("TEST_ENV_STAGE", "child");
         cmd.env("ORBIT_AGENT_ID", "injected");
         let mut reader = pair.master.try_clone_reader()?;
-        let mut writer = pair.master.take_writer()?;
+        let _writer = pair.master.take_writer()?;
         let drain = std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
             let mut seen = String::new();
-            let mut answered_dsr = false;
             while let Ok(n) = std::io::Read::read(&mut reader, &mut buf) {
                 if n == 0 {
                     break;
                 }
-                let chunk = String::from_utf8_lossy(&buf[..n]);
-                if !answered_dsr {
-                    seen.push_str(&chunk);
-                    if seen.contains("\x1b[6n") {
-                        // Windows ConPTY waits for a CPR reply to its initial DSR query.
-                        let _ = std::io::Write::write_all(&mut writer, b"\x1b[1;1R");
-                        let _ = std::io::Write::flush(&mut writer);
-                        answered_dsr = true;
-                    }
-                }
+                seen.push_str(&String::from_utf8_lossy(&buf[..n]));
             }
             seen
         });
@@ -5022,45 +4528,6 @@ fn session_children_exclude_inherited_credentials() -> Result<(), Box<dyn std::e
         );
     }
     Ok(())
-}
-
-#[test]
-fn pty_strip_inherited_ps_module_path_targets_only_windows_powershell5() {
-    use portable_pty::CommandBuilder;
-
-    let mut ps5_cmd =
-        CommandBuilder::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
-    ps5_cmd.env("PSModulePath", r"C:\Program Files\PowerShell\7\Modules");
-    ps5_cmd.env("OTHER_VAR", "keep");
-    crate::pty::strip_inherited_ps_module_path_if_ps5(
-        &mut ps5_cmd,
-        r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
-    );
-    assert!(
-        !ps5_cmd
-            .iter_full_env_as_str()
-            .any(|(k, _)| k.eq_ignore_ascii_case("PSModulePath")),
-        "Windows PowerShell 5.1 PTY must drop inherited PSModulePath"
-    );
-    assert!(
-        ps5_cmd
-            .iter_full_env_as_str()
-            .any(|(k, v)| k == "OTHER_VAR" && v == "keep")
-    );
-
-    let mut pwsh_cmd = CommandBuilder::new(r"C:\Program Files\PowerShell\7\pwsh.exe");
-    pwsh_cmd.env("PSModulePath", r"C:\Program Files\PowerShell\7\Modules");
-    crate::pty::strip_inherited_ps_module_path_if_ps5(
-        &mut pwsh_cmd,
-        r"C:\Program Files\PowerShell\7\pwsh.exe",
-    );
-    assert!(
-        pwsh_cmd
-            .iter_full_env_as_str()
-            .any(|(k, v)| k.eq_ignore_ascii_case("PSModulePath")
-                && v == r"C:\Program Files\PowerShell\7\Modules"),
-        "PowerShell 7 (pwsh) PTY must preserve PSModulePath"
-    );
 }
 
 #[test]

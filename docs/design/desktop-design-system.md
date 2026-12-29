@@ -1,6 +1,6 @@
 # Orbit Desktop Design System — Orbital Quiet Precision
 
-Canonical visual, typography, motion, and spatial token reference for `apps/desktop`. Cross-platform UX and motion principles live in [`docs/design/README.md`](README.md).
+Canonical visual, typography, motion, and spatial token reference for Orbit Desktop (`apps/macos` and `OrbitAppleDesign`). Cross-platform UX and motion principles live in [`docs/design/README.md`](README.md).
 
 ---
 

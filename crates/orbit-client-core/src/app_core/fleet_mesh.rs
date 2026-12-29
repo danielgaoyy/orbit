@@ -1460,7 +1460,7 @@ impl OrbitAppCore {
         host_id: &str,
         target_version: Option<String>,
     ) -> Result<String, String> {
-        let (session, daemon_pv, is_windows_remote) = {
+        let (session, daemon_pv) = {
             let guard = self
                 .hosts
                 .read()
@@ -1471,11 +1471,13 @@ impl OrbitAppCore {
             let session = h.session.clone().ok_or_else(|| {
                 format!("Host `{}` is currently offline", h.effective_display_name())
             })?;
-            let is_win = h
-                .os_arch
+            if h.os_arch
                 .as_deref()
-                .is_some_and(|s| s.to_ascii_lowercase().starts_with("windows"));
-            (session, h.daemon_protocol_version.unwrap_or(0), is_win)
+                .is_some_and(|s| s.trim().to_ascii_lowercase().starts_with("windows"))
+            {
+                return Err("Remote Windows daemon self-update is no longer supported".to_string());
+            }
+            (session, h.daemon_protocol_version.unwrap_or(0))
         };
 
         let owned_host_id = host_id.to_string();
@@ -1532,15 +1534,9 @@ impl OrbitAppCore {
             }
         )?;
         let repo = orbit_protocol::configured_github_repo();
-        let cmd = if is_windows_remote {
-            format!(
-                "$env:ORBIT_GITHUB_REPO = '{repo}'; irm https://raw.githubusercontent.com/{repo}/main/deploy/install.ps1 | iex; & \"$env:USERPROFILE\\.local\\bin\\orbit.exe\" daemon up; exit"
-            )
-        } else {
-            format!(
-                "export PATH=\"$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:$PATH\" && curl -fsSL https://raw.githubusercontent.com/{repo}/main/deploy/install.sh | ORBIT_GITHUB_REPO='{repo}' sh && orbit daemon up; exit"
-            )
-        };
+        let cmd = format!(
+            "export PATH=\"$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:$PATH\" && curl -fsSL https://raw.githubusercontent.com/{repo}/main/deploy/install.sh | ORBIT_GITHUB_REPO='{repo}' sh && orbit daemon up; exit"
+        );
         let core = Arc::clone(self);
         self.runtime
             .spawn(async move {

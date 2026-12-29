@@ -1,4 +1,5 @@
 import AppKit
+import OrbitAppleLogic
 import QuartzCore
 import SwiftUI
 
@@ -189,10 +190,12 @@ enum OrbitStageViewportWindowPlanner {
         framesByKey: [String: CGRect],
         orderedTurnKeys: [String],
         topY: CGFloat,
-        bottomY: CGFloat
+        bottomY: CGFloat,
+        fenwickTree: OrbitFenwickLayoutTree? = nil,
+        fenwickTopOffset: CGFloat = 20
     ) -> ClosedRange<Int>? {
         let count = orderedTurnKeys.count
-        guard count > 0, !framesByKey.isEmpty else { return nil }
+        guard count > 0, (!framesByKey.isEmpty || (fenwickTree?.count ?? 0) == count) else { return nil }
         let clampedTop = min(topY, bottomY)
         let clampedBottom = max(topY, bottomY)
 
@@ -235,6 +238,17 @@ enum OrbitStageViewportWindowPlanner {
             }
         }
 
+        // O(log N) Fenwick binary-lifting path for windowed long transcripts (2,000+ turns) where
+        // unmounted off-screen turns have no live `GeometryReader` entry in `framesByKey`!
+        if let tree = fenwickTree, tree.count == count {
+            let relTop = Double(clampedTop - fenwickTopOffset)
+            let relBottom = Double(clampedBottom - fenwickTopOffset)
+            let startIdx = min(max(0, tree.firstIndex(intersectingRelativeY: relTop)), count - 1)
+            let rawEnd = tree.firstIndex(intersectingRelativeY: relBottom)
+            let endIdx = min(max(startIdx, rawEnd), count - 1)
+            return startIdx...endIdx
+        }
+
         var firstIdx: Int?
         var lastIdx: Int?
         var nearestIdx: Int?
@@ -267,10 +281,12 @@ enum OrbitStageViewportWindowPlanner {
         visibleHeight: CGFloat,
         velocityPtPerSec: CGFloat,
         isActivelyScrolling: Bool,
-        currentMountedRange: ClosedRange<Int>?
+        currentMountedRange: ClosedRange<Int>?,
+        fenwickTree: OrbitFenwickLayoutTree? = nil,
+        fenwickTopOffset: CGFloat = 20
     ) -> Decision? {
         let count = orderedTurnKeys.count
-        guard count > 0, !framesByKey.isEmpty else { return nil }
+        guard count > 0, (!framesByKey.isEmpty || (fenwickTree?.count ?? 0) == count) else { return nil }
         let maxIdx = count - 1
         let vh = max(minimumViewportHeightPt, visibleHeight.isFinite ? visibleHeight : minimumViewportHeightPt)
         let safeTopY = topY.isFinite ? topY : 0
@@ -279,7 +295,9 @@ enum OrbitStageViewportWindowPlanner {
             framesByKey: framesByKey,
             orderedTurnKeys: orderedTurnKeys,
             topY: safeTopY,
-            bottomY: bottomY
+            bottomY: bottomY,
+            fenwickTree: fenwickTree,
+            fenwickTopOffset: fenwickTopOffset
         ) else {
             return nil
         }
@@ -296,7 +314,9 @@ enum OrbitStageViewportWindowPlanner {
             framesByKey: framesByKey,
             orderedTurnKeys: orderedTurnKeys,
             topY: safeTopY - triggerAbove,
-            bottomY: bottomY + triggerBelow
+            bottomY: bottomY + triggerBelow,
+            fenwickTree: fenwickTree,
+            fenwickTopOffset: fenwickTopOffset
         ) ?? visibleRange
         let requiredLo = max(0, min(pixelRequired.lowerBound, visibleRange.lowerBound - minTriggerTurnsOverscan))
         let requiredHi = min(maxIdx, max(pixelRequired.upperBound, visibleRange.upperBound + minTriggerTurnsOverscan))
@@ -311,7 +331,9 @@ enum OrbitStageViewportWindowPlanner {
                 framesByKey: framesByKey,
                 orderedTurnKeys: orderedTurnKeys,
                 topY: safeTopY - refillAbove,
-                bottomY: bottomY + refillBelow
+                bottomY: bottomY + refillBelow,
+                fenwickTree: fenwickTree,
+                fenwickTopOffset: fenwickTopOffset
             ) ?? visibleRange
             let desLo = max(0, min(pixelDesired.lowerBound, visibleRange.lowerBound - minRefillTurnsOverscan))
             let desHi = min(maxIdx, max(pixelDesired.upperBound, visibleRange.upperBound + minRefillTurnsOverscan))
@@ -1770,7 +1792,9 @@ struct OrbitMacScrollViewObserver: NSViewRepresentable {
                         visibleHeight: geometry.visibleHeight,
                         velocityPtPerSec: scrollVelocityPtPerSec,
                         isActivelyScrolling: activelyScrolling,
-                        currentMountedRange: currentPublishedMountedRange()
+                        currentMountedRange: currentPublishedMountedRange(),
+                        fenwickTree: anchorRegistry.fenwickTree.count == orderedTurnKeys.count ? anchorRegistry.fenwickTree : nil,
+                        fenwickTopOffset: anchorRegistry.fenwickTopOffset
                     ) {
                         if case let .update(plan) = decision {
                             publishVisibleTurnWindowPlan(plan)

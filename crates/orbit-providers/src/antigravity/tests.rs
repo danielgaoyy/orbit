@@ -16985,7 +16985,6 @@ async fn isolated_agy_login_status_and_quota_support_unified_and_legacy_file_tok
         r#"#!/bin/sh
 set -eu
 test "$HOME" = "$(dirname "$0")"
-test "$USERPROFILE" = "$HOME"
 test "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = 1
 test -f "$HOME/.gemini/antigravity-cli/cache/antigravity-keyring-unavailable"
 {dbus_check}

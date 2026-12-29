@@ -68,6 +68,28 @@ impl CandidateSearchHit {
             from_remote: true,
         }
     }
+
+    fn from_local_daemon_ipc(host_id: String, hit: RemoteMessageSearchHit) -> Self {
+        let mut c = Self::from_remote(host_id, hit);
+        c.from_local = true;
+        c.from_remote = false;
+        c
+    }
+}
+
+fn centered_match_snippet(text: &str, byte_match_offset: usize, max_chars: usize) -> String {
+    let prefix_chars = text[..byte_match_offset].chars().count();
+    let start_char = prefix_chars.saturating_sub(max_chars / 3);
+    let mut out = String::new();
+    if start_char > 0 {
+        out.push('…');
+    }
+    let slice: String = text.chars().skip(start_char).take(max_chars).collect();
+    out.push_str(&slice);
+    if text.chars().count() > start_char + max_chars {
+        out.push('…');
+    }
+    out
 }
 
 /// Lower score = better rank, preserving SQLite FTS5 BM25 convention (more negative is stronger)
@@ -174,18 +196,190 @@ impl OrbitAppCore {
             Ok(hits) => hits,
             Err(err) => {
                 tracing::warn!(query = %q, error = %err, "FTS5 message search failed");
-                return Vec::new();
+                Vec::new()
             }
         };
-        if raw_hits.is_empty() {
-            return Vec::new();
-        }
-
-        let candidates: Vec<CandidateSearchHit> = raw_hits
+        let local_candidates: Vec<CandidateSearchHit> = raw_hits
             .into_iter()
             .map(CandidateSearchHit::from_local)
             .collect();
-        self.enrich_search_candidates(candidates, max_hits)
+        let mut mem_candidates = self.scan_in_memory_local_timelines(q, None, None, max_hits);
+        // For connected `is_local == true` hosts (which intentionally skip `ReplicaWriter`
+        // SQLite double-writes), query the authoritative local `orbit.db` over `<0.5ms` local IPC
+        // when invoked outside an async worker so unopened conversations are also searchable.
+        mem_candidates.extend(self.query_connected_local_daemon_fts_blocking(q, max_hits));
+        if local_candidates.is_empty() && mem_candidates.is_empty() {
+            return Vec::new();
+        }
+        let merged = merge_and_rank_search_candidates(local_candidates, mem_candidates, Utc::now());
+        self.enrich_search_candidates(merged, max_hits)
+    }
+
+    fn query_connected_local_daemon_fts_blocking(
+        &self,
+        query: &str,
+        max_hits: usize,
+    ) -> Vec<CandidateSearchHit> {
+        // Never block one of `self.runtime`'s own async worker threads; any other thread
+        // (including external Tokio `spawn_blocking` threads or 512 KiB GCD threads) can safely
+        // wait on a `std::sync::mpsc` channel fed by `self.runtime.spawn(...)` with zero thread spawn.
+        if std::thread::current().name() == Some("orbit-core-worker") {
+            return Vec::new();
+        }
+        let local_sessions: Vec<(String, HostSessionHandle)> = match self.hosts.read() {
+            Ok(guard) => guard
+                .iter()
+                .filter_map(|(hid, h)| {
+                    if h.is_local {
+                        h.session.clone().map(|s| (hid.clone(), s))
+                    } else {
+                        None
+                    }
+                })
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        if local_sessions.is_empty() {
+            return Vec::new();
+        }
+        let q_owned = query.to_string();
+        let limit_u32 = max_hits.min(100) as u32;
+        let mut out = Vec::new();
+        for (target_host_id, session) in local_sessions {
+            let req_id = Uuid::new_v4();
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+            let registered = match self.hosts.write() {
+                Ok(mut guard) => match guard.get_mut(&target_host_id) {
+                    Some(h) if h.session.is_some() => {
+                        h.pending_rpcs
+                            .insert_typed::<Vec<RemoteMessageSearchHit>>(req_id, ack_tx);
+                        true
+                    }
+                    _ => false,
+                },
+                Err(_) => false,
+            };
+            if !registered {
+                continue;
+            }
+            let msg = WireMessage::SearchMessages {
+                request_id: req_id,
+                query: q_owned.clone(),
+                agent_id: None,
+                limit: Some(limit_u32),
+            };
+            let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+            self.runtime.spawn(async move {
+                let res = async {
+                    session
+                        .send_wire(msg)
+                        .await
+                        .map_err(|e| format!("send failed: {e}"))?;
+                    tokio::time::timeout(Duration::from_millis(120), ack_rx)
+                        .await
+                        .map_err(|_| "local search timed out".to_string())?
+                        .map_err(|_| "local search canceled".to_string())?
+                }
+                .await;
+                let _ = done_tx.send(res);
+            });
+            match done_rx.recv_timeout(Duration::from_millis(150)) {
+                Ok(Ok(hits)) => {
+                    for hit in hits {
+                        out.push(CandidateSearchHit::from_local_daemon_ipc(
+                            target_host_id.clone(),
+                            hit,
+                        ));
+                    }
+                }
+                Ok(Err(_)) | Err(_) => {
+                    if let Ok(mut guard) = self.hosts.write()
+                        && let Some(h) = guard.get_mut(&target_host_id)
+                    {
+                        h.pending_rpcs.remove(&req_id);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn scan_in_memory_local_timelines(
+        &self,
+        query: &str,
+        host_filter: Option<&str>,
+        agent_filter: Option<&str>,
+        max_hits: usize,
+    ) -> Vec<CandidateSearchHit> {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let Ok(guard) = self.hosts.read() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (host_id, host_state) in guard.iter() {
+            if !host_state.is_local {
+                continue;
+            }
+            if let Some(hf) = host_filter
+                && host_id != hf
+            {
+                continue;
+            }
+            for (agent_id, tl) in &host_state.timelines {
+                if let Some(af) = agent_filter
+                    && agent_id != af
+                {
+                    continue;
+                }
+                let ag_meta = host_state.agents.get(agent_id);
+                for ev in tl.events.iter().rev() {
+                    if ev.seq == 0 {
+                        continue;
+                    }
+                    let (role, text) = match &ev.payload {
+                        orbit_protocol::TimelinePayload::UserPrompt { text, .. } => {
+                            ("user", text.as_str())
+                        }
+                        orbit_protocol::TimelinePayload::AssistantMessage { text, .. } => {
+                            ("assistant", text.as_str())
+                        }
+                        orbit_protocol::TimelinePayload::AgentMessage { text, .. } => {
+                            ("agent", text.as_str())
+                        }
+                        _ => continue,
+                    };
+                    let lowered = text.to_lowercase();
+                    if let Some(byte_pos) = lowered.find(&needle) {
+                        let snippet = if lowered.len() == text.len() {
+                            centered_match_snippet(text, byte_pos, 180)
+                        } else {
+                            text.chars().take(180).collect()
+                        };
+                        out.push(CandidateSearchHit {
+                            host_id: host_id.clone(),
+                            agent_id: agent_id.clone(),
+                            seq: ev.seq,
+                            turn_id: ev.turn_id.clone(),
+                            role: role.to_string(),
+                            snippet,
+                            timestamp_rfc3339: Some(ev.timestamp.to_rfc3339()),
+                            bm25_score: -1.0,
+                            agent_title: ag_meta.map(|a| a.title.clone()),
+                            cwd: ag_meta.map(|a| a.cwd.clone()),
+                            from_local: true,
+                            from_remote: false,
+                        });
+                        if out.len() >= max_hits.saturating_mul(2) {
+                            return out;
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Hybrid local-replica + concurrent remote-daemon full-history SQLite FTS5 search.
@@ -385,8 +579,14 @@ impl OrbitAppCore {
             res_rx.await.unwrap_or_else(|_| (Vec::new(), 0, 0))
         };
 
-        // 4. Resolve empty host_id on local candidates before deduping against remote hits
-        let resolved_local = self.resolve_local_candidate_host_ids(local_candidates);
+        // 4. Resolve empty host_id on local candidates and include live in-memory local events
+        let mut resolved_local = self.resolve_local_candidate_host_ids(local_candidates);
+        resolved_local.extend(self.scan_in_memory_local_timelines(
+            &q,
+            host_filter.as_deref(),
+            agent_filter.as_deref(),
+            max_hits,
+        ));
 
         // 5. Merge, deduplicate by `(host_id, agent_id, seq)`, rank by BM25 + recency, and enrich
         let merged =

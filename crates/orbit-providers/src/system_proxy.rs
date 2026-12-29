@@ -1,6 +1,6 @@
 //! Safe OS system-proxy discovery and loopback `NO_PROXY` hygiene for provider & ACP child processes.
 //!
-//! When `orbit daemon` runs as a GUI/launchd/systemd/Windows service, it often lacks terminal
+//! When `orbit daemon` runs as a GUI/launchd/systemd service, it often lacks terminal
 //! `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` environment variables even though the user has an
 //! OS-level system proxy active (e.g., Clash / Mihomo / Surge / corporate proxy). Without those
 //! variables, child runtimes such as `hermes acp` fail OAuth token refreshes and fall into
@@ -32,7 +32,7 @@ const PROXY_ENV_KEYS: &[&str] = &[
 ];
 
 const SYSTEM_PROXY_CACHE_TTL: Duration = Duration::from_secs(15);
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const SYSTEM_PROXY_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Normalized outbound proxy URLs detected from the host operating system's network settings.
@@ -88,31 +88,6 @@ fn format_proxy_url(scheme: &str, host: &str, port: u16) -> Option<String> {
     } else {
         Some(format!("{scheme}://{clean_host}:{port}"))
     }
-}
-
-fn normalize_proxy_endpoint(default_scheme: &str, raw: &str) -> Option<String> {
-    let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
-    if trimmed.is_empty()
-        || trimmed
-            .chars()
-            .any(|c| c.is_ascii_whitespace() || c.is_control())
-    {
-        return None;
-    }
-    if trimmed.contains("://") {
-        // Reject embedded credentials so we never scrape proxy secrets from OS settings.
-        if let Some((_, rest)) = trimmed.split_once("://") {
-            let authority = rest.split('/').next().unwrap_or(rest);
-            if authority.contains('@') {
-                return None;
-            }
-        }
-        return Some(trimmed.to_string());
-    }
-    if trimmed.contains('@') {
-        return None;
-    }
-    Some(format!("{default_scheme}://{trimmed}"))
 }
 
 /// Merge mandatory loopback entries (`127.0.0.1`, `localhost`, `::1`, `*.localhost`) into an
@@ -235,93 +210,6 @@ pub fn parse_macos_scutil_proxy(raw: &str) -> DetectedSystemProxy {
         all_proxy,
         no_proxy,
     }
-}
-
-/// Parse Windows `HKCU\...\Internet Settings` `ProxyEnable`, `ProxyServer`, and `ProxyOverride`.
-pub fn parse_windows_internet_settings(
-    proxy_enable: bool,
-    proxy_server: &str,
-    proxy_override: Option<&str>,
-) -> DetectedSystemProxy {
-    if !proxy_enable {
-        return DetectedSystemProxy::default();
-    }
-    let trimmed = proxy_server.trim();
-    if trimmed.is_empty() {
-        return DetectedSystemProxy::default();
-    }
-
-    let mut http_proxy: Option<String> = None;
-    let mut https_proxy: Option<String> = None;
-    let mut socks_proxy: Option<String> = None;
-
-    if trimmed.contains('=') {
-        for segment in trimmed.split(';') {
-            let Some((proto, addr)) = segment.trim().split_once('=') else {
-                continue;
-            };
-            match proto.trim().to_ascii_lowercase().as_str() {
-                "http" => http_proxy = normalize_proxy_endpoint("http", addr),
-                "https" => https_proxy = normalize_proxy_endpoint("http", addr),
-                "socks" | "socks5" => socks_proxy = normalize_proxy_endpoint("socks5", addr),
-                _ => {}
-            }
-        }
-    } else if let Some(url) = normalize_proxy_endpoint("http", trimmed) {
-        http_proxy = Some(url.clone());
-        https_proxy = Some(url);
-    }
-
-    let all_proxy = if http_proxy.is_none() && https_proxy.is_none() {
-        socks_proxy
-    } else {
-        None
-    };
-    let no_proxy = proxy_override
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|raw| {
-            raw.split(';')
-                .map(str::trim)
-                .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("<local>"))
-                .collect::<Vec<_>>()
-                .join(",")
-        })
-        .filter(|s| !s.is_empty());
-
-    DetectedSystemProxy {
-        http_proxy,
-        https_proxy,
-        all_proxy,
-        no_proxy,
-    }
-}
-
-/// Parse `reg query` output for Windows `Internet Settings`.
-#[cfg(any(target_os = "windows", test))]
-pub(crate) fn parse_windows_reg_query_output(raw: &str) -> DetectedSystemProxy {
-    let mut enabled = false;
-    let mut server = String::new();
-    let mut override_val: Option<String> = None;
-
-    for line in raw.lines() {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() < 3 {
-            continue;
-        }
-        let name = parts[0];
-        let value = parts[2..].join(" ");
-        if name.eq_ignore_ascii_case("ProxyEnable") {
-            let v = value.trim().to_ascii_lowercase();
-            enabled = v == "0x1" || v == "1";
-        } else if name.eq_ignore_ascii_case("ProxyServer") {
-            server = value;
-        } else if name.eq_ignore_ascii_case("ProxyOverride") {
-            override_val = Some(value);
-        }
-    }
-
-    parse_windows_internet_settings(enabled, &server, override_val.as_deref())
 }
 
 fn map_has_proxy_env(env: &HashMap<String, String>) -> bool {
@@ -541,28 +429,6 @@ async fn probe_os_system_proxy() -> Option<DetectedSystemProxy> {
     Some(parse_macos_scutil_proxy(&text))
 }
 
-#[cfg(target_os = "windows")]
-async fn probe_os_system_proxy() -> Option<DetectedSystemProxy> {
-    let mut cmd = crate::headless_tokio_command("reg");
-    cmd.args([
-        "query",
-        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
-    ])
-    .stdin(std::process::Stdio::null())
-    .stdout(std::process::Stdio::piped())
-    .stderr(std::process::Stdio::null())
-    .kill_on_drop(true);
-    let output = tokio::time::timeout(SYSTEM_PROXY_PROBE_TIMEOUT, cmd.output())
-        .await
-        .ok()?
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    Some(parse_windows_reg_query_output(&text))
-}
-
 #[cfg(target_os = "linux")]
 async fn probe_os_system_proxy() -> Option<DetectedSystemProxy> {
     // Only attempt GNOME `gsettings` when a desktop session bus is present; skip fast on headless servers.
@@ -642,7 +508,7 @@ async fn probe_os_system_proxy() -> Option<DetectedSystemProxy> {
     })
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 async fn probe_os_system_proxy() -> Option<DetectedSystemProxy> {
     None
 }
@@ -695,43 +561,6 @@ mod tests {
         assert_eq!(parsed.http_proxy, None);
         assert_eq!(parsed.https_proxy, None);
         assert_eq!(parsed.all_proxy.as_deref(), Some("socks5://127.0.0.1:1080"));
-    }
-
-    #[test]
-    fn parses_windows_internet_settings_plain_and_per_scheme() {
-        let plain = parse_windows_internet_settings(
-            true,
-            "127.0.0.1:7897",
-            Some("localhost;127.*;*.corp.internal;<local>"),
-        );
-        assert_eq!(plain.http_proxy.as_deref(), Some("http://127.0.0.1:7897"));
-        assert_eq!(plain.https_proxy.as_deref(), Some("http://127.0.0.1:7897"));
-        assert_eq!(plain.all_proxy, None);
-        assert_eq!(
-            plain.no_proxy.as_deref(),
-            Some("localhost,127.*,*.corp.internal")
-        );
-
-        let reg_out = r#"
-HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
-    ProxyEnable    REG_DWORD    0x1
-    ProxyServer    REG_SZ    http=127.0.0.1:8080;https=127.0.0.1:8443;socks=127.0.0.1:1080
-    ProxyOverride    REG_SZ    *.lan;<local>
-"#;
-        let reg_parsed = parse_windows_reg_query_output(reg_out);
-        assert_eq!(
-            reg_parsed.http_proxy.as_deref(),
-            Some("http://127.0.0.1:8080")
-        );
-        assert_eq!(
-            reg_parsed.https_proxy.as_deref(),
-            Some("http://127.0.0.1:8443")
-        );
-        assert_eq!(reg_parsed.all_proxy, None);
-        assert_eq!(reg_parsed.no_proxy.as_deref(), Some("*.lan"));
-
-        let disabled = parse_windows_internet_settings(false, "127.0.0.1:7890", None);
-        assert!(disabled.is_empty());
     }
 
     #[test]

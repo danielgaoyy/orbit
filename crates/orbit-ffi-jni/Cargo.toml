@@ -1,0 +1,24 @@
+[package]
+name = "orbit-ffi-jni"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "orbit_ffi_jni"
+crate-type = ["cdylib", "rlib"]
+
+# Static `RegisterNatives` `@FastNative` JNI C-ABI boundary (`minSdk 29`).
+# Every `unsafe` block carries an explicit `// SAFETY:` proof and `catch_unwind` guard.
+[lints.rust]
+unsafe_code = "allow"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"
+
+[dependencies]
+orbit-ffi-c.workspace = true
+orbit-protocol.workspace = true
+orbit-syntax.workspace = true

@@ -1,0 +1,24 @@
+{
+  "batch_slab_and_orbit_syntax_utf16_ms": {
+    "p50": 6.38,
+    "p95": 7.02
+  },
+  "benchmark": "v3_local_pipeline_1000_unique_code_events",
+  "client_replica_double_write_ms": {
+    "p50": 0.0,
+    "p95": 0.0
+  },
+  "cpu_reduction_pct": 98.87,
+  "events_per_sample": 1000,
+  "ipc_binary_tlv_bytes_per_1000": 409116,
+  "ipc_binary_tlv_ms": {
+    "p50": 0.9,
+    "p95": 1.86
+  },
+  "samples": 9,
+  "v2_baseline_p50_ms": 662.28,
+  "v3_total_client_pipeline_ms": {
+    "p50": 7.51,
+    "p95": 8.24
+  }
+}

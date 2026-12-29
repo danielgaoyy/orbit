@@ -40,13 +40,7 @@ pub fn probe_sandbox_support() -> SandboxProbeStatus {
                 .is_ok_and(|s| s.status.success())
         }),
     );
-    #[cfg(windows)]
-    let (backend, kernel_enforced, available) = (
-        "environment, private temp and shim Job Objects; filesystem and network policy are cooperative",
-        false,
-        true,
-    );
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let (backend, kernel_enforced, available) = ("unsupported", false, false);
     SandboxProbeStatus {
         backend,
@@ -89,10 +83,7 @@ fn canonicalize_with_ancestor(path: &Path) -> Option<PathBuf> {
 }
 
 pub fn denied_paths(policy: &SandboxPolicy) -> io::Result<BTreeSet<PathBuf>> {
-    let home = PathBuf::from(
-        env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-            .ok_or_else(|| invalid("user home unavailable"))?,
-    );
+    let home = PathBuf::from(env::var_os("HOME").ok_or_else(|| invalid("user home unavailable"))?);
     let mut paths = BTreeSet::new();
     for path in orbit_protocol::SANDBOX_CREDENTIAL_PATHS
         .iter()
@@ -129,7 +120,12 @@ fn writable(policy: &SandboxPolicy, cwd: &Path) -> io::Result<BTreeSet<PathBuf>>
 }
 
 #[cfg(any(target_os = "macos", all(test, unix)))]
-fn sbpl(policy: &SandboxPolicy, cwd: &Path, port: Option<u16>) -> io::Result<String> {
+fn sbpl(
+    policy: &SandboxPolicy,
+    cwd: &Path,
+    port: Option<u16>,
+    orbit_home: Option<&Path>,
+) -> io::Result<String> {
     use std::fmt::Write;
     fn literal(path: &Path) -> io::Result<String> {
         let s = path
@@ -167,6 +163,48 @@ fn sbpl(policy: &SandboxPolicy, cwd: &Path, port: Option<u16>) -> io::Result<Str
                 "(allow network-outbound (remote tcp \"localhost:{port}\"))"
             );
         }
+    }
+    // Last-match-wins Seatbelt hardening (RFC §3.1): block sandboxed processes from dialing
+    // local Orbit Unix domain sockets (`$ORBIT_HOME/run/daemon.sock`, `$ORBIT_HOME/shims/*.sock`)
+    // even when `policy.allow_network == true` inherits `(allow default)`.
+    let mut socket_deny_roots = BTreeSet::new();
+    if let Some(explicit_home) = orbit_home {
+        if let Some(canon) = canonicalize_with_ancestor(explicit_home) {
+            socket_deny_roots.insert(canon);
+        }
+        socket_deny_roots.insert(explicit_home.to_path_buf());
+    }
+    if let Some(home_os) = env::var_os("HOME") {
+        let default_orbit = PathBuf::from(home_os).join(".orbit");
+        if let Some(canon) = canonicalize_with_ancestor(&default_orbit) {
+            socket_deny_roots.insert(canon);
+        }
+        socket_deny_roots.insert(default_orbit);
+    }
+    if let Some(orbit_env) = env::var_os("ORBIT_HOME") {
+        let env_path = PathBuf::from(orbit_env);
+        if env_path.is_absolute() {
+            if let Some(canon) = canonicalize_with_ancestor(&env_path) {
+                socket_deny_roots.insert(canon);
+            }
+            socket_deny_roots.insert(env_path);
+        }
+    }
+    for d in denied_paths(policy)? {
+        if matches!(
+            d.file_name().and_then(|n| n.to_str()),
+            Some("run" | "shims")
+        ) {
+            socket_deny_roots.insert(d);
+        }
+    }
+    for root in socket_deny_roots {
+        let lit = literal(&root)?;
+        let _ = writeln!(
+            p,
+            "(deny network-outbound (remote unix-socket (subpath {lit})))"
+        );
+        let _ = writeln!(p, "(deny network-bind (local unix-socket (subpath {lit})))");
     }
     Ok(p)
 }
@@ -257,8 +295,6 @@ pub struct SandboxCommand {
     pub env: Vec<(String, String)>,
     pub remove: Vec<OsString>,
     pub profile: Option<tempfile::TempPath>,
-    #[cfg(windows)]
-    scratch: Option<tempfile::TempDir>,
 }
 
 impl SandboxCommand {
@@ -302,22 +338,14 @@ impl SandboxCommand {
         orbit_home: Option<&Path>,
     ) -> io::Result<Self> {
         let (bridge_socket, bridge_exe) = bridge;
-        let _ = (bridge_socket, bridge_exe, orbit_home);
+        let _ = (bridge_socket, bridge_exe, &orbit_home);
         let mut cmd = Self {
             program: program.into(),
             args,
             env: Vec::new(),
             remove: Vec::new(),
             profile: None,
-            #[cfg(windows)]
-            scratch: None,
         };
-        #[cfg(windows)]
-        cmd.remove.extend(
-            env::vars_os()
-                .map(|(k, _)| k)
-                .filter(|k| sensitive_env(&k.to_string_lossy())),
-        );
         let Some(policy) = policy.filter(|p| p.mode != SandboxMode::Off) else {
             return Ok(cmd);
         };
@@ -350,7 +378,7 @@ impl SandboxCommand {
             let mut file = tempfile::Builder::new()
                 .prefix("orbit-sandbox-")
                 .tempfile()?;
-            file.write_all(sbpl(policy, cwd, port)?.as_bytes())?;
+            file.write_all(sbpl(policy, cwd, port, orbit_home)?.as_bytes())?;
             let path = file.into_temp_path();
             cmd.args.splice(
                 ..0,
@@ -378,24 +406,7 @@ impl SandboxCommand {
             cmd.program = bin.into();
             cmd.args = prefix;
         }
-        #[cfg(windows)]
-        {
-            let _ = (port, cwd);
-            let configured = env::var_os("ORBIT_HOME").map(PathBuf::from);
-            let home = orbit_home.or(configured.as_deref());
-            let base = scratch_root(home, home.is_none() && local_service()?)?;
-            crate::ensure_private_dir(&base)?;
-            let scratch = tempfile::Builder::new().rand_bytes(24).tempdir_in(base)?;
-            let clean = crate::strip_windows_verbatim_prefix(&scratch.path().canonicalize()?);
-            let value = clean
-                .to_str()
-                .ok_or_else(|| invalid("non-UTF8 sandbox temp path"))?;
-            for key in ["TEMP", "TMP"] {
-                cmd.env.push((key.into(), value.into()));
-            }
-            cmd.scratch = Some(scratch);
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         return Err(invalid("unsupported sandbox backend"));
         Ok(cmd)
     }
@@ -406,59 +417,11 @@ impl SandboxCommand {
         cmd
     }
     pub fn apply_env(&self, cmd: &mut Command) {
-        #[cfg(windows)]
-        scrub_child_env(cmd);
         for k in &self.remove {
             cmd.env_remove(k);
         }
         cmd.envs(self.env.iter().map(|(k, v)| (k, v)));
     }
-}
-
-#[cfg(any(windows, test))]
-fn scratch_root(home: Option<&Path>, service: bool) -> io::Result<PathBuf> {
-    match home {
-        Some(path) if path.is_absolute() => Ok(path.join("scratch")),
-        None if !service => Ok(env::temp_dir().join("orbit-sandbox-scratch")),
-        _ => Err(invalid("sandbox needs an absolute Orbit home")),
-    }
-}
-
-#[test]
-fn scratch_requires_private_home_for_services() {
-    let home = env::temp_dir().join("test-home");
-    for service in [true, false] {
-        assert_eq!(
-            scratch_root(Some(&home), service).expect("root"),
-            home.join("scratch")
-        );
-    }
-    assert!(scratch_root(None, true).is_err());
-    assert!(scratch_root(None, false).is_ok());
-}
-
-#[cfg(windows)]
-fn local_service() -> io::Result<bool> {
-    use std::os::windows::process::CommandExt;
-    let root = env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .ok_or_else(|| invalid("missing SystemRoot"))?;
-    let output = std::process::Command::new(root.join(r"System32\whoami.exe"))
-        .args(["/user", "/fo", "csv", "/nh"])
-        .creation_flags(crate::process::WIN_CREATE_NO_WINDOW)
-        .output()?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    let sid = text
-        .trim()
-        .rsplit(',')
-        .next()
-        .unwrap_or_default()
-        .trim_matches('"');
-    if !output.status.success() || !sid.starts_with("S-1-") {
-        return Err(invalid("cannot verify service identity"));
-    }
-    Ok(sid == "S-1-5-19")
 }
 
 /// Remove cached shell overrides as well as values inherited from the host.
@@ -468,10 +431,8 @@ pub fn scrub_child_env(cmd: &mut Command) {
 
 pub(crate) fn session_inheritance_blocked(key: &str) -> bool {
     // Unix providers still obtain their native credentials from their login shell.
-    (cfg!(windows)
-        || key
-            .get(..6)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("ORBIT_")))
+    key.get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("ORBIT_"))
         && sensitive_env(key)
 }
 
@@ -488,32 +449,6 @@ fn scrub_matching_env(cmd: &mut Command, blocked: fn(&str) -> bool) {
     for key in keys {
         cmd.env_remove(key);
     }
-}
-
-#[cfg(any(windows, test))]
-pub fn host_secret(key: &str) -> bool {
-    let key = key.to_ascii_uppercase();
-    key.starts_with("ORBIT_")
-        && !matches!(key.as_str(), "ORBIT_MCP_TOKEN" | "ORBIT_SERVER")
-        && credential_env(&key)
-}
-
-#[cfg(any(windows, test))]
-pub(crate) fn trusted_session_value(key: &str, value: &str) -> bool {
-    if key.eq_ignore_ascii_case("ORBIT_SERVER") {
-        return value
-            .strip_prefix("ws://127.0.0.1:")
-            .and_then(|v| v.strip_suffix("/ws"))
-            .and_then(|v| v.parse::<u16>().ok())
-            .is_some_and(|port| port > 0);
-    }
-    !host_secret(key)
-}
-
-#[cfg(any(windows, test))]
-pub fn allowed_session_env(key: &str) -> bool {
-    let key = key.to_ascii_uppercase();
-    !matches!(key.as_str(), "TEMP" | "TMP") && !host_secret(&key)
 }
 
 pub fn sensitive_env(key: &str) -> bool {
@@ -583,7 +518,7 @@ pub enum SideSandboxTier {
     /// Kernel-enforced read-only workspace sandbox (Linux `bwrap` without `--overlay` or macOS
     /// deny-default `sandbox-exec` Seatbelt).
     KernelReadOnly,
-    /// No kernel sandbox available (Windows or containers restricting user namespaces); caller
+    /// No kernel sandbox available (e.g. containers restricting user namespaces); caller
     /// degrades gracefully to the software Smart Fallback Policy.
     None,
 }
@@ -864,7 +799,7 @@ impl SideSandboxCommand {
     ///
     /// Never fails when kernel sandboxing is unavailable (returns `tier: SideSandboxTier::None`
     /// with the original program/args and sensitive env vars scrubbed so the caller cleanly
-    /// activates the Smart Fallback Policy). Never writes `<cwd>/.orbit-scratch` on Windows.
+    /// activates the Smart Fallback Policy).
     pub fn prepare(
         program: &std::ffi::OsStr,
         args: Vec<OsString>,
@@ -1225,6 +1160,7 @@ const ORBIT_HOME_SECRET_ENTRIES: &[&str] = &[
     "orbit.db-wal",
     "orbit.db-shm",
     "shims",
+    "run",
     "relay.json",
     "mcp-token",
     "mcp-servers.json",
@@ -2387,6 +2323,21 @@ fn side_sbpl(spec: &SideSandboxSpec, port: Option<u16>) -> io::Result<String> {
         );
     }
 
+    // 7. Last-match-wins local Unix socket deny MUST come AFTER `(allow network*)` so `/btw`
+    //    side-sessions with outbound internet access can NEVER connect to `$ORBIT_HOME/run/daemon.sock`
+    //    or `$ORBIT_HOME/shims/*.sock`.
+    let mut orbit_socket_roots = BTreeSet::new();
+    orbit_socket_roots.insert(spec.orbit_home.clone());
+    orbit_socket_roots.insert(orbit_home_canon);
+    for root in orbit_socket_roots {
+        let lit = sbpl_escape_literal(&root)?;
+        let _ = writeln!(
+            p,
+            "(deny network-outbound (remote unix-socket (subpath {lit})))"
+        );
+        let _ = writeln!(p, "(deny network-bind (local unix-socket (subpath {lit})))");
+    }
+
     Ok(p)
 }
 
@@ -2463,7 +2414,7 @@ mod tests {
     fn profiles_apply_mandatory_exclusions() -> io::Result<()> {
         let cwd = env::current_dir()?;
         let policy = SandboxPolicy::default();
-        let mac = sbpl(&policy, &cwd, Some(32111))?;
+        let mac = sbpl(&policy, &cwd, Some(32111), None)?;
         assert!(
             mac.contains("localhost:32111")
                 && mac.contains("/.ssh")
@@ -2485,7 +2436,7 @@ mod tests {
             mode: SandboxMode::StrictReadOnly,
             ..policy
         };
-        assert!(!sbpl(&strict, &cwd, None)?.contains("(allow file-write*"));
+        assert!(!sbpl(&strict, &cwd, None, None)?.contains("(allow file-write*"));
         assert!(!bubblewrap_args(&strict, &cwd, None, None, None)?.contains(&"--bind".into()));
 
         // P0-5: Non-existent denied path under symlinked ancestor resolves canonical path too.
@@ -3257,5 +3208,88 @@ mod tests {
             !stale_path.exists(),
             "prune_stale_side_scratch_dirs must remove leaked mode-000 overlayfs directories"
         );
+    }
+
+    #[test]
+    fn seatbelt_blocks_orbit_run_unix_socket_after_allow_network_last_match_wins() -> io::Result<()>
+    {
+        let tmp = tempfile::tempdir()?;
+        let orbit_home = tmp.path().join("orbit_home");
+        fs::create_dir_all(orbit_home.join("run"))?;
+        let orbit_home_canon = orbit_home.canonicalize()?;
+
+        // 1. `"run"` must never be classified as a safe re-exposable subpath under `$ORBIT_HOME`.
+        assert!(
+            !is_safe_orbit_home_subpath(&orbit_home_canon.join("run"), &orbit_home_canon),
+            "$ORBIT_HOME/run must be blocked in ORBIT_HOME_SECRET_ENTRIES"
+        );
+        assert!(
+            !is_safe_orbit_home_subpath(
+                &orbit_home_canon.join("run/daemon.sock"),
+                &orbit_home_canon
+            ),
+            "$ORBIT_HOME/run/daemon.sock must never be re-exposed into /btw sandboxes"
+        );
+
+        // 2. `side_sbpl` with `allow_network: true` must emit `(deny network-outbound (remote unix-socket ...))`
+        //    and `(deny network-bind (local unix-socket ...))` strictly AFTER `(allow network*)`
+        //    because macOS Seatbelt uses last-match-wins semantics and `connect(2)` matches `remote unix-socket`.
+        let spec = SideSandboxSpec {
+            provider: ProviderKind::ClaudeCode,
+            cwd: tmp.path().to_path_buf(),
+            extra_dirs: vec![orbit_home.join("run")],
+            orbit_home: orbit_home.clone(),
+            active_account_slot_dir: None,
+            ro_expose_files: Vec::new(),
+            allow_network: true,
+            extra_denied_read_paths: Vec::new(),
+            proxy_url: None,
+            bridge_socket: None,
+            bridge_exe: None,
+        };
+        let profile = side_sbpl(&spec, None)?;
+        let allow_net_idx = profile
+            .find("(allow network*)")
+            .expect("side_sbpl should emit (allow network*)");
+        let deny_sock_rule = format!(
+            "(deny network-outbound (remote unix-socket (subpath {})))",
+            sbpl_escape_literal(&orbit_home_canon)?
+        );
+        let deny_bind_rule = format!(
+            "(deny network-bind (local unix-socket (subpath {})))",
+            sbpl_escape_literal(&orbit_home_canon)?
+        );
+        let deny_sock_idx = profile
+            .find(&deny_sock_rule)
+            .expect("side_sbpl must deny remote unix-socket connect under orbit_home");
+        let deny_bind_idx = profile
+            .find(&deny_bind_rule)
+            .expect("side_sbpl must deny local unix-socket bind under orbit_home");
+        assert!(
+            deny_sock_idx > allow_net_idx && deny_bind_idx > allow_net_idx,
+            "Seatbelt last-match-wins: unix-socket denies ({deny_sock_idx}, {deny_bind_idx}) must appear AFTER (allow network*) ({allow_net_idx})"
+        );
+        assert!(
+            !profile.contains(&format!(
+                "(allow file-read* (subpath {}))",
+                sbpl_escape_literal(&orbit_home_canon.join("run"))?
+            )),
+            "extra_dirs pointing to $ORBIT_HOME/run must be rejected"
+        );
+
+        // 3. `sbpl` with `allow_network: true` and explicit `orbit_home` must also append the
+        //    `remote unix-socket` connect deny and `local unix-socket` bind deny after `(allow default)`.
+        let policy = SandboxPolicy {
+            allow_network: true,
+            denied_read_paths: vec![orbit_home_canon.join("run").to_string_lossy().into()],
+            ..Default::default()
+        };
+        let main_sbpl = sbpl(&policy, tmp.path(), None, Some(&orbit_home))?;
+        let allow_def_idx = main_sbpl.find("(allow default)").expect("allow default");
+        let main_deny_sock_idx = main_sbpl
+            .find(&deny_sock_rule)
+            .expect("sbpl must deny remote unix-socket connect under explicit orbit_home");
+        assert!(main_deny_sock_idx > allow_def_idx);
+        Ok(())
     }
 }

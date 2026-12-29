@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
- * Verify all 18 release version files stay strictly synchronized across Rust,
- * Tauri Desktop, Docs, Android, HarmonyOS, iOS, and native macOS — including the integer
- * versionCode / CURRENT_PROJECT_VERSION formula (MAJOR*1_000_000 + MINOR*1000 + PATCH).
+ * Verify all 10 release version files stay strictly synchronized across Rust,
+ * Docs, Android, HarmonyOS, iOS, and Native macOS — including
+ * the integer versionCode / CURRENT_PROJECT_VERSION formula (MAJOR*1_000_000 + MINOR*1000 + PATCH).
  *
  * Usage:
  *   node scripts/check-version-sync.mjs
@@ -88,24 +88,14 @@ if (expectedTag !== null) {
 }
 
 // 1. Root Cargo.lock (orbit-cli)
+const cargoLock = read("Cargo.lock");
 checkEqual(
   "Cargo.lock (orbit-cli)",
-  extractCargoLockVersion(read("Cargo.lock"), "orbit-cli"),
+  extractCargoLockVersion(cargoLock, "orbit-cli"),
   canonicalVersion,
 );
 
-// 2. apps/desktop/package.json & package-lock.json
-const desktopPkg = JSON.parse(read("apps/desktop/package.json"));
-checkEqual("apps/desktop/package.json version", desktopPkg.version, canonicalVersion);
-const desktopLock = JSON.parse(read("apps/desktop/package-lock.json"));
-checkEqual("apps/desktop/package-lock.json version", desktopLock.version, canonicalVersion);
-checkEqual(
-  'apps/desktop/package-lock.json packages[""].version',
-  desktopLock.packages?.[""]?.version ?? null,
-  canonicalVersion,
-);
-
-// 3. apps/docs/package.json, package-lock.json & landing-copy.ts
+// 2. apps/docs/package.json, package-lock.json & landing-copy.ts
 const docsPkg = JSON.parse(read("apps/docs/package.json"));
 checkEqual("apps/docs/package.json version", docsPkg.version, canonicalVersion);
 const docsLock = JSON.parse(read("apps/docs/package-lock.json"));
@@ -128,59 +118,6 @@ checkEqual(
   "apps/docs/src/data/landing-copy.ts ORBIT_VERSION_SHORT",
   landingShortMatch ? landingShortMatch[1] : null,
   `v${canonMajor}.${canonMinor}`,
-);
-
-// 4. apps/desktop/src-tauri/Cargo.toml, Cargo.lock & tauri.conf.json
-const tauriCargo = read("apps/desktop/src-tauri/Cargo.toml");
-const tauriCargoMatch = /\[package\][\s\S]*?^version\s*=\s*"([^"]+)"/m.exec(tauriCargo);
-checkEqual(
-  "apps/desktop/src-tauri/Cargo.toml version",
-  tauriCargoMatch ? tauriCargoMatch[1] : null,
-  canonicalVersion,
-);
-checkEqual(
-  "apps/desktop/src-tauri/Cargo.lock (orbit-desktop)",
-  extractCargoLockVersion(read("apps/desktop/src-tauri/Cargo.lock"), "orbit-desktop"),
-  canonicalVersion,
-);
-const tauriConf = JSON.parse(read("apps/desktop/src-tauri/tauri.conf.json"));
-checkEqual("apps/desktop/src-tauri/tauri.conf.json version", tauriConf.version, canonicalVersion);
-
-// 5. Desktop TypeScript fallback versions & smoke-render mocks
-const generalSection = read("apps/desktop/src/components/settings/general-section.tsx");
-const generalMatch = /normalizeSemver\(storeAppVersion\)\s*\?\?\s*"([^"]+)"/.exec(generalSection);
-checkEqual(
-  "apps/desktop/src/components/settings/general-section.tsx fallback",
-  generalMatch ? generalMatch[1] : null,
-  canonicalVersion,
-);
-
-const ipcClient = read("apps/desktop/src/lib/ipc/client.ts");
-const ipcMatch = /invokeOrFallback\(\s*"get_app_version"\s*,\s*"([^"]+)"\s*\)/.exec(ipcClient);
-checkEqual(
-  "apps/desktop/src/lib/ipc/client.ts getAppVersion fallback",
-  ipcMatch ? ipcMatch[1] : null,
-  canonicalVersion,
-);
-
-const smokeRender = read("apps/desktop/scripts/smoke-render.mjs");
-const smokeDaemonMatch = /daemon_version:\s*"([^"]+)"/.exec(smokeRender);
-const smokeCoreMatch = /core_version:\s*"([^"]+)"/.exec(smokeRender);
-const smokeAppMatch = /case\s+"get_app_version":\s*\r?\n\s*return\s+"([^"]+)"/.exec(smokeRender);
-checkEqual(
-  "apps/desktop/scripts/smoke-render.mjs daemon_version",
-  smokeDaemonMatch ? smokeDaemonMatch[1] : null,
-  canonicalVersion,
-);
-checkEqual(
-  "apps/desktop/scripts/smoke-render.mjs core_version",
-  smokeCoreMatch ? smokeCoreMatch[1] : null,
-  canonicalVersion,
-);
-checkEqual(
-  "apps/desktop/scripts/smoke-render.mjs get_app_version",
-  smokeAppMatch ? smokeAppMatch[1] : null,
-  canonicalVersion,
 );
 
 // 6. Android build.gradle.kts
@@ -261,10 +198,10 @@ if (errors.length > 0) {
   for (const err of errors) {
     console.error(`  - ${err}`);
   }
-  console.error("Run `node scripts/bump-version.mjs <X.Y.Z>` to synchronize all 18 release files.");
+  console.error("Run `node scripts/bump-version.mjs <X.Y.Z>` to synchronize all 10 release files.");
   process.exit(1);
 }
 
 console.log(
-  `[check-version-sync] PASS: all 18 release files aligned at v${canonicalVersion} (code ${expectedCode})${expectedTag ? ` matching tag ${expectedTag}` : ""}.`,
+  `[check-version-sync] PASS: all 10 release files aligned at v${canonicalVersion} (code ${expectedCode})${expectedTag ? ` matching tag ${expectedTag}` : ""}.`,
 );

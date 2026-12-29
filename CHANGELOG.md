@@ -10,6 +10,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.17.2] - 2026-12-29
+
+### Added
+- Orbit can now install and update Antigravity CLI (`agy`) in one click on supported macOS, Linux and Windows hosts. Orbit verifies the download against Google's SHA-512 manifest. ([#393](https://github.com/danielgaoyy/orbit/pull/393))
+
+### Fixed
+- Codex installs and updates now include the code-mode host, search tools and platform resources. If an older Orbit-managed installation cannot run commands, update Orbit on that host and run the Codex update once, even if the Codex version is unchanged. ([#393](https://github.com/danielgaoyy/orbit/pull/393))
+- Remote Codex sign-in now strips terminal formatting from the verification link and device code and waits for both in the initial login response. Enter the device code in the browser. ([#393](https://github.com/danielgaoyy/orbit/pull/393))
+
+---
+
 ## [0.17.1] - 2026-12-29
 
 ### Fixed
@@ -657,7 +668,8 @@ Deploy the [directory migration](services/cloud-sync-worker/README.md) and upgra
 
 Earlier releases (`v0.1.0` – `v0.15.3`) are listed with full auto-generated notes on [GitHub Releases](https://github.com/danielgaoyy/orbit/releases).
 
-[Unreleased]: https://github.com/danielgaoyy/orbit/compare/v0.16.11...HEAD
+[Unreleased]: https://github.com/danielgaoyy/orbit/compare/v0.17.2...HEAD
+[0.17.2]: https://github.com/danielgaoyy/orbit/compare/v0.17.1...v0.17.2
 [0.16.11]: https://github.com/danielgaoyy/orbit/compare/v0.16.10...v0.16.11
 [0.15.38]: https://github.com/danielgaoyy/orbit/compare/v0.15.37...v0.15.38
 [0.15.37]: https://github.com/danielgaoyy/orbit/compare/v0.15.36...v0.15.37

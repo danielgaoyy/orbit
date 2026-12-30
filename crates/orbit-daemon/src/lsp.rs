@@ -1064,11 +1064,143 @@ impl OpenedDocumentsLru {
 
 type PendingMap = HashMap<u64, oneshot::Sender<Result<Value, String>>>;
 
+/// Hard ceiling on concurrent in-flight JSON-RPC requests per LSP session so a stalled
+/// language server cannot accumulate unbounded `pending` entries.
+const MAX_PENDING_LSP_REQUESTS: usize = 256;
+
+/// Synchronous RAII guard that removes `id` from `pending` whenever `send_request` finishes,
+/// times out, errors, or is cancelled mid-flight by an outer timeout (e.g. `symbols.rs`).
+struct PendingRequestGuard<'a> {
+    pending: &'a Mutex<PendingMap>,
+    id: u64,
+    active: bool,
+}
+
+impl<'a> PendingRequestGuard<'a> {
+    fn new(pending: &'a Mutex<PendingMap>, id: u64) -> Self {
+        Self {
+            pending,
+            id,
+            active: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for PendingRequestGuard<'_> {
+    fn drop(&mut self) {
+        if self.active
+            && let Ok(mut guard) = self.pending.lock()
+        {
+            guard.remove(&self.id);
+        }
+    }
+}
+
+/// Shared framed JSON-RPC writer guarded against half-written frame corruption across ALL
+/// outbound paths (`send_request`, `send_notification`, server->client replies, and `shutdown`).
+struct LspFramedWriter {
+    inner: Option<Box<dyn AsyncWrite + Send + Unpin>>,
+    poisoned: bool,
+}
+
+impl LspFramedWriter {
+    fn new(inner: Box<dyn AsyncWrite + Send + Unpin>) -> Self {
+        Self {
+            inner: Some(inner),
+            poisoned: false,
+        }
+    }
+
+    fn poison_and_close(&mut self) {
+        self.poisoned = true;
+        self.inner = None;
+    }
+
+    fn sink_mut(
+        &mut self,
+        server_name: &str,
+    ) -> Result<&mut Box<dyn AsyncWrite + Send + Unpin>, String> {
+        if self.poisoned {
+            return Err(format!(
+                "LSP server `{server_name}` transport poisoned after interrupted write"
+            ));
+        }
+        self.inner
+            .as_mut()
+            .ok_or_else(|| format!("LSP server `{server_name}` transport closed"))
+    }
+}
+
+/// Synchronous RAII framing guard around `write_lsp_message`. Holds `&mut LspFramedWriter` so
+/// if a write fails or is cancelled mid-frame, dropping while armed poisons & drops the sink
+/// BEFORE releasing the writer mutex — making it physically impossible for any queued writer
+/// (including server->client replies or `shutdown`) to append bytes onto a partial frame.
+struct LspWriteGuard<'a> {
+    writer: &'a mut LspFramedWriter,
+    alive: &'a AtomicBool,
+    state: &'a Mutex<(LspServerState, Option<String>)>,
+    pending: &'a Mutex<PendingMap>,
+    server_name: &'a str,
+    armed: bool,
+}
+
+impl<'a> LspWriteGuard<'a> {
+    fn new(
+        writer: &'a mut LspFramedWriter,
+        alive: &'a AtomicBool,
+        state: &'a Mutex<(LspServerState, Option<String>)>,
+        pending: &'a Mutex<PendingMap>,
+        server_name: &'a str,
+    ) -> Self {
+        Self {
+            writer,
+            alive,
+            state,
+            pending,
+            server_name,
+            armed: true,
+        }
+    }
+
+    fn sink_mut(&mut self) -> Result<&mut Box<dyn AsyncWrite + Send + Unpin>, String> {
+        self.writer.sink_mut(self.server_name)
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for LspWriteGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.writer.poison_and_close();
+            self.alive.store(false, Ordering::SeqCst);
+            let reason = format!(
+                "LSP server `{}` write interrupted or failed; transport poisoned and closed",
+                self.server_name
+            );
+            if let Ok(mut st) = self.state.lock() {
+                *st = (LspServerState::Error, Some(reason.clone()));
+            }
+            if let Ok(mut map) = self.pending.lock() {
+                for (_, tx) in map.drain() {
+                    let _ = tx.send(Err(reason.clone()));
+                }
+            }
+        }
+    }
+}
+
 pub struct LspClientSession {
     config: LspServerConfig,
     canonical_cwd: PathBuf,
     binary_path: Option<String>,
-    writer: Arc<AsyncMutex<Box<dyn AsyncWrite + Send + Unpin>>>,
+    writer: Arc<AsyncMutex<LspFramedWriter>>,
     next_id: AtomicU64,
     pending: Arc<Mutex<PendingMap>>,
     diagnostics: Arc<Mutex<SessionDiagnosticsCache>>,
@@ -1145,8 +1277,8 @@ impl LspClientSession {
     where
         R: AsyncBufRead + Send + Unpin + 'static,
     {
-        let writer_arc: Arc<AsyncMutex<Box<dyn AsyncWrite + Send + Unpin>>> =
-            Arc::new(AsyncMutex::new(writer));
+        let writer_arc: Arc<AsyncMutex<LspFramedWriter>> =
+            Arc::new(AsyncMutex::new(LspFramedWriter::new(writer)));
         let pending: Arc<Mutex<PendingMap>> = Arc::new(Mutex::new(HashMap::new()));
         let diagnostics = Arc::new(Mutex::new(SessionDiagnosticsCache::new()));
         let state = Arc::new(Mutex::new((LspServerState::Starting, None)));
@@ -1186,6 +1318,9 @@ impl LspClientSession {
                             &pending_bg,
                             &diags_bg,
                             &writer_bg,
+                            &alive_bg,
+                            &state_bg,
+                            &server_name,
                         );
                     }
                     Ok(None) => {
@@ -1387,6 +1522,11 @@ impl LspClientSession {
             .unwrap_or_default()
     }
 
+    #[cfg(test)]
+    pub(crate) fn pending_count(&self) -> usize {
+        self.pending.lock().map(|g| g.len()).unwrap_or(0)
+    }
+
     pub async fn send_request(
         &self,
         method: &str,
@@ -1398,6 +1538,7 @@ impl LspClientSession {
         }
         self.touch();
 
+        let deadline = tokio::time::Instant::now() + timeout;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         {
@@ -1405,8 +1546,15 @@ impl LspClientSession {
                 .pending
                 .lock()
                 .map_err(|_| "LSP pending lock poisoned".to_string())?;
+            if guard.len() >= MAX_PENDING_LSP_REQUESTS {
+                return Err(format!(
+                    "LSP server `{}` reached max pending requests ({MAX_PENDING_LSP_REQUESTS})",
+                    self.config.name
+                ));
+            }
             guard.insert(id, tx);
         }
+        let mut pending_guard = PendingRequestGuard::new(&self.pending, id);
 
         let payload = json!({
             "jsonrpc": "2.0",
@@ -1415,19 +1563,48 @@ impl LspClientSession {
             "params": params,
         });
 
-        let write_res = {
-            let mut w = self.writer.lock().await;
-            write_lsp_message(&mut *w, &payload).await
-        };
-        if let Err(err) = write_res {
-            if let Ok(mut guard) = self.pending.lock() {
-                guard.remove(&id);
+        {
+            let mut w = match tokio::time::timeout_at(deadline, self.writer.lock()).await {
+                Ok(guard) => guard,
+                Err(_) => {
+                    return Err(format!(
+                        "LSP request `{method}` to `{}` timed out waiting for writer after {}s",
+                        self.config.name,
+                        timeout.as_secs()
+                    ));
+                }
+            };
+            if !self.is_alive() {
+                return Err(format!("LSP server `{}` is not running", self.config.name));
             }
-            return Err(err);
+            let mut write_guard = LspWriteGuard::new(
+                &mut w,
+                &self.alive,
+                &self.state,
+                &self.pending,
+                &self.config.name,
+            );
+            let sink = write_guard.sink_mut()?;
+            match tokio::time::timeout_at(deadline, write_lsp_message(sink, &payload)).await {
+                Ok(Ok(())) => {
+                    write_guard.disarm();
+                }
+                Ok(Err(err)) => {
+                    return Err(err);
+                }
+                Err(_) => {
+                    return Err(format!(
+                        "LSP request `{method}` to `{}` timed out while writing after {}s",
+                        self.config.name,
+                        timeout.as_secs()
+                    ));
+                }
+            }
         }
 
-        match tokio::time::timeout(timeout, rx).await {
+        match tokio::time::timeout_at(deadline, rx).await {
             Ok(Ok(result)) => {
+                pending_guard.disarm();
                 self.touch();
                 result
             }
@@ -1435,16 +1612,11 @@ impl LspClientSession {
                 "LSP server `{}` closed before replying to `{method}`",
                 self.config.name
             )),
-            Err(_) => {
-                if let Ok(mut guard) = self.pending.lock() {
-                    guard.remove(&id);
-                }
-                Err(format!(
-                    "LSP request `{method}` to `{}` timed out after {}s",
-                    self.config.name,
-                    timeout.as_secs()
-                ))
-            }
+            Err(_) => Err(format!(
+                "LSP request `{method}` to `{}` timed out after {}s",
+                self.config.name,
+                timeout.as_secs()
+            )),
         }
     }
 
@@ -1459,7 +1631,22 @@ impl LspClientSession {
             "params": params,
         });
         let mut w = self.writer.lock().await;
-        write_lsp_message(&mut *w, &payload).await
+        if !self.is_alive() {
+            return Err(format!("LSP server `{}` is not running", self.config.name));
+        }
+        let mut write_guard = LspWriteGuard::new(
+            &mut w,
+            &self.alive,
+            &self.state,
+            &self.pending,
+            &self.config.name,
+        );
+        let sink = write_guard.sink_mut()?;
+        let res = write_lsp_message(sink, &payload).await;
+        if res.is_ok() {
+            write_guard.disarm();
+        }
+        res
     }
 
     /// Ensure a file is synchronized with the LSP server via `didOpen` or `didChange`,
@@ -1944,12 +2131,26 @@ impl LspClientSession {
             let wrote_shutdown = if let Ok(mut w) =
                 tokio::time::timeout(Duration::from_millis(500), self.writer.lock()).await
             {
-                tokio::time::timeout(
-                    Duration::from_millis(500),
-                    write_lsp_message(&mut *w, &shutdown_payload),
-                )
-                .await
-                .is_ok_and(|r| r.is_ok())
+                let mut write_guard = LspWriteGuard::new(
+                    &mut w,
+                    &self.alive,
+                    &self.state,
+                    &self.pending,
+                    &self.config.name,
+                );
+                if let Ok(sink) = write_guard.sink_mut()
+                    && tokio::time::timeout(
+                        Duration::from_millis(500),
+                        write_lsp_message(sink, &shutdown_payload),
+                    )
+                    .await
+                    .is_ok_and(|r| r.is_ok())
+                {
+                    write_guard.disarm();
+                    true
+                } else {
+                    false
+                }
             } else {
                 false
             };
@@ -1961,14 +2162,27 @@ impl LspClientSession {
                 guard.remove(&shutdown_id);
             }
 
-            if let Ok(mut w) =
-                tokio::time::timeout(Duration::from_millis(250), self.writer.lock()).await
+            if wrote_shutdown
+                && let Ok(mut w) =
+                    tokio::time::timeout(Duration::from_millis(250), self.writer.lock()).await
             {
-                let _ = tokio::time::timeout(
-                    Duration::from_millis(250),
-                    write_lsp_message(&mut *w, &exit_payload),
-                )
-                .await;
+                let mut write_guard = LspWriteGuard::new(
+                    &mut w,
+                    &self.alive,
+                    &self.state,
+                    &self.pending,
+                    &self.config.name,
+                );
+                if let Ok(sink) = write_guard.sink_mut()
+                    && tokio::time::timeout(
+                        Duration::from_millis(250),
+                        write_lsp_message(sink, &exit_payload),
+                    )
+                    .await
+                    .is_ok_and(|r| r.is_ok())
+                {
+                    write_guard.disarm();
+                }
             }
         }
 
@@ -2006,12 +2220,16 @@ impl Drop for LspClientSession {
 /// Non-blocking incoming LSP dispatcher called on the stdout reader task.
 /// Never awaits `writer.lock()` inline (spawns bounded background reply tasks for server requests)
 /// and performs zero blocking filesystem I/O.
+#[allow(clippy::too_many_arguments)]
 fn handle_incoming_lsp_message(
     msg: &Value,
     canonical_cwd: &Path,
     pending: &Arc<Mutex<PendingMap>>,
     diagnostics: &Arc<Mutex<SessionDiagnosticsCache>>,
-    writer: &Arc<AsyncMutex<Box<dyn AsyncWrite + Send + Unpin>>>,
+    writer: &Arc<AsyncMutex<LspFramedWriter>>,
+    alive: &Arc<AtomicBool>,
+    state: &Arc<Mutex<(LspServerState, Option<String>)>>,
+    server_name: &str,
 ) {
     let has_method = msg.get("method").and_then(Value::as_str);
     let has_id = msg.get("id");
@@ -2059,12 +2277,34 @@ fn handle_incoming_lsp_message(
                 "result": result,
             });
             let writer_clone = Arc::clone(writer);
+            let alive_clone = Arc::clone(alive);
+            let state_clone = Arc::clone(state);
+            let pending_clone = Arc::clone(pending);
+            let name_clone = server_name.to_string();
             tokio::spawn(async move {
-                let _ = tokio::time::timeout(Duration::from_secs(2), async move {
-                    let mut w = writer_clone.lock().await;
-                    let _ = write_lsp_message(&mut *w, &reply).await;
-                })
-                .await;
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                let Ok(mut w) = tokio::time::timeout_at(deadline, writer_clone.lock()).await else {
+                    return;
+                };
+                if !alive_clone.load(Ordering::SeqCst) || w.poisoned {
+                    return;
+                }
+                let mut write_guard = LspWriteGuard::new(
+                    &mut w,
+                    &alive_clone,
+                    &state_clone,
+                    &pending_clone,
+                    &name_clone,
+                );
+                let Ok(sink) = write_guard.sink_mut() else {
+                    return;
+                };
+                if tokio::time::timeout_at(deadline, write_lsp_message(sink, &reply))
+                    .await
+                    .is_ok_and(|r| r.is_ok())
+                {
+                    write_guard.disarm();
+                }
             });
             return;
         }
@@ -5375,5 +5615,192 @@ mod tests {
                 expected.display()
             );
         }
+    }
+
+    fn test_mock_lsp_config() -> LspServerConfig {
+        LspServerConfig {
+            id: "mock-lsp".into(),
+            name: "Mock LSP".into(),
+            command: "mock".into(),
+            args: Vec::new(),
+            language_ids: vec!["rust".into()],
+            file_extensions: vec!["rs".into()],
+            root_markers: vec!["Cargo.toml".into()],
+            enabled: true,
+            source: LspConfigSource::Builtin,
+        }
+    }
+
+    #[tokio::test]
+    async fn send_request_outer_cancel_cleans_pending_and_mid_write_cancel_poisons_transport() {
+        use tokio::io::AsyncWriteExt;
+
+        // 1. Outer cancellation while awaiting reply MUST drop the pending entry via RAII guard
+        //    and keep the healthy transport alive for subsequent requests.
+        let (client_read, mut server_write) = tokio::io::duplex(16 * 1024);
+        let (mut server_read, client_write) = tokio::io::duplex(16 * 1024);
+
+        let server_task = tokio::spawn(async move {
+            let mut reader = BufReader::new(&mut server_read);
+            // Complete initialize handshake.
+            let init_req = read_lsp_message(&mut reader)
+                .await
+                .expect("read init")
+                .expect("init msg");
+            let init_id = init_req.get("id").cloned().unwrap_or(json!(1));
+            write_lsp_message(
+                &mut server_write,
+                &json!({ "jsonrpc": "2.0", "id": init_id, "result": { "capabilities": {} } }),
+            )
+            .await
+            .expect("write init reply");
+            // Read `initialized` notification.
+            let _ = read_lsp_message(&mut reader).await;
+            // Read stalled request and intentionally never reply to it.
+            let _stalled = read_lsp_message(&mut reader).await;
+            // Reply to follow-up request to prove session stayed healthy.
+            if let Ok(Some(next_req)) = read_lsp_message(&mut reader).await {
+                let next_id = next_req.get("id").cloned().unwrap_or(json!(3));
+                let _ = write_lsp_message(
+                    &mut server_write,
+                    &json!({ "jsonrpc": "2.0", "id": next_id, "result": { "ok": true } }),
+                )
+                .await;
+            }
+            let _ = server_write.flush().await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+
+        let session = LspClientSession::from_transport(
+            test_mock_lsp_config(),
+            None,
+            PathBuf::from("/tmp/mock-lsp-ws"),
+            BufReader::new(client_read),
+            Box::new(client_write),
+            None,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("init ok");
+
+        let outer_res = tokio::time::timeout(
+            Duration::from_millis(40),
+            session.send_request(
+                "workspace/symbol",
+                json!({ "query": "foo" }),
+                Duration::from_secs(5),
+            ),
+        )
+        .await;
+        assert!(outer_res.is_err(), "outer timeout must fire");
+        assert_eq!(
+            session.pending_count(),
+            0,
+            "outer cancellation must immediately remove leaked pending entry"
+        );
+        assert!(
+            session.is_alive(),
+            "clean reply-wait cancel keeps transport alive"
+        );
+
+        let followup = session
+            .send_request(
+                "workspace/symbol",
+                json!({ "query": "ok" }),
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("follow-up request succeeds");
+        assert_eq!(followup, json!({ "ok": true }));
+        assert_eq!(session.pending_count(), 0);
+        server_task.abort();
+
+        // 2. Outer/inner cancellation mid-write on a backpressured pipe MUST poison and close the
+        //    shared `LspFramedWriter` BEFORE releasing the writer lock so queued server->client
+        //    replies and follow-up writes emit ZERO bytes after the interrupted frame.
+        let (c_read2, mut s_write2) = tokio::io::duplex(4 * 1024);
+        let (mut s_read2, c_write2) = tokio::io::duplex(64);
+        let (drain_start_tx, drain_start_rx) = oneshot::channel::<()>();
+        let (trailing_bytes_tx, trailing_bytes_rx) = oneshot::channel::<Vec<u8>>();
+        let server_task2 = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let mut reader = BufReader::new(&mut s_read2);
+            let init_req = read_lsp_message(&mut reader)
+                .await
+                .expect("read init2")
+                .expect("init2 msg");
+            let init_id = init_req.get("id").cloned().unwrap_or(json!(1));
+            write_lsp_message(
+                &mut s_write2,
+                &json!({ "jsonrpc": "2.0", "id": init_id, "result": { "capabilities": {} } }),
+            )
+            .await
+            .expect("write init2 reply");
+            let _ = read_lsp_message(&mut reader).await;
+            // Send a server->client request so `handle_incoming_lsp_message` queues a reply
+            // competing for `writer.lock()` while the big client request is blocked mid-write.
+            let _ = write_lsp_message(
+                &mut s_write2,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 999,
+                    "method": "workspace/configuration",
+                    "params": { "items": [{ "section": "rust" }] }
+                }),
+            )
+            .await;
+            let _ = s_write2.flush().await;
+            // Hold off reading s_read2 until the client mid-write timeout fires, then drain all
+            // remaining bytes until EOF to verify ZERO server-reply JSON was appended after poison.
+            let _ = drain_start_rx.await;
+            let mut rest = Vec::new();
+            let _ = reader.read_to_end(&mut rest).await;
+            let _ = trailing_bytes_tx.send(rest);
+        });
+
+        let session2 = LspClientSession::from_transport(
+            test_mock_lsp_config(),
+            None,
+            PathBuf::from("/tmp/mock-lsp-ws-2"),
+            BufReader::new(c_read2),
+            Box::new(c_write2),
+            None,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("init2 ok");
+
+        let big_payload = "A".repeat(4096);
+        let write_timeout_res = session2
+            .send_request(
+                "workspace/symbol",
+                json!({ "query": big_payload }),
+                Duration::from_millis(50),
+            )
+            .await;
+        assert!(write_timeout_res.is_err());
+        assert_eq!(session2.pending_count(), 0);
+        assert!(
+            !session2.is_alive(),
+            "mid-write timeout must poison transport instead of corrupting framing"
+        );
+        // Any further notification or shutdown write MUST refuse to write bytes.
+        assert!(
+            session2
+                .send_notification("textDocument/didSave", json!({}))
+                .await
+                .is_err()
+        );
+        let _ = drain_start_tx.send(());
+        let trailing = tokio::time::timeout(Duration::from_secs(2), trailing_bytes_rx)
+            .await
+            .expect("poisoned writer must close sink so server sees clean EOF")
+            .expect("recv trailing bytes");
+        let trailing_str = String::from_utf8_lossy(&trailing);
+        assert!(
+            !trailing_str.contains("999"),
+            "queued server->client reply must NOT write any bytes after writer poison, got: {trailing_str}"
+        );
+        server_task2.abort();
     }
 }

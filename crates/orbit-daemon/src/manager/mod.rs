@@ -601,6 +601,8 @@ pub struct AgentOrchestrator {
     #[cfg(test)]
     flush_shim_cursors_pre_store_barrier: RwLock<Option<Arc<tokio::sync::Barrier>>>,
     #[cfg(test)]
+    pub(super) archive_post_db_barrier: RwLock<Option<Arc<tokio::sync::Barrier>>>,
+    #[cfg(test)]
     ingest_boundary_delay: RwLock<Option<std::time::Duration>>,
     #[cfg(test)]
     control_ack_timeout: RwLock<Option<std::time::Duration>>,
@@ -1334,6 +1336,8 @@ impl AgentOrchestrator {
             #[cfg(test)]
             flush_shim_cursors_pre_store_barrier: RwLock::new(None),
             #[cfg(test)]
+            archive_post_db_barrier: RwLock::new(None),
+            #[cfg(test)]
             ingest_boundary_delay: RwLock::new(None),
             #[cfg(test)]
             control_ack_timeout: RwLock::new(None),
@@ -2038,6 +2042,58 @@ impl AgentOrchestrator {
         self.live_agents.read().await.keys().cloned().collect()
     }
 
+    /// Snapshot `(agent_id, generation)` pairs across all currently live runtimes so idle
+    /// cleanup can pass exact generation fences into [`Self::close_idle_runtime_for_cleanup`].
+    pub(crate) async fn list_live_agent_generations(&self) -> Vec<(String, u64)> {
+        self.live_agents
+            .read()
+            .await
+            .iter()
+            .map(|(id, entry)| (id.clone(), entry.generation))
+            .collect()
+    }
+
+    /// Returns `true` when any live agent runtime is actively busy in the foreground
+    /// (`Initializing`, `Running`, `AutonomousWakeup`, `AwaitingPermission`), has an unfinalized
+    /// or pending initial prompt, or is undergoing an in-flight account slot switch.
+    ///
+    /// Used by periodic idle maintenance so a warm idle Personal Router or dormant resumed agent
+    /// does not permanently starve SQLite WAL checkpoints and incremental vacuum.
+    pub async fn has_foreground_busy_agents(&self) -> bool {
+        let live_ids = self.list_live_agent_ids().await;
+        if live_ids.is_empty() {
+            return false;
+        }
+        {
+            let tracker = self.unfinalized_prompts.read().await;
+            if live_ids
+                .iter()
+                .any(|aid| tracker.has_in_flight_prompt_for_agent(aid))
+            {
+                return true;
+            }
+        }
+        for aid in &live_ids {
+            if self
+                .slots
+                .with_existing_state(aid, |st| {
+                    st.pending_initial_prompt
+                        || st.awaiting_initial_turn_start
+                        || st.account_switch_in_flight
+                })
+                .unwrap_or(false)
+            {
+                return true;
+            }
+        }
+        let ids_for_store = live_ids;
+        // Single batch query failing CLOSED (`true` = assume busy) on any SQLite/parse error.
+        self.with_store(move |s| s.any_agent_foreground_busy(&ids_for_store))
+            .await
+            .map(|res| res.unwrap_or(true))
+            .unwrap_or(true)
+    }
+
     /// Return the account slot ID (`"default"`, `"slot_1"`, ...) that a currently live agent's
     /// shim actually booted with, if any.
     pub async fn live_account_slot_id(&self, agent_id: &str) -> Option<String> {
@@ -2123,7 +2179,7 @@ impl AgentOrchestrator {
     /// Preserves settled terminal task outcomes (`Idle` -> Finished, `Error` -> Failed) so hibernating an
     /// idle process to save memory NEVER degrades a finished subagent into `Closed` (`Stopped`).
     pub async fn close_idle_runtime(&self, agent_id: &str) -> bool {
-        self.close_idle_runtime_guarded(agent_id, None, None, false)
+        self.close_idle_runtime_guarded_inner(agent_id, None, None, false, false)
             .await
     }
 
@@ -2137,6 +2193,44 @@ impl AgentOrchestrator {
         expected_seq: Option<u64>,
         require_resumable: bool,
     ) -> bool {
+        self.close_idle_runtime_guarded_inner(
+            agent_id,
+            expected_gen,
+            expected_seq,
+            require_resumable,
+            require_resumable,
+        )
+        .await
+    }
+
+    /// Cleanup-sweep entry point that always enforces personal-router, heartbeat, finish-sub,
+    /// pending-delivery, and account-switch guards even when retiring terminal `Error`/`Closed`
+    /// non-resumable runtimes (`require_resumable == false`).
+    pub(crate) async fn close_idle_runtime_for_cleanup(
+        &self,
+        agent_id: &str,
+        expected_gen: Option<u64>,
+        expected_seq: Option<u64>,
+        require_resumable: bool,
+    ) -> bool {
+        self.close_idle_runtime_guarded_inner(
+            agent_id,
+            expected_gen,
+            expected_seq,
+            require_resumable,
+            true,
+        )
+        .await
+    }
+
+    async fn close_idle_runtime_guarded_inner(
+        &self,
+        agent_id: &str,
+        expected_gen: Option<u64>,
+        expected_seq: Option<u64>,
+        require_resumable: bool,
+        enforce_cleanup_guards: bool,
+    ) -> bool {
         let start_lock = self.agent_start_lock(agent_id).await;
         let _start_guard = start_lock.lock().await;
 
@@ -2149,11 +2243,24 @@ impl AgentOrchestrator {
                 if ag.archived_at.is_some() || !ag.queued_prompts.is_empty() {
                     return false;
                 }
+                if enforce_cleanup_guards && ag.is_personal_router() {
+                    return false;
+                }
                 if !matches!(
                     ag.status,
                     AgentStatus::Idle | AgentStatus::Error { .. } | AgentStatus::Closed
                 ) {
                     return false;
+                }
+                if !require_resumable
+                    && enforce_cleanup_guards
+                    && matches!(ag.status, AgentStatus::Idle)
+                {
+                    // Never silently evict a healthy Idle runtime without a persistence handle
+                    // if its status transitioned back to Idle after sweep snapshotting.
+                    if s.get_persistence_ref(&aid_check).ok().flatten().is_none() {
+                        return false;
+                    }
                 }
                 if let Some(seq) = expected_seq
                     && ag.latest_seq != seq
@@ -2165,10 +2272,10 @@ impl AgentOrchestrator {
                 {
                     return false;
                 }
-                if require_resumable {
-                    if s.get_persistence_ref(&aid_check).ok().flatten().is_none() {
-                        return false;
-                    }
+                if require_resumable && s.get_persistence_ref(&aid_check).ok().flatten().is_none() {
+                    return false;
+                }
+                if enforce_cleanup_guards {
                     if s.has_active_heartbeats_for_agent(&aid_check)
                         .unwrap_or(true)
                     {
@@ -2187,7 +2294,7 @@ impl AgentOrchestrator {
         if !store_eligible || self.has_pending_human_gates(agent_id).await {
             return false;
         }
-        if require_resumable
+        if enforce_cleanup_guards
             && let Some(delivery) = self.message_delivery().await
             && delivery.has_pending(agent_id).await
         {
@@ -2212,7 +2319,9 @@ impl AgentOrchestrator {
             if self
                 .slots
                 .with_existing_state(agent_id, |st| {
-                    st.pending_initial_prompt || st.awaiting_initial_turn_start
+                    st.pending_initial_prompt
+                        || st.awaiting_initial_turn_start
+                        || (enforce_cleanup_guards && st.account_switch_in_flight)
                 })
                 .unwrap_or(false)
             {

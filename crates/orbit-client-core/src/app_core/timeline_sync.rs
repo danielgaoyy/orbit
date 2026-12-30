@@ -214,7 +214,7 @@ impl OrbitAppCore {
         let state_snapshot = self.hosts.read().ok().and_then(|guard| {
             let h = guard.get(host_id)?;
             let timeline = h.timelines.get(agent_id);
-            let has_events = timeline.is_some_and(|list| !list.events.is_empty());
+            let has_events = timeline.is_some_and(|list| !list.events().is_empty());
             let mem_max_seq = timeline.map_or(0, |list| list.max_seq);
             let remote_seq_opt = h.agents.get(agent_id).map(|a| a.latest_seq);
             let is_online = h.session.is_some();

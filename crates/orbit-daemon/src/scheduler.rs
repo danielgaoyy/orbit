@@ -638,25 +638,17 @@ impl ScheduleEngine {
                     let run_id = format!("run_{}", &Uuid::new_v4().simple().to_string()[..10]);
                     let started_at = Utc::now();
                     let run = ScheduleRunRecord {
-                        run_id: run_id.clone(),
+                        run_id,
                         schedule_id: sid_skip,
-                        agent_id: Some(skip_aid.clone()),
-                        workspace_id: Some(skip_ws.clone()),
+                        agent_id: Some(skip_aid),
+                        workspace_id: Some(skip_ws),
                         status: ScheduleRunStatus::Skipped,
-                        summary: Some(skip_reason.clone()),
+                        summary: Some(skip_reason),
                         error: None,
                         started_at,
                         finished_at: Some(started_at),
                     };
                     let _ = store_skip.insert_schedule_run(&run);
-                    let _ = store_skip.finish_schedule_run(
-                        &run_id,
-                        ScheduleRunStatus::Skipped,
-                        Some(&skip_aid),
-                        Some(&skip_ws),
-                        Some(&skip_reason),
-                        None,
-                    );
                 });
                 continue;
             }

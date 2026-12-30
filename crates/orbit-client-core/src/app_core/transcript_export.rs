@@ -49,7 +49,7 @@ impl OrbitAppCore {
                     .map(|w| w.title.clone());
             }
             if let Some(list) = host_state.timelines.get(agent_id) {
-                mem_events = list.events.iter().map(|e| (**e).clone()).collect();
+                mem_events = list.events().iter().map(|e| (**e).clone()).collect();
             }
         }
 

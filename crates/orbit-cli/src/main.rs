@@ -29,7 +29,9 @@ use crate::cli::daemon_cmd::{
 };
 use crate::cli::doctor_cmd::{ReviewPrArgs, cmd_doctor, cmd_quotas, cmd_review_pr};
 use crate::cli::relay_cmd::{RelayArgs, cmd_relay};
-use crate::cli::{CliCtx, CliMode, resolve_effective_explicit_server, resolve_home, setup_logging};
+use crate::cli::{
+    CliCtx, CliLogTarget, CliMode, resolve_effective_explicit_server, resolve_home, setup_logging,
+};
 use crate::cloud_sync_cli::{LoginArgs, LoginOptions, SyncArgs, SyncOptions};
 use crate::harness_cli::{HarnessAction, RoutingAction, cmd_harness, cmd_routing};
 use crate::orchestration_cli::{
@@ -379,12 +381,13 @@ async fn run_cli(cli: Cli, home_from_cli: bool, server_from_cli: bool) -> anyhow
     let init_log = init_log && !matches!(cli.command, Commands::SandboxBridge { .. });
     #[cfg(windows)]
     let init_log = init_log && !matches!(cli.command, Commands::ServiceRun { .. });
-    let is_fg_daemon = matches!(
-        &cli.command,
-        Commands::Daemon(DaemonArgs { action: None, .. })
-    );
+    let log_target = match &cli.command {
+        Commands::Daemon(DaemonArgs { action: None, .. }) => CliLogTarget::DaemonRotating,
+        Commands::Relay(RelayArgs { action: None, .. }) => CliLogTarget::RelayRotating,
+        _ => CliLogTarget::StderrOnly,
+    };
     let exporter = if init_log {
-        setup_logging(&ctx.home_dir, is_fg_daemon)?
+        setup_logging(&ctx.home_dir, log_target)?
     } else {
         None
     };

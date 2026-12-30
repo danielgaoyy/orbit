@@ -1023,6 +1023,64 @@ impl OrbitStore {
         Ok(res.flatten())
     }
 
+    /// Batch lookup returning the subset of `agent_ids` that have a non-null `persistence_ref`.
+    pub fn list_persisted_agent_ids(
+        &self,
+        agent_ids: &[String],
+    ) -> Result<std::collections::HashSet<String>, StoreError> {
+        let mut persisted = std::collections::HashSet::new();
+        if agent_ids.is_empty() {
+            return Ok(persisted);
+        }
+        let conn = self.read_conn()?;
+        for chunk in agent_ids.chunks(400) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT agent_id FROM agents WHERE persistence_ref IS NOT NULL AND agent_id IN ({placeholders})"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+                r.get::<_, String>(0)
+            })?;
+            for row in rows {
+                persisted.insert(row?);
+            }
+        }
+        Ok(persisted)
+    }
+
+    /// Single chunked batch query returning `true` if any of `agent_ids` is currently
+    /// foreground-busy (`Initializing`, `Running`, `AutonomousWakeup`, or `AwaitingPermission`).
+    /// Fails closed (returns `Ok(true)` on corrupt status JSON, `Err` on SQLite error).
+    pub fn any_agent_foreground_busy(&self, agent_ids: &[String]) -> Result<bool, StoreError> {
+        if agent_ids.is_empty() {
+            return Ok(false);
+        }
+        let conn = self.read_conn()?;
+        for chunk in agent_ids.chunks(400) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!("SELECT status_json FROM agents WHERE agent_id IN ({placeholders})");
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+            while let Some(row) = rows.next()? {
+                let raw: String = row.get(0)?;
+                let Ok(status) = serde_json::from_str::<AgentStatus>(&raw) else {
+                    return Ok(true);
+                };
+                if status.is_foreground_busy()
+                    || matches!(status, AgentStatus::AwaitingPermission { .. })
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     pub fn delete_agent(&self, agent_id: &str) -> Result<(), StoreError> {
         let mut conn = self.write_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;

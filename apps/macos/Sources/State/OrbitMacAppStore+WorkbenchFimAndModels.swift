@@ -415,7 +415,11 @@ extension OrbitMacAppStore {
                 findings: OrbitPatrolReportModel.sortFindings(decoded.findings),
                 summary: decoded.summary
             )
-            ui.patrolReportByWorkspaceKey[wsKey] = report
+            var pinnedPatrolKeys: Set<String> = [resolvedActiveWorkspaceCacheKey]
+            for (k, running) in workbench.isPatrolRunningByWorkspaceKey where running {
+                pinnedPatrolKeys.insert(k)
+            }
+            ui.setPatrolReport(report, forWorkspaceKey: wsKey, pinnedKeys: pinnedPatrolKeys)
             workbench.patrolMetadataByWorkspaceKey[wsKey] = OrbitPatrolRunMetadata(
                 filesReviewed: decoded.files_reviewed ?? 0,
                 candidatesFound: decoded.candidates_found ?? report.findings.count,

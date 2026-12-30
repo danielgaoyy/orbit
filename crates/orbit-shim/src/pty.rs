@@ -34,6 +34,39 @@ enum PtyControlCmd {
     Kill,
 }
 
+/// Compact internal PTY broadcast representation (avoids allocating 4096 oversized `ShimFrame`
+/// slots containing `AttachAck` metadata inside every idle PTY shim, and shares immutable
+/// base64 `Arc<str>` chunks across attached readers without deep-cloning).
+#[derive(Debug, Clone)]
+pub(crate) enum PtyBroadcastFrame {
+    PtyOutput { data_b64: Arc<str> },
+    Exited { code: Option<i32> },
+}
+
+#[derive(serde::Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum BorrowedPtyWireFrame<'a> {
+    PtyOutput { data_b64: &'a str },
+    Exited { code: Option<i32> },
+}
+
+impl PtyBroadcastFrame {
+    pub(crate) fn write_json_line(&self, buf: &mut Vec<u8>) -> bool {
+        let borrowed = match self {
+            PtyBroadcastFrame::PtyOutput { data_b64 } => BorrowedPtyWireFrame::PtyOutput {
+                data_b64: data_b64.as_ref(),
+            },
+            PtyBroadcastFrame::Exited { code } => BorrowedPtyWireFrame::Exited { code: *code },
+        };
+        if serde_json::to_writer(&mut *buf, &borrowed).is_ok() {
+            buf.push(b'\n');
+            true
+        } else {
+            false
+        }
+    }
+}
+
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) const CONPTY_DSR_QUERY: &[u8] = b"\x1b[6n";
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -446,7 +479,7 @@ pub(crate) async fn run_pty_shim(
         Arc::new(Mutex::new(VecDeque::with_capacity(PTY_SNAPSHOT_BYTES)));
     let pty_exited: Arc<Mutex<Option<Option<i32>>>> = Arc::new(Mutex::new(None));
     let exit_tracker = ExitFlushTracker::new();
-    let (out_tx, _) = broadcast::channel::<ShimFrame>(PTY_BROADCAST_CAPACITY);
+    let (out_tx, _) = broadcast::channel::<PtyBroadcastFrame>(PTY_BROADCAST_CAPACITY);
     let (input_tx, mut input_rx) = mpsc::channel::<Vec<u8>>(PTY_INPUT_CHANNEL_CAPACITY);
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<PtyControlCmd>(64);
     let (exit_tx, mut exit_rx) = mpsc::channel::<Option<i32>>(1);
@@ -497,8 +530,8 @@ pub(crate) async fn run_pty_shim(
                     sb.push_back(b);
                 }
             }
-            let _ = out_tx_pty.send(ShimFrame::PtyOutput {
-                data_b64: B64.encode(chunk),
+            let _ = out_tx_pty.send(PtyBroadcastFrame::PtyOutput {
+                data_b64: Arc::<str>::from(B64.encode(chunk)),
             });
         };
         #[cfg(windows)]
@@ -704,7 +737,7 @@ pub(crate) async fn run_pty_shim(
                 if let Ok(mut exited) = pty_exited.lock() {
                     *exited = Some(None);
                 }
-                let _ = out_tx.send(ShimFrame::Exited { code: None });
+                let _ = out_tx.send(PtyBroadcastFrame::Exited { code: None });
                 exit_tracker.wait_all_flushed(Duration::from_millis(200)).await;
                 break;
             }
@@ -721,7 +754,7 @@ pub(crate) async fn run_pty_shim(
                 if let Ok(mut exited) = pty_exited.lock() {
                     *exited = Some(code);
                 }
-                let _ = out_tx.send(ShimFrame::Exited { code });
+                let _ = out_tx.send(PtyBroadcastFrame::Exited { code });
                 exit_tracker.wait_all_flushed(Duration::from_millis(200)).await;
                 break;
             }
@@ -736,7 +769,7 @@ fn handle_pty_daemon_attach(
     stream: ShimStream,
     initial_frames: Vec<ShimFrame>,
     already_exited: Option<Option<i32>>,
-    mut out_rx: broadcast::Receiver<ShimFrame>,
+    mut out_rx: broadcast::Receiver<PtyBroadcastFrame>,
     input_tx: mpsc::Sender<Vec<u8>>,
     ctrl_tx: mpsc::Sender<PtyControlCmd>,
     pty_scrollback: Arc<Mutex<VecDeque<u8>>>,
@@ -792,15 +825,19 @@ fn handle_pty_daemon_attach(
             let _ = write_half.flush().await;
             return;
         }
+        let mut write_buf: Vec<u8> = Vec::with_capacity(8 * 1024);
         loop {
             match out_rx.recv().await {
-                Ok(ShimFrame::Exited { code }) => {
+                Ok(PtyBroadcastFrame::Exited { code }) => {
                     let _ = write_shim_frame(&mut write_half, &ShimFrame::Exited { code }).await;
                     let _ = write_half.flush().await;
                     break;
                 }
                 Ok(frame) => {
-                    if !write_shim_frame(&mut write_half, &frame).await {
+                    write_buf.clear();
+                    if !frame.write_json_line(&mut write_buf)
+                        || write_half.write_all(&write_buf).await.is_err()
+                    {
                         break;
                     }
                 }

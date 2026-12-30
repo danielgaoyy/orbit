@@ -1061,3 +1061,231 @@ async fn shared_broadcast_memoizes_zstd_prefixed_wire_frame_once_across_sessions
         other => panic!("expected binary direct zstd frames, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn archive_agent_generation_fence_preserves_unarchived_restarted_runtime_state() {
+    let store = Arc::new(OrbitStore::open_in_memory().expect("open store"));
+    let tmp = std::env::temp_dir().join(format!("orbit-archive-gen-{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).expect("mkdir");
+    let orch = AgentOrchestrator::new(
+        tmp.clone(),
+        "host_test".into(),
+        "mcp_tok".into(),
+        Arc::new(RwLock::new(7788)),
+        Arc::new(RwLock::new(orbit_protocol::OrchestrationConfig::default())),
+        Arc::clone(&store),
+        crate::workspace_runtime::WorkspaceScriptRegistry::new(),
+        Arc::new(crate::keep_awake::KeepAwakeManager::new(false)),
+        Arc::new(RwLock::new(None)),
+        crate::hooks::HooksEngine::new(tmp.clone()),
+    )
+    .await;
+
+    let now = Utc::now();
+    store
+        .upsert_workspace(&orbit_protocol::WorkspaceSummary {
+            workspace_id: "ws_gen".into(),
+            title: "Gen WS".into(),
+            cwd: tmp.to_string_lossy().into_owned(),
+            git_branch: None,
+            is_worktree: false,
+            updated_at: now,
+            source_cwd: None,
+            base_ref: None,
+            parent_workspace_id: None,
+            archived_at: None,
+            background: false,
+            setup_status: orbit_protocol::WorkspaceSetupStatus::default(),
+            mission_goal: None,
+            project_root: None,
+            board_revision: 0,
+            title_locked: false,
+            auto_clustered: false,
+            is_curated: false,
+        })
+        .expect("upsert ws");
+    store
+        .upsert_agent(
+            &orbit_protocol::AgentSummary {
+                agent_id: "ag_gen_race".into(),
+                workspace_id: "ws_gen".into(),
+                cwd: tmp.to_string_lossy().into_owned(),
+                title: "Race Agent".into(),
+                provider: orbit_protocol::ProviderKind::ClaudeCode,
+                model: None,
+                effort: None,
+                fast_mode: false,
+                mode: orbit_protocol::SessionMode::Default,
+                status: orbit_protocol::AgentStatus::Idle,
+                parent_agent_id: None,
+                parent_host_id: None,
+                latest_seq: 0,
+                timeline_epoch: 1,
+                created_at: now,
+                updated_at: now,
+                archived_at: None,
+                background: false,
+                auto_archive: false,
+                profile_id: None,
+                labels: std::collections::HashMap::new(),
+                attention: orbit_protocol::AttentionState::None,
+                last_activity_at: Some(now),
+                last_human_prompt_at: None,
+                queued_prompts: Vec::new(),
+                read_seq: 0,
+                is_pinned: false,
+                pinned_order: 0,
+                handle: None,
+                cluster_suggestion: None,
+                task_summary: None,
+                forked_from_agent_id: None,
+                forked_at_seq: None,
+                acp_agent_id: None,
+                has_pending_async_work: false,
+                waiting_on: None,
+                foreground_started_at_ms: None,
+                foreground_phase: None,
+            },
+            None,
+        )
+        .expect("upsert agent");
+
+    // 1. Arm barrier right after DB `archive_agent_soft` inside `archive_agent`.
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    *orch.archive_post_db_barrier.write().await = Some(Arc::clone(&barrier));
+
+    let orch_bg = Arc::clone(&orch);
+    let archive_task = tokio::spawn(async move { orch_bg.archive_agent("ag_gen_race").await });
+
+    // Wait until `archive_agent` has stopped old runtime AND marked DB archived, then pause it.
+    // While paused, simulate concurrent `unarchive_agent` + fresh runtime generation start!
+    // Wait briefly until the DB shows `archived_at.is_some()` so we know `archive_agent` reached
+    // the barrier, then perform unarchive + restart BEFORE releasing the barrier.
+    for _ in 0..100 {
+        if store
+            .get_agent("ag_gen_race")
+            .ok()
+            .flatten()
+            .and_then(|a| a.archived_at)
+            .is_some()
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        store
+            .get_agent("ag_gen_race")
+            .expect("get")
+            .expect("exists")
+            .archived_at
+            .is_some(),
+        "archive_agent must have reached post-DB barrier"
+    );
+
+    orch.unarchive_agent("ag_gen_race")
+        .await
+        .expect("concurrent unarchive");
+    let new_gen = orch.bump_generation("ag_gen_race").await;
+    let (_ready_tx, ready_rx) =
+        tokio::sync::watch::channel(orbit_providers::DriverReadiness::Ready);
+    let grace_task = tokio::spawn(std::future::pending::<()>());
+    let grace_abort = grace_task.abort_handle();
+    orch.slots.with_existing_state_mut("ag_gen_race", |st| {
+        st.driver_readiness = Some((new_gen, ready_rx));
+        st.live_shim_instance = Some((new_gen, "shim_new_gen_42".into()));
+        st.telemetry.is_active = true;
+        st.turn_last_assistant_text = Some("fresh gen output".into());
+        st.deferred_finish = Some(crate::manager::async_work::DeferredFinishState {
+            generation: new_gen,
+            grace_abort: Some(grace_abort.clone()),
+        });
+    });
+    orch.sync_async_work_cache("ag_gen_race", true, None);
+
+    // Release the stale `archive_agent` task and let it finish.
+    barrier.wait().await;
+    archive_task
+        .await
+        .expect("join archive")
+        .expect("archive ok");
+    *orch.archive_post_db_barrier.write().await = None;
+
+    // Verify new generation's slot state, deferred finish, and async_work_cache were NOT wiped!
+    let (has_readiness, shim_inst, telemetry_active, last_text, has_deferred) = orch
+        .slots
+        .with_existing_state("ag_gen_race", |st| {
+            (
+                st.driver_readiness.as_ref().map(|(g, _)| *g),
+                st.live_shim_instance.clone(),
+                st.telemetry.is_active,
+                st.turn_last_assistant_text.clone(),
+                st.deferred_finish.as_ref().map(|d| d.generation),
+            )
+        })
+        .expect("slot present");
+    assert_eq!(
+        has_readiness,
+        Some(new_gen),
+        "stale archive must never wipe newer generation's driver_readiness"
+    );
+    assert_eq!(
+        shim_inst,
+        Some((new_gen, "shim_new_gen_42".to_string())),
+        "stale archive must never wipe newer generation's live_shim_instance"
+    );
+    assert!(
+        telemetry_active,
+        "stale archive must never wipe newer generation's telemetry"
+    );
+    assert_eq!(
+        last_text.as_deref(),
+        Some("fresh gen output"),
+        "stale archive must never wipe newer generation's ephemeral text"
+    );
+    assert_eq!(
+        has_deferred,
+        Some(new_gen),
+        "stale archive must never take or abort newer generation's deferred_finish"
+    );
+    assert!(
+        !grace_task.is_finished(),
+        "stale archive must never abort newer generation's deferred grace timer"
+    );
+    let ag_after_race = store
+        .get_agent("ag_gen_race")
+        .expect("get")
+        .expect("exists");
+    assert!(
+        orch.cached_has_pending_async_work(&ag_after_race),
+        "stale archive must never wipe newer generation's async_work_cache"
+    );
+
+    // 2. Normal (non-interleaved) archive MUST still reclaim all ephemeral slot state, deferred
+    //    finish handle, and async_work_cache atomically.
+    orch.archive_agent("ag_gen_race")
+        .await
+        .expect("clean second archive");
+    tokio::task::yield_now().await;
+    let (has_readiness2, shim_inst2, telemetry_active2, last_text2, has_deferred2) = orch
+        .slots
+        .with_existing_state("ag_gen_race", |st| {
+            (
+                st.driver_readiness.is_some(),
+                st.live_shim_instance.clone(),
+                st.telemetry.is_active,
+                st.turn_last_assistant_text.clone(),
+                st.deferred_finish.is_some(),
+            )
+        })
+        .expect("slot present");
+    assert!(!has_readiness2);
+    assert!(shim_inst2.is_none());
+    assert!(!telemetry_active2);
+    assert!(last_text2.is_none());
+    assert!(!has_deferred2);
+    assert!(!orch.cached_has_pending_async_work(&ag_after_race));
+    grace_abort.abort();
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

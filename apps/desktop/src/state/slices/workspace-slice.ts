@@ -11,6 +11,7 @@ import {
   resolveUniqueWorkspaceFileSuffix,
 } from "@/lib/file-links";
 import {
+  collectPinnedStageKeys,
   mergeGitReviewSnapshot,
   normalizeCwdForCompare,
   upsertSubagentSidePanelTab,
@@ -45,6 +46,7 @@ import {
   MAX_FILE_CACHE_BYTES,
   MAX_FILE_CACHE_ENTRIES,
   MAX_GIT_REVIEW_CACHE_ENTRIES,
+  MAX_SESSION_CREATED_PR_SCOPES,
   basenameFromPath,
   capRecordEntries,
   estimateFileCacheEntryBytes,
@@ -157,8 +159,10 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
     bumpFileLoadSeq,
     fileLoadSeqByKey,
     getState,
+    markFileLoadActive,
     notifyToast,
     setState,
+    unmarkFileLoadActive,
   } = ctx;
 
   const inFlightFileReads = new Map<string, Promise<WorkspaceFileView>>();
@@ -198,10 +202,12 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
     }
     const promise = orbitIpc.readWorkspaceFile(hostId, cwd, path);
     inFlightFileReads.set(cKey, promise);
+    markFileLoadActive(cKey);
     void promise.finally(() => {
       if (inFlightFileReads.get(cKey) === promise) {
         inFlightFileReads.delete(cKey);
       }
+      unmarkFileLoadActive(cKey);
     });
     return promise;
   }
@@ -1076,6 +1082,7 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
 
       const baseSeq = fileLoadSeqByKey.get(cKey) ?? 0;
       inFlightPrefetchKeys.add(cKey);
+      markFileLoadActive(cKey);
       // Warm quietly in background without touching side-panel state or showing loading spinners;
       // clicking mid-prefetch joins this exact in-flight Promise via `inFlightFileReads`.
       void startOrJoinFileRead(cKey, hostId, cwd, cleanPath, false)
@@ -1088,6 +1095,7 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
         })
         .finally(() => {
           inFlightPrefetchKeys.delete(cKey);
+          unmarkFileLoadActive(cKey);
         });
     },
 
@@ -2154,12 +2162,37 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
         const deduped = existing.filter(
           (item) => item.url.toLowerCase() !== cleanUrl.toLowerCase(),
         );
+        const nextCandidate = {
+          ...s.sessionCreatedPrs,
+          [key]: [entry, ...deduped].slice(0, 12),
+        };
+        const pinned = collectPinnedStageKeys({
+          selectedHostId: s.selectedHostId,
+          selectedAgentId: s.selectedAgentId,
+          isDraftNewSession: s.isDraftNewSession,
+          sidePanelTabs: s.sidePanelTabs,
+        });
+        pinned.add(key);
+        // Protect any cached/mounted stage whose optimistic created PRs have not yet been
+        // confirmed in authoritative `stage.insights.pull_requests`.
+        for (const [scopeKey, prs] of Object.entries(nextCandidate)) {
+          const stage = s.stages[scopeKey];
+          if (!stage || prs.length === 0) continue;
+          const authoritativeUrls = new Set(
+            (stage.insights?.pull_requests ?? []).map((item) => item.url.toLowerCase()),
+          );
+          if (prs.some((item) => !authoritativeUrls.has(item.url.toLowerCase()))) {
+            pinned.add(scopeKey);
+          }
+        }
         return {
           ...s,
-          sessionCreatedPrs: {
-            ...s.sessionCreatedPrs,
-            [key]: [entry, ...deduped].slice(0, 12),
-          },
+          sessionCreatedPrs: capRecordEntries(
+            nextCandidate,
+            MAX_SESSION_CREATED_PR_SCOPES,
+            key,
+            pinned,
+          ),
         };
       });
     },

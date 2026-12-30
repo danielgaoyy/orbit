@@ -64,8 +64,36 @@ public final class OrbitMacUIState {
     public var sideQuestionStepsByEntryId: [String: [OrbitSideQuestionTraceStep]] = [:]
     public var sideQuestionWriteBlockedByEntryId: [String: String] = [:]
 
-    // Patrol reports keyed by `hostId::cwd`
+    // Patrol reports keyed by `hostId::cwd` (bounded LRU preserving active & running workspaces)
+    public static let maxCachedPatrolReports: Int = 16
     public var patrolReportByWorkspaceKey: [String: OrbitPatrolReport] = [:]
+    @ObservationIgnored
+    var patrolReportOrder: [String] = []
+
+    public func setPatrolReport(
+        _ report: OrbitPatrolReport,
+        forWorkspaceKey key: String,
+        pinnedKeys: Set<String> = []
+    ) {
+        patrolReportByWorkspaceKey[key] = report
+        if let idx = patrolReportOrder.firstIndex(of: key) {
+            patrolReportOrder.remove(at: idx)
+        }
+        patrolReportOrder.append(key)
+        while patrolReportOrder.count > Self.maxCachedPatrolReports {
+            guard let victimIdx = patrolReportOrder.firstIndex(where: { $0 != key && !pinnedKeys.contains($0) }) else {
+                break
+            }
+            let evicted = patrolReportOrder.remove(at: victimIdx)
+            patrolReportByWorkspaceKey.removeValue(forKey: evicted)
+        }
+    }
+
+    public func trimPatrolReports(keepingKeys: Set<String>) {
+        guard patrolReportByWorkspaceKey.keys.contains(where: { !keepingKeys.contains($0) }) else { return }
+        patrolReportByWorkspaceKey = patrolReportByWorkspaceKey.filter { keepingKeys.contains($0.key) }
+        patrolReportOrder.removeAll { !keepingKeys.contains($0) }
+    }
 
     // File editor dirty/stale tracking & bounded per-file preview cache keyed by `hostId::cwd::path`.
     // Raw editor buffers live in `@ObservationIgnored rawDirtyFileDraftsByKey` while `dirtyFileKeys`
@@ -385,6 +413,7 @@ public final class OrbitMacUIState {
         sideQuestionStepsByEntryId.removeAll()
         sideQuestionWriteBlockedByEntryId.removeAll()
         patrolReportByWorkspaceKey.removeAll()
+        patrolReportOrder.removeAll()
         sessionCreatedPrsByScope.removeAll()
         rewoundToZeroScopes.removeAll()
         pendingJumpTarget = nil
@@ -496,6 +525,7 @@ public final class OrbitMacWorkbenchDomainStore {
     public static let maxCachedGitReviewEntries = 6
     public static let maxCachedWorkspaceBoardEntries = 6
     public static let maxCachedUntrackedDiffEntries = 16
+    public static let maxCachedWorkspaceAuxEntries = 24
 
     @ObservationIgnored
     weak var ownerStore: OrbitMacAppStore?
@@ -621,6 +651,14 @@ public final class OrbitMacWorkbenchDomainStore {
     var workspaceBoardOrder: [String] = []
     @ObservationIgnored
     var untrackedDiffOrder: [String] = []
+    @ObservationIgnored
+    var commitHistoryOrder: [String] = []
+    @ObservationIgnored
+    var gitStashesOrder: [String] = []
+    @ObservationIgnored
+    var gitBranchesOrder: [String] = []
+    @ObservationIgnored
+    var gitPrStatusOrder: [String] = []
     @ObservationIgnored
     var pendingUntrackedDiffPathsByWorkspaceKey: [String: Set<String>] = [:]
     @ObservationIgnored
@@ -839,6 +877,70 @@ public final class OrbitMacWorkbenchDomainStore {
         }
     }
 
+    public func setCommitHistory(_ history: [String], forWorkspaceKey key: String) {
+        if commitHistoryByWorkspaceKey[key] != history {
+            commitHistoryByWorkspaceKey[key] = history
+        }
+        touchOrder(key, in: &commitHistoryOrder)
+        let activeWsKey = effectiveActiveWorkspaceKey
+        while commitHistoryOrder.count > Self.maxCachedWorkspaceAuxEntries {
+            guard let victimIdx = commitHistoryOrder.firstIndex(where: { $0 != key && $0 != activeWsKey }) else {
+                break
+            }
+            let evicted = commitHistoryOrder.remove(at: victimIdx)
+            commitHistoryByWorkspaceKey.removeValue(forKey: evicted)
+        }
+    }
+
+    public func setGitStashes(_ stashes: [FfiGitStashEntry], forWorkspaceKey key: String) {
+        if gitStashesByWorkspaceKey[key] != stashes {
+            gitStashesByWorkspaceKey[key] = stashes
+        }
+        touchOrder(key, in: &gitStashesOrder)
+        let activeWsKey = effectiveActiveWorkspaceKey
+        while gitStashesOrder.count > Self.maxCachedWorkspaceAuxEntries {
+            guard let victimIdx = gitStashesOrder.firstIndex(where: { $0 != key && $0 != activeWsKey }) else {
+                break
+            }
+            let evicted = gitStashesOrder.remove(at: victimIdx)
+            gitStashesByWorkspaceKey.removeValue(forKey: evicted)
+        }
+    }
+
+    public func setGitBranches(_ branches: [FfiGitBranchInfo], forWorkspaceKey key: String) {
+        if gitBranchesByWorkspaceKey[key] != branches {
+            gitBranchesByWorkspaceKey[key] = branches
+        }
+        touchOrder(key, in: &gitBranchesOrder)
+        let activeWsKey = effectiveActiveWorkspaceKey
+        while gitBranchesOrder.count > Self.maxCachedWorkspaceAuxEntries {
+            guard let victimIdx = gitBranchesOrder.firstIndex(where: { $0 != key && $0 != activeWsKey }) else {
+                break
+            }
+            let evicted = gitBranchesOrder.remove(at: victimIdx)
+            gitBranchesByWorkspaceKey.removeValue(forKey: evicted)
+        }
+    }
+
+    public func setGitPrStatus(_ status: OrbitGitPrStatusSnapshot, forWorkspaceKey key: String) {
+        if gitPrStatusByWorkspaceKey[key] != status {
+            gitPrStatusByWorkspaceKey[key] = status
+        }
+        touchOrder(key, in: &gitPrStatusOrder)
+        let activeWsKey = effectiveActiveWorkspaceKey
+        while gitPrStatusOrder.count > Self.maxCachedWorkspaceAuxEntries {
+            guard let victimIdx = gitPrStatusOrder.firstIndex(where: {
+                $0 != key
+                    && $0 != activeWsKey
+                    && isGitPrStatusLoadingByWorkspaceKey[$0] != true
+            }) else {
+                break
+            }
+            let evicted = gitPrStatusOrder.remove(at: victimIdx)
+            gitPrStatusByWorkspaceKey.removeValue(forKey: evicted)
+        }
+    }
+
     public func removeUntrackedFileDiff(forKey key: String) {
         untrackedFileDiffsByKey.removeValue(forKey: key)
         untrackedDiffOrder.removeAll { $0 == key }
@@ -979,6 +1081,7 @@ public final class OrbitMacWorkbenchDomainStore {
         }
         if gitStashesByWorkspaceKey.count > 4 {
             gitStashesByWorkspaceKey = gitStashesByWorkspaceKey.filter { $0.key == keepWsKey }
+            gitStashesOrder.removeAll { $0 != keepWsKey }
         }
         if gitConflictsByWorkspaceKey.count > 4 {
             gitConflictsByWorkspaceKey = gitConflictsByWorkspaceKey.filter { $0.key == keepWsKey }
@@ -988,10 +1091,22 @@ public final class OrbitMacWorkbenchDomainStore {
         }
         if gitBranchesByWorkspaceKey.count > 4 {
             gitBranchesByWorkspaceKey = gitBranchesByWorkspaceKey.filter { $0.key == keepWsKey }
+            gitBranchesOrder.removeAll { $0 != keepWsKey }
         }
         if gitPrStatusByWorkspaceKey.count > 4 {
-            gitPrStatusByWorkspaceKey = gitPrStatusByWorkspaceKey.filter { $0.key == keepWsKey }
-            isGitPrStatusLoadingByWorkspaceKey = isGitPrStatusLoadingByWorkspaceKey.filter { $0.key == keepWsKey }
+            gitPrStatusByWorkspaceKey = gitPrStatusByWorkspaceKey.filter {
+                $0.key == keepWsKey || isGitPrStatusLoadingByWorkspaceKey[$0.key] == true
+            }
+            gitPrStatusOrder.removeAll {
+                $0 != keepWsKey && isGitPrStatusLoadingByWorkspaceKey[$0] != true
+            }
+            isGitPrStatusLoadingByWorkspaceKey = isGitPrStatusLoadingByWorkspaceKey.filter {
+                $0.key == keepWsKey || $0.value
+            }
+        }
+        if commitHistoryByWorkspaceKey.count > 4 {
+            commitHistoryByWorkspaceKey = commitHistoryByWorkspaceKey.filter { $0.key == keepWsKey }
+            commitHistoryOrder.removeAll { $0 != keepWsKey }
         }
         let keepBoardKey: String? = {
             guard let hid = activeHostId, let wsId = activeWorkspaceId, !hid.isEmpty, !wsId.isEmpty else {
@@ -1059,6 +1174,10 @@ public final class OrbitMacWorkbenchDomainStore {
         patrolMetadataByWorkspaceKey.removeAll()
         isPatrolRunningByWorkspaceKey.removeAll()
         commitHistoryByWorkspaceKey.removeAll()
+        commitHistoryOrder.removeAll()
+        gitStashesOrder.removeAll()
+        gitBranchesOrder.removeAll()
+        gitPrStatusOrder.removeAll()
         reviewCommentsByScopeKey.removeAll()
         viewedDiffPathsByScopeKey.removeAll()
         reviewViewStateByScopeKey.removeAll()

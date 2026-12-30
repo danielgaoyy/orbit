@@ -499,3 +499,358 @@ it("combines thinking, step updates, native blocks and usage in the final answer
   assert.equal(entry.usage?.output_tokens, 5);
   assert.equal(preview.mock.callCount(), 0);
 });
+
+it("preserves legacy-host and unsynced side-question history across cap overflow while evicting persisted rich caches", async (t) => {
+  const store = setup();
+  const ask = t.mock.method(orbitIpc, "askSideQuestion", async (..._args: Parameters<Ask>) => "req");
+
+  // Add a legacy daemon host without rich side-session persistence.
+  store.setState((s) => ({
+    ...s,
+    fleet: {
+      ...s.fleet,
+      hosts: [
+        ...s.fleet.hosts,
+        {
+          host_id: "h_legacy",
+          connection_state: "online_direct",
+          supports_rich_side_sessions: false,
+        } as OrbitUiState["fleet"]["hosts"][number],
+      ],
+    },
+  }));
+
+  const legacyScope = "h_legacy::a_leg::sq:t1";
+  const unsyncedScope = "h1::a_unsynced::sq:t1";
+  const seedByScope: OrbitUiState["sideQuestionsByScope"] = {
+    [legacyScope]: [
+      {
+        id: "leg_1",
+        question: "Legacy question 1?",
+        answer: "Legacy answer 1.",
+        blocks: [],
+        error: null,
+        providerLabel: "Claude Code",
+        status: "done",
+        createdAtMs: 1,
+      },
+    ],
+    [unsyncedScope]: [
+      {
+        id: "unsync_1",
+        question: "Unsynced local question?",
+        answer: "Unsynced local answer.",
+        blocks: [],
+        error: null,
+        providerLabel: "Claude Code",
+        status: "done",
+        createdAtMs: 2,
+      },
+    ],
+  };
+  const seedMeta: OrbitUiState["sideQuestionMetaByScope"] = {
+    [unsyncedScope]: {
+      sideThreadId: null,
+      strategy: "context_snapshot",
+      syncedParentSeq: 0,
+      parentLatestSeq: 0,
+      warm: false,
+      cacheEligible: false,
+      provider: null,
+      acpAgentId: null,
+      model: null,
+      effort: null,
+      hydrated: true,
+    },
+  };
+  // Seed 48 persisted idle rich-host scopes on `h1` (oldest recoverable scopes).
+  for (let i = 0; i < 48; i += 1) {
+    const k = `h1::a_rich_${i}::sq:t1`;
+    seedByScope[k] = [
+      {
+        id: `rich_${i}`,
+        question: `Q${i}`,
+        answer: `A${i}`,
+        blocks: [],
+        error: null,
+        providerLabel: "Claude Code",
+        status: "done",
+        createdAtMs: 10 + i,
+      },
+    ];
+    seedMeta[k] = {
+      sideThreadId: `st_${i}`,
+      strategy: "native_fork",
+      syncedParentSeq: 10,
+      parentLatestSeq: 10,
+      warm: false,
+      cacheEligible: true,
+      provider: "claude_code",
+      acpAgentId: null,
+      model: null,
+      effort: null,
+      hydrated: true,
+    };
+  }
+  store.setState((s) => ({
+    ...s,
+    sideQuestionsByScope: seedByScope,
+    sideQuestionMetaByScope: seedMeta,
+  }));
+
+  // Overflow cap by submitting a new side question on `h1`.
+  await store.submitSideQuestion("Overflow trigger", {
+    hostId: "h1",
+    agentId: "a_overflow",
+    workspaceCwd: "/repo",
+    threadKey: "t1",
+    scopeKey: "h1::a_overflow::sq:t1",
+    isDraftNewSession: false,
+  });
+
+  const after = store.getState();
+  // Legacy host history & unsynced local-only scope MUST survive!
+  assert.equal(after.sideQuestionsByScope[legacyScope]?.length, 1);
+  assert.equal(after.sideQuestionsByScope[legacyScope][0].answer, "Legacy answer 1.");
+  assert.equal(after.sideQuestionsByScope[unsyncedScope]?.length, 1);
+  // Oldest persisted rich-host scope WAS evicted along with its cached meta.
+  assert.equal(after.sideQuestionsByScope["h1::a_rich_0::sq:t1"], undefined);
+  assert.equal(after.sideQuestionMetaByScope["h1::a_rich_0::sq:t1"], undefined);
+
+  // Reopen and ask a follow-up on the legacy host -> `legacyContext()` MUST still carry prior Q&A!
+  await store.submitSideQuestion("Follow-up on legacy?", {
+    hostId: "h_legacy",
+    agentId: "a_leg",
+    workspaceCwd: "/legacy-repo",
+    threadKey: "t1",
+    scopeKey: legacyScope,
+    isDraftNewSession: false,
+  });
+  const legacyReq = ask.mock.calls.at(-1)?.arguments[0];
+  assert.ok(legacyReq, "legacy follow-up request must be dispatched");
+  assert.match(
+    legacyReq.contextSummary ?? "",
+    /Legacy question 1\?/,
+    "legacyContext() must include prior Q&A question after cap overflow",
+  );
+  assert.match(
+    legacyReq.contextSummary ?? "",
+    /Legacy answer 1\./,
+    "legacyContext() must include prior Q&A answer after cap overflow",
+  );
+});
+
+it("never forces a fresh daemon fork when submitting on an LRU-evicted persisted thread while hydration is delayed", async (t) => {
+  const store = setup();
+  const ask = t.mock.method(orbitIpc, "askSideQuestion", async (..._args: Parameters<Ask>) => "req");
+
+  // Seed 48 persisted rich-host scopes so `h1::a_rich_0::sq:t1` gets evicted on the 49th submit.
+  const evictedScope = "h1::a_rich_0::sq:t1";
+  const seedByScope: OrbitUiState["sideQuestionsByScope"] = {};
+  const seedMeta: OrbitUiState["sideQuestionMetaByScope"] = {};
+  for (let i = 0; i < 48; i += 1) {
+    const k = `h1::a_rich_${i}::sq:t1`;
+    seedByScope[k] = [
+      {
+        id: `rich_${i}`,
+        question: `Prior Q${i}`,
+        answer: `Prior A${i}`,
+        blocks: [],
+        error: null,
+        providerLabel: "Claude Code",
+        status: "done",
+        createdAtMs: 10 + i,
+      },
+    ];
+    seedMeta[k] = {
+      sideThreadId: `st_${i}`,
+      strategy: "native_fork",
+      syncedParentSeq: 10,
+      parentLatestSeq: 10,
+      warm: true,
+      cacheEligible: true,
+      provider: "claude_code",
+      acpAgentId: null,
+      model: null,
+      effort: null,
+      hydrated: true,
+    };
+  }
+  store.setState((s) => ({
+    ...s,
+    sideQuestionsByScope: seedByScope,
+    sideQuestionMetaByScope: seedMeta,
+  }));
+
+  // Trigger cap overflow so `evictedScope` and its cached meta are evicted.
+  await store.submitSideQuestion("Overflow", {
+    hostId: "h1",
+    agentId: "a_overflow",
+    workspaceCwd: "/repo",
+    threadKey: "t1",
+    scopeKey: "h1::a_overflow::sq:t1",
+    isDraftNewSession: false,
+  });
+  assert.equal(store.getState().sideQuestionsByScope[evictedScope], undefined);
+  assert.equal(store.getState().sideQuestionMetaByScope[evictedScope], undefined);
+
+  // Start delayed re-hydration for the evicted scope, and immediately submit a follow-up BEFORE hydrate returns.
+  let resolveHydrate!: (val: Awaited<ReturnType<typeof orbitIpc.getSideQuestionThread>>) => void;
+  t.mock.method(
+    orbitIpc,
+    "getSideQuestionThread",
+    () =>
+      new Promise<Awaited<ReturnType<typeof orbitIpc.getSideQuestionThread>>>((resolve) => {
+        resolveHydrate = resolve;
+      }),
+  );
+  const hydratePromise = store.hydrateSideQuestionThread(evictedScope, {
+    hostId: "h1",
+    agentId: "a_rich_0",
+    cwd: "/repo",
+    threadKey: "t1",
+  });
+  await store.submitSideQuestion("Immediate follow-up", {
+    hostId: "h1",
+    agentId: "a_rich_0",
+    workspaceCwd: "/repo",
+    threadKey: "t1",
+    scopeKey: evictedScope,
+    isDraftNewSession: false,
+  });
+
+  const followUpReq = ask.mock.calls.at(-1)?.arguments[0];
+  assert.ok(followUpReq, "follow-up request must be sent");
+  assert.equal(
+    followUpReq.forceFreshFork,
+    false,
+    "submitting on an evicted persisted thread must NOT send forceFreshFork=true and cancel the warm daemon worker",
+  );
+
+  // Now complete the delayed hydrate -> prior history AND in-flight follow-up are BOTH preserved!
+  resolveHydrate({
+    scope_key: "agent:a_rich_0::t1",
+    cwd: "/repo",
+    side_thread_id: "st_0",
+    strategy: "native_fork",
+    synced_parent_seq: 10,
+    parent_latest_seq: 10,
+    updated_at_ms: 10,
+    warm: true,
+    provider: "claude_code",
+    acp_agent_id: null,
+    model: null,
+    effort: null,
+    entries: [
+      {
+        entry_id: "rich_0",
+        seq: 1,
+        question: "Prior Q0",
+        answer: "Prior A0",
+        blocks: [],
+        thinking: "",
+        steps: [],
+        write_blocks: [],
+        attachments: [],
+        quotes: [],
+        status: "done",
+        error: null,
+        created_at_ms: 10,
+        updated_at_ms: 10,
+        provider: "claude_code",
+        provider_label: "Claude Code",
+        strategy: "native_fork",
+        synced_parent_seq: 10,
+        acp_agent_id: null,
+        model: null,
+        usage: null,
+      },
+    ],
+  });
+  await hydratePromise;
+  const restoredQuestions = store
+    .getState()
+    .sideQuestionsByScope[evictedScope]?.map((e) => e.question);
+  assert.deepEqual(restoredQuestions, ["Prior Q0", "Immediate follow-up"]);
+});
+
+it("never sends forceFreshFork=true on direct submit after 600+ persisted thread evictions without pre-hydrating", async (t) => {
+  const store = setup();
+  const ask = t.mock.method(orbitIpc, "askSideQuestion", async (..._args: Parameters<Ask>) => "req");
+  t.mock.method(
+    orbitIpc,
+    "getSideQuestionThread",
+    async (_hostId: string, agentId: string | null, cwd: string, threadKey?: string | null) => ({
+      scope_key: `agent:${agentId}::${threadKey ?? "t1"}`,
+      cwd,
+      side_thread_id: `st_${agentId}`,
+      strategy: "native_fork" as const,
+      synced_parent_seq: 10,
+      parent_latest_seq: 10,
+      updated_at_ms: 10,
+      warm: true,
+      provider: "claude_code" as const,
+      acp_agent_id: null,
+      model: null,
+      effort: null,
+      entries: [
+        {
+          entry_id: `e_${agentId}`,
+          seq: 1,
+          question: `Q ${agentId}`,
+          answer: `A ${agentId}`,
+          blocks: [],
+          thinking: "",
+          steps: [],
+          write_blocks: [],
+          attachments: [],
+          quotes: [],
+          status: "done" as const,
+          error: null,
+          created_at_ms: 10,
+          updated_at_ms: 10,
+          provider: "claude_code" as const,
+          provider_label: "Claude Code",
+          strategy: "native_fork" as const,
+          synced_parent_seq: 10,
+          acp_agent_id: null,
+          model: null,
+          usage: null,
+        },
+      ],
+    }),
+  );
+
+  // Hydrate 600 persisted rich-host threads, evicting earliest entries far beyond any bounded tombstone.
+  for (let i = 0; i < 600; i += 1) {
+    const aid = `a_churn_${i}`;
+    await store.hydrateSideQuestionThread(`h1::${aid}::sq:t1`, {
+      hostId: "h1",
+      agentId: aid,
+      cwd: "/repo",
+      threadKey: "t1",
+    });
+  }
+
+  const earliestScope = "h1::a_churn_0::sq:t1";
+  assert.equal(store.getState().sideQuestionsByScope[earliestScope], undefined);
+  assert.equal(store.getState().sideQuestionMetaByScope[earliestScope], undefined);
+
+  // Submit directly to the evicted earliest thread WITHOUT pre-calling `hydrateSideQuestionThread`.
+  await store.submitSideQuestion("Follow-up after 600 evictions", {
+    hostId: "h1",
+    agentId: "a_churn_0",
+    workspaceCwd: "/repo",
+    threadKey: "t1",
+    scopeKey: earliestScope,
+    isDraftNewSession: false,
+  });
+
+  const req = ask.mock.calls.at(-1)?.arguments[0];
+  assert.ok(req);
+  assert.equal(
+    req.forceFreshFork,
+    false,
+    "evicted persisted thread must never infer non-existence from missing cache and force a fresh fork",
+  );
+});

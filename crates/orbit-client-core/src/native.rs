@@ -273,9 +273,17 @@ type MediaMuxMap = Arc<
     >,
 >;
 
+/// Compact internal wire fanout item avoiding 4096 oversized `WireMessage` slots and
+/// multi-MB deep clones per subscriber in [`SessionInboundBus`].
+#[derive(Debug, Clone)]
+pub(crate) enum SharedWireEvent {
+    Wire(Arc<WireMessage>),
+    Disconnected,
+}
+
 #[derive(Clone)]
 struct SessionInboundBus {
-    wire_events_tx: broadcast::Sender<ClientInboundEvent>,
+    wire_events_tx: broadcast::Sender<SharedWireEvent>,
     terminal_tx: broadcast::Sender<TerminalBinaryFrame>,
     events_tx: broadcast::Sender<ClientInboundEvent>,
     rpc_mux: Arc<std::sync::Mutex<NativeWireRpcMux>>,
@@ -314,9 +322,13 @@ impl SessionInboundBus {
         let has_legacy_sub = self.events_tx.receiver_count() > 0;
         if has_wire_sub && has_legacy_sub {
             let _ = self.events_tx.send(ClientInboundEvent::Wire(wire.clone()));
-            let _ = self.wire_events_tx.send(ClientInboundEvent::Wire(wire));
+            let _ = self
+                .wire_events_tx
+                .send(SharedWireEvent::Wire(Arc::new(wire)));
         } else if has_wire_sub {
-            let _ = self.wire_events_tx.send(ClientInboundEvent::Wire(wire));
+            let _ = self
+                .wire_events_tx
+                .send(SharedWireEvent::Wire(Arc::new(wire)));
         } else if has_legacy_sub {
             let _ = self.events_tx.send(ClientInboundEvent::Wire(wire));
         }
@@ -358,7 +370,7 @@ impl SessionInboundBus {
             }
         }
         if self.wire_events_tx.receiver_count() > 0 {
-            let _ = self.wire_events_tx.send(ClientInboundEvent::Disconnected);
+            let _ = self.wire_events_tx.send(SharedWireEvent::Disconnected);
         }
         if self.events_tx.receiver_count() > 0 {
             let _ = self.events_tx.send(ClientInboundEvent::Disconnected);
@@ -516,8 +528,8 @@ impl HostSessionHandle {
     }
 
     /// Subscribe strictly to control `WireMessage` and `Disconnected` events (isolated from
-    /// high-frequency PTY `TerminalBinaryFrame` bursts).
-    pub(crate) fn subscribe_wire(&self) -> broadcast::Receiver<ClientInboundEvent> {
+    /// high-frequency PTY `TerminalBinaryFrame` bursts, sharing `Arc<WireMessage>` payloads).
+    pub(crate) fn subscribe_wire(&self) -> broadcast::Receiver<SharedWireEvent> {
         self.bus.wire_events_tx.subscribe()
     }
 
@@ -778,27 +790,27 @@ impl HostSessionHandle {
                 return Err(ClientCoreError::Handshake("rpc request timed out".into()));
             }
             match tokio::time::timeout_at(deadline, rx.recv()).await {
-                Ok(Ok(ClientInboundEvent::Wire(w))) => {
+                Ok(Ok(SharedWireEvent::Wire(w))) => {
                     if matcher(&w) {
                         if let Some(ref store) = self.fleet_workspace_mirror
                             && let WireMessage::WorkspaceCreated { workspace, .. }
-                            | WireMessage::WorkspaceUpdated { workspace } = &w
+                            | WireMessage::WorkspaceUpdated { workspace } = w.as_ref()
                         {
                             let _ = store.upsert_workspace(workspace);
                         }
-                        return Ok(w);
+                        return Ok(Arc::unwrap_or_clone(w));
                     }
                     if fail_on_unmatched_error
                         && let WireMessage::RpcError {
                             request_id: None,
                             code,
                             message,
-                        } = &w
+                        } = w.as_ref()
                     {
                         return Err(ClientCoreError::Handshake(format!("[{code}] {message}")));
                     }
                 }
-                Ok(Ok(ClientInboundEvent::Disconnected))
+                Ok(Ok(SharedWireEvent::Disconnected))
                 | Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
                     return Err(ClientCoreError::ChannelClosed);
                 }
@@ -810,14 +822,13 @@ impl HostSessionHandle {
                 Err(_) => {
                     return Err(ClientCoreError::Handshake("rpc request timed out".into()));
                 }
-                _ => continue,
             }
         }
     }
 }
 
 async fn recv_correlated_wire<F>(
-    rx: &mut broadcast::Receiver<ClientInboundEvent>,
+    rx: &mut broadcast::Receiver<SharedWireEvent>,
     deadline: tokio::time::Instant,
     correlation: Option<Uuid>,
     mut matcher: F,
@@ -831,21 +842,21 @@ where
             return Err(ClientCoreError::Handshake("rpc request timed out".into()));
         }
         match tokio::time::timeout(remaining, rx.recv()).await {
-            Ok(Ok(ClientInboundEvent::Wire(w))) => {
+            Ok(Ok(SharedWireEvent::Wire(w))) => {
                 if matcher(&w) {
-                    return Ok(w);
+                    return Ok(Arc::unwrap_or_clone(w));
                 }
                 if let WireMessage::RpcError {
                     code,
                     message,
                     request_id,
-                } = &w
+                } = w.as_ref()
                     && (correlation.is_none() || correlation == *request_id)
                 {
                     return Err(ClientCoreError::Handshake(format!("[{code}] {message}")));
                 }
             }
-            Ok(Ok(ClientInboundEvent::Disconnected) | Err(broadcast::error::RecvError::Closed)) => {
+            Ok(Ok(SharedWireEvent::Disconnected) | Err(broadcast::error::RecvError::Closed)) => {
                 return Err(ClientCoreError::ChannelClosed);
             }
             Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
@@ -853,7 +864,6 @@ where
                     "inbound event stream lagged".into(),
                 ));
             }
-            Ok(Ok(_)) => continue,
             Err(_) => {
                 return Err(ClientCoreError::Handshake("rpc request timed out".into()));
             }
@@ -2933,7 +2943,7 @@ mod direct_auth_tests {
         assert!(start2.elapsed() < Duration::from_secs(2));
         assert!(matches!(disc_res, Err(ClientCoreError::ChannelClosed)));
 
-        let (tx, mut rx) = broadcast::channel::<ClientInboundEvent>(4);
+        let (tx, mut rx) = broadcast::channel::<SharedWireEvent>(4);
         drop(tx);
         let start3 = std::time::Instant::now();
         let closed_res = recv_correlated_wire(

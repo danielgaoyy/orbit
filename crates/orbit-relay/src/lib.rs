@@ -374,6 +374,60 @@ struct WaitingTunnel {
     tx: oneshot::Sender<WebSocket>,
 }
 
+const REJECTION_LOG_WINDOW: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, Copy)]
+#[repr(usize)]
+enum RejectionLogKind {
+    Unauthorized = 0,
+    NonCanonicalPubkey = 1,
+    InvalidPubkey = 2,
+    PopLimitReached = 3,
+}
+
+#[derive(Default)]
+struct RejectionSlot {
+    last_logged: Option<std::time::Instant>,
+    suppressed: u64,
+}
+
+/// Fixed-size per-reason warning rate limiter (zero per-pubkey/per-IP allocation) so sustained
+/// unauthorized probes or malformed handshakes cannot flood `relay.log` while preserving the first
+/// warning in every 60-second window plus exact suppressed counts per distinct reason.
+struct RejectionLogRateLimiter {
+    slots: std::sync::Mutex<[RejectionSlot; 4]>,
+    window: Duration,
+}
+
+impl RejectionLogRateLimiter {
+    fn new(window: Duration) -> Self {
+        Self {
+            slots: std::sync::Mutex::new(std::array::from_fn(|_| RejectionSlot::default())),
+            window,
+        }
+    }
+
+    /// Returns `Some(suppressed_since_last_log)` when a warning should be emitted now, or `None`
+    /// when suppressed within the active window.
+    fn should_log(&self, kind: RejectionLogKind, now: std::time::Instant) -> Option<u64> {
+        let Ok(mut guard) = self.slots.lock() else {
+            return Some(0);
+        };
+        let slot = &mut guard[kind as usize];
+        let emit = slot
+            .last_logged
+            .is_none_or(|ts| now.saturating_duration_since(ts) >= self.window);
+        if emit {
+            let suppressed = std::mem::take(&mut slot.suppressed);
+            slot.last_logged = Some(now);
+            Some(suppressed)
+        } else {
+            slot.suppressed = slot.suppressed.saturating_add(1);
+            None
+        }
+    }
+}
+
 #[derive(Clone)]
 struct RelayState {
     policy: RelayPolicyHandle,
@@ -385,6 +439,7 @@ struct RelayState {
     pop_timeout: Duration,
     tunnel_timeout: Duration,
     accept_queue_cap: usize,
+    rejection_log_limiter: Arc<RejectionLogRateLimiter>,
 }
 
 impl RelayState {
@@ -404,6 +459,7 @@ impl RelayState {
             pop_timeout,
             tunnel_timeout,
             accept_queue_cap: DEFAULT_DAEMON_ACCEPT_QUEUE_CAP,
+            rejection_log_limiter: Arc::new(RejectionLogRateLimiter::new(REJECTION_LOG_WINDOW)),
         }
     }
 }
@@ -642,23 +698,56 @@ async fn ws_daemon_control(
     Query(q): Query<HostRegisterQuery>,
     State(state): State<RelayState>,
 ) -> impl IntoResponse {
+    let now = std::time::Instant::now();
     if !is_request_authorized(&state, &q.pubkey, &headers, q.token.as_deref()).await {
-        warn!(pubkey = %q.pubkey, "Rejected unauthorized daemon registration");
+        if let Some(suppressed) = state
+            .rejection_log_limiter
+            .should_log(RejectionLogKind::Unauthorized, now)
+        {
+            warn!(
+                pubkey = %q.pubkey,
+                suppressed,
+                "Rejected unauthorized daemon registration"
+            );
+        }
         return StatusCode::FORBIDDEN.into_response();
     }
     if q.pubkey.trim() != q.pubkey {
-        warn!("Rejected daemon registration with non-canonical pubkey whitespace");
+        if let Some(suppressed) = state
+            .rejection_log_limiter
+            .should_log(RejectionLogKind::NonCanonicalPubkey, now)
+        {
+            warn!(
+                suppressed,
+                "Rejected daemon registration with non-canonical pubkey whitespace"
+            );
+        }
         return StatusCode::BAD_REQUEST.into_response();
     }
     let Ok(pubkey_bytes) = decode_key_32(&q.pubkey) else {
-        warn!(pubkey = %q.pubkey, "Rejected daemon registration with invalid X25519 pubkey");
+        if let Some(suppressed) = state
+            .rejection_log_limiter
+            .should_log(RejectionLogKind::InvalidPubkey, now)
+        {
+            warn!(
+                pubkey = %q.pubkey,
+                suppressed,
+                "Rejected daemon registration with invalid X25519 pubkey"
+            );
+        }
         return StatusCode::BAD_REQUEST.into_response();
     };
     let Ok(pop_permit) = Arc::clone(&state.pop_semaphore).try_acquire_owned() else {
-        warn!(
-            pubkey = %q.pubkey,
-            "Rejected daemon control connection: concurrent PoP handshake limit reached"
-        );
+        if let Some(suppressed) = state
+            .rejection_log_limiter
+            .should_log(RejectionLogKind::PopLimitReached, now)
+        {
+            warn!(
+                pubkey = %q.pubkey,
+                suppressed,
+                "Rejected daemon control connection: concurrent PoP handshake limit reached"
+            );
+        }
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     ws.max_frame_size(MAX_CONTROL_WS_FRAME_BYTES)
@@ -2509,5 +2598,34 @@ mod tests {
             .expect("graceful shutdown timed out")
             .expect("join ok");
         assert!(res.is_ok(), "relay server should exit cleanly: {res:?}");
+    }
+
+    #[test]
+    fn rejection_log_rate_limiter_isolates_reasons_and_reports_suppressed_count() {
+        let limiter = RejectionLogRateLimiter::new(Duration::from_secs(60));
+        let t0 = std::time::Instant::now();
+
+        assert_eq!(
+            limiter.should_log(RejectionLogKind::Unauthorized, t0),
+            Some(0)
+        );
+        assert_eq!(
+            limiter.should_log(RejectionLogKind::Unauthorized, t0 + Duration::from_secs(1)),
+            None
+        );
+        assert_eq!(
+            limiter.should_log(RejectionLogKind::Unauthorized, t0 + Duration::from_secs(2)),
+            None
+        );
+        // Distinct rejection reason is never suppressed by Unauthorized flood.
+        assert_eq!(
+            limiter.should_log(RejectionLogKind::InvalidPubkey, t0 + Duration::from_secs(2)),
+            Some(0)
+        );
+        // Once the window elapses, next log reports exact suppressed count.
+        assert_eq!(
+            limiter.should_log(RejectionLogKind::Unauthorized, t0 + Duration::from_secs(61)),
+            Some(2)
+        );
     }
 }

@@ -769,51 +769,39 @@ pub(super) type PendingQueueRemovalEntry = (Uuid, String, Option<(usize, QueuedP
 
 #[derive(Default)]
 pub(super) struct CachedTimeline {
-    pub(super) events: Vec<Arc<TimelineEvent>>,
+    events: Vec<Arc<TimelineEvent>>,
     // In-place coalescing can move the largest sequence ahead of smaller ones. Track both
     // exact maximum and exact minimum positive sequence (`seq > 0`, or `0` when none) so
     // `stage_history()` stays O(1) on every 32ms streaming delta pull.
     pub(super) max_seq: u64,
     pub(super) min_seq: u64,
+    // Exact O(1) coalescing indices kept strictly encapsulated under `CachedTimeline` mutators:
+    pending_optimistic_count: usize,
+    zero_seq_count: usize,
+    last_pos_turn_boundary_idx: Option<usize>,
+    last_pos_seg_boundary_idx: Option<usize>,
+    /// Maps `(kind_tag, normalized_raw_item_id)` -> last slot index (`1` = AssistantMessage,
+    /// `2` = AssistantThinking) strictly for non-empty, non-legacy item IDs.
+    non_legacy_item_last_idx: HashMap<(u8, String), usize>,
+    /// Maps non-empty `UserPrompt.message_id` -> first slot index (matching `.find(...)`).
+    user_prompt_msg_id_idx: HashMap<String, usize>,
 }
 
 impl From<Vec<TimelineEvent>> for CachedTimeline {
     fn from(events: Vec<TimelineEvent>) -> Self {
-        let mut max_seq = 0u64;
-        let mut min_seq = 0u64;
-        let wrapped = events
-            .into_iter()
-            .map(|event| {
-                max_seq = max_seq.max(event.seq);
-                if event.seq > 0 && (min_seq == 0 || event.seq < min_seq) {
-                    min_seq = event.seq;
-                }
-                Arc::new(event)
-            })
-            .collect();
-        Self {
-            events: wrapped,
-            max_seq,
-            min_seq,
-        }
+        let wrapped: Vec<Arc<TimelineEvent>> = events.into_iter().map(Arc::new).collect();
+        Self::from(wrapped)
     }
 }
 
 impl From<Vec<Arc<TimelineEvent>>> for CachedTimeline {
     fn from(events: Vec<Arc<TimelineEvent>>) -> Self {
-        let mut max_seq = 0u64;
-        let mut min_seq = 0u64;
-        for event in &events {
-            max_seq = max_seq.max(event.seq);
-            if event.seq > 0 && (min_seq == 0 || event.seq < min_seq) {
-                min_seq = event.seq;
-            }
-        }
-        Self {
+        let mut out = Self {
             events,
-            max_seq,
-            min_seq,
-        }
+            ..Self::default()
+        };
+        out.rebuild_indices();
+        out
     }
 }
 
@@ -826,6 +814,14 @@ impl std::ops::Deref for CachedTimeline {
 }
 
 impl CachedTimeline {
+    pub(super) fn events(&self) -> &[Arc<TimelineEvent>] {
+        &self.events
+    }
+
+    pub(super) fn events_vec_clone(&self) -> Vec<Arc<TimelineEvent>> {
+        self.events.clone()
+    }
+
     pub(super) fn into_owned_events(self) -> Vec<TimelineEvent> {
         self.events.into_iter().map(Arc::unwrap_or_clone).collect()
     }
@@ -839,57 +835,307 @@ impl CachedTimeline {
             .unwrap_or(0)
     }
 
-    pub(super) fn coalesce(&mut self, event: TimelineEvent) -> usize {
-        let len = self.events.len();
-        let incoming_seq = event.seq;
-        let index = coalesce_or_push_timeline_arc(&mut self.events, event);
-        let seq = self.events[index].seq;
-        if seq >= self.max_seq {
-            self.max_seq = seq;
-        } else if self.events.len() == len && seq == incoming_seq {
-            // A lower sequence may have replaced the maximum in place. Payload-only folds
-            // preserve the slot's sequence, while inserts and appends preserve every old slot.
-            self.max_seq = self.events.iter().map(|event| event.seq).max().unwrap_or(0);
+    fn rebuild_indices(&mut self) {
+        self.max_seq = 0;
+        self.min_seq = 0;
+        self.pending_optimistic_count = 0;
+        self.zero_seq_count = 0;
+        self.last_pos_turn_boundary_idx = None;
+        self.last_pos_seg_boundary_idx = None;
+        self.non_legacy_item_last_idx.clear();
+        self.user_prompt_msg_id_idx.clear();
+
+        for idx in 0..self.events.len() {
+            self.index_slot(idx);
         }
-        if seq > 0 && (self.min_seq == 0 || seq < self.min_seq) {
-            self.min_seq = seq;
-        } else if self.events.len() == len && seq == incoming_seq && self.min_seq > 0 {
-            // O(1) fast path: when an in-place streaming coalesce happens at the tail (`index > 0`)
-            // and slot 0 still holds `min_seq`, `min_seq` cannot have changed.
-            let min_still_at_front = index > 0
+    }
+
+    fn index_slot(&mut self, idx: usize) {
+        let ev = &self.events[idx];
+        if ev.seq > 0 {
+            self.max_seq = self.max_seq.max(ev.seq);
+            if self.min_seq == 0 || ev.seq < self.min_seq {
+                self.min_seq = ev.seq;
+            }
+            match &ev.payload {
+                TimelinePayload::UserPrompt { .. } | TimelinePayload::AgentMessage { .. } => {
+                    self.last_pos_turn_boundary_idx = Some(
+                        self.last_pos_turn_boundary_idx
+                            .map_or(idx, |prev| prev.max(idx)),
+                    );
+                    self.last_pos_seg_boundary_idx = Some(
+                        self.last_pos_seg_boundary_idx
+                            .map_or(idx, |prev| prev.max(idx)),
+                    );
+                }
+                TimelinePayload::ToolCall { .. } => {
+                    self.last_pos_seg_boundary_idx = Some(
+                        self.last_pos_seg_boundary_idx
+                            .map_or(idx, |prev| prev.max(idx)),
+                    );
+                }
+                _ => {}
+            }
+        } else {
+            self.zero_seq_count += 1;
+            if crate::viewmodel::is_pending_optimistic_prompt(ev) {
+                self.pending_optimistic_count += 1;
+            }
+        }
+
+        match &ev.payload {
+            TimelinePayload::UserPrompt { message_id, .. } if !message_id.is_empty() => {
+                self.user_prompt_msg_id_idx
+                    .entry(message_id.clone())
+                    .or_insert(idx);
+            }
+            TimelinePayload::AssistantMessage { item_id, .. } if !item_id.is_empty() => {
+                let raw_id = crate::viewmodel::strip_segment_scope(item_id);
+                if !crate::viewmodel::is_legacy_shared_item_id(raw_id) {
+                    let key = (1u8, raw_id.to_string());
+                    self.non_legacy_item_last_idx
+                        .entry(key)
+                        .and_modify(|prev| *prev = (*prev).max(idx))
+                        .or_insert(idx);
+                }
+            }
+            TimelinePayload::AssistantThinking { item_id, .. } if !item_id.is_empty() => {
+                let raw_id = crate::viewmodel::strip_segment_scope(item_id);
+                if !crate::viewmodel::is_legacy_shared_item_id(raw_id) {
+                    let key = (2u8, raw_id.to_string());
+                    self.non_legacy_item_last_idx
+                        .entry(key)
+                        .and_modify(|prev| *prev = (*prev).max(idx))
+                        .or_insert(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn update_min_max_after_monotonic_replace(&mut self, idx: usize, old_seq: u64, new_seq: u64) {
+        if old_seq == 0 && new_seq > 0 {
+            self.zero_seq_count = self.zero_seq_count.saturating_sub(1);
+        }
+        self.max_seq = self.max_seq.max(new_seq);
+        if new_seq > 0 && (self.min_seq == 0 || new_seq < self.min_seq) {
+            self.min_seq = new_seq;
+        } else if old_seq > 0 && old_seq == self.min_seq && new_seq != old_seq {
+            let min_still_at_front = idx > 0
                 && self
                     .events
                     .first()
                     .is_some_and(|first| first.seq == self.min_seq);
             if !min_still_at_front
-                && (index == 0 || !self.events.iter().any(|e| e.seq == self.min_seq))
+                && (idx == 0 || !self.events.iter().any(|e| e.seq == self.min_seq))
             {
                 self.min_seq = self.recompute_min_seq();
             }
         }
+    }
+
+    /// O(1) amortized coalescing fast path for strictly monotonic positive events when no
+    /// pending optimistic prompt is present (covers 99.9%+ of 30Hz live streaming chunks).
+    /// Mathematically equivalent to `coalesce_or_push_timeline_arc`.
+    fn coalesce_fast_monotonic(&mut self, mut incoming: TimelineEvent) -> usize {
+        debug_assert!(self.pending_optimistic_count == 0);
+        debug_assert!(incoming.seq > 0 && incoming.seq > self.max_seq);
+
+        let turn_start_idx = self.last_pos_turn_boundary_idx.map_or(0, |i| i + 1);
+        let seg_start_idx = self.last_pos_seg_boundary_idx.map_or(0, |i| i + 1);
+        let seg_boundary_seq = if seg_start_idx > 0 {
+            self.events[seg_start_idx - 1].seq
+        } else {
+            0
+        };
+
+        match &mut incoming.payload {
+            TimelinePayload::UserPrompt { message_id, .. } => {
+                if self.zero_seq_count > 0 {
+                    let index = coalesce_or_push_timeline_arc(&mut self.events, incoming);
+                    self.rebuild_indices();
+                    return index;
+                }
+                if !message_id.is_empty()
+                    && let Some(&idx) = self.user_prompt_msg_id_idx.get(message_id)
+                {
+                    self.events[idx] = Arc::new(incoming);
+                    self.rebuild_indices();
+                    return idx;
+                }
+            }
+            TimelinePayload::AssistantMessage {
+                item_id,
+                text,
+                streaming,
+            } if !item_id.is_empty() => {
+                let raw_id = crate::viewmodel::strip_segment_scope(item_id).to_string();
+                if crate::viewmodel::is_legacy_shared_item_id(&raw_id) {
+                    let effective_id = format!("{raw_id}@s{seg_boundary_seq}");
+                    *item_id = effective_id.clone();
+                    if let Some(rel_idx) =
+                        self.events[seg_start_idx..].iter().rposition(|prev_ev| {
+                            matches!(
+                                &prev_ev.payload,
+                                TimelinePayload::AssistantMessage { item_id: existing_id, .. }
+                                    if existing_id == &effective_id
+                            )
+                        })
+                    {
+                        let idx = seg_start_idx + rel_idx;
+                        let old_seq = self.events[idx].seq;
+                        let new_seq = incoming.seq;
+                        self.events[idx] = Arc::new(incoming);
+                        self.update_min_max_after_monotonic_replace(idx, old_seq, new_seq);
+                        return idx;
+                    }
+                } else {
+                    *item_id = raw_id.clone();
+                    if let Some(&idx) = self.non_legacy_item_last_idx.get(&(1u8, raw_id)) {
+                        if idx >= seg_start_idx {
+                            let old_seq = self.events[idx].seq;
+                            let new_seq = incoming.seq;
+                            self.events[idx] = Arc::new(incoming);
+                            self.update_min_max_after_monotonic_replace(idx, old_seq, new_seq);
+                        } else {
+                            let prev_ev = Arc::make_mut(&mut self.events[idx]);
+                            if let TimelinePayload::AssistantMessage {
+                                text: prev_text,
+                                streaming: prev_streaming,
+                                ..
+                            } = &mut prev_ev.payload
+                            {
+                                if !text.is_empty() || prev_text.is_empty() {
+                                    *prev_text = std::mem::take(text);
+                                }
+                                *prev_streaming = if idx < turn_start_idx {
+                                    false
+                                } else {
+                                    *streaming
+                                };
+                            }
+                        }
+                        return idx;
+                    }
+                }
+            }
+            TimelinePayload::AssistantThinking { item_id, text } if !item_id.is_empty() => {
+                let raw_id = crate::viewmodel::strip_segment_scope(item_id).to_string();
+                if crate::viewmodel::is_legacy_shared_item_id(&raw_id) {
+                    let effective_id = format!("{raw_id}@s{seg_boundary_seq}");
+                    *item_id = effective_id.clone();
+                    if let Some(rel_idx) =
+                        self.events[seg_start_idx..].iter().rposition(|prev_ev| {
+                            matches!(
+                                &prev_ev.payload,
+                                TimelinePayload::AssistantThinking { item_id: existing_id, .. }
+                                    if existing_id == &effective_id
+                            )
+                        })
+                    {
+                        let idx = seg_start_idx + rel_idx;
+                        let old_seq = self.events[idx].seq;
+                        let new_seq = incoming.seq;
+                        self.events[idx] = Arc::new(incoming);
+                        self.update_min_max_after_monotonic_replace(idx, old_seq, new_seq);
+                        return idx;
+                    }
+                } else {
+                    *item_id = raw_id.clone();
+                    if let Some(&idx) = self.non_legacy_item_last_idx.get(&(2u8, raw_id)) {
+                        if idx >= seg_start_idx {
+                            let old_seq = self.events[idx].seq;
+                            let new_seq = incoming.seq;
+                            self.events[idx] = Arc::new(incoming);
+                            self.update_min_max_after_monotonic_replace(idx, old_seq, new_seq);
+                        } else {
+                            let prev_ev = Arc::make_mut(&mut self.events[idx]);
+                            if let TimelinePayload::AssistantThinking {
+                                text: prev_text, ..
+                            } = &mut prev_ev.payload
+                                && (!text.is_empty() || prev_text.is_empty())
+                            {
+                                *prev_text = std::mem::take(text);
+                            }
+                        }
+                        return idx;
+                    }
+                }
+            }
+            TimelinePayload::ToolCall { call_id, .. } if !call_id.is_empty() => {
+                let target_call_id = call_id.clone();
+                if let Some(rel_idx) = self.events[turn_start_idx..].iter().rposition(|prev_ev| {
+                    matches!(
+                        &prev_ev.payload,
+                        TimelinePayload::ToolCall { call_id: existing_id, .. }
+                            if existing_id == &target_call_id
+                    )
+                }) {
+                    let idx = turn_start_idx + rel_idx;
+                    let old_seq = self.events[idx].seq;
+                    let preserved_ts = if self.events[idx].timestamp <= incoming.timestamp {
+                        self.events[idx].timestamp
+                    } else {
+                        incoming.timestamp
+                    };
+                    incoming.payload = orbit_protocol::merge_tool_call_payload(
+                        self.events[idx].payload.clone(),
+                        incoming.payload,
+                    );
+                    incoming.timestamp = preserved_ts;
+                    let new_seq = incoming.seq;
+                    self.events[idx] = Arc::new(incoming);
+                    self.update_min_max_after_monotonic_replace(idx, old_seq, new_seq);
+                    self.last_pos_seg_boundary_idx = Some(
+                        self.last_pos_seg_boundary_idx
+                            .map_or(idx, |prev| prev.max(idx)),
+                    );
+                    return idx;
+                }
+            }
+            _ => {}
+        }
+
+        // Since `incoming.seq > self.max_seq`, exact-seq deduplication cannot match.
+        if self.zero_seq_count > 0
+            && let Some(insert_idx) = self.events.iter().position(|ev| ev.seq == 0)
+        {
+            self.events.insert(insert_idx, Arc::new(incoming));
+            self.rebuild_indices();
+            return insert_idx;
+        }
+        let idx = self.events.len();
+        self.events.push(Arc::new(incoming));
+        self.index_slot(idx);
+        idx
+    }
+
+    pub(super) fn coalesce(&mut self, event: TimelineEvent) -> usize {
+        if self.pending_optimistic_count == 0 && event.seq > 0 && event.seq > self.max_seq {
+            return self.coalesce_fast_monotonic(event);
+        }
+        let index = coalesce_or_push_timeline_arc(&mut self.events, event);
+        self.rebuild_indices();
         index
     }
 
     pub(super) fn push(&mut self, event: TimelineEvent) {
-        self.max_seq = self.max_seq.max(event.seq);
-        if event.seq > 0 && (self.min_seq == 0 || event.seq < self.min_seq) {
-            self.min_seq = event.seq;
-        }
+        let idx = self.events.len();
         self.events.push(Arc::new(event));
+        self.index_slot(idx);
     }
 
     pub(super) fn remove(&mut self, index: usize) {
-        let removed = self.events.remove(index);
-        if removed.seq > 0 && removed.seq == self.max_seq {
-            self.max_seq = self.events.iter().map(|event| event.seq).max().unwrap_or(0);
-        }
-        if removed.seq > 0 && removed.seq == self.min_seq {
-            self.min_seq = self.recompute_min_seq();
-        }
+        let _removed = self.events.remove(index);
+        self.rebuild_indices();
     }
 
     pub(super) fn retain_local(&mut self, mut keep: impl FnMut(&TimelineEvent) -> bool) {
+        let before = self.events.len();
         self.events.retain(|event| event.seq > 0 || keep(event));
+        if self.events.len() != before {
+            self.rebuild_indices();
+        }
     }
 
     /// Prepends an older page of history events (`FetchTimelineBefore` / local SQLite replica).
@@ -921,14 +1167,11 @@ impl CachedTimeline {
         if can_fast_prepend {
             let mut next = Vec::with_capacity(older_coalesced.len() + self.events.len());
             for ev in older_coalesced {
-                self.max_seq = self.max_seq.max(ev.seq);
-                if ev.seq > 0 && (self.min_seq == 0 || ev.seq < self.min_seq) {
-                    self.min_seq = ev.seq;
-                }
                 next.push(Arc::new(ev));
             }
             next.append(&mut self.events);
             self.events = next;
+            self.rebuild_indices();
         } else {
             let existing = std::mem::take(&mut self.events);
             let mut combined: Vec<TimelineEvent> =
@@ -2181,7 +2424,10 @@ impl HostMemoryState {
     pub(super) fn enforce_memory_cache_bounds(&mut self, keep_agent_id: &str) {
         const MAX_GIT_DIFFS_PER_HOST: usize = 24;
         const MAX_GIT_STATUSES_PER_HOST: usize = 32;
+        const MAX_GIT_REPOS_PER_HOST: usize = 32;
         const MAX_WORKSPACE_FILES_PER_HOST: usize = 12;
+        const MAX_WORKSPACE_ORGANIZE_STATUS_PER_HOST: usize = 32;
+        const MAX_SESSION_TELEMETRY_PER_HOST: usize = 128;
         const MAX_FULL_OUTLINE_PROMPTS_PER_HOST: usize = 64;
         const MAX_WORKSPACE_BOARDS_PER_HOST: usize = 24;
         const MAX_WORKSPACE_EVENTS_WORKSPACES: usize = 32;
@@ -2280,6 +2526,101 @@ impl HostMemoryState {
                 self.git_status_seq_by_cwd.remove(&cwd);
                 self.git_status_revision_by_cwd.remove(&cwd);
                 self.git_status_identity_epoch_by_cwd.remove(&cwd);
+            }
+        }
+
+        // Bound pure `latest_git_status_by_repo_root` cache while preserving repo roots still
+        // referenced by active `git_statuses` or in-flight git status/diff requests (never
+        // touching `latest_mutation_watermark_by_repo_root` or identity epochs).
+        if self.latest_git_status_by_repo_root.len() > MAX_GIT_STATUSES_PER_HOST {
+            let mut pinned_roots: HashSet<&str> = HashSet::new();
+            for cwd in self.git_statuses.keys() {
+                if let Some(root) = self.git_repo_root_by_cwd.get(cwd) {
+                    pinned_roots.insert(root.as_str());
+                }
+            }
+            for (req_cwd, _, _, _) in self.pending_git_status_requests.values() {
+                if let Some(root) = self.git_repo_root_by_cwd.get(req_cwd) {
+                    pinned_roots.insert(root.as_str());
+                }
+            }
+            for req in self.pending_git_diff_requests.values() {
+                if let Some(root) = self.git_repo_root_by_cwd.get(&req.norm_cwd) {
+                    pinned_roots.insert(root.as_str());
+                }
+            }
+            let excess = self.latest_git_status_by_repo_root.len() - MAX_GIT_STATUSES_PER_HOST;
+            let mut candidates: Vec<(String, u64)> = self
+                .latest_git_status_by_repo_root
+                .iter()
+                .filter(|(root, _)| !pinned_roots.contains(root.as_str()))
+                .map(|(root, (seq, _))| (root.clone(), *seq))
+                .collect();
+            candidates.sort_by_key(|(_, seq)| *seq);
+            for (root, _) in candidates.into_iter().take(excess) {
+                self.latest_git_status_by_repo_root.remove(&root);
+            }
+        }
+
+        // Bound pure `git_repos_by_cwd` inspection cache, protecting active status/workspace cwds.
+        if self.git_repos_by_cwd.len() > MAX_GIT_REPOS_PER_HOST {
+            let known_ws_cwds: HashSet<String> = self
+                .workspaces
+                .iter()
+                .map(|w| self.canonical_git_cwd(&w.cwd))
+                .collect();
+            let excess = self.git_repos_by_cwd.len() - MAX_GIT_REPOS_PER_HOST;
+            let mut victims: Vec<String> = self
+                .git_repos_by_cwd
+                .keys()
+                .filter(|cwd| {
+                    !self.git_statuses.contains_key(cwd.as_str())
+                        && !known_ws_cwds.contains(cwd.as_str())
+                })
+                .cloned()
+                .collect();
+            victims.sort();
+            for cwd in victims.into_iter().take(excess) {
+                self.git_repos_by_cwd.remove(&cwd);
+            }
+        }
+
+        // Bound completed `workspace_organize_status` entries while strictly preserving any
+        // `Running` or `Failed` organize status so active jobs and error banners are never lost.
+        if self.workspace_organize_status.len() > MAX_WORKSPACE_ORGANIZE_STATUS_PER_HOST {
+            let excess =
+                self.workspace_organize_status.len() - MAX_WORKSPACE_ORGANIZE_STATUS_PER_HOST;
+            let mut completed_victims: Vec<String> = self
+                .workspace_organize_status
+                .iter()
+                .filter(|(_, ev)| ev.phase == orbit_protocol::WorkspaceOrganizePhase::Completed)
+                .map(|(k, _)| k.clone())
+                .collect();
+            completed_victims.sort();
+            for k in completed_victims.into_iter().take(excess) {
+                self.workspace_organize_status.remove(&k);
+            }
+        }
+
+        // Bound display-only `session_telemetry` cache while protecting active, cached, and
+        // foreground-running sessions.
+        if self.session_telemetry.len() > MAX_SESSION_TELEMETRY_PER_HOST {
+            let excess = self.session_telemetry.len() - MAX_SESSION_TELEMETRY_PER_HOST;
+            let mut victims: Vec<String> = self
+                .session_telemetry
+                .keys()
+                .filter(|id| {
+                    id.as_str() != keep_agent_id
+                        && self.active_timeline_agent_id.as_deref() != Some(id.as_str())
+                        && !self.stage_cache.contains_key(id.as_str())
+                        && !self.timelines.contains_key(id.as_str())
+                        && !self.is_agent_active_for_cache(id.as_str())
+                })
+                .cloned()
+                .collect();
+            victims.sort();
+            for id in victims.into_iter().take(excess) {
+                self.session_telemetry.remove(&id);
             }
         }
 
@@ -3021,4 +3362,5 @@ pub(super) fn fail_pending_host_requests(h: &mut HostMemoryState, reason: &str) 
         !list.is_empty()
     });
     h.pending_permissions.clear();
+    h.applied_workspace_scripts_request_ids.clear();
 }

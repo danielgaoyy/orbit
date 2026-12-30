@@ -1756,7 +1756,11 @@ Probe $cmd $sid $local scm-migrate
             .build()?;
         report_status(handler, ServiceState::Running, 0, Duration::ZERO)?;
         let result = rt.block_on(async {
-            let exporter = crate::setup_logging(home, *role == ServiceRole::Daemon)?;
+            let log_target = match role {
+                ServiceRole::Daemon => crate::cli::CliLogTarget::DaemonRotating,
+                ServiceRole::Relay => crate::cli::CliLogTarget::RelayRotating,
+            };
+            let exporter = crate::setup_logging(home, log_target)?;
             match role {
                 ServiceRole::Daemon => {
                     let persisted = orbit_daemon::DaemonPersistedConfig::load(home);

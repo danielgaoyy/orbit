@@ -257,6 +257,11 @@ extension OrbitMacAppStore {
             let keepWs = resolvedActiveWorkspaceCacheKey
             ui.sessionCreatedPrsByScope = ui.sessionCreatedPrsByScope.filter { $0.key == keepWs }
         }
+        var pinnedPatrolKeys: Set<String> = [resolvedActiveWorkspaceCacheKey]
+        for (wsKey, running) in workbench.isPatrolRunningByWorkspaceKey where running {
+            pinnedPatrolKeys.insert(wsKey)
+        }
+        ui.trimPatrolReports(keepingKeys: pinnedPatrolKeys)
         if remoteDraftScopeSeqByKey.count > 64 {
             remoteDraftScopeSeqByKey.removeAll()
         }

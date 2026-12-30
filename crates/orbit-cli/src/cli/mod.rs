@@ -139,9 +139,34 @@ pub fn resolve_effective_explicit_server(
     server.filter(|v| !v.trim().is_empty())
 }
 
+/// Output sink + telemetry policy for CLI tracing initialization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CliLogTarget {
+    /// Foreground interactive CLI subcommands: write directly to stderr without file rotation or OTLP.
+    StderrOnly,
+    /// Long-lived foreground daemon (`logs/daemon.log`, rotated 10 MiB × 6, with optional OTLP).
+    DaemonRotating,
+    /// Long-lived foreground relay (`logs/relay.log`, rotated 10 MiB × 6, never initializes daemon OTLP).
+    RelayRotating,
+}
+
+impl CliLogTarget {
+    pub(crate) fn log_file_name(self) -> Option<&'static str> {
+        match self {
+            Self::StderrOnly => None,
+            Self::DaemonRotating => Some("daemon.log"),
+            Self::RelayRotating => Some("relay.log"),
+        }
+    }
+
+    pub(crate) fn enable_daemon_telemetry(self) -> bool {
+        matches!(self, Self::DaemonRotating)
+    }
+}
+
 pub fn setup_logging(
     home_dir: &Path,
-    use_rotating_daemon_log: bool,
+    log_target: CliLogTarget,
 ) -> anyhow::Result<Option<Arc<orbit_daemon::telemetry::Exporter>>> {
     let mut exporter = None;
     let mut env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
@@ -154,22 +179,21 @@ pub fn setup_logging(
         }
     }
     use tracing_subscriber::{fmt::writer::BoxMakeWriter, prelude::*};
-    let writer = if use_rotating_daemon_log {
+    let writer = log_target.log_file_name().and_then(|file_name| {
         orbit_client_core::logging::RotatingLogWriter::open(
-            home_dir.join("logs/daemon.log"),
+            home_dir.join("logs").join(file_name),
             orbit_client_core::logging::DEFAULT_LOG_MAX_BYTES,
             orbit_client_core::logging::DEFAULT_LOG_MAX_BACKUPS,
             std::io::stderr().is_terminal(),
         )
         .ok()
-    } else {
-        None
-    };
+    });
     let writer = match writer {
         Some(w) => BoxMakeWriter::new(move || w.clone()),
         None => BoxMakeWriter::new(std::io::stderr),
     };
-    let endpoint = use_rotating_daemon_log
+    let endpoint = log_target
+        .enable_daemon_telemetry()
         .then(|| {
             std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
                 .ok()
@@ -233,5 +257,21 @@ mod tests {
             resolve_effective_explicit_server(false, Some("   ".into()), false),
             None
         );
+    }
+
+    #[test]
+    fn cli_log_target_routes_relay_to_rotating_file_without_daemon_telemetry() {
+        assert_eq!(CliLogTarget::StderrOnly.log_file_name(), None);
+        assert!(!CliLogTarget::StderrOnly.enable_daemon_telemetry());
+        assert_eq!(
+            CliLogTarget::DaemonRotating.log_file_name(),
+            Some("daemon.log")
+        );
+        assert!(CliLogTarget::DaemonRotating.enable_daemon_telemetry());
+        assert_eq!(
+            CliLogTarget::RelayRotating.log_file_name(),
+            Some("relay.log")
+        );
+        assert!(!CliLogTarget::RelayRotating.enable_daemon_telemetry());
     }
 }

@@ -607,6 +607,7 @@ extension OrbitMacUIState {
         }
         filterScopedSet(&staleFileKeys)
         filterScopedDict(&patrolReportByWorkspaceKey)
+        patrolReportOrder.removeAll { !orbitScopedKeyBelongsToLiveHost($0, liveHostIds: liveHostIds) }
         filterScopedDict(&sessionCreatedPrsByScope)
         filterScopedSet(&rewoundToZeroScopes)
         filterScopedSet(&archivedProviderSubagentKeys)
@@ -684,16 +685,20 @@ extension OrbitMacWorkbenchDomainStore {
         filterScopedDict(&gitReviewPhaseByKey)
         filterScopedDict(&activeGitReviewStagedByWorkspaceKey)
         filterScopedDict(&gitStashesByWorkspaceKey)
+        gitStashesOrder.removeAll { !orbitScopedKeyBelongsToLiveHost($0, liveHostIds: liveHostIds) }
         filterScopedDict(&gitConflictsByWorkspaceKey)
         filterScopedDict(&gitRebaseStatusByWorkspaceKey)
         filterScopedDict(&gitBranchesByWorkspaceKey)
+        gitBranchesOrder.removeAll { !orbitScopedKeyBelongsToLiveHost($0, liveHostIds: liveHostIds) }
         filterScopedDict(&gitPrStatusByWorkspaceKey)
+        gitPrStatusOrder.removeAll { !orbitScopedKeyBelongsToLiveHost($0, liveHostIds: liveHostIds) }
         filterScopedDict(&isGitPrStatusLoadingByWorkspaceKey)
         filterScopedDict(&gitUnstagedCountByWorkspaceKey)
         filterScopedDict(&gitStagedCountByWorkspaceKey)
         filterScopedDict(&patrolMetadataByWorkspaceKey)
         filterScopedDict(&isPatrolRunningByWorkspaceKey)
         filterScopedDict(&commitHistoryByWorkspaceKey)
+        commitHistoryOrder.removeAll { !orbitScopedKeyBelongsToLiveHost($0, liveHostIds: liveHostIds) }
         filterScopedDict(&workspaceBoardByKey)
         workspaceBoardOrder.removeAll { !orbitScopedKeyBelongsToLiveHost($0, liveHostIds: liveHostIds) }
         filterScopedDict(&workspaceBoardPhaseByKey)

@@ -884,17 +884,14 @@ impl OrbitAppCore {
                                     break;
                                 }
                                 match ev {
-                                    ClientInboundEvent::Wire(wire) => {
+                                    crate::native::SharedWireEvent::Wire(wire) => {
                                         loop_core.handle_inbound_wire_for_gen(
                                             &owned_host_id,
                                             Some(conn_gen),
-                                            wire,
+                                            Arc::unwrap_or_clone(wire),
                                         );
                                     }
-                                    ClientInboundEvent::Terminal(term) => {
-                                        loop_core.handle_inbound_terminal(&owned_host_id, term);
-                                    }
-                                    ClientInboundEvent::Disconnected => {
+                                    crate::native::SharedWireEvent::Disconnected => {
                                         loop_core.handle_unexpected_disconnect(
                                             &owned_host_id,
                                             Some(conn_gen),
@@ -2611,15 +2608,13 @@ impl OrbitAppCore {
     // --- Mobile App & Network Lifecycle Hooks (iOS / Android / HarmonyOS) ---
 
     pub(super) async fn wait_inbound_liveness(
-        rx: &mut tokio::sync::broadcast::Receiver<ClientInboundEvent>,
+        rx: &mut tokio::sync::broadcast::Receiver<crate::native::SharedWireEvent>,
         timeout: Duration,
     ) -> bool {
         matches!(
             tokio::time::timeout(timeout, rx.recv()).await,
-            Ok(
-                Ok(ClientInboundEvent::Wire(_) | ClientInboundEvent::Terminal(_))
-                    | Err(tokio::sync::broadcast::error::RecvError::Lagged(_))
-            )
+            Ok(Ok(crate::native::SharedWireEvent::Wire(_))
+                | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)))
         )
     }
 

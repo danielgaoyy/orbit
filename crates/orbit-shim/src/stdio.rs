@@ -37,18 +37,43 @@ use crate::transport::{ShimListener, ShimStream, prepare_socket_path};
 /// tests (`R17-01`, `R40-03`).
 pub(crate) const STDIO_RING_CAPACITY: usize = 256;
 
+/// Soft byte ceiling for the stdio replay ring (`16 MiB`). Keeps up to `STDIO_RING_CAPACITY`
+/// frames for ordinary lines while preventing bursts of multi-MiB lines (up to `MAX_LINE_BYTES`)
+/// from permanently pinning hundreds of MiB inside idle `orbit-shim` processes. Always retains at
+/// least the single latest frame so `[earliest_buffered_seq ..= latest_seq]` stays contiguous.
+pub(crate) const STDIO_RING_MAX_BYTES: usize = 16 * 1024 * 1024;
+
 /// Live broadcast channel capacity for attached daemon readers. Sized generously (`4096`) to
 /// absorb multi-thousand-line bursts without lagging; if an attached client still lags beyond what
 /// the ring can contiguously recover, the attach stream closes cleanly instead of forwarding a gap.
 pub(crate) const STDIO_BROADCAST_CAPACITY: usize = 4096;
 
 /// Compact internal broadcast/ring representation (avoids storing oversized `AttachAck` variants
-/// in the 4096-slot broadcast buffer).
+/// in the 4096-slot broadcast buffer and shares immutable `Arc<str>` payloads across ring,
+/// broadcast slots, and attached daemon writers without deep-cloning multi-MiB lines).
 #[derive(Debug, Clone)]
 pub(crate) enum StdioBroadcastFrame {
-    StdoutLine { line: String, seq: u64 },
-    StderrLine { line: String, seq: u64 },
+    StdoutLine { line: Arc<str>, seq: u64 },
+    StderrLine { line: Arc<str>, seq: u64 },
     Exited { code: Option<i32> },
+}
+
+#[derive(serde::Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum BorrowedStdioWireFrame<'a> {
+    StdoutLine {
+        line: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        seq: Option<u64>,
+    },
+    StderrLine {
+        line: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        seq: Option<u64>,
+    },
+    Exited {
+        code: Option<i32>,
+    },
 }
 
 impl StdioBroadcastFrame {
@@ -60,17 +85,48 @@ impl StdioBroadcastFrame {
         }
     }
 
+    pub(crate) fn byte_len(&self) -> usize {
+        match self {
+            StdioBroadcastFrame::StdoutLine { line, .. }
+            | StdioBroadcastFrame::StderrLine { line, .. } => line.len(),
+            StdioBroadcastFrame::Exited { .. } => 0,
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn to_shim_frame(&self) -> ShimFrame {
         match self {
             StdioBroadcastFrame::StdoutLine { line, seq } => ShimFrame::StdoutLine {
-                line: line.clone(),
+                line: line.to_string(),
                 seq: Some(*seq),
             },
             StdioBroadcastFrame::StderrLine { line, seq } => ShimFrame::StderrLine {
-                line: line.clone(),
+                line: line.to_string(),
                 seq: Some(*seq),
             },
             StdioBroadcastFrame::Exited { code } => ShimFrame::Exited { code: *code },
+        }
+    }
+
+    /// Serialize directly into `buf` as a wire-identical `ShimFrame` JSON line without copying
+    /// the inner `Arc<str>` into an intermediate owned `String`.
+    pub(crate) fn write_json_line(&self, buf: &mut Vec<u8>) -> bool {
+        let borrowed = match self {
+            StdioBroadcastFrame::StdoutLine { line, seq } => BorrowedStdioWireFrame::StdoutLine {
+                line: line.as_ref(),
+                seq: Some(*seq),
+            },
+            StdioBroadcastFrame::StderrLine { line, seq } => BorrowedStdioWireFrame::StderrLine {
+                line: line.as_ref(),
+                seq: Some(*seq),
+            },
+            StdioBroadcastFrame::Exited { code } => BorrowedStdioWireFrame::Exited { code: *code },
+        };
+        if serde_json::to_writer(&mut *buf, &borrowed).is_ok() {
+            buf.push(b'\n');
+            true
+        } else {
+            false
         }
     }
 }
@@ -78,11 +134,12 @@ impl StdioBroadcastFrame {
 pub(crate) struct AttachSnapshot {
     pub(crate) latest_seq: u64,
     pub(crate) earliest_buffered_seq: u64,
-    pub(crate) initial_frames: Vec<ShimFrame>,
+    pub(crate) initial_frames: Vec<StdioBroadcastFrame>,
     pub(crate) out_rx: broadcast::Receiver<StdioBroadcastFrame>,
     pub(crate) already_exited: Option<Option<i32>>,
 }
 
+#[cfg(test)]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum RingRecovery {
     /// Every frame strictly after `max_sent_seq` is still contiguous in the ring (or none were
@@ -97,6 +154,16 @@ pub(crate) enum RingRecovery {
     EvictedGap { earliest_buffered_seq: u64 },
 }
 
+pub(crate) enum RingRecoveryBroadcast {
+    Recovered {
+        frames: Vec<StdioBroadcastFrame>,
+        exited: Option<Option<i32>>,
+    },
+    EvictedGap {
+        earliest_buffered_seq: u64,
+    },
+}
+
 /// Single serialized output sequencer owning `next_seq`, the bounded `STDIO_RING_CAPACITY` replay
 /// ring, `broadcast::Sender`, and `exited` state under ONE mutex.
 ///
@@ -107,21 +174,43 @@ pub(crate) struct StdioOutputState {
     next_seq: u64,
     ring: VecDeque<StdioBroadcastFrame>,
     ring_capacity: usize,
+    ring_max_bytes: usize,
+    ring_bytes: usize,
     out_tx: broadcast::Sender<StdioBroadcastFrame>,
     exited: Option<Option<i32>>,
 }
 
 impl StdioOutputState {
     pub(crate) fn new(ring_capacity: usize, broadcast_capacity: usize) -> Self {
+        Self::new_with_max_bytes(ring_capacity, STDIO_RING_MAX_BYTES, broadcast_capacity)
+    }
+
+    pub(crate) fn new_with_max_bytes(
+        ring_capacity: usize,
+        ring_max_bytes: usize,
+        broadcast_capacity: usize,
+    ) -> Self {
         let cap = ring_capacity.max(1);
         let (out_tx, _) = broadcast::channel(broadcast_capacity.max(1));
         Self {
             next_seq: 1,
             ring: VecDeque::with_capacity(cap),
             ring_capacity: cap,
+            ring_max_bytes: ring_max_bytes.max(1),
+            ring_bytes: 0,
             out_tx,
             exited: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ring_bytes(&self) -> usize {
+        self.ring_bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ring_len(&self) -> usize {
+        self.ring.len()
     }
 
     pub(crate) fn latest_seq(&self) -> u64 {
@@ -141,7 +230,10 @@ impl StdioOutputState {
         if let Ok(mut resp_ledg) = control_resp_ledger.lock() {
             resp_ledg.maybe_capture_stdout_line(seq, &line);
         }
-        let frame = StdioBroadcastFrame::StdoutLine { line, seq };
+        let frame = StdioBroadcastFrame::StdoutLine {
+            line: Arc::<str>::from(line),
+            seq,
+        };
         self.push_and_broadcast(frame);
         seq
     }
@@ -149,7 +241,10 @@ impl StdioOutputState {
     pub(crate) fn publish_stderr(&mut self, line: String) -> u64 {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
-        let frame = StdioBroadcastFrame::StderrLine { line, seq };
+        let frame = StdioBroadcastFrame::StderrLine {
+            line: Arc::<str>::from(line),
+            seq,
+        };
         self.push_and_broadcast(frame);
         seq
     }
@@ -160,10 +255,17 @@ impl StdioOutputState {
     }
 
     fn push_and_broadcast(&mut self, frame: StdioBroadcastFrame) {
-        if self.ring.len() >= self.ring_capacity {
-            self.ring.pop_front();
-        }
+        self.ring_bytes = self.ring_bytes.saturating_add(frame.byte_len());
         self.ring.push_back(frame.clone());
+        while self.ring.len() > self.ring_capacity
+            || (self.ring.len() > 1 && self.ring_bytes > self.ring_max_bytes)
+        {
+            if let Some(evicted) = self.ring.pop_front() {
+                self.ring_bytes = self.ring_bytes.saturating_sub(evicted.byte_len());
+            } else {
+                break;
+            }
+        }
         let _ = self.out_tx.send(frame);
     }
 
@@ -183,7 +285,7 @@ impl StdioOutputState {
                 Some(cursor) => f.seq().is_none_or(|s| s > cursor),
                 None => true,
             })
-            .map(StdioBroadcastFrame::to_shim_frame)
+            .cloned()
             .collect();
         let out_rx = self.out_tx.subscribe();
         AttachSnapshot {
@@ -195,23 +297,23 @@ impl StdioOutputState {
         }
     }
 
-    /// Attempt lossless ring recovery after a broadcast receiver reports `RecvError::Lagged`.
-    pub(crate) fn recover_after(&self, max_sent_seq: u64) -> RingRecovery {
+    /// Attempt lossless ring recovery after a broadcast receiver reports `RecvError::Lagged`
+    /// (zero-copy internal representation used by the live attach writer loop).
+    pub(crate) fn recover_after_broadcast(&self, max_sent_seq: u64) -> RingRecoveryBroadcast {
         let latest = self.latest_seq();
         if latest <= max_sent_seq {
-            return RingRecovery::Recovered {
+            return RingRecoveryBroadcast::Recovered {
                 frames: Vec::new(),
                 exited: self.exited,
             };
         }
         let Some(earliest) = self.ring.front().and_then(StdioBroadcastFrame::seq) else {
-            return RingRecovery::Recovered {
-                frames: Vec::new(),
-                exited: self.exited,
+            return RingRecoveryBroadcast::EvictedGap {
+                earliest_buffered_seq: latest.saturating_add(1),
             };
         };
         if earliest > max_sent_seq.saturating_add(1) {
-            return RingRecovery::EvictedGap {
+            return RingRecoveryBroadcast::EvictedGap {
                 earliest_buffered_seq: earliest,
             };
         }
@@ -219,11 +321,30 @@ impl StdioOutputState {
             .ring
             .iter()
             .filter(|f| f.seq().is_none_or(|s| s > max_sent_seq))
-            .map(StdioBroadcastFrame::to_shim_frame)
+            .cloned()
             .collect();
-        RingRecovery::Recovered {
+        RingRecoveryBroadcast::Recovered {
             frames,
             exited: self.exited,
+        }
+    }
+
+    /// Attempt lossless ring recovery after a broadcast receiver reports `RecvError::Lagged`.
+    #[cfg(test)]
+    pub(crate) fn recover_after(&self, max_sent_seq: u64) -> RingRecovery {
+        match self.recover_after_broadcast(max_sent_seq) {
+            RingRecoveryBroadcast::Recovered { frames, exited } => RingRecovery::Recovered {
+                frames: frames
+                    .iter()
+                    .map(StdioBroadcastFrame::to_shim_frame)
+                    .collect(),
+                exited,
+            },
+            RingRecoveryBroadcast::EvictedGap {
+                earliest_buffered_seq,
+            } => RingRecovery::EvictedGap {
+                earliest_buffered_seq,
+            },
         }
     }
 }
@@ -1376,9 +1497,7 @@ fn handle_stdio_daemon_attach(
             if let Some(s) = frame.seq() {
                 max_sent_seq = max_sent_seq.max(s);
             }
-            if serde_json::to_writer(&mut write_buf, &frame).is_ok() {
-                write_buf.push(b'\n');
-            }
+            let _ = frame.write_json_line(&mut write_buf);
         }
         if !write_buf.is_empty() && write_half.write_all(&write_buf).await.is_err() {
             return;
@@ -1416,16 +1535,10 @@ fn handle_stdio_daemon_attach(
                             if let Some(s) = bcast_frame.seq() {
                                 if s > max_sent_seq {
                                     max_sent_seq = s;
-                                    let frame = bcast_frame.to_shim_frame();
-                                    if serde_json::to_writer(&mut write_buf, &frame).is_ok() {
-                                        write_buf.push(b'\n');
-                                    }
+                                    let _ = bcast_frame.write_json_line(&mut write_buf);
                                 }
                             } else {
-                                let frame = bcast_frame.to_shim_frame();
-                                if serde_json::to_writer(&mut write_buf, &frame).is_ok() {
-                                    write_buf.push(b'\n');
-                                }
+                                let _ = bcast_frame.write_json_line(&mut write_buf);
                             }
                             // Batch any already-buffered broadcast frames into one socket write
                             // (up to 64 KiB) while yielding immediately if a control ack is ready.
@@ -1442,10 +1555,7 @@ fn handle_stdio_daemon_attach(
                                             }
                                             max_sent_seq = s;
                                         }
-                                        let frame = next_frame.to_shim_frame();
-                                        if serde_json::to_writer(&mut write_buf, &frame).is_ok() {
-                                            write_buf.push(b'\n');
-                                        }
+                                        let _ = next_frame.write_json_line(&mut write_buf);
                                     }
                                     Err(broadcast::error::TryRecvError::Empty) => break,
                                     Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
@@ -1475,9 +1585,9 @@ fn handle_stdio_daemon_attach(
                         let recovery = output_state
                             .lock()
                             .ok()
-                            .map(|o| o.recover_after(max_sent_seq));
+                            .map(|o| o.recover_after_broadcast(max_sent_seq));
                         match recovery {
-                            Some(RingRecovery::Recovered { frames, exited }) => {
+                            Some(RingRecoveryBroadcast::Recovered { frames, exited }) => {
                                 write_buf.clear();
                                 for frame in frames {
                                     if let Some(s) = frame.seq() {
@@ -1486,9 +1596,7 @@ fn handle_stdio_daemon_attach(
                                         }
                                         max_sent_seq = s;
                                     }
-                                    if serde_json::to_writer(&mut write_buf, &frame).is_ok() {
-                                        write_buf.push(b'\n');
-                                    }
+                                    let _ = frame.write_json_line(&mut write_buf);
                                 }
                                 if !write_buf.is_empty()
                                     && write_half.write_all(&write_buf).await.is_err()
@@ -1502,7 +1610,7 @@ fn handle_stdio_daemon_attach(
                                     pending_exited = Some(code);
                                 }
                             }
-                            Some(RingRecovery::EvictedGap { earliest_buffered_seq }) => {
+                            Some(RingRecoveryBroadcast::EvictedGap { earliest_buffered_seq }) => {
                                 eprintln!(
                                     "[orbit-shim] stdio daemon attach lagged by {skipped} frame(s) and missed seq {}..={} (earliest buffered={earliest_buffered_seq}); closing attach stream for clean gap detection",
                                     max_sent_seq.saturating_add(1),

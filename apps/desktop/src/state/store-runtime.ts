@@ -505,5 +505,7 @@ export interface OrbitStoreContext {
 
   readonly fileLoadSeqByKey: Map<string, number>;
   bumpFileLoadSeq(cKey: string): number;
+  markFileLoadActive(cKey: string): void;
+  unmarkFileLoadActive(cKey: string): void;
   waitForTimelineSignal(tlKey: string, timeoutMs: number): Promise<void>;
 }

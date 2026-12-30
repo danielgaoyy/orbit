@@ -21861,6 +21861,154 @@ final class OrbitMacTests: XCTestCase {
         )
         XCTAssertEqual(clampedSize.height, 80, accuracy: 0.5)
     }
+
+    @MainActor
+    func testWave3IncrementalSegmentCounterAndBoundedWorkbenchCaches() {
+        // 1. OrbitStageStore incremental `totalTopLevelSegments` tracks heavy-transcript boundary
+        //    (turns >= 4 && totalSegments > 16) accurately across 16 -> 17 -> 16 transitions
+        //    WITHOUT triggering outer observation when threshold is not crossed and WITHOUT
+        //    rebuilding historical turn slots.
+        let stageStore = OrbitStageStore(scope: OrbitSessionScopeKey(hostId: "h1", agentId: "ag-w3-seg"))
+        let emptyInsights = FfiSessionInsights(touchedFiles: [], backgroundTasks: [], subagents: [], detectedLocalUrls: [])
+        let zeroCounts = FfiTurnWorkCounts(
+            editedFileCount: 0, createdFileCount: 0, commandCount: 0, readFileCount: 0,
+            searchCount: 0, subagentCount: 0, mcpServerCount: 0, otherToolCount: 0,
+            thoughtCount: 0, narrationCount: 0, actionSteps: 0, totalSteps: 0,
+            failedCount: 0, deniedCount: 0, unrecoveredFailureCount: 0, additions: 0, deletions: 0
+        )
+
+        func makeTurn(key: String, idx: UInt32, seq: UInt64, segmentCount: Int) -> FfiStageTurn {
+            let segs: [FfiTurnLiveSegment] = (0..<segmentCount).map { s in
+                let item = FfiTimelineItem.assistantMessage(
+                    seq: seq + UInt64(s),
+                    itemId: "m-\(key)-\(s)",
+                    text: "chunk \(s)",
+                    streaming: false,
+                    blocks: [],
+                    timestampMs: nil
+                )
+                return FfiTurnLiveSegment.assistantMessage(key: "seg-\(key)-\(s)", item: item)
+            }
+            return FfiStageTurn(
+                key: key,
+                turnIndex: idx,
+                anchorSeq: seq,
+                userPrompt: nil,
+                agentMessage: nil,
+                isCompactionCommand: false,
+                foldedSteps: [],
+                workCounts: zeroCounts,
+                workSummaryLabel: "",
+                workSummaryLiveLabel: "",
+                workSummaryLiveDetail: nil,
+                workSummaryIncludesFailure: false,
+                thoughtDurationMs: nil,
+                workDurationMs: nil,
+                turnDurationMs: nil,
+                terminalReply: nil,
+                lastAssistantReply: nil,
+                notices: [],
+                compactions: [],
+                liveSegments: segs,
+                turnDiffs: [],
+                hasError: false,
+                hasUnrecoveredError: false,
+                hasActiveItem: false,
+                startedAtMs: 1_700_000_000_000,
+                completedAtMs: 1_700_000_001_000,
+                latestActivityMs: 1_700_000_001_000,
+                latestVisibleProgressMs: 1_700_000_001_000,
+                foldHint: nil,
+                displaySegments: segs,
+                hasVisibleBody: true,
+                forkUpToSeq: nil,
+                footerReplyText: nil,
+                effectiveWorkDurationMs: nil,
+                trailingActivityStartedAtMs: nil
+            )
+        }
+
+        // Start with 4 turns × 4 segments = 16 (NOT heavy yet: 16 <= 16).
+        let initialTurns = (0..<4).map { i in
+            makeTurn(key: "t-\(i)", idx: UInt32(i), seq: UInt64((i + 1) * 10), segmentCount: 4)
+        }
+        XCTAssertTrue(stageStore.applyDelta(FfiAgentStageDelta(
+            revision: 1, hostId: "h1", agent: nil,
+            replaceFromTurnIndex: 0, changedTurns: initialTurns, totalTurnCount: 4,
+            pendingPermissions: [], pendingQuestions: [], sessionTurnDiffs: [],
+            insights: emptyInsights, latestSeq: 50, reset: false,
+            auxRevision: 1, auxUnchanged: false, windowStartTurnIndex: 0,
+            hasOlderTurns: false, oldestLoadedSeq: 10, hasOlderHistory: false,
+            activeTurnKey: "t-3", pendingPlanApproval: nil
+        ), isFullRead: true))
+        let slot0Before = stageStore.turnSlots[0]
+        let chromeV1 = stageStore.turnLayoutChromeVersion
+
+        // Tail update 16 -> 17 segments must cross heavy threshold and bump turnLayoutChromeVersion.
+        let t3Seventeen = makeTurn(key: "t-3", idx: 3, seq: 40, segmentCount: 5)
+        XCTAssertTrue(stageStore.applyDelta(FfiAgentStageDelta(
+            revision: 2, hostId: "h1", agent: nil,
+            replaceFromTurnIndex: 3, changedTurns: [t3Seventeen], totalTurnCount: 4,
+            pendingPermissions: [], pendingQuestions: [], sessionTurnDiffs: [],
+            insights: emptyInsights, latestSeq: 55, reset: false,
+            auxRevision: 1, auxUnchanged: true, windowStartTurnIndex: 0,
+            hasOlderTurns: false, oldestLoadedSeq: 10, hasOlderHistory: false,
+            activeTurnKey: "t-3", pendingPlanApproval: nil
+        ), isFullRead: false))
+        let chromeV2 = stageStore.turnLayoutChromeVersion
+        XCTAssertGreaterThan(chromeV2, chromeV1, "Crossing 16 -> 17 segments must bump chrome version")
+        XCTAssertTrue(stageStore.turnSlots[0] === slot0Before, "Historical slot identity must stay intact")
+
+        // Tail update 17 -> 18 segments stays heavy => ZERO outer chrome invalidation.
+        let t3Eighteen = makeTurn(key: "t-3", idx: 3, seq: 40, segmentCount: 6)
+        XCTAssertTrue(stageStore.applyDelta(FfiAgentStageDelta(
+            revision: 3, hostId: "h1", agent: nil,
+            replaceFromTurnIndex: 3, changedTurns: [t3Eighteen], totalTurnCount: 4,
+            pendingPermissions: [], pendingQuestions: [], sessionTurnDiffs: [],
+            insights: emptyInsights, latestSeq: 56, reset: false,
+            auxRevision: 1, auxUnchanged: true, windowStartTurnIndex: 0,
+            hasOlderTurns: false, oldestLoadedSeq: 10, hasOlderHistory: false,
+            activeTurnKey: "t-3", pendingPlanApproval: nil
+        ), isFullRead: false))
+        XCTAssertEqual(stageStore.turnLayoutChromeVersion, chromeV2, "17 -> 18 stays heavy without extra chrome bump")
+
+        // Tail update 18 -> 16 segments drops back below threshold => MUST bump turnLayoutChromeVersion.
+        let t3Sixteen = makeTurn(key: "t-3", idx: 3, seq: 40, segmentCount: 4)
+        XCTAssertTrue(stageStore.applyDelta(FfiAgentStageDelta(
+            revision: 4, hostId: "h1", agent: nil,
+            replaceFromTurnIndex: 3, changedTurns: [t3Sixteen], totalTurnCount: 4,
+            pendingPermissions: [], pendingQuestions: [], sessionTurnDiffs: [],
+            insights: emptyInsights, latestSeq: 57, reset: false,
+            auxRevision: 1, auxUnchanged: true, windowStartTurnIndex: 0,
+            hasOlderTurns: false, oldestLoadedSeq: 10, hasOlderHistory: false,
+            activeTurnKey: "t-3", pendingPlanApproval: nil
+        ), isFullRead: false))
+        XCTAssertGreaterThan(stageStore.turnLayoutChromeVersion, chromeV2, "Dropping 18 -> 16 segments must clear heavy flag")
+
+        // 2. Bounded LRU patrol reports & commit history protect active/pinned workspaces and sync order on pruneRemovedHosts.
+        let ui = OrbitMacUIState()
+        for i in 0..<24 {
+            let report = OrbitPatrolReport(
+                reportId: "rep-\(i)", baseRef: "main", headRef: "HEAD",
+                prNumber: nil, durationMs: 100, findings: [], summary: "clean \(i)"
+            )
+            ui.setPatrolReport(report, forWorkspaceKey: "h1::/repo_\(i)", pinnedKeys: ["h1::/repo_0"])
+        }
+        XCTAssertLessThanOrEqual(ui.patrolReportByWorkspaceKey.count, OrbitMacUIState.maxCachedPatrolReports)
+        XCTAssertNotNil(ui.patrolReportByWorkspaceKey["h1::/repo_0"], "Pinned patrol report must never be evicted")
+        XCTAssertNotNil(ui.patrolReportByWorkspaceKey["h1::/repo_23"])
+
+        let wb = OrbitMacWorkbenchDomainStore()
+        wb.fallbackActiveWorkspaceKey = "h1::/repo_0"
+        for i in 0..<32 {
+            wb.setCommitHistory(["commit \(i)"], forWorkspaceKey: "h1::/repo_\(i)")
+        }
+        XCTAssertLessThanOrEqual(wb.commitHistoryByWorkspaceKey.count, OrbitMacWorkbenchDomainStore.maxCachedWorkspaceAuxEntries)
+        XCTAssertNotNil(wb.commitHistoryByWorkspaceKey["h1::/repo_0"], "Active workspace commit history must stay pinned")
+        wb.pruneRemovedHosts(keeping: ["h2"])
+        XCTAssertTrue(wb.commitHistoryByWorkspaceKey.isEmpty)
+        XCTAssertTrue(wb.commitHistoryOrder.isEmpty)
+    }
 }
 
 private final class OrbitMockLinkURLProtocol: URLProtocol {

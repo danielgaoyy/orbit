@@ -162,6 +162,11 @@ impl BoundedDedupCache {
         }
     }
 
+    /// Returns `true` if `key` is already present without modifying the cache.
+    pub fn contains(&self, key: &str) -> bool {
+        self.set.contains(key)
+    }
+
     /// Returns `true` if `key` is new and was inserted; `false` if already seen.
     pub fn check_and_insert(&mut self, key: String) -> bool {
         if self.set.contains(&key) {
@@ -207,46 +212,474 @@ struct PollerHandle {
     abort: AbortHandle,
 }
 
-/// Strictly FIFO arrival-order serializer keyed by `(channel_id, chat_id, thread_id)`.
-/// Enqueueing never blocks the WebSocket read loop, guarantees tasks for the same key run
-/// strictly in arrival order (preventing concurrent duplicate-agent creation races), and
-/// automatically prunes completed keys so memory stays bounded.
+/// Default maximum queued tasks per `(channel_id, chat_id, thread_id)` key.
+pub const DEFAULT_IM_DISPATCH_MAX_PER_KEY: usize = 64;
+/// Default global ceiling across all queued + executing IM tasks.
+pub const DEFAULT_IM_DISPATCH_MAX_TOTAL: usize = 1_024;
+const IM_DISPATCH_OVERLOAD_WARN_WINDOW: Duration = Duration::from_secs(30);
+
+type DispatchKey = (String, String, String);
+type BoxedDispatchFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>>;
+
+/// Observable result of attempting to admit a task into [`KeyedFifoDispatcher`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DispatchEnqueueOutcome {
+    Enqueued,
+    RejectedPerKeyFull,
+    RejectedGlobalFull,
+    RejectedChannelRetired,
+}
+
+struct KeyWorkerQueue {
+    worker_id: u64,
+    pending: VecDeque<BoxedDispatchFuture>,
+    abort_handle: Option<AbortHandle>,
+}
+
+struct KeyedFifoInner {
+    queues: HashMap<DispatchKey, KeyWorkerQueue>,
+    /// Active channel epochs only (reclaimed on disable/delete/shutdown).
+    channel_epochs: HashMap<String, u64>,
+    /// Globally monotonic epoch allocator (starts at 1, never resets) so deleted and recreated
+    /// channel IDs never suffer ABA collisions with stale caller snapshots.
+    next_channel_epoch: u64,
+    /// Weak-referenced per-key async execution mutex guaranteeing transitive non-overlapping
+    /// execution across arbitrary chained cancellations (`A -> B -> C`) while reclaiming idle
+    /// entries automatically once all workers for a key have exited.
+    key_gates: HashMap<DispatchKey, std::sync::Weak<tokio::sync::Mutex<()>>>,
+    next_worker_id: u64,
+    /// Total queued + currently executing tasks across all keys.
+    total_slots: usize,
+    last_overload_warn: Option<std::time::Instant>,
+    suppressed_overload_warns: u64,
+}
+
+struct KeyedFifoState {
+    max_per_key: usize,
+    max_total: usize,
+    inner: std::sync::Mutex<KeyedFifoInner>,
+}
+
+struct DispatchTaskSlotGuard {
+    state: Arc<KeyedFifoState>,
+}
+
+impl Drop for DispatchTaskSlotGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.state.inner.lock() {
+            guard.total_slots = guard.total_slots.saturating_sub(1);
+        }
+    }
+}
+
+struct DispatchWorkerCleanupGuard {
+    state: Arc<KeyedFifoState>,
+    key: DispatchKey,
+    worker_id: u64,
+    armed: bool,
+}
+
+impl DispatchWorkerCleanupGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for DispatchWorkerCleanupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            // Drain remaining pending futures under the lock and drop them AFTER unlocking so a
+            // dropped user future can never re-enter `self.state.inner`.
+            let drained = if let Ok(mut guard) = self.state.inner.lock() {
+                if guard
+                    .queues
+                    .get(&self.key)
+                    .is_some_and(|q| q.worker_id == self.worker_id)
+                {
+                    if let Some(removed) = guard.queues.remove(&self.key) {
+                        guard.total_slots = guard.total_slots.saturating_sub(removed.pending.len());
+                        removed.pending
+                    } else {
+                        VecDeque::new()
+                    }
+                } else {
+                    VecDeque::new()
+                }
+            } else {
+                VecDeque::new()
+            };
+            drop(drained);
+        }
+    }
+}
+
+/// Strictly FIFO arrival-order serializer keyed by `(channel_id, chat_id, thread_id)` backed by
+/// a single worker task per active key, bounded per-key + global task budgets, reclaimable ABA-free
+/// per-channel epochs, transitive non-overlapping worker replacement, and per-task panic isolation.
 pub struct KeyedFifoDispatcher {
-    tails: std::sync::Mutex<HashMap<(String, String, String), tokio::sync::oneshot::Receiver<()>>>,
+    state: Arc<KeyedFifoState>,
 }
 
 impl KeyedFifoDispatcher {
     pub fn new() -> Self {
+        Self::with_limits(
+            DEFAULT_IM_DISPATCH_MAX_PER_KEY,
+            DEFAULT_IM_DISPATCH_MAX_TOTAL,
+        )
+    }
+
+    pub fn with_limits(max_per_key: usize, max_total: usize) -> Self {
         Self {
-            tails: std::sync::Mutex::new(HashMap::new()),
+            state: Arc::new(KeyedFifoState {
+                max_per_key: max_per_key.max(1),
+                max_total: max_total.max(1),
+                inner: std::sync::Mutex::new(KeyedFifoInner {
+                    queues: HashMap::new(),
+                    channel_epochs: HashMap::new(),
+                    next_channel_epoch: 1,
+                    key_gates: HashMap::new(),
+                    next_worker_id: 0,
+                    total_slots: 0,
+                    last_overload_warn: None,
+                    suppressed_overload_warns: 0,
+                }),
+            }),
         }
     }
 
-    pub fn enqueue<F>(&self, key: (String, String, String), fut: F)
+    fn alloc_channel_epoch(guard: &mut KeyedFifoInner) -> u64 {
+        let ep = guard.next_channel_epoch.max(1);
+        guard.next_channel_epoch = ep.wrapping_add(1).max(1);
+        ep
+    }
+
+    /// Pure read-only lookup of the active epoch for `channel_id` (never allocates map entries
+    /// for nonexistent or disabled channels).
+    pub fn channel_epoch(&self, channel_id: &str) -> Option<u64> {
+        self.state
+            .inner
+            .lock()
+            .ok()
+            .and_then(|g| g.channel_epochs.get(channel_id).copied())
+    }
+
+    /// Ensure an active channel has a globally unique epoch, returning its current active epoch.
+    pub fn activate_channel_epoch(&self, channel_id: &str) -> u64 {
+        let Ok(mut guard) = self.state.inner.lock() else {
+            return 0;
+        };
+        if let Some(&ep) = guard.channel_epochs.get(channel_id) {
+            return ep;
+        }
+        let ep = Self::alloc_channel_epoch(&mut guard);
+        guard.channel_epochs.insert(channel_id.to_string(), ep);
+        ep
+    }
+
+    pub fn enqueue<F>(&self, key: DispatchKey, fut: F) -> DispatchEnqueueOutcome
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let prev = if let Ok(mut guard) = self.tails.lock() {
-            if guard.len() >= 128 {
-                guard.retain(|_, tail_rx| {
-                    matches!(
-                        tail_rx.try_recv(),
-                        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-                    )
+        self.enqueue_with_epoch(key, None, fut)
+    }
+
+    pub fn enqueue_with_epoch<F>(
+        &self,
+        key: DispatchKey,
+        expected_epoch: Option<u64>,
+        fut: F,
+    ) -> DispatchEnqueueOutcome
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let boxed: BoxedDispatchFuture = Box::pin(fut);
+        let mut rejected_fut: Option<BoxedDispatchFuture> = None;
+        let mut outcome = DispatchEnqueueOutcome::Enqueued;
+        let mut spawn_info: Option<(u64, Arc<tokio::sync::Mutex<()>>)> = None;
+        let mut warn_suppressed: Option<u64> = None;
+
+        {
+            let Ok(mut guard) = self.state.inner.lock() else {
+                drop(boxed);
+                return DispatchEnqueueOutcome::RejectedGlobalFull;
+            };
+            let current_epoch = guard.channel_epochs.get(&key.0).copied();
+            if let Some(exp) = expected_epoch
+                && current_epoch != Some(exp)
+            {
+                outcome = DispatchEnqueueOutcome::RejectedChannelRetired;
+                rejected_fut = Some(boxed);
+            } else if guard.total_slots >= self.state.max_total {
+                outcome = DispatchEnqueueOutcome::RejectedGlobalFull;
+                rejected_fut = Some(boxed);
+            } else if let Some(queue) = guard.queues.get_mut(&key) {
+                if queue.pending.len() >= self.state.max_per_key {
+                    outcome = DispatchEnqueueOutcome::RejectedPerKeyFull;
+                    rejected_fut = Some(boxed);
+                } else {
+                    queue.pending.push_back(boxed);
+                    guard.total_slots += 1;
+                }
+            } else {
+                if guard.key_gates.len() >= 64 {
+                    guard.key_gates.retain(|_, weak| weak.strong_count() > 0);
+                }
+                let key_gate = guard
+                    .key_gates
+                    .get(&key)
+                    .and_then(std::sync::Weak::upgrade)
+                    .unwrap_or_else(|| {
+                        let gate = Arc::new(tokio::sync::Mutex::new(()));
+                        guard.key_gates.insert(key.clone(), Arc::downgrade(&gate));
+                        gate
+                    });
+                let mut worker_id = guard.next_worker_id.wrapping_add(1);
+                if worker_id == 0 {
+                    worker_id = 1;
+                }
+                guard.next_worker_id = worker_id;
+                let mut pending = VecDeque::with_capacity(4);
+                pending.push_back(boxed);
+                guard.queues.insert(
+                    key.clone(),
+                    KeyWorkerQueue {
+                        worker_id,
+                        pending,
+                        abort_handle: None,
+                    },
+                );
+                guard.total_slots += 1;
+                spawn_info = Some((worker_id, key_gate));
+            }
+
+            if matches!(
+                outcome,
+                DispatchEnqueueOutcome::RejectedPerKeyFull
+                    | DispatchEnqueueOutcome::RejectedGlobalFull
+            ) {
+                let now = std::time::Instant::now();
+                let should_log = guard.last_overload_warn.is_none_or(|ts| {
+                    now.saturating_duration_since(ts) >= IM_DISPATCH_OVERLOAD_WARN_WINDOW
                 });
+                if should_log {
+                    let suppressed = std::mem::take(&mut guard.suppressed_overload_warns);
+                    guard.last_overload_warn = Some(now);
+                    warn_suppressed = Some(suppressed);
+                } else {
+                    guard.suppressed_overload_warns =
+                        guard.suppressed_overload_warns.saturating_add(1);
+                }
             }
-            guard.insert(key, rx)
-        } else {
-            None
-        };
-        tokio::spawn(async move {
-            if let Some(prev_rx) = prev {
-                let _ = prev_rx.await;
+        }
+
+        // Drop rejected future outside lock.
+        drop(rejected_fut);
+
+        if let Some(suppressed) = warn_suppressed {
+            warn!(
+                channel_id = %key.0,
+                chat_id = %key.1,
+                thread_id = %key.2,
+                reason = ?outcome,
+                suppressed,
+                max_per_key = self.state.max_per_key,
+                max_total = self.state.max_total,
+                "Rejected inbound IM task due to dispatcher overload"
+            );
+        }
+
+        if let Some((worker_id, key_gate)) = spawn_info {
+            let state = Arc::clone(&self.state);
+            let worker_key = key.clone();
+            let cleanup_guard = DispatchWorkerCleanupGuard {
+                state: Arc::clone(&state),
+                key: worker_key.clone(),
+                worker_id,
+                armed: true,
+            };
+            let handle = tokio::spawn(async move {
+                let mut cleanup_guard = cleanup_guard;
+                // Hold the per-key async execution mutex for the ENTIRE active lifetime (including
+                // abort unwinding) so any chained replacement worker `A -> B -> C` strictly waits
+                // until all earlier workers for the same key have completely finished unwinding.
+                let _exec_guard = key_gate.lock().await;
+                loop {
+                    let next_task = {
+                        let Ok(mut guard) = state.inner.lock() else {
+                            cleanup_guard.disarm();
+                            break;
+                        };
+                        let Some(queue) = guard.queues.get_mut(&worker_key) else {
+                            cleanup_guard.disarm();
+                            break;
+                        };
+                        if queue.worker_id != worker_id {
+                            cleanup_guard.disarm();
+                            break;
+                        }
+                        if let Some(fut) = queue.pending.pop_front() {
+                            Some(fut)
+                        } else {
+                            // Atomically remove idle key while holding the exact same mutex as
+                            // `enqueue`, eliminating any check-then-remove lost-wakeup race.
+                            guard.queues.remove(&worker_key);
+                            cleanup_guard.disarm();
+                            None
+                        }
+                    };
+                    let Some(fut) = next_task else {
+                        break;
+                    };
+                    let _slot_guard = DispatchTaskSlotGuard {
+                        state: Arc::clone(&state),
+                    };
+                    // Isolate single-task panics so subsequent already-enqueued messages on this
+                    // key still drain in strict FIFO order (matching legacy oneshot chain behavior).
+                    if futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(fut))
+                        .await
+                        .is_err()
+                    {
+                        tracing::error!(
+                            channel_id = %worker_key.0,
+                            chat_id = %worker_key.1,
+                            thread_id = %worker_key.2,
+                            "Serialized IM inbound handler panicked; continuing queued messages"
+                        );
+                    }
+                }
+            })
+            .abort_handle();
+
+            // Bind abort handle if this exact worker instance is still active; if cancelled
+            // before registration finished, abort outside the lock.
+            let abort_now = if let Ok(mut guard) = self.state.inner.lock() {
+                if let Some(queue) = guard.queues.get_mut(&key)
+                    && queue.worker_id == worker_id
+                {
+                    queue.abort_handle = Some(handle.clone());
+                    false
+                } else {
+                    true
+                }
+            } else {
+                true
+            };
+            if abort_now {
+                handle.abort();
             }
-            fut.await;
-            let _ = tx.send(());
-        });
+        }
+
+        outcome
+    }
+
+    fn cancel_channel_inner(&self, channel_id: &str, keep_active_new_epoch: bool) -> u64 {
+        let mut to_drop: Vec<VecDeque<BoxedDispatchFuture>> = Vec::new();
+        let mut to_abort: Vec<AbortHandle> = Vec::new();
+        let mut next_epoch = 0u64;
+        if let Ok(mut guard) = self.state.inner.lock() {
+            if keep_active_new_epoch {
+                let ep = Self::alloc_channel_epoch(&mut guard);
+                guard.channel_epochs.insert(channel_id.to_string(), ep);
+                next_epoch = ep;
+            } else {
+                guard.channel_epochs.remove(channel_id);
+            }
+
+            let matching_keys: Vec<DispatchKey> = guard
+                .queues
+                .keys()
+                .filter(|(cid, _, _)| cid == channel_id)
+                .cloned()
+                .collect();
+            for key in matching_keys {
+                if let Some(removed) = guard.queues.remove(&key) {
+                    guard.total_slots = guard.total_slots.saturating_sub(removed.pending.len());
+                    if !removed.pending.is_empty() {
+                        to_drop.push(removed.pending);
+                    }
+                    if let Some(handle) = removed.abort_handle {
+                        to_abort.push(handle);
+                    }
+                }
+            }
+            if guard.key_gates.len() >= 64 {
+                guard.key_gates.retain(|_, weak| weak.strong_count() > 0);
+            }
+        }
+        drop(to_drop);
+        for handle in to_abort {
+            handle.abort();
+        }
+        next_epoch
+    }
+
+    /// Rotate an active channel to a fresh globally unique epoch (blocking stale-snapshot enqueues)
+    /// and cancel all queued/in-flight worker queues belonging to `channel_id`.
+    pub fn cancel_channel(&self, channel_id: &str) -> u64 {
+        self.cancel_channel_inner(channel_id, true)
+    }
+
+    /// Retire and REMOVE `channel_id` from the active epoch registry (reclaiming memory on delete
+    /// or disable without ABA, because any future reactivation allocates a fresh global epoch).
+    pub fn retire_and_remove_channel(&self, channel_id: &str) {
+        let _ = self.cancel_channel_inner(channel_id, false);
+    }
+
+    /// Compare-and-remove `channel_id` from `channel_epochs` ONLY if its current entry still
+    /// matches `expected_epoch`. Used by lazy epoch activation rollback so racing deletes/disables
+    /// leave zero stale entries while never clobbering a concurrently recreated newer epoch.
+    pub fn remove_channel_epoch_if_matches(&self, channel_id: &str, expected_epoch: u64) -> bool {
+        if let Ok(mut guard) = self.state.inner.lock()
+            && guard.channel_epochs.get(channel_id).copied() == Some(expected_epoch)
+        {
+            guard.channel_epochs.remove(channel_id);
+            return true;
+        }
+        false
+    }
+
+    /// Retire and clear all active channel epochs and cancel all queued/in-flight worker queues.
+    pub fn cancel_all(&self) {
+        let mut to_drop: Vec<VecDeque<BoxedDispatchFuture>> = Vec::new();
+        let mut to_abort: Vec<AbortHandle> = Vec::new();
+        if let Ok(mut guard) = self.state.inner.lock() {
+            guard.channel_epochs.clear();
+            let mut drained_slots = 0usize;
+            for (_, removed) in guard.queues.drain() {
+                drained_slots = drained_slots.saturating_add(removed.pending.len());
+                if !removed.pending.is_empty() {
+                    to_drop.push(removed.pending);
+                }
+                if let Some(handle) = removed.abort_handle {
+                    to_abort.push(handle);
+                }
+            }
+            guard.total_slots = guard.total_slots.saturating_sub(drained_slots);
+            guard.key_gates.retain(|_, weak| weak.strong_count() > 0);
+        }
+        drop(to_drop);
+        for handle in to_abort {
+            handle.abort();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stats(&self) -> (usize, usize) {
+        self.state
+            .inner
+            .lock()
+            .map(|g| (g.queues.len(), g.total_slots))
+            .unwrap_or((0, 0))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn channel_epoch_count(&self) -> usize {
+        self.state
+            .inner
+            .lock()
+            .map(|g| g.channel_epochs.len())
+            .unwrap_or(0)
     }
 }
 
@@ -272,6 +705,10 @@ pub struct ImChannelBridge {
     personal_router: RwLock<Option<Arc<crate::personal_router::PersonalRouterManager>>>,
     /// Test hook: skip `authorize_workspace_mutation_cwd` only in isolated unit tests.
     enforce_workspace_auth: bool,
+    #[cfg(test)]
+    capture_epoch_pre_activate_hook: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    capture_epoch_pre_rollback_hook: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl ImChannelBridge {
@@ -294,6 +731,10 @@ impl ImChannelBridge {
             inbound_dispatcher: Arc::new(KeyedFifoDispatcher::new()),
             personal_router: RwLock::new(None),
             enforce_workspace_auth: true,
+            #[cfg(test)]
+            capture_epoch_pre_activate_hook: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            capture_epoch_pre_rollback_hook: std::sync::Mutex::new(None),
         })
     }
 
@@ -308,36 +749,133 @@ impl ImChannelBridge {
         &self.store
     }
 
+    pub(crate) async fn is_deduped(&self, key: &str) -> bool {
+        self.dedup.lock().await.contains(key)
+    }
+
     pub(crate) async fn check_and_mark_dedup(&self, key: String) -> bool {
         self.dedup.lock().await.check_and_insert(key)
     }
 
-    /// Serialize inbound message execution in strict arrival order per `(channel_id, chat_id, thread_id)`.
+    pub(crate) fn capture_enabled_channel_and_epoch(
+        &self,
+        channel_id: &str,
+    ) -> Option<(StoredImChannel, u64)> {
+        // Pure read-only lookup BEFORE loading DB so nonexistent/random webhook IDs never
+        // allocate entries in `channel_epochs`.
+        if let Some(ep) = self.inbound_dispatcher.channel_epoch(channel_id) {
+            let ch = self.store.get_im_channel(channel_id).ok().flatten()?;
+            return Some((ch, ep));
+        }
+        let ch = self.store.get_im_channel(channel_id).ok().flatten()?;
+        if !ch.enabled {
+            return Some((ch, 0));
+        }
+        #[cfg(test)]
+        if let Some(hook) = self
+            .capture_epoch_pre_activate_hook
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+        {
+            hook();
+        }
+        let ep = self.inbound_dispatcher.activate_channel_epoch(channel_id);
+        match self.store.get_im_channel(channel_id).ok().flatten() {
+            Some(refreshed) if refreshed.enabled => Some((refreshed, ep)),
+            other => {
+                #[cfg(test)]
+                if let Some(hook) = self
+                    .capture_epoch_pre_rollback_hook
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.take())
+                {
+                    hook();
+                }
+                // Concurrent delete or disable raced between our first DB check and lazy epoch
+                // activation: compare-and-remove ONLY the exact epoch `ep` we just observed so
+                // deleted/disabled channels leave zero residue while never clobbering a
+                // concurrently recreated channel (which `upsert_channel` always rotates to a
+                // strictly newer epoch `E' > E`).
+                self.inbound_dispatcher
+                    .remove_channel_epoch_if_matches(channel_id, ep);
+                other.map(|disabled_ch| (disabled_ch, 0))
+            }
+        }
+    }
+
+    /// Serialize inbound message execution in strict arrival order per `(channel_id, chat_id, thread_id)`,
+    /// enforcing channel epoch & live config freshness before side effects and returning the exact
+    /// admission outcome so callers never ACK/dedup a rejected message.
     pub(crate) fn spawn_serialized_inbound_message(
         self: &Arc<Self>,
         channel: StoredImChannel,
         inbound: InboundImMessage,
-    ) {
+        captured_epoch: Option<u64>,
+    ) -> DispatchEnqueueOutcome {
+        let expected_epoch = match captured_epoch {
+            Some(ep) => ep,
+            None => {
+                let Some(ep) = self.inbound_dispatcher.channel_epoch(&channel.channel_id) else {
+                    return DispatchEnqueueOutcome::RejectedChannelRetired;
+                };
+                ep
+            }
+        };
         let key = (
             channel.channel_id.clone(),
             inbound.chat_id.clone(),
             inbound.thread_id.clone(),
         );
         let bridge = Arc::clone(self);
-        self.inbound_dispatcher.enqueue(key, async move {
-            if let Ok(Some(reply)) = bridge
-                .handle_inbound_message(&channel, inbound.clone())
-                .await
-            {
-                let _ = bridge
-                    .send_text_message(&channel, &inbound.chat_id, &inbound.thread_id, &reply)
-                    .await;
-            }
-        });
+        self.inbound_dispatcher
+            .enqueue_with_epoch(key, Some(expected_epoch), async move {
+                // Re-verify epoch and reload live channel config right before executing side
+                // effects so a disabled, deleted, or reconfigured channel never runs stale
+                // secrets, allowlists, or routing modes.
+                if bridge.inbound_dispatcher.channel_epoch(&channel.channel_id)
+                    != Some(expected_epoch)
+                {
+                    return;
+                }
+                let Ok(Some(live_ch)) = bridge.store.get_im_channel(&channel.channel_id) else {
+                    return;
+                };
+                if !live_ch.enabled
+                    || live_ch.platform != channel.platform
+                    || live_ch.transport_mode != channel.transport_mode
+                {
+                    return;
+                }
+                if let Ok(Some(reply)) = bridge
+                    .handle_inbound_message(&live_ch, inbound.clone())
+                    .await
+                {
+                    let _ = bridge
+                        .send_text_message(&live_ch, &inbound.chat_id, &inbound.thread_id, &reply)
+                        .await;
+                }
+            })
     }
 
     #[cfg(test)]
     fn new_for_test(store: Arc<OrbitStore>, orchestrator: Arc<AgentOrchestrator>) -> Arc<Self> {
+        Self::new_for_test_with_dispatcher_limits(
+            store,
+            orchestrator,
+            DEFAULT_IM_DISPATCH_MAX_PER_KEY,
+            DEFAULT_IM_DISPATCH_MAX_TOTAL,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test_with_dispatcher_limits(
+        store: Arc<OrbitStore>,
+        orchestrator: Arc<AgentOrchestrator>,
+        max_per_key: usize,
+        max_total: usize,
+    ) -> Arc<Self> {
         Arc::new(Self {
             store,
             orchestrator,
@@ -349,10 +887,17 @@ impl ImChannelBridge {
             callback_refs: Arc::new(Mutex::new(VecDeque::new())),
             pollers: Arc::new(Mutex::new(HashMap::new())),
             broadcast_task: Arc::new(Mutex::new(None)),
-            inbound_dispatcher: Arc::new(KeyedFifoDispatcher::new()),
+            inbound_dispatcher: Arc::new(KeyedFifoDispatcher::with_limits(max_per_key, max_total)),
             personal_router: RwLock::new(None),
             enforce_workspace_auth: false,
+            capture_epoch_pre_activate_hook: std::sync::Mutex::new(None),
+            capture_epoch_pre_rollback_hook: std::sync::Mutex::new(None),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inbound_dispatcher(&self) -> &Arc<KeyedFifoDispatcher> {
+        &self.inbound_dispatcher
     }
 
     /// Seed `last_delivered_seq` for existing bound agents (preventing post-restart replay),
@@ -369,7 +914,8 @@ impl ImChannelBridge {
         self.reconcile_pollers().await;
     }
 
-    /// Gracefully abort the outbound broadcast listener and all active Telegram/Discord pollers.
+    /// Gracefully abort the outbound broadcast listener, all active Telegram/Discord pollers,
+    /// and any queued/in-flight serialized inbound IM tasks.
     pub async fn shutdown_all(&self) {
         if let Some(handle) = self.broadcast_task.lock().await.take() {
             handle.abort();
@@ -378,6 +924,8 @@ impl ImChannelBridge {
         for (_, handle) in pollers.drain() {
             handle.abort.abort();
         }
+        drop(pollers);
+        self.inbound_dispatcher.cancel_all();
     }
 
     /// Seed `last_delivered_seq` from the current latest persisted timeline seq of every bound
@@ -712,6 +1260,16 @@ impl ImChannelBridge {
 
         self.store.upsert_im_channel(&record)?;
         self.lark_tokens.write().await.remove(&channel_id);
+        if !record.enabled {
+            // Disabled channel: cancel queued work and reclaim its epoch registry slot (no ABA).
+            self.inbound_dispatcher
+                .retire_and_remove_channel(&channel_id);
+        } else {
+            // Always rotate to a brand-new globally monotonic epoch `E' > E` on BOTH creation/
+            // recreation AND reconfiguration so a racing lazy-activation CAS rollback from an
+            // earlier deleted generation can never reuse or remove the new channel's epoch.
+            self.inbound_dispatcher.cancel_channel(&channel_id);
+        }
         self.reconcile_pollers().await;
         self.list_snapshot().await
     }
@@ -729,6 +1287,7 @@ impl ImChannelBridge {
         if let Some(handle) = self.pollers.lock().await.remove(cid) {
             handle.abort.abort();
         }
+        self.inbound_dispatcher.retire_and_remove_channel(cid);
         self.list_snapshot().await
     }
 
@@ -867,7 +1426,8 @@ impl ImChannelBridge {
         }
 
         let mut pollers = self.pollers.lock().await;
-        // Stop removed or changed runners
+        // Stop removed or reconfigured runners and retire stale queued inbound tasks for both
+        // disabled channels and fingerprint-changed reconfigurations.
         let existing_ids: Vec<String> = pollers.keys().cloned().collect();
         for cid in existing_ids {
             let keep = desired
@@ -875,14 +1435,21 @@ impl ImChannelBridge {
                 .is_some_and(|(fp, _)| pollers.get(&cid).is_some_and(|h| &h.fingerprint == fp));
             if !keep && let Some(handle) = pollers.remove(&cid) {
                 handle.abort.abort();
+                if desired.contains_key(&cid) {
+                    self.inbound_dispatcher.cancel_channel(&cid);
+                } else {
+                    self.inbound_dispatcher.retire_and_remove_channel(&cid);
+                }
             }
         }
 
         // Start new runners
         for (cid, (fp, ch)) in desired {
             if pollers.contains_key(&cid) {
+                self.inbound_dispatcher.activate_channel_epoch(&cid);
                 continue;
             }
+            self.inbound_dispatcher.cancel_channel(&cid);
             let bridge = Arc::clone(self);
             let channel_id_clone = cid.clone();
             let platform = ch.platform;
@@ -2634,10 +3201,10 @@ impl ImChannelBridge {
                     }
                     if let Some(updates) = body.get("result").and_then(Value::as_array) {
                         for update in updates {
+                            self.process_telegram_update(&channel, &token, update).await;
                             if let Some(uid) = update.get("update_id").and_then(Value::as_i64) {
                                 offset = offset.max(uid.saturating_add(1));
                             }
-                            self.process_telegram_update(&channel, &token, update).await;
                         }
                     }
                 }
@@ -2656,6 +3223,65 @@ impl ImChannelBridge {
         }
     }
 
+    async fn process_telegram_callback_query(
+        self: &Arc<Self>,
+        channel: &StoredImChannel,
+        token: &str,
+        cb: ParsedTelegramCallback,
+    ) {
+        // Check authorization & forward_approvals BEFORE consuming the single-use callback token
+        // so unauthorized users in a shared chat cannot burn an authorized approver's token.
+        let outcome = if !channel.enabled {
+            Err("IM channel is disabled".to_string())
+        } else if !channel.forward_approvals {
+            Err("Remote approvals are disabled on this IM channel".to_string())
+        } else if !is_sender_authorized(channel, &cb.chat_id, &cb.user_id) {
+            Err("Sender/chat not allowlisted".to_string())
+        } else {
+            // Require a valid, single-use, channel+chat-owned callback token — never accept forged raw IDs
+            let resolved = match cb.callback_token.as_deref() {
+                Some(tok) => {
+                    self.take_callback_token(tok, &channel.channel_id, &cb.chat_id, now_unix_ms())
+                        .await
+                }
+                None => None,
+            };
+
+            match resolved {
+                Some((resolved_agent, resolved_req)) => {
+                    let action = InboundApprovalAction {
+                        action_id: cb.callback_query_id.clone(),
+                        chat_id: cb.chat_id.clone(),
+                        thread_id: cb.thread_id.clone(),
+                        user_id: cb.user_id.clone(),
+                        agent_id: Some(resolved_agent),
+                        request_id: Some(resolved_req),
+                        decision: cb.decision.clone(),
+                    };
+                    self.handle_inbound_approval_action(channel, action).await
+                }
+                None => Err("Approval prompt expired or invalid.".to_string()),
+            }
+        };
+
+        match outcome {
+            Ok(msg) => {
+                let _ = self
+                    .answer_telegram_callback(token, &cb.callback_query_id, &msg)
+                    .await;
+                let _ = self
+                    .send_telegram_text(channel, &cb.chat_id, &cb.thread_id, &msg)
+                    .await;
+            }
+            Err(err) => {
+                // Only answer ephemeral callback toast — never spam the chat on rejected/unauthorized clicks
+                let _ = self
+                    .answer_telegram_callback(token, &cb.callback_query_id, &err)
+                    .await;
+            }
+        }
+    }
+
     async fn process_telegram_update(
         self: &Arc<Self>,
         channel: &StoredImChannel,
@@ -2663,62 +3289,8 @@ impl ImChannelBridge {
         update: &Value,
     ) {
         if let Some(cb) = parse_telegram_callback_query(update) {
-            // Check authorization & forward_approvals BEFORE consuming the single-use callback token
-            // so unauthorized users in a shared chat cannot burn an authorized approver's token.
-            let outcome = if !channel.enabled {
-                Err("IM channel is disabled".to_string())
-            } else if !channel.forward_approvals {
-                Err("Remote approvals are disabled on this IM channel".to_string())
-            } else if !is_sender_authorized(channel, &cb.chat_id, &cb.user_id) {
-                Err("Sender/chat not allowlisted".to_string())
-            } else {
-                // Require a valid, single-use, channel+chat-owned callback token — never accept forged raw IDs
-                let resolved = match cb.callback_token.as_deref() {
-                    Some(tok) => {
-                        self.take_callback_token(
-                            tok,
-                            &channel.channel_id,
-                            &cb.chat_id,
-                            now_unix_ms(),
-                        )
-                        .await
-                    }
-                    None => None,
-                };
-
-                match resolved {
-                    Some((resolved_agent, resolved_req)) => {
-                        let action = InboundApprovalAction {
-                            action_id: cb.callback_query_id.clone(),
-                            chat_id: cb.chat_id.clone(),
-                            thread_id: cb.thread_id.clone(),
-                            user_id: cb.user_id.clone(),
-                            agent_id: Some(resolved_agent),
-                            request_id: Some(resolved_req),
-                            decision: cb.decision.clone(),
-                        };
-                        self.handle_inbound_approval_action(channel, action).await
-                    }
-                    None => Err("Approval prompt expired or invalid.".to_string()),
-                }
-            };
-
-            match outcome {
-                Ok(msg) => {
-                    let _ = self
-                        .answer_telegram_callback(token, &cb.callback_query_id, &msg)
-                        .await;
-                    let _ = self
-                        .send_telegram_text(channel, &cb.chat_id, &cb.thread_id, &msg)
-                        .await;
-                }
-                Err(err) => {
-                    // Only answer ephemeral callback toast — never spam the chat on rejected/unauthorized clicks
-                    let _ = self
-                        .answer_telegram_callback(token, &cb.callback_query_id, &err)
-                        .await;
-                }
-            }
+            self.process_telegram_callback_query(channel, token, cb)
+                .await;
             return;
         }
 
@@ -2742,7 +3314,8 @@ impl ImChannelBridge {
         if body.len() > MAX_WEBHOOK_BODY_BYTES {
             return (StatusCode::PAYLOAD_TOO_LARGE, "Payload too large").into_response();
         }
-        let Ok(Some(channel)) = self.store.get_im_channel(channel_id) else {
+        let Some((channel, captured_epoch)) = self.capture_enabled_channel_and_epoch(channel_id)
+        else {
             return (StatusCode::NOT_FOUND, "Channel not found").into_response();
         };
         if channel.platform != ImPlatform::Lark
@@ -2807,8 +3380,15 @@ impl ImChannelBridge {
         }
 
         // 3. `im.message.receive_v1` text event
-        if let Some(inbound) = parse_lark_message_event(&payload) {
-            self.spawn_serialized_inbound_message(channel, inbound);
+        if let Some(inbound) = parse_lark_message_event(&payload)
+            && self.spawn_serialized_inbound_message(channel, inbound, Some(captured_epoch))
+                != DispatchEnqueueOutcome::Enqueued
+        {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "ok": false, "error": "channel_overloaded" })),
+            )
+                .into_response();
         }
 
         (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
@@ -2823,7 +3403,8 @@ impl ImChannelBridge {
         if body.len() > MAX_WEBHOOK_BODY_BYTES {
             return (StatusCode::PAYLOAD_TOO_LARGE, "Payload too large").into_response();
         }
-        let Ok(Some(channel)) = self.store.get_im_channel(channel_id) else {
+        let Some((channel, captured_epoch)) = self.capture_enabled_channel_and_epoch(channel_id)
+        else {
             return (StatusCode::NOT_FOUND, "Channel not found").into_response();
         };
         if channel.platform != ImPlatform::Slack
@@ -2888,8 +3469,15 @@ impl ImChannelBridge {
             return (StatusCode::OK, Json(json!({ "challenge": challenge }))).into_response();
         }
 
-        if let Some(inbound) = parse_slack_event_callback(&payload) {
-            self.spawn_serialized_inbound_message(channel, inbound);
+        if let Some(inbound) = parse_slack_event_callback(&payload)
+            && self.spawn_serialized_inbound_message(channel, inbound, Some(captured_epoch))
+                != DispatchEnqueueOutcome::Enqueued
+        {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "ok": false, "error": "channel_overloaded" })),
+            )
+                .into_response();
         }
 
         (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
@@ -2904,7 +3492,8 @@ impl ImChannelBridge {
         if body.len() > MAX_WEBHOOK_BODY_BYTES {
             return (StatusCode::PAYLOAD_TOO_LARGE, "Payload too large").into_response();
         }
-        let Ok(Some(channel)) = self.store.get_im_channel(channel_id) else {
+        let Some((channel, captured_epoch)) = self.capture_enabled_channel_and_epoch(channel_id)
+        else {
             return (StatusCode::NOT_FOUND, "Channel not found").into_response();
         };
         if channel.platform != ImPlatform::Telegram
@@ -2927,14 +3516,22 @@ impl ImChannelBridge {
         let Ok(update) = serde_json::from_slice::<Value>(body) else {
             return (StatusCode::BAD_REQUEST, "Invalid JSON").into_response();
         };
-        let token = channel.primary_secret.clone().unwrap_or_default();
-        let bridge = Arc::clone(self);
-        let ch_clone = channel.clone();
-        tokio::spawn(async move {
-            bridge
-                .process_telegram_update(&ch_clone, &token, &update)
+        if let Some(cb) = parse_telegram_callback_query(&update) {
+            let token = channel.primary_secret.clone().unwrap_or_default();
+            self.process_telegram_callback_query(&channel, &token, cb)
                 .await;
-        });
+            return (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
+        }
+        if let Some(inbound) = parse_telegram_message(&update)
+            && self.spawn_serialized_inbound_message(channel, inbound, Some(captured_epoch))
+                != DispatchEnqueueOutcome::Enqueued
+        {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "ok": false, "error": "channel_overloaded" })),
+            )
+                .into_response();
+        }
 
         (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
     }
@@ -5823,6 +6420,708 @@ mod tests {
         );
         // Ensure only 1 poller task spawned (not 2)
         assert_eq!(bridge.pollers.lock().await.len(), 1);
+        bridge.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn webhooks_return_503_on_overload_without_poisoning_dedup_and_recover_after_drain() {
+        let (store, orchestrator, _) = build_test_bridge().await;
+        let bridge = ImChannelBridge::new_for_test_with_dispatcher_limits(
+            Arc::clone(&store),
+            Arc::clone(&orchestrator),
+            1,
+            1,
+        );
+
+        // Seed Lark, Slack, and Telegram webhook channels (`app_id: None` keeps outbound
+        // reply send purely offline so the test never dials external APIs).
+        let mut lark_ch = sample_lark_channel();
+        lark_ch.app_id = None;
+        store.upsert_im_channel(&lark_ch).expect("seed lark");
+
+        let mut slack_ch = sample_lark_channel();
+        slack_ch.channel_id = "im_slack_ov".into();
+        slack_ch.platform = ImPlatform::Slack;
+        slack_ch.webhook_path = "/im/slack/im_slack_ov".into();
+        slack_ch.signing_secret = Some("slack_signing_secret_ov".into());
+        slack_ch.allowed_chat_ids = vec!["C_OV".into()];
+        slack_ch.allowed_user_ids = vec!["U_OV".into()];
+        store.upsert_im_channel(&slack_ch).expect("seed slack");
+
+        let mut tg_ch = sample_lark_channel();
+        tg_ch.channel_id = "im_tg_ov".into();
+        tg_ch.platform = ImPlatform::Telegram;
+        tg_ch.webhook_path = "/im/telegram/im_tg_ov".into();
+        tg_ch.signing_secret = Some("tg_secret_ov".into());
+        tg_ch.allowed_chat_ids = vec!["777001".into()];
+        tg_ch.allowed_user_ids = vec!["888001".into()];
+        store.upsert_im_channel(&tg_ch).expect("seed telegram");
+
+        // Occupy the single global dispatcher slot with a blocked task.
+        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        assert_eq!(
+            bridge.inbound_dispatcher.enqueue(
+                ("im_blocker".into(), "chat_b".into(), String::new()),
+                async move {
+                    let _ = started_tx.send(());
+                    let _ = gate_rx.await;
+                },
+            ),
+            DispatchEnqueueOutcome::Enqueued
+        );
+        started_rx.await.expect("blocker started");
+
+        // 1. Lark webhook returns 503 and does NOT poison dedup.
+        let lark_body = serde_json::to_vec(&json!({
+            "header": {
+                "event_type": "im.message.receive_v1",
+                "token": "lark_verify_secret_1234"
+            },
+            "event": {
+                "sender": { "sender_type": "user", "sender_id": { "open_id": "ou_allowed_1" } },
+                "message": {
+                    "message_id": "om_overload_1",
+                    "chat_id": "oc_allowed_1",
+                    "message_type": "text",
+                    "content": "{\"text\":\"/status\"}"
+                }
+            }
+        }))
+        .expect("lark body");
+        let lark_resp = bridge
+            .handle_lark_webhook("im_lark_test", &HeaderMap::new(), &lark_body)
+            .await;
+        assert_eq!(lark_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            !bridge.is_deduped("msg:im_lark_test:om_overload_1").await,
+            "rejected overloaded message must not be marked in dedup cache"
+        );
+
+        // 2. Slack webhook returns 503 and does NOT poison dedup.
+        let slack_body = serde_json::to_vec(&json!({
+            "type": "event_callback",
+            "event": {
+                "type": "message",
+                "channel": "C_OV",
+                "user": "U_OV",
+                "ts": "1760000001.000100",
+                "text": "/status"
+            }
+        }))
+        .expect("slack body");
+        let now_ts = Utc::now().timestamp().to_string();
+        let mut base = format!("v0:{now_ts}:").into_bytes();
+        base.extend_from_slice(&slack_body);
+        let slack_sig = format!(
+            "v0={}",
+            hex_encode(&hmac_sha256(b"slack_signing_secret_ov", &base))
+        );
+        let mut slack_headers = HeaderMap::new();
+        slack_headers.insert(
+            "x-slack-request-timestamp",
+            axum::http::HeaderValue::from_str(&now_ts).expect("ts"),
+        );
+        slack_headers.insert(
+            "x-slack-signature",
+            axum::http::HeaderValue::from_str(&slack_sig).expect("sig"),
+        );
+        let slack_resp = bridge
+            .handle_slack_webhook("im_slack_ov", &slack_headers, &slack_body)
+            .await;
+        assert_eq!(slack_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!bridge.is_deduped("msg:im_slack_ov:1760000001.000100").await);
+
+        // 3. Telegram webhook returns 503 and does NOT poison dedup.
+        let tg_body = serde_json::to_vec(&json!({
+            "update_id": 9001,
+            "message": {
+                "message_id": 42,
+                "chat": { "id": 777001 },
+                "from": { "id": 888001, "is_bot": false },
+                "text": "/status"
+            }
+        }))
+        .expect("tg body");
+        let mut tg_headers = HeaderMap::new();
+        tg_headers.insert(
+            "x-telegram-bot-api-secret-token",
+            axum::http::HeaderValue::from_static("tg_secret_ov"),
+        );
+        let tg_resp = bridge
+            .handle_telegram_webhook("im_tg_ov", &tg_headers, &tg_body)
+            .await;
+        assert_eq!(tg_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!bridge.is_deduped("msg:im_tg_ov:tg:777001:42").await);
+
+        // Release blocker and wait for dispatcher to drain.
+        let _ = gate_tx.send(());
+        for _ in 0..50 {
+            if bridge.inbound_dispatcher.stats() == (0, 0) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(bridge.inbound_dispatcher.stats(), (0, 0));
+
+        // 4. Retrying the exact same Lark webhook now succeeds AND processes cleanly (not dedup-dropped).
+        let retry_resp = bridge
+            .handle_lark_webhook("im_lark_test", &HeaderMap::new(), &lark_body)
+            .await;
+        assert_eq!(retry_resp.status(), StatusCode::OK);
+        for _ in 0..50 {
+            if bridge.is_deduped("msg:im_lark_test:om_overload_1").await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            bridge.is_deduped("msg:im_lark_test:om_overload_1").await,
+            "retried webhook message must execute once capacity frees"
+        );
+        for _ in 0..50 {
+            if bridge.inbound_dispatcher.stats() == (0, 0) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(bridge.inbound_dispatcher.stats(), (0, 0));
+        let after = store
+            .get_im_channel("im_lark_test")
+            .expect("get lark")
+            .expect("exists");
+        assert_eq!(after.message_count, 1);
+
+        // 5. A second sequential message on the same channel (after message #1 incremented
+        //    `updated_at_ms`) must also execute cleanly without being falsely dropped.
+        let lark_body_2 = serde_json::to_vec(&json!({
+            "header": {
+                "event_type": "im.message.receive_v1",
+                "token": "lark_verify_secret_1234"
+            },
+            "event": {
+                "sender": { "sender_type": "user", "sender_id": { "open_id": "ou_allowed_1" } },
+                "message": {
+                    "message_id": "om_overload_2",
+                    "chat_id": "oc_allowed_1",
+                    "message_type": "text",
+                    "content": "{\"text\":\"/status\"}"
+                }
+            }
+        }))
+        .expect("lark body 2");
+        let resp2 = bridge
+            .handle_lark_webhook("im_lark_test", &HeaderMap::new(), &lark_body_2)
+            .await;
+        assert_eq!(resp2.status(), StatusCode::OK);
+        for _ in 0..50 {
+            if bridge.is_deduped("msg:im_lark_test:om_overload_2").await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(bridge.is_deduped("msg:im_lark_test:om_overload_2").await);
+        let after2 = store
+            .get_im_channel("im_lark_test")
+            .expect("get lark 2")
+            .expect("exists");
+        assert_eq!(after2.message_count, 2);
+        bridge.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn upsert_channel_disable_and_reconfigure_retires_queued_webhook_tasks() {
+        let (store, _orch, bridge) = build_test_bridge().await;
+        let lark_ch = sample_lark_channel();
+        store.upsert_im_channel(&lark_ch).expect("seed lark");
+
+        let stale_epoch = bridge
+            .inbound_dispatcher
+            .activate_channel_epoch("im_lark_test");
+
+        // Block key ("im_lark_test", "oc_allowed_1", "") so a real webhook message queues behind it.
+        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        assert_eq!(
+            bridge.inbound_dispatcher.enqueue_with_epoch(
+                ("im_lark_test".into(), "oc_allowed_1".into(), String::new()),
+                Some(stale_epoch),
+                async move {
+                    let _ = started_tx.send(());
+                    let _ = gate_rx.await;
+                },
+            ),
+            DispatchEnqueueOutcome::Enqueued
+        );
+        started_rx.await.expect("blocker running");
+
+        let msg_body = serde_json::to_vec(&json!({
+            "header": {
+                "event_type": "im.message.receive_v1",
+                "token": "lark_verify_secret_1234"
+            },
+            "event": {
+                "sender": { "sender_type": "user", "sender_id": { "open_id": "ou_allowed_1" } },
+                "message": {
+                    "message_id": "om_stale_cfg_1",
+                    "chat_id": "oc_allowed_1",
+                    "message_type": "text",
+                    "content": "{\"text\":\"/status\"}"
+                }
+            }
+        }))
+        .expect("msg body");
+        let resp = bridge
+            .handle_lark_webhook("im_lark_test", &HeaderMap::new(), &msg_body)
+            .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Reconfigure allowlist via `upsert_channel` (revoking `ou_allowed_1`) on a Webhook channel.
+        bridge
+            .upsert_channel(UpsertImChannelSpec {
+                channel_id: Some("im_lark_test".into()),
+                name: "Feishu Bot".into(),
+                platform: ImPlatform::Lark,
+                enabled: true,
+                transport_mode: ImTransportMode::Webhook,
+                app_id: Some("cli_abc".into()),
+                primary_secret: None,
+                signing_secret: None,
+                app_token: None,
+                public_key: None,
+                keep_existing_secrets: true,
+                allowed_chat_ids: vec!["oc_allowed_1".into()],
+                allowed_user_ids: vec!["ou_other_user".into()],
+                default_workspace_cwd: "/tmp".into(),
+                default_provider: ProviderKind::ClaudeCode,
+                default_mode: SessionMode::Default,
+                forward_approvals: true,
+                routing_mode: ImRoutingMode::PerThreadAgent,
+                router_mirror_policy: RouterImMirrorPolicy::MilestonesAndApprovals,
+            })
+            .await
+            .expect("reconfigure webhook channel");
+        let _ = gate_tx.send(());
+
+        // Stale-epoch enqueue using the old channel snapshot MUST be rejected immediately.
+        assert_eq!(
+            bridge.spawn_serialized_inbound_message(
+                lark_ch.clone(),
+                InboundImMessage {
+                    message_id: "om_stale_late".into(),
+                    chat_id: "oc_allowed_1".into(),
+                    thread_id: String::new(),
+                    user_id: "ou_allowed_1".into(),
+                    text: "/status".into(),
+                },
+                Some(stale_epoch),
+            ),
+            DispatchEnqueueOutcome::RejectedChannelRetired
+        );
+
+        for _ in 0..40 {
+            if bridge.inbound_dispatcher.stats() == (0, 0) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(bridge.inbound_dispatcher.stats(), (0, 0));
+        assert!(
+            !bridge.is_deduped("msg:im_lark_test:om_stale_cfg_1").await,
+            "queued task from pre-reconfigure allowlist must be cancelled and never execute"
+        );
+        let ch_after = store
+            .get_im_channel("im_lark_test")
+            .expect("get")
+            .expect("exists");
+        assert_eq!(ch_after.message_count, 0);
+
+        // Now disable the Webhook channel while a fresh-epoch task is queued -> must also cancel!
+        let epoch_2 = bridge
+            .inbound_dispatcher
+            .activate_channel_epoch("im_lark_test");
+        let (g2_tx, g2_rx) = tokio::sync::oneshot::channel::<()>();
+        let (s2_tx, s2_rx) = tokio::sync::oneshot::channel::<()>();
+        assert_eq!(
+            bridge.inbound_dispatcher.enqueue_with_epoch(
+                ("im_lark_test".into(), "oc_allowed_1".into(), String::new()),
+                Some(epoch_2),
+                async move {
+                    let _ = s2_tx.send(());
+                    let _ = g2_rx.await;
+                },
+            ),
+            DispatchEnqueueOutcome::Enqueued
+        );
+        s2_rx.await.expect("second blocker running");
+        let mut updated_ch = ch_after.clone();
+        updated_ch.allowed_user_ids = vec!["ou_other_user".into()];
+        assert_eq!(
+            bridge.spawn_serialized_inbound_message(
+                updated_ch,
+                InboundImMessage {
+                    message_id: "om_before_disable".into(),
+                    chat_id: "oc_allowed_1".into(),
+                    thread_id: String::new(),
+                    user_id: "ou_other_user".into(),
+                    text: "/status".into(),
+                },
+                Some(epoch_2),
+            ),
+            DispatchEnqueueOutcome::Enqueued
+        );
+
+        bridge
+            .upsert_channel(UpsertImChannelSpec {
+                channel_id: Some("im_lark_test".into()),
+                name: "Feishu Bot".into(),
+                platform: ImPlatform::Lark,
+                enabled: false,
+                transport_mode: ImTransportMode::Webhook,
+                app_id: Some("cli_abc".into()),
+                primary_secret: None,
+                signing_secret: None,
+                app_token: None,
+                public_key: None,
+                keep_existing_secrets: true,
+                allowed_chat_ids: vec!["oc_allowed_1".into()],
+                allowed_user_ids: vec!["ou_other_user".into()],
+                default_workspace_cwd: "/tmp".into(),
+                default_provider: ProviderKind::ClaudeCode,
+                default_mode: SessionMode::Default,
+                forward_approvals: true,
+                routing_mode: ImRoutingMode::PerThreadAgent,
+                router_mirror_policy: RouterImMirrorPolicy::MilestonesAndApprovals,
+            })
+            .await
+            .expect("disable webhook channel");
+        let _ = g2_tx.send(());
+
+        for _ in 0..40 {
+            if bridge.inbound_dispatcher.stats() == (0, 0) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(bridge.inbound_dispatcher.stats(), (0, 0));
+        assert!(
+            !bridge
+                .is_deduped("msg:im_lark_test:om_before_disable")
+                .await,
+            "disabling webhook channel must retire and cancel queued tasks"
+        );
+        assert_eq!(
+            bridge.inbound_dispatcher.channel_epoch_count(),
+            0,
+            "disabled channel must be reclaimed from epoch registry"
+        );
+        bridge.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn channel_epoch_registry_reclaims_deleted_channels_prevents_aba_and_ignores_unknown_webhooks()
+     {
+        let (_store, _orch, bridge) = build_test_bridge().await;
+
+        // 1. Unknown webhook IDs must NEVER allocate entries in `channel_epochs`.
+        for i in 0..100usize {
+            let resp = bridge
+                .handle_lark_webhook(&format!("im_unknown_{i}"), &HeaderMap::new(), b"{}")
+                .await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        }
+        assert_eq!(bridge.inbound_dispatcher.channel_epoch_count(), 0);
+
+        // 2. Repeatedly create, activate, capture stale epoch, and delete 200 distinct channels.
+        let mut stale_first_epoch = 0u64;
+        for i in 0..200usize {
+            let cid = format!("im_churn_{i}");
+            let ep = bridge.inbound_dispatcher.activate_channel_epoch(&cid);
+            if i == 0 {
+                stale_first_epoch = ep;
+            }
+            bridge.inbound_dispatcher.retire_and_remove_channel(&cid);
+            // Stale epoch after deletion must be rejected immediately.
+            assert_eq!(
+                bridge.inbound_dispatcher.enqueue_with_epoch(
+                    (cid.clone(), "chat_1".into(), String::new()),
+                    Some(ep),
+                    async {},
+                ),
+                DispatchEnqueueOutcome::RejectedChannelRetired
+            );
+        }
+        assert_eq!(
+            bridge.inbound_dispatcher.channel_epoch_count(),
+            0,
+            "deleted channels must not leak entries in channel_epochs"
+        );
+
+        // 3. Re-activating the exact same ID (`im_churn_0`) allocates a strictly greater epoch -> ZERO ABA!
+        let recreated_epoch = bridge
+            .inbound_dispatcher
+            .activate_channel_epoch("im_churn_0");
+        assert!(recreated_epoch > stale_first_epoch);
+        assert_eq!(
+            bridge.inbound_dispatcher.enqueue_with_epoch(
+                ("im_churn_0".into(), "chat_1".into(), String::new()),
+                Some(stale_first_epoch),
+                async {},
+            ),
+            DispatchEnqueueOutcome::RejectedChannelRetired,
+            "old epoch token must remain rejected after channel recreation (zero ABA)"
+        );
+        let (ok_tx, ok_rx) = tokio::sync::oneshot::channel::<()>();
+        assert_eq!(
+            bridge.inbound_dispatcher.enqueue_with_epoch(
+                ("im_churn_0".into(), "chat_1".into(), String::new()),
+                Some(recreated_epoch),
+                async move {
+                    let _ = ok_tx.send(());
+                },
+            ),
+            DispatchEnqueueOutcome::Enqueued
+        );
+        ok_rx.await.expect("recreated epoch executes");
+        bridge.shutdown_all().await;
+        assert_eq!(bridge.inbound_dispatcher.channel_epoch_count(), 0);
+
+        // 4. Interleaving barrier: concurrent delete/disable right between first DB read and
+        //    lazy `activate_channel_epoch` MUST leave zero residual entries and reject stale epochs,
+        //    while CAS rollback MUST never delete a concurrently recreated newer epoch.
+        let mut ch_del = sample_lark_channel();
+        ch_del.channel_id = "im_race_del".into();
+        _store.upsert_im_channel(&ch_del).expect("seed race del");
+        let store_for_del = Arc::clone(&_store);
+        let disp_for_del = Arc::clone(&bridge.inbound_dispatcher);
+        *bridge
+            .capture_epoch_pre_activate_hook
+            .lock()
+            .expect("hook lock") = Some(Box::new(move || {
+            store_for_del
+                .delete_im_channel("im_race_del")
+                .expect("concurrent delete");
+            disp_for_del.retire_and_remove_channel("im_race_del");
+        }));
+        assert!(
+            bridge
+                .capture_enabled_channel_and_epoch("im_race_del")
+                .is_none(),
+            "concurrent delete during lazy epoch activation must return None"
+        );
+        assert_eq!(
+            bridge.inbound_dispatcher.channel_epoch_count(),
+            0,
+            "concurrent delete during lazy activation must leave zero residual epoch entries"
+        );
+
+        // Same race against concurrent disable: returns disabled channel with epoch 0 and 0 residue.
+        let mut ch_dis = sample_lark_channel();
+        ch_dis.channel_id = "im_race_dis".into();
+        _store.upsert_im_channel(&ch_dis).expect("seed race dis");
+        let store_for_dis = Arc::clone(&_store);
+        let disp_for_dis = Arc::clone(&bridge.inbound_dispatcher);
+        let mut ch_dis_off = ch_dis.clone();
+        ch_dis_off.enabled = false;
+        *bridge
+            .capture_epoch_pre_activate_hook
+            .lock()
+            .expect("hook lock") = Some(Box::new(move || {
+            store_for_dis
+                .upsert_im_channel(&ch_dis_off)
+                .expect("concurrent disable");
+            disp_for_dis.retire_and_remove_channel("im_race_dis");
+        }));
+        let (disabled_ch, disabled_ep) = bridge
+            .capture_enabled_channel_and_epoch("im_race_dis")
+            .expect("disabled record returned");
+        assert!(!disabled_ch.enabled);
+        assert_eq!(disabled_ep, 0);
+        assert_eq!(
+            bridge.inbound_dispatcher.channel_epoch_count(),
+            0,
+            "concurrent disable during lazy activation must leave zero residual epoch entries"
+        );
+
+        // CAS protection: stale rollback epoch MUST NOT delete a concurrently recreated newer epoch.
+        let old_ep = bridge
+            .inbound_dispatcher
+            .activate_channel_epoch("im_race_cas");
+        let newer_ep = bridge.inbound_dispatcher.cancel_channel("im_race_cas");
+        assert!(newer_ep > old_ep);
+        assert!(
+            !bridge
+                .inbound_dispatcher
+                .remove_channel_epoch_if_matches("im_race_cas", old_ep),
+            "CAS rollback must never clobber a newer recreated epoch"
+        );
+        assert_eq!(
+            bridge.inbound_dispatcher.channel_epoch("im_race_cas"),
+            Some(newer_ep)
+        );
+        assert_eq!(
+            bridge.inbound_dispatcher.enqueue_with_epoch(
+                ("im_race_cas".into(), "chat_1".into(), String::new()),
+                Some(old_ep),
+                async {},
+            ),
+            DispatchEnqueueOutcome::RejectedChannelRetired
+        );
+        bridge.shutdown_all().await;
+        assert_eq!(bridge.inbound_dispatcher.channel_epoch_count(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lazy_activation_rollback_after_delete_never_clobbers_recreated_upsert_channel_or_swallows_messages()
+     {
+        let (store, _orch, bridge) = build_test_bridge().await;
+        let mut ch = sample_lark_channel();
+        ch.channel_id = "im_recreate_race".into();
+        ch.app_id = None;
+        store.upsert_im_channel(&ch).expect("seed initial channel");
+
+        // 1. Delete channel right after old capture's first DB read so old capture lazily
+        //    activates epoch `E`, refreshes DB -> `None`, then pauses right BEFORE CAS rollback.
+        let store_for_del = Arc::clone(&store);
+        let disp_for_del = Arc::clone(&bridge.inbound_dispatcher);
+        *bridge.capture_epoch_pre_activate_hook.lock().expect("hook") = Some(Box::new(move || {
+            store_for_del
+                .delete_im_channel("im_recreate_race")
+                .expect("delete");
+            disp_for_del.retire_and_remove_channel("im_recreate_race");
+        }));
+        let (reached_rollback_tx, reached_rollback_rx) = std::sync::mpsc::channel::<()>();
+        let (release_rollback_tx, release_rollback_rx) = std::sync::mpsc::channel::<()>();
+        *bridge.capture_epoch_pre_rollback_hook.lock().expect("hook") = Some(Box::new(move || {
+            let _ = reached_rollback_tx.send(());
+            let _ = release_rollback_rx.recv_timeout(Duration::from_secs(3));
+        }));
+
+        let bridge_bg = Arc::clone(&bridge);
+        let stale_capture = tokio::task::spawn_blocking(move || {
+            bridge_bg.capture_enabled_channel_and_epoch("im_recreate_race")
+        });
+        reached_rollback_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("old capture paused right before CAS rollback");
+
+        let stale_ep = bridge
+            .inbound_dispatcher
+            .channel_epoch("im_recreate_race")
+            .expect("stale E temporarily installed");
+
+        // 2. Recreate the exact same channel ID via real `upsert_channel` (`existing == None`).
+        //    MUST allocate a strictly newer epoch `E' > E` instead of reusing `E`!
+        bridge
+            .upsert_channel(UpsertImChannelSpec {
+                channel_id: Some("im_recreate_race".into()),
+                name: "Recreated Feishu Bot".into(),
+                platform: ImPlatform::Lark,
+                enabled: true,
+                transport_mode: ImTransportMode::Webhook,
+                app_id: None,
+                primary_secret: Some("app_secret_new".into()),
+                signing_secret: Some("lark_verify_secret_1234".into()),
+                app_token: None,
+                public_key: None,
+                keep_existing_secrets: false,
+                allowed_chat_ids: vec!["oc_allowed_1".into()],
+                allowed_user_ids: vec!["ou_allowed_1".into()],
+                default_workspace_cwd: "/tmp".into(),
+                default_provider: ProviderKind::ClaudeCode,
+                default_mode: SessionMode::Default,
+                forward_approvals: true,
+                routing_mode: ImRoutingMode::PerThreadAgent,
+                router_mirror_policy: RouterImMirrorPolicy::MilestonesAndApprovals,
+            })
+            .await
+            .expect("recreate channel via upsert_channel");
+        let new_ep = bridge
+            .inbound_dispatcher
+            .channel_epoch("im_recreate_race")
+            .expect("recreated epoch active");
+        assert!(
+            new_ep > stale_ep,
+            "recreating deleted channel via upsert_channel must allocate fresh epoch E' > E"
+        );
+
+        // 3. Occupy the recreated channel's key briefly so the real webhook message sits queued
+        //    while the old capture's CAS rollback executes, proving the message is NOT dropped!
+        let (msg_gate_tx, msg_gate_rx) = tokio::sync::oneshot::channel::<()>();
+        let (msg_started_tx, msg_started_rx) = tokio::sync::oneshot::channel::<()>();
+        assert_eq!(
+            bridge.inbound_dispatcher.enqueue_with_epoch(
+                (
+                    "im_recreate_race".into(),
+                    "oc_allowed_1".into(),
+                    String::new()
+                ),
+                Some(new_ep),
+                async move {
+                    let _ = msg_started_tx.send(());
+                    let _ = msg_gate_rx.await;
+                },
+            ),
+            DispatchEnqueueOutcome::Enqueued
+        );
+        msg_started_rx.await.expect("blocker running");
+
+        let msg_body = serde_json::to_vec(&json!({
+            "header": {
+                "event_type": "im.message.receive_v1",
+                "token": "lark_verify_secret_1234"
+            },
+            "event": {
+                "sender": { "sender_type": "user", "sender_id": { "open_id": "ou_allowed_1" } },
+                "message": {
+                    "message_id": "om_recreated_1",
+                    "chat_id": "oc_allowed_1",
+                    "message_type": "text",
+                    "content": "{\"text\":\"/status\"}"
+                }
+            }
+        }))
+        .expect("msg body");
+        let resp = bridge
+            .handle_lark_webhook("im_recreate_race", &HeaderMap::new(), &msg_body)
+            .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 4. Release the paused old capture's CAS rollback BEFORE the recreated message executes!
+        let _ = release_rollback_tx.send(());
+        assert!(
+            stale_capture.await.expect("join stale capture").is_none(),
+            "stale capture returns None"
+        );
+        assert_eq!(
+            bridge.inbound_dispatcher.channel_epoch("im_recreate_race"),
+            Some(new_ep),
+            "stale CAS rollback must NOT delete the recreated channel's newer epoch E'"
+        );
+
+        // 5. Release the queue blocker -> the ACKed message MUST execute and increment activity!
+        let _ = msg_gate_tx.send(());
+        for _ in 0..50 {
+            if bridge
+                .is_deduped("msg:im_recreate_race:om_recreated_1")
+                .await
+                && bridge.inbound_dispatcher.stats() == (0, 0)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            bridge
+                .is_deduped("msg:im_recreate_race:om_recreated_1")
+                .await,
+            "recreated channel's ACKed message must execute cleanly without being swallowed"
+        );
+        let ch_final = store
+            .get_im_channel("im_recreate_race")
+            .expect("load")
+            .expect("exists");
+        assert_eq!(ch_final.message_count, 1);
         bridge.shutdown_all().await;
     }
 }

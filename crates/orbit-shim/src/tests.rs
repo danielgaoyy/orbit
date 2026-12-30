@@ -5153,6 +5153,7 @@ fn stdio_and_pty_broadcast_frames_serialize_identically_to_shim_frame() {
 
 #[test]
 fn stdio_ring_byte_budget_bounds_memory_while_keeping_latest_contiguous() {
+    use crate::stdio::{RingRecovery, STDIO_RING_CAPACITY, StdioOutputState};
     let mut out = StdioOutputState::new_with_max_bytes(STDIO_RING_CAPACITY, 1024, 16);
     let ctrl_resp = Arc::new(Mutex::new(ControlResponseDiskLedger::new(
         "shinst_byte_cap".into(),

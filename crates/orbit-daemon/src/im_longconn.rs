@@ -1050,26 +1050,28 @@ async fn run_lark_ws_session(
                                     }
                                 };
 
-                                // Reload live channel config (so allowlist/routing updates apply without reconnect)
-                                let Ok(Some(live_ch)) = bridge.store().get_im_channel(channel_id) else {
+                                // Capture dispatch epoch BEFORE reloading live channel config so any
+                                // concurrent disable/reconfigure invalidates this admission cleanly.
+                                let Some((live_ch, channel_epoch)) =
+                                    bridge.capture_enabled_channel_and_epoch(channel_id)
+                                else {
                                     return "Channel deleted".to_string();
                                 };
                                 if !live_ch.enabled || live_ch.transport_mode != ImTransportMode::LongConnection {
                                     return "Channel disabled or switched mode".to_string();
                                 }
 
-                                // Deduplicate by Feishu event_id or WS message_id
                                 let dedup_token = payload_val
                                     .pointer("/header/event_id")
                                     .and_then(Value::as_str)
                                     .filter(|s| !s.trim().is_empty())
                                     .or_else(|| (!ws_msg_id.trim().is_empty()).then_some(ws_msg_id.as_str()));
-                                if let Some(ev_id) = dedup_token
-                                    && !bridge
-                                        .check_and_mark_dedup(format!("ws:lark:{channel_id}:{ev_id}"))
-                                        .await
+                                let dedup_key = dedup_token
+                                    .map(|ev_id| format!("ws:lark:{channel_id}:{ev_id}"));
+                                if let Some(ref key) = dedup_key
+                                    && bridge.is_deduped(key).await
                                 {
-                                    debug!(channel_id = %channel_id, event_id = %ev_id, "Deduplicated Feishu WS event");
+                                    debug!(channel_id = %channel_id, dedup_key = %key, "Deduplicated Feishu WS event");
                                     if let Ok(ack) = Pbbp2Frame::ack_from(&frame, 200, started.elapsed().as_millis() as u64, None) {
                                         let _ = sink.send(WsMessage::Binary(ack.encode().into())).await;
                                     }
@@ -1079,6 +1081,9 @@ async fn run_lark_ws_session(
                                 // 1. Interactive card approval callback (`card.action.trigger` or legacy card)
                                 // Detached task + oneshot timeout ensures the approval completes even if ACK hits 2.2s.
                                 if let Some(action) = parse_lark_card_action(&payload_val) {
+                                    if let Some(key) = dedup_key {
+                                        let _ = bridge.check_and_mark_dedup(key).await;
+                                    }
                                     let b = Arc::clone(bridge);
                                     let ch = live_ch.clone();
                                     let feedback = await_detached_with_deadline(
@@ -1102,16 +1107,33 @@ async fn run_lark_ws_session(
                                     continue;
                                 }
 
-                                // 2. Immediate ACK (<3s Feishu SLA), then enqueue serialized async message pipeline
+                                // 2. Admit BEFORE marking dedup or sending 200 ACK so overloaded
+                                //    or retired channels return 503 for clean platform redelivery.
+                                let ack_code = if let Some(inbound) = parse_lark_message_event(&payload_val) {
+                                    if bridge.spawn_serialized_inbound_message(
+                                        live_ch,
+                                        inbound,
+                                        Some(channel_epoch),
+                                    ) == crate::im_channels::DispatchEnqueueOutcome::Enqueued
+                                    {
+                                        if let Some(key) = dedup_key {
+                                            let _ = bridge.check_and_mark_dedup(key).await;
+                                        }
+                                        200
+                                    } else {
+                                        503
+                                    }
+                                } else {
+                                    if let Some(key) = dedup_key {
+                                        let _ = bridge.check_and_mark_dedup(key).await;
+                                    }
+                                    200
+                                };
                                 let elapsed = started.elapsed().as_millis() as u64;
-                                if let Ok(ack) = Pbbp2Frame::ack_from(&frame, 200, elapsed, None)
+                                if let Ok(ack) = Pbbp2Frame::ack_from(&frame, ack_code, elapsed, None)
                                     && let Err(e) = sink.send(WsMessage::Binary(ack.encode().into())).await
                                 {
                                     return format!("Feishu ACK send failed: {}", redact_secrets(&e.to_string(), &[app_secret]));
-                                }
-
-                                if let Some(inbound) = parse_lark_message_event(&payload_val) {
-                                    bridge.spawn_serialized_inbound_message(live_ch, inbound);
                                 }
                             }
                             _ => {}
@@ -1491,22 +1513,37 @@ async fn run_slack_ws_session(
                                 return (true, reason);
                             }
                             SlackSocketEnvelope::EventsApi { envelope_id, payload } => {
-                                // ACK immediately before running agent work
-                                let ack = build_slack_socket_ack(&envelope_id);
-                                if let Err(e) = sink.send(WsMessage::Text(ack.into())).await {
-                                    return (false, format!("Slack ACK failed: {}", redact_secrets(&e.to_string(), &[app_token, bot_token])));
-                                }
-                                if !bridge.check_and_mark_dedup(format!("ws:slack:{channel_id}:{envelope_id}")).await {
+                                let dedup_key = format!("ws:slack:{channel_id}:{envelope_id}");
+                                if bridge.is_deduped(&dedup_key).await {
+                                    let ack = build_slack_socket_ack(&envelope_id);
+                                    if let Err(e) = sink.send(WsMessage::Text(ack.into())).await {
+                                        return (false, format!("Slack ACK failed: {}", redact_secrets(&e.to_string(), &[app_token, bot_token])));
+                                    }
                                     continue;
                                 }
-                                let Ok(Some(live_ch)) = bridge.store().get_im_channel(channel_id) else {
+                                let Some((live_ch, channel_epoch)) =
+                                    bridge.capture_enabled_channel_and_epoch(channel_id)
+                                else {
                                     return (false, "Channel deleted".to_string());
                                 };
                                 if !live_ch.enabled || live_ch.transport_mode != ImTransportMode::LongConnection {
                                     return (false, "Channel disabled".to_string());
                                 }
-                                if let Some(inbound) = parse_slack_event_callback(&payload) {
-                                    bridge.spawn_serialized_inbound_message(live_ch, inbound);
+                                if let Some(inbound) = parse_slack_event_callback(&payload)
+                                    && bridge.spawn_serialized_inbound_message(
+                                        live_ch,
+                                        inbound,
+                                        Some(channel_epoch),
+                                    ) != crate::im_channels::DispatchEnqueueOutcome::Enqueued
+                                {
+                                    // Skip Socket Mode ACK and dedup on overload/retirement so
+                                    // Slack redelivers cleanly instead of silently losing messages.
+                                    continue;
+                                }
+                                let _ = bridge.check_and_mark_dedup(dedup_key).await;
+                                let ack = build_slack_socket_ack(&envelope_id);
+                                if let Err(e) = sink.send(WsMessage::Text(ack.into())).await {
+                                    return (false, format!("Slack ACK failed: {}", redact_secrets(&e.to_string(), &[app_token, bot_token])));
                                 }
                             }
                             SlackSocketEnvelope::Interactive { envelope_id, payload } => {
@@ -2373,11 +2410,11 @@ async fn run_discord_ws_session(
                                 return (None, format!("Discord INVALID_SESSION (resumable={resumable})"));
                             }
                             DiscordGatewayFrame::Dispatch { seq, event_name, data } => {
-                                if let Some(s) = seq {
-                                    state.last_seq = Some(s);
-                                }
                                 match event_name.as_str() {
                                     "READY" => {
+                                        if let Some(s) = seq {
+                                            state.last_seq = Some(s);
+                                        }
                                         state.session_id = data.get("session_id").and_then(Value::as_str).map(ToOwned::to_owned);
                                         state.resume_gateway_url = data.get("resume_gateway_url").and_then(Value::as_str).map(ToOwned::to_owned);
                                         *ever_connected = true;
@@ -2386,23 +2423,63 @@ async fn run_discord_ws_session(
                                         update_status(bridge, channel_id, ImConnectionStatus::Connected, "Connected (WS)");
                                     }
                                     "RESUMED" => {
+                                        if let Some(s) = seq {
+                                            state.last_seq = Some(s);
+                                        }
                                         *ever_connected = true;
                                         *backoff_secs = BACKOFF_INITIAL_SECS;
                                         info!(channel_id = %channel_id, "Discord Gateway RESUMED");
                                         update_status(bridge, channel_id, ImConnectionStatus::Connected, "Connected (WS)");
                                     }
                                     "MESSAGE_CREATE" => {
-                                        let Ok(Some(live_ch)) = bridge.store().get_im_channel(channel_id) else {
+                                        let Some((live_ch, channel_epoch)) =
+                                            bridge.capture_enabled_channel_and_epoch(channel_id)
+                                        else {
                                             return (None, "Channel deleted".to_string());
                                         };
                                         if !live_ch.enabled || live_ch.transport_mode != ImTransportMode::LongConnection {
                                             return (None, "Channel disabled".to_string());
                                         }
                                         if let Some(inbound) = parse_discord_gateway_message_create(&data) {
-                                            bridge.spawn_serialized_inbound_message(live_ch, inbound);
+                                            match bridge.spawn_serialized_inbound_message(
+                                                live_ch,
+                                                inbound,
+                                                Some(channel_epoch),
+                                            ) {
+                                                crate::im_channels::DispatchEnqueueOutcome::Enqueued => {
+                                                    if let Some(s) = seq {
+                                                        state.last_seq = Some(s);
+                                                    }
+                                                }
+                                                crate::im_channels::DispatchEnqueueOutcome::RejectedChannelRetired => {
+                                                    // Keep `state.last_seq` strictly before the un-admitted event.
+                                                    return (None, "Channel retired".to_string());
+                                                }
+                                                crate::im_channels::DispatchEnqueueOutcome::RejectedPerKeyFull
+                                                | crate::im_channels::DispatchEnqueueOutcome::RejectedGlobalFull => {
+                                                    // Preserve `state.last_seq` BEFORE this rejected event and close
+                                                    // with non-1000/1001 code 4000 so Discord keeps `session_id`
+                                                    // resumable and replays this event via OP 6 RESUME after backoff.
+                                                    let close_frame = tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                                                        code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Library(4000),
+                                                        reason: "orbit_backpressure".into(),
+                                                    };
+                                                    let _ = sink.send(WsMessage::Close(Some(close_frame))).await;
+                                                    return (
+                                                        None,
+                                                        "Discord inbound dispatcher overloaded; resuming from last admitted seq"
+                                                            .to_string(),
+                                                    );
+                                                }
+                                            }
+                                        } else if let Some(s) = seq {
+                                            state.last_seq = Some(s);
                                         }
                                     }
                                     "INTERACTION_CREATE" => {
+                                        if let Some(s) = seq {
+                                            state.last_seq = Some(s);
+                                        }
                                         let Ok(Some(live_ch)) = bridge.store().get_im_channel(channel_id) else {
                                             return (None, "Channel deleted".to_string());
                                         };
@@ -2416,7 +2493,11 @@ async fn run_discord_ws_session(
                                             });
                                         }
                                     }
-                                    _ => {}
+                                    _ => {
+                                        if let Some(s) = seq {
+                                            state.last_seq = Some(s);
+                                        }
+                                    }
                                 }
                             }
                             DiscordGatewayFrame::Hello { .. } | DiscordGatewayFrame::Unknown(_) => {}
@@ -2961,6 +3042,531 @@ mod tests {
 
         let recorded = order.lock().await.clone();
         assert_eq!(recorded, vec![1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn keyed_fifo_dispatcher_enforces_bounds_recovers_after_panic_and_cancels_channel() {
+        use crate::im_channels::{DispatchEnqueueOutcome, KeyedFifoDispatcher};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dispatcher = KeyedFifoDispatcher::with_limits(2, 3);
+        let key_a = ("ch_a".to_string(), "chat_1".to_string(), "th_1".to_string());
+        let key_b = ("ch_b".to_string(), "chat_1".to_string(), "th_1".to_string());
+
+        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+
+        // 1. Occupy worker on ch_a (running slot = 1)
+        assert_eq!(
+            dispatcher.enqueue(key_a.clone(), async move {
+                let _ = started_tx.send(());
+                let _ = gate_rx.await;
+            }),
+            DispatchEnqueueOutcome::Enqueued
+        );
+        started_rx.await.expect("first task started");
+
+        // 2. Enqueue 2 queued tasks on ch_a -> hits per-key cap (2 pending) AND global cap (3 total)
+        let ran = Arc::new(AtomicUsize::new(0));
+        for _ in 0..2 {
+            let r = Arc::clone(&ran);
+            assert_eq!(
+                dispatcher.enqueue(key_a.clone(), async move {
+                    r.fetch_add(1, Ordering::SeqCst);
+                }),
+                DispatchEnqueueOutcome::Enqueued
+            );
+        }
+        assert_eq!(
+            dispatcher.enqueue(key_a.clone(), async {}),
+            DispatchEnqueueOutcome::RejectedGlobalFull
+        );
+        assert_eq!(
+            dispatcher.enqueue(key_b.clone(), async {}),
+            DispatchEnqueueOutcome::RejectedGlobalFull
+        );
+
+        // Cancel ch_a: drains queued tasks + aborts running worker, freeing all slots.
+        dispatcher.cancel_channel("ch_a");
+        drop(gate_tx);
+        for _ in 0..40 {
+            if dispatcher.stats() == (0, 0) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(dispatcher.stats(), (0, 0));
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
+
+        // 3. Per-key cap independently enforced when global budget allows more.
+        let per_key_disp = KeyedFifoDispatcher::with_limits(1, 4);
+        let (g2_tx, g2_rx) = tokio::sync::oneshot::channel::<()>();
+        let (s2_tx, s2_rx) = tokio::sync::oneshot::channel::<()>();
+        assert_eq!(
+            per_key_disp.enqueue(key_a.clone(), async move {
+                let _ = s2_tx.send(());
+                let _ = g2_rx.await;
+            }),
+            DispatchEnqueueOutcome::Enqueued
+        );
+        s2_rx.await.expect("started");
+        assert_eq!(
+            per_key_disp.enqueue(key_a.clone(), async {}),
+            DispatchEnqueueOutcome::Enqueued
+        );
+        assert_eq!(
+            per_key_disp.enqueue(key_a.clone(), async {}),
+            DispatchEnqueueOutcome::RejectedPerKeyFull
+        );
+        // Sibling channel ch_b still succeeds while ch_a is full.
+        let (b_tx, b_rx) = tokio::sync::oneshot::channel::<()>();
+        assert_eq!(
+            per_key_disp.enqueue(key_b.clone(), async move {
+                let _ = b_tx.send(());
+            }),
+            DispatchEnqueueOutcome::Enqueued
+        );
+        b_rx.await.expect("sibling channel runs");
+        let _ = g2_tx.send(());
+        for _ in 0..40 {
+            if per_key_disp.stats() == (0, 0) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(per_key_disp.stats(), (0, 0));
+
+        // 4. Panic inside a task must isolate ONLY the panicking task while ALREADY-ENQUEUED
+        //    subsequent messages on the same key STILL run in strict FIFO order.
+        let (panic_gate_tx, panic_gate_rx) = tokio::sync::oneshot::channel::<()>();
+        let (panic_started_tx, panic_started_rx) = tokio::sync::oneshot::channel::<()>();
+        assert_eq!(
+            per_key_disp.enqueue(key_a.clone(), async move {
+                let _ = panic_started_tx.send(());
+                let _ = panic_gate_rx.await;
+                panic!("simulated handler panic");
+            }),
+            DispatchEnqueueOutcome::Enqueued
+        );
+        panic_started_rx.await.expect("panic task started");
+        // Queue a follow-up task BEFORE task 1 panics!
+        let (after_panic_tx, after_panic_rx) = tokio::sync::oneshot::channel::<u32>();
+        assert_eq!(
+            per_key_disp.enqueue(key_a.clone(), async move {
+                let _ = after_panic_tx.send(77);
+            }),
+            DispatchEnqueueOutcome::Enqueued
+        );
+        let _ = panic_gate_tx.send(());
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), after_panic_rx)
+                .await
+                .expect("pre-queued task after panic must not be dropped")
+                .expect("pre-queued value"),
+            77
+        );
+        for _ in 0..40 {
+            if per_key_disp.stats() == (0, 0) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(per_key_disp.stats(), (0, 0));
+
+        // 5. Channel epoch retirement rejects stale snapshots after `cancel_channel` while
+        //    allowing fresh epoch admissions without overlapping old and new workers.
+        let old_epoch = per_key_disp.activate_channel_epoch("ch_a");
+        let new_epoch = per_key_disp.cancel_channel("ch_a");
+        assert!(new_epoch > old_epoch);
+        assert_eq!(
+            per_key_disp.enqueue_with_epoch(key_a.clone(), Some(old_epoch), async {}),
+            DispatchEnqueueOutcome::RejectedChannelRetired
+        );
+        let (fresh_tx, fresh_rx) = tokio::sync::oneshot::channel::<()>();
+        assert_eq!(
+            per_key_disp.enqueue_with_epoch(key_a, Some(new_epoch), async move {
+                let _ = fresh_tx.send(());
+            }),
+            DispatchEnqueueOutcome::Enqueued
+        );
+        fresh_rx.await.expect("fresh epoch executes cleanly");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn keyed_fifo_dispatcher_chained_cancellations_preserve_strict_non_overlapping_execution()
+    {
+        use crate::im_channels::{DispatchEnqueueOutcome, KeyedFifoDispatcher};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct BlockingDropGuard {
+            entered_drop_tx: Option<std::sync::mpsc::Sender<()>>,
+            release_drop_rx: std::sync::mpsc::Receiver<()>,
+            exited_flag: Arc<AtomicBool>,
+        }
+        impl Drop for BlockingDropGuard {
+            fn drop(&mut self) {
+                if let Some(tx) = self.entered_drop_tx.take() {
+                    let _ = tx.send(());
+                }
+                let _ = self.release_drop_rx.recv_timeout(Duration::from_secs(3));
+                self.exited_flag.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dispatcher = KeyedFifoDispatcher::with_limits(4, 8);
+        let key = (
+            "ch_chain".to_string(),
+            "chat_1".to_string(),
+            "th_1".to_string(),
+        );
+        let ep_a = dispatcher.activate_channel_epoch("ch_chain");
+
+        let a_exited = Arc::new(AtomicBool::new(false));
+        let (a_started_tx, a_started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (a_entered_drop_tx, a_entered_drop_rx) = std::sync::mpsc::channel::<()>();
+        let (release_a_drop_tx, release_a_drop_rx) = std::sync::mpsc::channel::<()>();
+
+        // 1. Start worker A and wait until it is executing.
+        let a_exited_clone = Arc::clone(&a_exited);
+        assert_eq!(
+            dispatcher.enqueue_with_epoch(key.clone(), Some(ep_a), async move {
+                let _guard = BlockingDropGuard {
+                    entered_drop_tx: Some(a_entered_drop_tx),
+                    release_drop_rx: release_a_drop_rx,
+                    exited_flag: a_exited_clone,
+                };
+                let _ = a_started_tx.send(());
+                std::future::pending::<()>().await;
+            }),
+            DispatchEnqueueOutcome::Enqueued
+        );
+        a_started_rx.await.expect("A started");
+
+        // 2. Cancel A -> A enters Drop and blocks BEFORE releasing the per-key execution gate.
+        let ep_b = dispatcher.cancel_channel("ch_chain");
+        a_entered_drop_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("A entered blocking Drop");
+
+        // 3. Spawn worker B (waiting behind A's gate), then CANCEL B while A is STILL blocked!
+        let b_ran = Arc::new(AtomicBool::new(false));
+        let b_ran_clone = Arc::clone(&b_ran);
+        assert_eq!(
+            dispatcher.enqueue_with_epoch(key.clone(), Some(ep_b), async move {
+                b_ran_clone.store(true, Ordering::SeqCst);
+            }),
+            DispatchEnqueueOutcome::Enqueued
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let ep_c = dispatcher.cancel_channel("ch_chain");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // 4. Spawn worker C -> despite B being cancelled, C MUST still wait for A to fully exit!
+        let c_saw_a_exited = Arc::new(AtomicBool::new(false));
+        let c_ran = Arc::new(AtomicBool::new(false));
+        let (c_done_tx, c_done_rx) = tokio::sync::oneshot::channel::<()>();
+        let a_exited_for_c = Arc::clone(&a_exited);
+        let c_saw_clone = Arc::clone(&c_saw_a_exited);
+        let c_ran_clone = Arc::clone(&c_ran);
+        assert_eq!(
+            dispatcher.enqueue_with_epoch(key, Some(ep_c), async move {
+                c_saw_clone.store(a_exited_for_c.load(Ordering::SeqCst), Ordering::SeqCst);
+                c_ran_clone.store(true, Ordering::SeqCst);
+                let _ = c_done_tx.send(());
+            }),
+            DispatchEnqueueOutcome::Enqueued
+        );
+
+        // Give C plenty of time to erroneously start if transitivity were broken.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !c_ran.load(Ordering::SeqCst),
+            "C MUST NOT execute before A finishes unwinding across chained A->B->C cancellations"
+        );
+        assert!(!b_ran.load(Ordering::SeqCst));
+
+        // 5. Release A's Drop -> A finishes unwinding -> C runs immediately and observes A exited!
+        let _ = release_a_drop_tx.send(());
+        tokio::time::timeout(Duration::from_secs(2), c_done_rx)
+            .await
+            .expect("C completes after A exits")
+            .expect("C signal");
+        assert!(c_saw_a_exited.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn discord_gateway_overload_holds_last_seq_and_resumes_without_loss_or_duplication() {
+        use crate::hooks::HooksEngine;
+        use crate::keep_awake::KeepAwakeManager;
+        use crate::manager::AgentOrchestrator;
+        use crate::workspace_runtime::WorkspaceScriptRegistry;
+        use orbit_protocol::{
+            ImRoutingMode, OrchestrationConfig, ProviderKind, RouterImMirrorPolicy, SessionMode,
+        };
+        use orbit_store::{OrbitStore, StoredImChannel};
+        use tokio::net::TcpListener;
+        use tokio::sync::RwLock;
+
+        let store = Arc::new(OrbitStore::open_in_memory().expect("store"));
+        let tmp =
+            std::env::temp_dir().join(format!("orbit-dc-resume-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let orch = AgentOrchestrator::new(
+            tmp.clone(),
+            "host_test".into(),
+            "mcp_tok".into(),
+            Arc::new(RwLock::new(7788)),
+            Arc::new(RwLock::new(OrchestrationConfig::default())),
+            Arc::clone(&store),
+            WorkspaceScriptRegistry::new(),
+            Arc::new(KeepAwakeManager::new(false)),
+            Arc::new(RwLock::new(None)),
+            HooksEngine::new(tmp.clone()),
+        )
+        .await;
+        // Global limit = 2 so two blockers deterministically saturate admission on Conn #1, while
+        // Conn #2 can process a replayed message + immediate duplicate replay before RESUMED.
+        let bridge = ImChannelBridge::new_for_test_with_dispatcher_limits(
+            Arc::clone(&store),
+            Arc::clone(&orch),
+            2,
+            2,
+        );
+        let now_ms = 1_760_000_000_000u64;
+        store
+            .upsert_im_channel(&StoredImChannel {
+                channel_id: "im_dc_ov".into(),
+                name: "Discord Resume Test".into(),
+                platform: ImPlatform::Discord,
+                enabled: true,
+                transport_mode: ImTransportMode::LongConnection,
+                status: ImConnectionStatus::Connecting,
+                status_message: None,
+                webhook_path: "/im/discord/im_dc_ov".into(),
+                app_id: None,
+                // Omit primary_secret so outbound reply fails fast offline without dialing Discord API.
+                primary_secret: None,
+                signing_secret: None,
+                app_token: None,
+                public_key: None,
+                allowed_chat_ids: vec!["9001".into()],
+                allowed_user_ids: vec!["7001".into()],
+                default_workspace_cwd: "/tmp".into(),
+                default_provider: ProviderKind::ClaudeCode,
+                default_mode: SessionMode::Default,
+                forward_approvals: true,
+                routing_mode: ImRoutingMode::PerThreadAgent,
+                router_mirror_policy: RouterImMirrorPolicy::MilestonesAndApprovals,
+                message_count: 0,
+                last_activity_at_ms: None,
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+            })
+            .expect("seed discord channel");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        // Mock Discord Gateway server handling Conn #1 (IDENTIFY + overload close 4000) and Conn #2 (RESUME + replay + duplicate).
+        let (resume_payload_tx, resume_payload_rx) = tokio::sync::oneshot::channel::<Value>();
+        let (close_code_tx, close_code_rx) = tokio::sync::oneshot::channel::<u16>();
+        let server_task = tokio::spawn(async move {
+            // Connection 1
+            let (tcp1, _) = listener.accept().await.expect("accept 1");
+            let mut ws1 = tokio_tungstenite::accept_async(tcp1).await.expect("ws1");
+            ws1.send(WsMessage::Text(
+                json!({ "op": 10, "d": { "heartbeat_interval": 45000 } })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .expect("send hello 1");
+            // Expect IDENTIFY (op 2)
+            let ident_txt = match ws1.next().await.expect("ident").expect("ok") {
+                WsMessage::Text(t) => t,
+                other => panic!("expected IDENTIFY text, got {other:?}"),
+            };
+            let ident_json: Value = serde_json::from_str(&ident_txt).expect("parse ident");
+            assert_eq!(ident_json["op"], 2);
+            // Send READY (seq 1)
+            ws1.send(WsMessage::Text(
+                json!({
+                    "op": 0, "s": 1, "t": "READY",
+                    "d": { "session_id": "sess_dc_1", "resume_gateway_url": format!("ws://{addr}") }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .expect("send ready");
+            // Send MESSAGE_CREATE (seq 2) while client dispatcher is saturated
+            let msg_frame = json!({
+                "op": 0, "s": 2, "t": "MESSAGE_CREATE",
+                "d": {
+                    "id": "dc_msg_2",
+                    "channel_id": "9001",
+                    "author": { "id": "7001", "bot": false },
+                    "content": "/status"
+                }
+            })
+            .to_string();
+            ws1.send(WsMessage::Text(msg_frame.clone().into()))
+                .await
+                .expect("send msg 1");
+            // Expect resumable non-1000 close frame (code 4000)
+            while let Some(Ok(frame)) = ws1.next().await {
+                if let WsMessage::Close(Some(cf)) = frame {
+                    let _ = close_code_tx.send(cf.code.into());
+                    break;
+                }
+            }
+
+            // Connection 2: expects OP 6 RESUME with seq == 1!
+            let (tcp2, _) = listener.accept().await.expect("accept 2");
+            let mut ws2 = tokio_tungstenite::accept_async(tcp2).await.expect("ws2");
+            ws2.send(WsMessage::Text(
+                json!({ "op": 10, "d": { "heartbeat_interval": 45000 } })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .expect("send hello 2");
+            let resume_txt = match ws2.next().await.expect("resume").expect("ok") {
+                WsMessage::Text(t) => t,
+                other => panic!("expected RESUME text, got {other:?}"),
+            };
+            let resume_json: Value = serde_json::from_str(&resume_txt).expect("parse resume");
+            let _ = resume_payload_tx.send(resume_json);
+
+            // Replay MESSAGE_CREATE (seq 2), send a duplicate replay of the same message, then RESUMED (seq 3) and close
+            ws2.send(WsMessage::Text(msg_frame.clone().into()))
+                .await
+                .expect("replay msg");
+            ws2.send(WsMessage::Text(msg_frame.into()))
+                .await
+                .expect("dup replay msg");
+            ws2.send(WsMessage::Text(
+                json!({ "op": 0, "s": 3, "t": "RESUMED", "d": {} })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .expect("send resumed");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = ws2.send(WsMessage::Close(None)).await;
+        });
+
+        // Saturate both dispatcher slots BEFORE Connection 1 receives MESSAGE_CREATE.
+        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        assert_eq!(
+            bridge.inbound_dispatcher().enqueue(
+                ("im_blocker".into(), "c".into(), String::new()),
+                async move {
+                    let _ = started_tx.send(());
+                    let _ = gate_rx.await;
+                },
+            ),
+            crate::im_channels::DispatchEnqueueOutcome::Enqueued
+        );
+        started_rx.await.expect("blocker running");
+        assert_eq!(
+            bridge
+                .inbound_dispatcher()
+                .enqueue(("im_blocker".into(), "c".into(), String::new()), async {},),
+            crate::im_channels::DispatchEnqueueOutcome::Enqueued
+        );
+
+        let mut state = DiscordSessionState {
+            session_id: None,
+            resume_gateway_url: None,
+            last_seq: None,
+        };
+        let mut pacer = DiscordIdentifyPacer::new();
+        let mut ever_connected = false;
+        let mut backoff = BACKOFF_INITIAL_SECS;
+
+        let (ws1, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+            .await
+            .expect("connect 1");
+        let (fatal1, reason1) = run_discord_ws_session(
+            &bridge,
+            "im_dc_ov",
+            "bot_tok",
+            &mut state,
+            &mut pacer,
+            &mut ever_connected,
+            &mut backoff,
+            ws1,
+        )
+        .await;
+        assert!(fatal1.is_none(), "overload must be resumable, not fatal");
+        assert!(reason1.contains("overloaded"));
+        assert_eq!(
+            close_code_rx.await.expect("close code"),
+            4000,
+            "must close with non-1000 resumable code 4000"
+        );
+        assert_eq!(state.session_id.as_deref(), Some("sess_dc_1"));
+        assert_eq!(
+            state.last_seq,
+            Some(1),
+            "rejected MESSAGE_CREATE seq=2 MUST NOT advance state.last_seq"
+        );
+
+        // Drain blocker so Connection 2 can admit the replayed message cleanly.
+        let _ = gate_tx.send(());
+        for _ in 0..50 {
+            if bridge.inbound_dispatcher().stats() == (0, 0) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(bridge.inbound_dispatcher().stats(), (0, 0));
+
+        // Reconnect: MUST send OP 6 RESUME with seq == 1, then process replayed seq == 2 ONCE!
+        let (ws2, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+            .await
+            .expect("connect 2");
+        let (fatal2, _) = run_discord_ws_session(
+            &bridge,
+            "im_dc_ov",
+            "bot_tok",
+            &mut state,
+            &mut pacer,
+            &mut ever_connected,
+            &mut backoff,
+            ws2,
+        )
+        .await;
+        assert!(fatal2.is_none());
+        let resume_json = resume_payload_rx.await.expect("resume payload");
+        assert_eq!(resume_json["op"], 6, "reconnect must send OP 6 RESUME");
+        assert_eq!(resume_json["d"]["session_id"], "sess_dc_1");
+        assert_eq!(resume_json["d"]["seq"], 1);
+        assert_eq!(state.last_seq, Some(3));
+
+        for _ in 0..50 {
+            if bridge.inbound_dispatcher().stats() == (0, 0)
+                && bridge.is_deduped("msg:im_dc_ov:dc_msg_2").await
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(bridge.is_deduped("msg:im_dc_ov:dc_msg_2").await);
+        let ch = store
+            .get_im_channel("im_dc_ov")
+            .expect("load ch")
+            .expect("exists");
+        assert_eq!(
+            ch.message_count, 1,
+            "replayed message must execute exactly once without loss or duplication"
+        );
+
+        server_task.await.expect("server join");
+        bridge.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

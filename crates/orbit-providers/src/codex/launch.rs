@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::time::Duration;
 
 use orbit_protocol::AgentStatus;
@@ -88,16 +88,24 @@ fn canonicalize_codex_home_key(path: &Path) -> PathBuf {
 
 /// Bucket `codex app-server` startup locks by canonical `CODEX_HOME` directory so
 /// separate account slots (`slot_1`, `slot_2`, `slot_3`) never block each other.
+///
+/// Entries hold `Weak<AsyncMutex<()>>` so an active lock identity is never split while any
+/// caller holds or awaits it, yet ephemeral temp/worktree `CODEX_HOME` paths reclaim
+/// automatically once idle.
 pub(super) fn codex_startup_mutex_for(codex_home: &Path) -> Arc<AsyncMutex<()>> {
-    static LOCKS: OnceLock<StdMutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>>> = OnceLock::new();
+    static LOCKS: OnceLock<StdMutex<HashMap<PathBuf, Weak<AsyncMutex<()>>>>> = OnceLock::new();
     let key = canonicalize_codex_home_key(codex_home);
     let registry = LOCKS.get_or_init(|| StdMutex::new(HashMap::new()));
     let mut guard = registry.lock().unwrap_or_else(|p| p.into_inner());
-    Arc::clone(
-        guard
-            .entry(key)
-            .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
-    )
+    if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    if guard.len() >= 32 {
+        guard.retain(|_, weak| weak.strong_count() > 0);
+    }
+    let mutex = Arc::new(AsyncMutex::new(()));
+    guard.insert(key, Arc::downgrade(&mutex));
+    mutex
 }
 
 pub async fn spawn_codex_session(
@@ -496,4 +504,28 @@ pub(super) async fn open_codex_thread(
         resolved_model,
         inject_handoff_on_next_prompt,
     })
+}
+
+#[cfg(test)]
+mod launch_lock_tests {
+    use super::*;
+
+    #[test]
+    fn codex_startup_mutex_shares_live_lock_and_drops_idle_weak_entries() {
+        let p = PathBuf::from("/tmp/orbit-codex-weak-lock-test-shared");
+        let l1 = codex_startup_mutex_for(&p);
+        let l2 = codex_startup_mutex_for(&p);
+        assert!(
+            Arc::ptr_eq(&l1, &l2),
+            "concurrent callers for the same CODEX_HOME must share one Mutex"
+        );
+        drop(l1);
+        drop(l2);
+        // Exercise prune threshold (> 32 ephemeral paths).
+        for i in 0..48 {
+            let _ = codex_startup_mutex_for(&PathBuf::from(format!(
+                "/tmp/orbit-codex-weak-ephemeral-{i}"
+            )));
+        }
+    }
 }

@@ -11671,3 +11671,185 @@ fn wave2_store_optimizations_recursive_subagents_fts_running_skip_and_idle_orpha
         "run_idle_maintenance must prune orphan provider_subagent_events"
     );
 }
+
+#[test]
+fn idle_maintenance_loose_index_scan_preserves_archived_parents_and_batches_persistence_refs() {
+    let store = OrbitStore::open_in_memory().expect("store");
+    let now = Utc::now();
+    store
+        .upsert_workspace(&WorkspaceSummary {
+            workspace_id: "ws_maint".into(),
+            title: "maint".into(),
+            cwd: "/tmp/maint".into(),
+            git_branch: Some("main".into()),
+            is_worktree: false,
+            updated_at: now,
+            source_cwd: None,
+            base_ref: None,
+            parent_workspace_id: None,
+            archived_at: None,
+            background: false,
+            setup_status: WorkspaceSetupStatus::Idle,
+            mission_goal: None,
+            project_root: None,
+            board_revision: 0,
+            title_locked: false,
+            auto_clustered: false,
+            is_curated: false,
+        })
+        .expect("ws");
+
+    // 1. Standalone table without agents must NOT be wiped by idle maintenance.
+    store
+        .append_provider_subagent_event(
+            "ag_standalone",
+            "ps_0",
+            TimelinePayload::Notice {
+                level: "info".into(),
+                message: "standalone".into(),
+            },
+        )
+        .expect("seed standalone");
+    store.run_idle_maintenance(100);
+    assert_eq!(
+        store
+            .provider_subagent_event_count("ag_standalone", "ps_0")
+            .expect("standalone count"),
+        1,
+        "standalone provider_subagent_events must be preserved when agents table is empty"
+    );
+
+    // 2. Archived parent is still in `agents` and must NOT be treated as an orphan, while real
+    //    orphans are removed. Also verify `list_persisted_agent_ids` batch lookup (> 400 IDs).
+    let mut live_ids = Vec::new();
+    for i in 0..420usize {
+        let aid = format!("ag_batch_{i:03}");
+        let ag = AgentSummary {
+            agent_id: aid.clone(),
+            workspace_id: "ws_maint".into(),
+            cwd: "/tmp/maint".into(),
+            title: format!("Agent {i}"),
+            provider: ProviderKind::Codex,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: SessionMode::FullAccess,
+            status: AgentStatus::Idle,
+            parent_agent_id: None,
+            parent_host_id: None,
+            latest_seq: 0,
+            timeline_epoch: 1,
+            created_at: now,
+            updated_at: now,
+            archived_at: None,
+            background: false,
+            auto_archive: false,
+            profile_id: None,
+            labels: HashMap::new(),
+            attention: AttentionState::None,
+            last_activity_at: Some(now),
+            last_human_prompt_at: None,
+            queued_prompts: Vec::new(),
+            read_seq: 0,
+            is_pinned: false,
+            pinned_order: 0,
+            handle: None,
+            cluster_suggestion: None,
+            task_summary: None,
+            forked_from_agent_id: None,
+            forked_at_seq: None,
+            acp_agent_id: None,
+            has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
+            foreground_phase: None,
+        };
+        let pref = (i % 3 == 0).then(|| format!("sess_{i}"));
+        store
+            .upsert_agent(&ag, pref.as_deref())
+            .expect("upsert agent");
+        live_ids.push(aid);
+    }
+    store.archive_agent_soft("ag_batch_000").expect("archive");
+    store
+        .append_provider_subagent_event(
+            "ag_batch_000",
+            "ps_arch",
+            TimelinePayload::Notice {
+                level: "info".into(),
+                message: "archived parent event".into(),
+            },
+        )
+        .expect("archived event");
+
+    // `ag_standalone` is now an orphan because `agents` is non-empty, whereas `ag_batch_000`
+    // (archived) must be preserved.
+    store.run_idle_maintenance(200);
+    assert_eq!(
+        store
+            .provider_subagent_event_count("ag_standalone", "ps_0")
+            .expect("orphan removed"),
+        0
+    );
+    assert_eq!(
+        store
+            .provider_subagent_event_count("ag_batch_000", "ps_arch")
+            .expect("archived parent preserved"),
+        1
+    );
+    // Repeat maintenance on the clean (zero-orphan) path to ensure read->write handoff is safe.
+    store.run_idle_maintenance(200);
+    assert_eq!(
+        store
+            .provider_subagent_event_count("ag_batch_000", "ps_arch")
+            .expect("still preserved"),
+        1
+    );
+
+    let persisted = store
+        .list_persisted_agent_ids(&live_ids)
+        .expect("batch persisted ids");
+    assert_eq!(persisted.len(), 140);
+    assert!(persisted.contains("ag_batch_000"));
+    assert!(!persisted.contains("ag_batch_001"));
+    assert!(persisted.contains("ag_batch_417"));
+
+    // 3. `any_agent_foreground_busy` batches status checks and fails closed on corrupt JSON.
+    assert!(
+        !store
+            .any_agent_foreground_busy(&live_ids)
+            .expect("idle batch")
+    );
+    store
+        .update_agent_status(
+            "ag_batch_419",
+            &AgentStatus::AwaitingPermission {
+                request_id: "perm_1".into(),
+                turn_id: "turn_1".into(),
+            },
+        )
+        .expect("set awaiting permission");
+    assert!(
+        store
+            .any_agent_foreground_busy(&live_ids)
+            .expect("awaiting permission is busy")
+    );
+    store
+        .update_agent_status("ag_batch_419", &AgentStatus::Idle)
+        .expect("restore idle");
+    assert!(
+        !store
+            .any_agent_foreground_busy(&live_ids)
+            .expect("idle again")
+    );
+    store
+        .execute_raw_sql_batch(
+            "UPDATE agents SET status_json = '{corrupt' WHERE agent_id = 'ag_batch_001'",
+        )
+        .expect("corrupt status json");
+    assert!(
+        store
+            .any_agent_foreground_busy(&["ag_batch_001".to_string()])
+            .expect("corrupt json fails closed as busy")
+    );
+}

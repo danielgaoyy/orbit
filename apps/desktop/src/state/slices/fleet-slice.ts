@@ -68,9 +68,11 @@ import {
   COMPACT_VIEWPORT_EXPAND_PX,
   DUAL_SIDEBAR_RESTORE_PX,
   DUAL_SIDEBAR_YIELD_PX,
+  MAX_GIT_REPOS_CACHE_ENTRIES,
   PENDING_DRAFT_CREATE_TTL_MS,
   THREAD_PREF_MIGRATION_KEY,
   basenameFromPath,
+  capGitReposCache,
   captureUndoArchiveEntry,
   collectRemotelyArchivedAgentScopes,
   collectRemotelyArchivedDraftScopes,
@@ -432,6 +434,19 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
     syncAttentionIndicators,
     trackNotifiedTerminalGoal,
   } = ctx;
+
+  // Monotonic direct-write generation tracker so a slow/in-flight `reloadHostDetail` snapshot
+  // can never overwrite or delete a fresher `inspectGitRepos` result.
+  let gitReposDirectWriteSeq = 0;
+  const gitReposDirectWriteSeqByKey = new Map<string, number>();
+  const pruneDirectGitRepoSeqs = (liveCache: Record<string, GitReposInspectionView>) => {
+    if (gitReposDirectWriteSeqByKey.size <= MAX_GIT_REPOS_CACHE_ENTRIES * 2) return;
+    for (const k of gitReposDirectWriteSeqByKey.keys()) {
+      if (!hasOwn.call(liveCache, k)) {
+        gitReposDirectWriteSeqByKey.delete(k);
+      }
+    }
+  };
 
   let copyBlocksReqSeq = 0;
   const inFlightForks = new Set<string>();
@@ -1172,6 +1187,7 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
 
     async reloadHostDetail(hostId: string, includeFleetOverview = false): Promise<void> {
       const prevBeforeFetch = getState().hostDetails[hostId];
+      const directWriteSeqAtStart = gitReposDirectWriteSeq;
       let overview: FleetOverviewView | null = null;
       let detail: HostDetailView | null = null;
       if (includeFleetOverview) {
@@ -1352,20 +1368,6 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
           stabilizedDetail === prevDetail
             ? s.hostDetails
             : { ...s.hostDetails, [hostId]: stabilizedDetail };
-        let nextGitReposCache = s.gitReposCache;
-        if (stabilizedDetail.git_repos_by_cwd) {
-          let clonedGitRepos = false;
-          for (const [cwdKey, insp] of Object.entries(stabilizedDetail.git_repos_by_cwd)) {
-            const fullKey = `${hostId}::${cwdKey}`;
-            if (!deepEqualJson(s.gitReposCache[fullKey], insp)) {
-              if (!clonedGitRepos) {
-                nextGitReposCache = { ...s.gitReposCache };
-                clonedGitRepos = true;
-              }
-              nextGitReposCache[fullKey] = insp;
-            }
-          }
-        }
         const replacedMap = detail.replaced_optimistic_agents ?? {};
         const replacedEntries = Object.entries(replacedMap);
         const resolveReplacedAgentId = (id: string | null): string | null => {
@@ -1548,6 +1550,71 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
 
         const pruneDrafts = <T>(rec: Record<string, T>) =>
           remotelyArchivedDraftKeys.size > 0 ? omitRecordKeys(rec, remotelyArchivedDraftKeys) : rec;
+
+        let nextGitReposCache = s.gitReposCache;
+        let lastTouchedGitRepoKey: string | null = null;
+        if (stabilizedDetail.git_repos_by_cwd) {
+          const finalPinned = new Set<string>();
+          if (nextHostId && nextCwd) {
+            finalPinned.add(`${nextHostId}::${nextCwd}`);
+          }
+          for (const tab of scoped.sidePanelTabs) {
+            const tabHost = tab.hostId ?? nextHostId;
+            const tabCwd = tab.cwd ?? nextCwd;
+            if (tabHost && tabCwd) {
+              finalPinned.add(`${tabHost}::${tabCwd}`);
+            }
+          }
+          const prevHostGitRepos = prevDetail?.git_repos_by_cwd;
+          let clonedGitRepos = false;
+          for (const [cwdKey, insp] of Object.entries(stabilizedDetail.git_repos_by_cwd)) {
+            const fullKey = `${hostId}::${cwdKey}`;
+            // Never let a slower in-flight host-detail snapshot overwrite a fresher direct
+            // `inspectGitRepos` write.
+            if ((gitReposDirectWriteSeqByKey.get(fullKey) ?? 0) > directWriteSeqAtStart) {
+              continue;
+            }
+            // If this host's inventory entry is unchanged from its previous snapshot and was
+            // only evicted locally due to cross-host capacity (and is not currently pinned),
+            // skip re-inserting it so alternating multi-host heartbeats never churn or break
+            // React reference stability.
+            const unchangedFromPrevHostDetail = Boolean(
+              prevHostGitRepos &&
+                hasOwn.call(prevHostGitRepos, cwdKey) &&
+                deepEqualJson(prevHostGitRepos[cwdKey], insp),
+            );
+            if (
+              unchangedFromPrevHostDetail &&
+              !finalPinned.has(fullKey) &&
+              !hasOwn.call(s.gitReposCache, fullKey)
+            ) {
+              continue;
+            }
+            if (!deepEqualJson(s.gitReposCache[fullKey], insp)) {
+              if (!clonedGitRepos) {
+                nextGitReposCache = { ...s.gitReposCache };
+                clonedGitRepos = true;
+              }
+              nextGitReposCache[fullKey] = insp;
+              lastTouchedGitRepoKey = fullKey;
+            }
+          }
+        }
+        if (
+          nextGitReposCache !== s.gitReposCache ||
+          Object.keys(nextGitReposCache).length > MAX_GIT_REPOS_CACHE_ENTRIES
+        ) {
+          nextGitReposCache = capGitReposCache(
+            nextGitReposCache,
+            {
+              selectedHostId: nextHostId,
+              selectedWorkspaceCwd: nextCwd,
+              sidePanelTabs: scoped.sidePanelTabs,
+            },
+            lastTouchedGitRepoKey,
+          );
+          pruneDirectGitRepoSeqs(nextGitReposCache);
+        }
 
         return {
           ...scoped,
@@ -3666,13 +3733,27 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
       try {
         const res = await orbitIpc.inspectGitRepos(hostId, path, extraDirs);
         const cacheKey = `${hostId}::${path}`;
-        setState((s) => ({
-          ...s,
-          gitReposCache: {
-            ...s.gitReposCache,
-            [cacheKey]: res,
-          },
-        }));
+        gitReposDirectWriteSeq += 1;
+        gitReposDirectWriteSeqByKey.set(cacheKey, gitReposDirectWriteSeq);
+        setState((s) => {
+          const capped = capGitReposCache(
+            {
+              ...s.gitReposCache,
+              [cacheKey]: res,
+            },
+            {
+              selectedHostId: s.selectedHostId,
+              selectedWorkspaceCwd: s.selectedWorkspaceCwd,
+              sidePanelTabs: s.sidePanelTabs,
+            },
+            cacheKey,
+          );
+          pruneDirectGitRepoSeqs(capped);
+          return {
+            ...s,
+            gitReposCache: capped,
+          };
+        });
         ctx.actions.refreshSidebarView();
         return res;
       } catch {

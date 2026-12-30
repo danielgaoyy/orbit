@@ -105,6 +105,10 @@ public final class OrbitStageStore {
     private var lastTrackedInlineEmbedKeys: Set<String> = []
     @ObservationIgnored
     private var lastHeavyTranscriptFlag: Bool = false
+    /// Incrementally maintained sum of top-level segments across `turnSlots` (`@ObservationIgnored`
+    /// so 30Hz streaming segment count changes never cause whole-Stage invalidations).
+    @ObservationIgnored
+    private var totalTopLevelSegments: Int = 0
     /// Incremental O(1) compaction watermark updated only when turns mutate (eliminating 31.25Hz
     /// full-transcript reverse scans in `recordLatestCompactionSeq`).
     @ObservationIgnored
@@ -493,7 +497,8 @@ public final class OrbitStageStore {
             }
         }
 
-        let isHeavy = turns.count >= 4 && totalSegments > 16
+        totalTopLevelSegments = totalSegments
+        let isHeavy = turns.count >= 4 && totalTopLevelSegments > 16
         if isHeavy != lastHeavyTranscriptFlag {
             lastHeavyTranscriptFlag = isHeavy
             anyChromeChanged = true
@@ -536,20 +541,19 @@ public final class OrbitStageStore {
             }
             let ver = indexMaps.turnVersion(for: turn.key)
             let chromeSig = Self.computeTurnLayoutChromeSignature(turn)
+            // Read previous segment count BEFORE `slot.update` and apply delta unconditionally
+            // (`slot.update` returns chrome change, NOT whether segment count changed).
+            let oldSegCount = Self.turnTopLevelSegmentCount(slot.turnUntracked)
+            let newSegCount = Self.turnTopLevelSegmentCount(turn)
             if slot.update(turn: turn, turnVersion: ver, layoutChromeSignature: chromeSig) {
                 anyChromeChanged = true
             }
+            totalTopLevelSegments += (newSegCount - oldSegCount)
         }
-        if turns.count >= 4 {
-            var totalSegments = 0
-            for slot in turnSlots {
-                totalSegments += Self.turnTopLevelSegmentCount(slot.turnUntracked)
-            }
-            let isHeavy = totalSegments > 16
-            if isHeavy != lastHeavyTranscriptFlag {
-                lastHeavyTranscriptFlag = isHeavy
-                anyChromeChanged = true
-            }
+        let isHeavy = turns.count >= 4 && totalTopLevelSegments > 16
+        if isHeavy != lastHeavyTranscriptFlag {
+            lastHeavyTranscriptFlag = isHeavy
+            anyChromeChanged = true
         }
         if anyChromeChanged {
             turnLayoutChromeVersion &+= 1

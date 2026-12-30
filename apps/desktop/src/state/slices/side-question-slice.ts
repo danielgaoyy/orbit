@@ -19,7 +19,12 @@ import {
   sideQuestionTabStateKey,
 } from "../side-panel-scope";
 import { runSideQuestionStream } from "../side-question-stream";
-import { composerScopeKey, sideQuestionScopeKey } from "../store-helpers";
+import {
+  MAX_SIDE_QUESTION_SCOPES,
+  capRecordEntries,
+  composerScopeKey,
+  sideQuestionScopeKey,
+} from "../store-helpers";
 import type {
   OrbitStoreContext,
   SideQuestionSubmission,
@@ -40,6 +45,72 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
   const invalidateWarm = (key: string) => warmByScope.delete(key);
   const pendingReset = new Map<string, Promise<void>>();
   const pendingHistory = new Map<string, { cwd: string }>();
+
+  function collectPinnedSideQuestionScopes(
+    s: OrbitUiState,
+    activeScope: string,
+    candidateByScope: Record<string, SideQuestionEntry[]>,
+    metaByScope: OrbitUiState["sideQuestionMetaByScope"],
+  ): Set<string> {
+    const pinned = new Set<string>([activeScope]);
+    const activeBase = sideQuestionScopeKey(s);
+    pinned.add(activeBase);
+    for (const tab of s.sidePanelTabs) {
+      if (tab.kind === "side_question") {
+        pinned.add(sideQuestionTabStateKey(tab));
+      }
+    }
+    for (const k of pendingHistory.keys()) {
+      pinned.add(k);
+    }
+    for (const [k, entries] of Object.entries(candidateByScope)) {
+      if (
+        k.startsWith("draft::") ||
+        k.includes("::opt_") ||
+        entries.some((e) => e.status === "streaming" || e.status === "error" || cancelByEntry.has(e))
+      ) {
+        pinned.add(k);
+        continue;
+      }
+      // Only evict scopes whose history is proven persisted on a daemon that supports rich
+      // side-session hydration. Legacy hosts (which have no server-side history RPC and rely on
+      // client memory for both display and `legacyContext()`) and unsynced local-only scopes
+      // MUST remain pinned so Q&A history is never permanently lost.
+      const parsed = parseSideQuestionStateScopeKey(k);
+      const owner = parseSidePanelScopeKey(parsed.baseScope);
+      if (!owner?.hostId || !owner.agentId) {
+        pinned.add(k);
+        continue;
+      }
+      const hostCard =
+        s.fleet.hosts.find((h) => h.host_id === owner.hostId) ??
+        s.hostDetails[owner.hostId]?.host ??
+        null;
+      if (!hostCard?.supports_rich_side_sessions || !metaByScope[k]?.sideThreadId) {
+        pinned.add(k);
+      }
+    }
+    return pinned;
+  }
+
+  function pruneEvictedSideQuestionMeta(
+    prevByScope: Record<string, SideQuestionEntry[]>,
+    cappedByScope: Record<string, SideQuestionEntry[]>,
+    metaByScope: OrbitUiState["sideQuestionMetaByScope"],
+  ): OrbitUiState["sideQuestionMetaByScope"] {
+    if (cappedByScope === prevByScope) return metaByScope;
+    let nextMeta: OrbitUiState["sideQuestionMetaByScope"] | null = null;
+    for (const k of Object.keys(prevByScope)) {
+      if (
+        !Object.prototype.hasOwnProperty.call(cappedByScope, k) &&
+        Object.prototype.hasOwnProperty.call(metaByScope, k)
+      ) {
+        if (nextMeta === null) nextMeta = { ...metaByScope };
+        delete nextMeta[k];
+      }
+    }
+    return nextMeta ?? metaByScope;
+  }
 
   function resolveSideTarget(
     scopeOverride?: string,
@@ -391,46 +462,61 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
           }
           const prevMeta = s.sideQuestionMetaByScope[scope];
           const keepMeta = prevMeta?.hydrated && prevMeta !== initialMeta;
+          const nextScopeMeta =
+            effectiveThread && !keepMeta
+              ? {
+                  sideThreadId: effectiveThread.side_thread_id,
+                  strategy: effectiveThread.strategy,
+                  syncedParentSeq: effectiveThread.synced_parent_seq,
+                  parentLatestSeq: effectiveThread.parent_latest_seq,
+                  warm: effectiveThread.warm,
+                  cacheEligible: effectiveThread.strategy === "native_fork",
+                  provider: effectiveThread.provider,
+                  acpAgentId: effectiveThread.acp_agent_id ?? null,
+                  model: effectiveThread.model ?? null,
+                  effort: effectiveThread.effort ?? null,
+                  hydrated: true,
+                }
+              : {
+                  sideThreadId: prevMeta?.sideThreadId ?? null,
+                  strategy: prevMeta?.strategy ?? (resolved.agentId ? "context_snapshot" : "workspace_only"),
+                  syncedParentSeq: prevMeta?.syncedParentSeq ?? 0,
+                  parentLatestSeq: prevMeta?.parentLatestSeq ?? resolved.currentAgent?.latest_seq ?? 0,
+                  warm: prevMeta?.warm ?? false,
+                  cacheEligible: prevMeta?.cacheEligible ?? false,
+                  provider: prevMeta?.provider ?? null,
+                  acpAgentId: prevMeta?.acpAgentId ?? null,
+                  model: prevMeta?.model ?? null,
+                  effort: prevMeta?.effort ?? null,
+                  hydrated: true,
+                };
+          const mergedMeta = {
+            ...s.sideQuestionMetaByScope,
+            [scope]: nextScopeMeta,
+          };
+          const candidateSideQuestions = effectiveThread
+            ? {
+                ...s.sideQuestionsByScope,
+                [scope]: entries,
+              }
+            : s.sideQuestionsByScope;
+          const nextSideQuestions = effectiveThread
+            ? capRecordEntries(
+                candidateSideQuestions,
+                MAX_SIDE_QUESTION_SCOPES,
+                scope,
+                collectPinnedSideQuestionScopes(s, scope, candidateSideQuestions, mergedMeta),
+              )
+            : s.sideQuestionsByScope;
+          const nextMetaByScope = effectiveThread
+            ? pruneEvictedSideQuestionMeta(candidateSideQuestions, nextSideQuestions, mergedMeta)
+            : mergedMeta;
           return {
             ...s,
             ...(effectiveThread
-              ? {
-                  sideQuestionsByScope: {
-                    ...s.sideQuestionsByScope,
-                    [scope]: entries,
-                  },
-                }
+              ? { sideQuestionsByScope: nextSideQuestions }
               : {}),
-            sideQuestionMetaByScope: {
-              ...s.sideQuestionMetaByScope,
-              [scope]: effectiveThread && !keepMeta
-                ? {
-                    sideThreadId: effectiveThread.side_thread_id,
-                    strategy: effectiveThread.strategy,
-                    syncedParentSeq: effectiveThread.synced_parent_seq,
-                    parentLatestSeq: effectiveThread.parent_latest_seq,
-                    warm: effectiveThread.warm,
-                    cacheEligible: effectiveThread.strategy === "native_fork",
-                    provider: effectiveThread.provider,
-                    acpAgentId: effectiveThread.acp_agent_id ?? null,
-                    model: effectiveThread.model ?? null,
-                    effort: effectiveThread.effort ?? null,
-                    hydrated: true,
-                  }
-                : {
-                    sideThreadId: prevMeta?.sideThreadId ?? null,
-                    strategy: prevMeta?.strategy ?? (resolved.agentId ? "context_snapshot" : "workspace_only"),
-                    syncedParentSeq: prevMeta?.syncedParentSeq ?? 0,
-                    parentLatestSeq: prevMeta?.parentLatestSeq ?? resolved.currentAgent?.latest_seq ?? 0,
-                    warm: prevMeta?.warm ?? false,
-                    cacheEligible: prevMeta?.cacheEligible ?? false,
-                    provider: prevMeta?.provider ?? null,
-                    acpAgentId: prevMeta?.acpAgentId ?? null,
-                    model: prevMeta?.model ?? null,
-                    effort: prevMeta?.effort ?? null,
-                    hydrated: true,
-                  },
-            },
+            sideQuestionMetaByScope: nextMetaByScope,
           };
         });
       } catch {
@@ -802,9 +888,16 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
             : "");
       if (!question) return;
 
+      const scopeMeta = snap.sideQuestionMetaByScope[scope];
       const isFirstTurnInThread = (snap.sideQuestionsByScope[scope]?.length ?? 0) === 0;
+      // Only auto-request `forceFreshFork` when the scope is positively known to be a fresh/empty
+      // or explicitly-resetting thread (never infer non-existence from missing local cache state,
+      // which could be an LRU-evicted persisted daemon thread even after >512 evictions).
+      const confirmedFreshEmptyThread =
+        isFirstTurnInThread &&
+        (Boolean(scopeMeta?.hydrated && !scopeMeta.sideThreadId) || pendingReset.has(scope));
       const forceFreshFork =
-        targetOverride?.forceFreshFork ?? Boolean(threadKey && isFirstTurnInThread);
+        targetOverride?.forceFreshFork ?? Boolean(threadKey && confirmedFreshEmptyThread);
 
       const supportsRichSide = Boolean(resolved.hostCard?.supports_rich_side_sessions);
       const { provider, acpAgentId, model, effort, fastMode } =
@@ -865,16 +958,36 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
           nextTabs = s.sidePanelTabs.slice();
           nextTabs[tabIdx] = { ...s.sidePanelTabs[tabIdx], title: tabTitle };
         }
+        const candidateSideQuestions = {
+          ...s.sideQuestionsByScope,
+          [scope]: [...(s.sideQuestionsByScope[scope] ?? []), newEntry],
+        };
+        const nextSideQuestions = capRecordEntries(
+          candidateSideQuestions,
+          MAX_SIDE_QUESTION_SCOPES,
+          scope,
+          collectPinnedSideQuestionScopes(
+            s,
+            scope,
+            candidateSideQuestions,
+            s.sideQuestionMetaByScope,
+          ),
+        );
+        const nextMetaByScope = pruneEvictedSideQuestionMeta(
+          candidateSideQuestions,
+          nextSideQuestions,
+          s.sideQuestionMetaByScope,
+        );
         return {
           ...s,
           ...(nextTabs !== s.sidePanelTabs ? { sidePanelTabs: nextTabs } : {}),
           sideQuestionDrafts: { ...s.sideQuestionDrafts, [scope]: "" },
           sideQuestionQuotesByScope: { ...s.sideQuestionQuotesByScope, [scope]: [] },
           sideQuestionAttachmentsByScope: { ...s.sideQuestionAttachmentsByScope, [scope]: [] },
-          sideQuestionsByScope: {
-            ...s.sideQuestionsByScope,
-            [scope]: [...(s.sideQuestionsByScope[scope] ?? []), newEntry],
-          },
+          sideQuestionsByScope: nextSideQuestions,
+          ...(nextMetaByScope !== s.sideQuestionMetaByScope
+            ? { sideQuestionMetaByScope: nextMetaByScope }
+            : {}),
         };
       });
       draftPersistence.flushNow();

@@ -20,7 +20,7 @@ extension OrbitMacAppStore {
                 try core.gitPrStatus(hostId: targetHostId, cwd: targetCwd)
             }
             if session != nil, sessionGeneration == startGen {
-                workbench.gitPrStatusByWorkspaceKey[wsKey] = status
+                workbench.setGitPrStatus(status, forWorkspaceKey: wsKey)
             }
             return status
         } catch {

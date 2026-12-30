@@ -5534,8 +5534,10 @@ impl AgentOrchestrator {
             let existing = self.try_store(move |s| s.get_agent(&aid_get)).await?;
             let parent_ws_id = existing.as_ref().map(|a| a.workspace_id.clone());
 
-            // 1. Stop live runtime & resolve any open pending permissions/questions
-            let _ = self
+            // 1. Stop live runtime & resolve any open pending permissions/questions; capture the
+            //    retired generation fence so a concurrent `unarchive_agent` + restart can never
+            //    have its newer generation's slot state cleared below.
+            let retired_gen = self
                 .stop_and_wait_driver_with_cleanup(agent_id, PendingGateCleanup::ResolveInTimeline)
                 .await;
 
@@ -5573,13 +5575,58 @@ impl AgentOrchestrator {
                     Ok((hbs, settled, children))
                 })
                 .await?;
+            #[cfg(test)]
+            if let Some(barrier) = self.archive_post_db_barrier.read().await.clone() {
+                barrier.wait().await;
+            }
             for hb_id in removed_hbs {
                 let _ = self
                     .broadcast_tx
                     .send(DaemonBroadcast::ScheduleDeleted(hb_id));
             }
-            self.cancel_deferred_finish(agent_id);
-            self.sync_async_work_cache(agent_id, false, None);
+            let retired_deferred = self
+                .slots
+                .with_existing_state_mut(agent_id, |st| {
+                    if st.generation == retired_gen && !st.account_switch_in_flight {
+                        st.roster_state = None;
+                        st.injected_rule_hashes.clear();
+                        st.turn_last_assistant_text = None;
+                        st.cached_telemetry_totals = None;
+                        st.telemetry_totals_hydrated = false;
+                        st.telemetry_totals_hydrating = false;
+                        st.last_call_prompt_occupancy = None;
+                        if st
+                            .driver_readiness
+                            .as_ref()
+                            .is_some_and(|(g, _)| *g <= retired_gen)
+                        {
+                            st.driver_readiness = None;
+                        }
+                        if st
+                            .live_shim_instance
+                            .as_ref()
+                            .is_some_and(|(g, _)| *g <= retired_gen)
+                        {
+                            st.live_shim_instance = None;
+                        }
+                        st.telemetry = Default::default();
+                        // Atomically capture ONLY this retired generation's deferred-finish handle
+                        // and reset `async_work_cache` (leaf lock) inside the exact same slot
+                        // critical section so no concurrent unarchive+restart can interleave after
+                        // the generation check (zero TOCTOU).
+                        let deferred = st.deferred_finish.take();
+                        self.sync_async_work_cache(agent_id, false, None);
+                        deferred
+                    } else {
+                        None
+                    }
+                })
+                .flatten();
+            if let Some(deferred) = retired_deferred
+                && let Some(abort) = deferred.grace_abort
+            {
+                abort.abort();
+            }
             self.broadcast_settled_provider_subagents(agent_id, settled_subs)
                 .await;
             if let Some(ref parent_id) = existing.as_ref().and_then(|a| a.parent_agent_id.clone()) {
@@ -5595,10 +5642,6 @@ impl AgentOrchestrator {
             {
                 timers.notify_workspace_peer_settled(ws_id, agent_id).await;
             }
-            self.slots.with_existing_state_mut(agent_id, |st| {
-                st.roster_state = None;
-                st.injected_rule_hashes.clear();
-            });
 
             // 4. Resolve managed children BEFORE checking `still_used_wt` and tearing down any
             //    isolated worktree so child shims release directory handles first and `still_used_wt`

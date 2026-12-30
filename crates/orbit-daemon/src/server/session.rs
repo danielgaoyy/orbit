@@ -710,9 +710,34 @@ pub(crate) struct MediaStreamRegistry {
 
 #[derive(Default)]
 struct MediaStreamRegistryInner {
+    next_task_id: u64,
     cancelled: HashSet<u64>,
     cancelled_order: VecDeque<u64>,
-    active_tasks: HashMap<u64, Vec<tokio::task::AbortHandle>>,
+    active_tasks: HashMap<u64, Vec<(u64, Option<tokio::task::AbortHandle>)>>,
+}
+
+/// RAII deregistration guard removing a single completed/aborted/panicked media task entry from
+/// [`MediaStreamRegistry`] and deleting empty `stream_id` buckets so completed streams never leak.
+pub(crate) struct MediaTaskGuard {
+    registry: Arc<MediaStreamRegistry>,
+    stream_id: u64,
+    task_id: u64,
+}
+
+impl Drop for MediaTaskGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.registry.inner.lock() {
+            let remove_stream = if let Some(entries) = g.active_tasks.get_mut(&self.stream_id) {
+                entries.retain(|(id, _)| *id != self.task_id);
+                entries.is_empty()
+            } else {
+                false
+            };
+            if remove_stream {
+                g.active_tasks.remove(&self.stream_id);
+            }
+        }
+    }
 }
 
 impl MediaStreamRegistry {
@@ -726,7 +751,46 @@ impl MediaStreamRegistry {
             .is_some_and(|g| g.cancelled.contains(&stream_id))
     }
 
-    pub(crate) fn register_task(&self, stream_id: u64, handle: tokio::task::AbortHandle) {
+    /// Reserve a task slot for `stream_id` BEFORE spawning so the returned RAII [`MediaTaskGuard`]
+    /// is owned by the spawned future from creation (even if cancelled before its first poll).
+    /// Returns `Err(())` when `stream_id` is already cancelled, `Ok(None)` for untracked `0`.
+    pub(crate) fn reserve_task(
+        self: &Arc<Self>,
+        stream_id: u64,
+    ) -> Result<Option<MediaTaskGuard>, ()> {
+        if stream_id == 0 {
+            return Ok(None);
+        }
+        let Ok(mut g) = self.inner.lock() else {
+            return Ok(None);
+        };
+        if g.cancelled.contains(&stream_id) {
+            return Err(());
+        }
+        let mut task_id = g.next_task_id.wrapping_add(1);
+        if task_id == 0 {
+            task_id = 1;
+        }
+        g.next_task_id = task_id;
+        let entry = g.active_tasks.entry(stream_id).or_default();
+        entry.retain(|(_, h)| h.as_ref().is_none_or(|handle| !handle.is_finished()));
+        entry.push((task_id, None));
+        Ok(Some(MediaTaskGuard {
+            registry: Arc::clone(self),
+            stream_id,
+            task_id,
+        }))
+    }
+
+    /// Bind `handle` to a previously reserved `(stream_id, task_id)` slot. If `stream_id` was
+    /// cancelled concurrently before `attach_handle` ran, `handle` is aborted outside the lock; if
+    /// the task already finished and its [`MediaTaskGuard`] dropped, this is a no-op.
+    pub(crate) fn attach_handle(
+        &self,
+        stream_id: u64,
+        task_id: u64,
+        handle: tokio::task::AbortHandle,
+    ) {
         if stream_id == 0 {
             return;
         }
@@ -735,9 +799,11 @@ impl MediaStreamRegistry {
                 if g.cancelled.contains(&stream_id) {
                     true
                 } else {
-                    let entry = g.active_tasks.entry(stream_id).or_default();
-                    entry.retain(|h| !h.is_finished());
-                    entry.push(handle.clone());
+                    if let Some(entries) = g.active_tasks.get_mut(&stream_id)
+                        && let Some((_, slot)) = entries.iter_mut().find(|(id, _)| *id == task_id)
+                    {
+                        *slot = Some(handle.clone());
+                    }
                     false
                 }
             }
@@ -752,7 +818,7 @@ impl MediaStreamRegistry {
         if stream_id == 0 {
             return;
         }
-        let to_abort = if let Ok(mut g) = self.inner.lock() {
+        let to_abort: Vec<tokio::task::AbortHandle> = if let Ok(mut g) = self.inner.lock() {
             if g.cancelled.insert(stream_id) {
                 g.cancelled_order.push_back(stream_id);
                 while g.cancelled_order.len() > MAX_CANCELLED_MEDIA_STREAMS {
@@ -761,13 +827,32 @@ impl MediaStreamRegistry {
                     }
                 }
             }
-            g.active_tasks.remove(&stream_id).unwrap_or_default()
+            g.active_tasks
+                .remove(&stream_id)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|(_, handle)| handle)
+                .collect()
         } else {
             Vec::new()
         };
         for handle in to_abort {
             handle.abort();
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_stream_count(&self) -> usize {
+        self.inner.lock().map(|g| g.active_tasks.len()).unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_task_count(&self, stream_id: u64) -> usize {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.active_tasks.get(&stream_id).map(Vec::len))
+            .unwrap_or(0)
     }
 }
 
@@ -808,19 +893,31 @@ impl SessionContext {
         self.tasks.spawn_tracked(fut)
     }
 
-    /// Spawn a tracked media read task bound to `stream_id` so `CancelMediaStream` can abort it.
+    /// Spawn a tracked media read task bound to `stream_id` so `CancelMediaStream` can abort it
+    /// and completed/aborted tasks automatically deregister via [`MediaTaskGuard`].
     pub(crate) fn spawn_media_task<F>(&self, stream_id: u64, fut: F) -> tokio::task::AbortHandle
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        if self.is_media_stream_cancelled(stream_id) {
-            let h = tokio::spawn(async {}).abort_handle();
-            h.abort();
-            return h;
-        }
-        let handle = self.tasks.spawn_tracked(fut);
-        if let Some(ref media) = self.media {
-            media.streams.register_task(stream_id, handle.clone());
+        let (media_streams, guard) = if let Some(ref media) = self.media {
+            match media.streams.reserve_task(stream_id) {
+                Ok(guard) => (Some(Arc::clone(&media.streams)), guard),
+                Err(()) => {
+                    let h = tokio::spawn(async {}).abort_handle();
+                    h.abort();
+                    return h;
+                }
+            }
+        } else {
+            (None, None)
+        };
+        let task_id = guard.as_ref().map(|g| g.task_id);
+        let handle = self.tasks.spawn_tracked(async move {
+            let _media_guard = guard;
+            fut.await;
+        });
+        if let (Some(streams), Some(tid)) = (media_streams, task_id) {
+            streams.attach_handle(stream_id, tid, handle.clone());
         }
         handle
     }
@@ -2674,5 +2771,93 @@ pub(crate) fn rpc_err(request_id: uuid::Uuid, code: &str, message: impl ToString
         request_id: Some(request_id),
         code: code.to_string(),
         message: message.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod media_registry_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn media_stream_registry_deregisters_completed_panicked_and_multi_task_streams() {
+        let registry = Arc::new(MediaStreamRegistry::default());
+        let (fast_tx, _fast_rx) = mpsc::channel(4);
+        let (bulk_tx, _bulk_rx) = mpsc::channel(4);
+        let ctx = SessionContext::with_media(
+            SessionTaskTracker::new(),
+            Some(SessionMediaChannels {
+                fast_tx,
+                bulk_tx,
+                streams: Arc::clone(&registry),
+            }),
+        );
+
+        let (tx1, rx1) = tokio::sync::oneshot::channel::<()>();
+        let (tx2, rx2) = tokio::sync::oneshot::channel::<()>();
+        let (done1_tx, done1_rx) = tokio::sync::oneshot::channel::<()>();
+        let (done2_tx, done2_rx) = tokio::sync::oneshot::channel::<()>();
+
+        ctx.spawn_media_task(42, async move {
+            let _ = rx1.await;
+            let _ = done1_tx.send(());
+        });
+        ctx.spawn_media_task(42, async move {
+            let _ = rx2.await;
+            let _ = done2_tx.send(());
+        });
+        assert_eq!(registry.active_stream_count(), 1);
+        assert_eq!(registry.active_task_count(42), 2);
+
+        // Finishing task 1 removes ONLY task 1 while keeping stream 42 alive for task 2.
+        let _ = tx1.send(());
+        let _ = done1_rx.await;
+        for _ in 0..40 {
+            if registry.active_task_count(42) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(registry.active_task_count(42), 1);
+
+        // Finishing task 2 deletes the empty stream_id bucket completely.
+        let _ = tx2.send(());
+        let _ = done2_rx.await;
+        for _ in 0..40 {
+            if registry.active_stream_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(registry.active_stream_count(), 0);
+
+        // Panicking media task must still deregister cleanly via RAII guard.
+        ctx.spawn_media_task(99, async {
+            panic!("simulated media task panic");
+        });
+        for _ in 0..40 {
+            if registry.active_stream_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(registry.active_stream_count(), 0);
+
+        // Cancelling stream 100 aborts active tasks and blocks subsequent spawns on 100.
+        let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+        let h = ctx.spawn_media_task(100, async move {
+            let _ = hold_rx.await;
+        });
+        assert_eq!(registry.active_stream_count(), 1);
+        ctx.cancel_media_stream(100);
+        assert_eq!(registry.active_stream_count(), 0);
+        for _ in 0..40 {
+            if h.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(h.is_finished());
+        drop(hold_tx);
     }
 }

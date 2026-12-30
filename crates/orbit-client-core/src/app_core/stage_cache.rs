@@ -429,7 +429,7 @@ impl OrbitAppCore {
                     StageReadSnapshot::Ready(current_agent_card.map(Box::new), cached)
                 } else {
                     let timeline = host_state.timelines.get(agent_id);
-                    let raw_events_len = timeline.map_or(0, |t| t.events.len());
+                    let raw_events_len = timeline.map_or(0, |t| t.events().len());
                     let needs_aux_or_meta = prev_cached_opt.is_none()
                         || msg_ctx_changed
                         || dirty_opt
@@ -515,7 +515,7 @@ impl OrbitAppCore {
 
                     // O(N) Arc pointer clone instead of deep-cloning every TimelineEvent payload!
                     let raw_events = timeline
-                        .map(|timeline| timeline.events.clone())
+                        .map(CachedTimeline::events_vec_clone)
                         .unwrap_or_default();
                     let latest_seq = timeline
                         .map(|timeline| timeline.max_seq)

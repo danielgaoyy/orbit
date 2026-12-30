@@ -1,5 +1,7 @@
 //! Scheduled tasks, per-agent heartbeats and the history of individual runs.
 
+use std::collections::HashSet;
+
 use chrono::Utc;
 use orbit_protocol::{
     MeshScope, ScheduleKind, ScheduleRunRecord, ScheduleRunStatus, ScheduleSpec, ScheduleStatus,
@@ -8,6 +10,11 @@ use orbit_protocol::{
 use rusqlite::{OptionalExtension, params};
 
 use crate::{OrbitStore, StoreError, parse_ts};
+
+/// Maximum completed/terminal (`status != 'running'`) run history rows retained per schedule.
+/// In-flight `running` rows are never pruned so long-running jobs with many busy-skips always
+/// retain their row for [`OrbitStore::finish_schedule_run`].
+pub const MAX_TERMINAL_RUNS_PER_SCHEDULE: usize = 200;
 
 #[cfg(test)]
 mod tests;
@@ -89,6 +96,33 @@ fn parse_schedule_run_status(s: &str) -> ScheduleRunStatus {
         "skipped" => ScheduleRunStatus::Skipped,
         _ => ScheduleRunStatus::Running,
     }
+}
+
+fn prune_excess_terminal_schedule_runs(
+    tx: &rusqlite::Transaction<'_>,
+    schedule_id: &str,
+) -> Result<(), StoreError> {
+    // Enforce per-schedule terminal history retention atomically inside the caller's transaction:
+    // - Always preserve all in-flight `running` rows.
+    // - Retain the most recently completed terminal runs (`finished_at`, falling back to
+    //   `started_at`) so a long-running job that just finished is never immediately evicted by
+    //   busy-skips recorded while it was running; break equal-timestamp ties stably by `rowid`.
+    tx.execute(
+        "DELETE FROM schedule_runs
+         WHERE schedule_id = ?1
+           AND status != 'running'
+           AND rowid NOT IN (
+               SELECT rowid FROM schedule_runs
+               WHERE schedule_id = ?1
+                 AND status != 'running'
+               ORDER BY COALESCE(julianday(COALESCE(finished_at, started_at)), 0.0) DESC,
+                        COALESCE(finished_at, started_at) DESC,
+                        rowid DESC
+               LIMIT ?2
+           )",
+        params![schedule_id, MAX_TERMINAL_RUNS_PER_SCHEDULE as i64],
+    )?;
+    Ok(())
 }
 
 impl OrbitStore {
@@ -227,10 +261,32 @@ impl OrbitStore {
         Ok(false)
     }
 
+    /// Return the set of all `agent_id`s currently targeted by active heartbeats in a single query.
+    /// Preserves the legacy status predicate (`status NOT IN ('paused', 'completed')`).
+    pub fn list_active_heartbeat_agent_ids(&self) -> Result<HashSet<String>, StoreError> {
+        let conn = self.read_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT target_json FROM schedules
+             WHERE kind = 'heartbeat' AND status NOT IN ('paused', 'completed')",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut ids = HashSet::new();
+        while let Some(row) = rows.next()? {
+            if let ScheduleTarget::ExistingAgent { agent_id } =
+                parse_schedule_target(&row.get::<_, String>(0)?)
+                && !agent_id.is_empty()
+            {
+                ids.insert(agent_id);
+            }
+        }
+        Ok(ids)
+    }
+
     pub fn insert_schedule_run(&self, run: &ScheduleRunRecord) -> Result<(), StoreError> {
-        let conn = self.write_conn()?;
+        let mut conn = self.write_conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let status_str = schedule_run_status_str(run.status);
-        conn.execute(
+        tx.execute(
             "INSERT INTO schedule_runs (
                 run_id, schedule_id, agent_id, workspace_id, status,
                 summary, error, started_at, finished_at
@@ -247,6 +303,8 @@ impl OrbitStore {
                 run.finished_at.map(|t| t.to_rfc3339()),
             ],
         )?;
+        prune_excess_terminal_schedule_runs(&tx, &run.schedule_id)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -259,9 +317,17 @@ impl OrbitStore {
         summary: Option<&str>,
         error: Option<&str>,
     ) -> Result<(), StoreError> {
-        let conn = self.write_conn()?;
+        let mut conn = self.write_conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let status_str = schedule_run_status_str(status);
-        conn.execute(
+        let schedule_id: Option<String> = tx
+            .query_row(
+                "SELECT schedule_id FROM schedule_runs WHERE run_id = ?1",
+                params![run_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        tx.execute(
             "UPDATE schedule_runs
              SET status = ?1,
                  agent_id = COALESCE(?2, agent_id),
@@ -280,6 +346,12 @@ impl OrbitStore {
                 run_id,
             ],
         )?;
+        if status != ScheduleRunStatus::Running
+            && let Some(ref sid) = schedule_id
+        {
+            prune_excess_terminal_schedule_runs(&tx, sid)?;
+        }
+        tx.commit()?;
         Ok(())
     }
 

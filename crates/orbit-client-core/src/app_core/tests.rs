@@ -21095,7 +21095,7 @@ fn summary_reconciliation_scopes_resets_to_the_current_host_and_generation() {
         other.agents.insert(agent.agent_id.clone(), agent.clone());
         other.timelines.insert(
             agent.agent_id.clone(),
-            first.timelines["ag_win"].events.clone().into(),
+            first.timelines["ag_win"].events_vec_clone().into(),
         );
         hosts.insert("other".into(), other);
     }
@@ -22826,7 +22826,7 @@ fn prepend_older_reuses_suffix_arcs_and_stamps_exact_turn_indices() {
     ] {
         list.push(ev);
     }
-    let tail_arc_before = Arc::clone(&list.events[3]);
+    let tail_arc_before = Arc::clone(&list.events()[3]);
 
     // Prepend older page (turns 1 and 2)
     list.prepend_older(vec![
@@ -22836,10 +22836,10 @@ fn prepend_older_reuses_suffix_arcs_and_stamps_exact_turn_indices() {
         make_reply(4, "t2", "reply 2"),
     ]);
 
-    let seqs: Vec<u64> = list.events.iter().map(|e| e.seq).collect();
+    let seqs: Vec<u64> = list.events().iter().map(|e| e.seq).collect();
     assert_eq!(seqs, vec![1, 2, 3, 4, 5, 6, 7, 8]);
     assert!(
-        Arc::ptr_eq(&tail_arc_before, &list.events[7]),
+        Arc::ptr_eq(&tail_arc_before, &list.events()[7]),
         "prepend_older must preserve suffix Arc pointer identity without cloning/unwrapping"
     );
 }
@@ -25899,4 +25899,558 @@ fn replica_writer_coalesces_uninterrupted_streaming_chunks_and_respects_boundari
     assert_eq!(coalesced[1].seq, 4);
     assert_eq!(coalesced[2].seq, 6);
     assert_eq!(coalesced[3].seq, 7);
+}
+
+#[test]
+fn cached_timeline_indexed_coalesce_matches_reference_oracle_across_randomized_streams() {
+    use super::state::CachedTimeline;
+    use crate::viewmodel::coalesce_or_push_timeline_arc;
+    use chrono::TimeZone;
+
+    // Deterministic SplitMix64 PRNG (zero external crate deps).
+    struct Rng(u64);
+    impl Rng {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+        fn range(&mut self, upper: usize) -> usize {
+            (self.next_u64() as usize) % upper.max(1)
+        }
+    }
+
+    let mut rng = Rng(0x5eed_cafe_1234_5678);
+    let mut cached = CachedTimeline::default();
+    let mut oracle: Vec<Arc<TimelineEvent>> = Vec::new();
+    let mut next_seq: u64 = 10_001;
+    let base_ts = Utc
+        .with_ymd_and_hms(2026, 1, 1, 0, 0, 0)
+        .single()
+        .expect("valid base timestamp");
+
+    let assert_parity = |step: usize, cached: &CachedTimeline, oracle: &[Arc<TimelineEvent>]| {
+        assert_eq!(
+            cached.events().len(),
+            oracle.len(),
+            "length mismatch at step {step}"
+        );
+        for (idx, (a, b)) in cached.events().iter().zip(oracle.iter()).enumerate() {
+            assert_eq!(a.seq, b.seq, "seq mismatch at step {step} idx {idx}");
+            assert_eq!(
+                a.timestamp, b.timestamp,
+                "timestamp mismatch at step {step} idx {idx}"
+            );
+            assert_eq!(
+                serde_json::to_value(&a.payload).expect("serialize cached payload"),
+                serde_json::to_value(&b.payload).expect("serialize oracle payload"),
+                "payload mismatch at step {step} idx {idx}"
+            );
+        }
+        let expected_max = oracle.iter().map(|e| e.seq).max().unwrap_or(0);
+        let expected_min = oracle
+            .iter()
+            .filter(|e| e.seq > 0)
+            .map(|e| e.seq)
+            .min()
+            .unwrap_or(0);
+        assert_eq!(
+            cached.max_seq, expected_max,
+            "max_seq mismatch at step {step}"
+        );
+        assert_eq!(
+            cached.min_seq, expected_min,
+            "min_seq mismatch at step {step}"
+        );
+    };
+
+    let mut pending_opt_mids: Vec<String> = Vec::new();
+    let mut next_older_seq: u64 = 10_000;
+    let mut fast_prepends: usize = 0;
+    let mut overlap_prepends: usize = 0;
+    let mut legacy_msg_hits: usize = 0;
+    let mut legacy_think_hits: usize = 0;
+    let legacy_msg_ids = [
+        "agy_msg_default",
+        "codex_msg",
+        "item",
+        "agy_msg_default@s0",
+        "codex_msg@s9999",
+    ];
+    let legacy_think_ids = [
+        "agy_thought_default",
+        "codex_rsn",
+        "item",
+        "agy_thought_default@s0",
+        "codex_rsn@s9999",
+    ];
+
+    let apply_oracle_prepend = |oracle: &mut Vec<Arc<TimelineEvent>>,
+                                mut older: Vec<TimelineEvent>,
+                                fast_expected: bool| {
+        if older.is_empty() {
+            return;
+        }
+        older.sort_by_key(|e| (e.seq == 0, e.seq));
+        let mut older_coalesced = Vec::with_capacity(older.len());
+        for ev in older {
+            crate::viewmodel::coalesce_or_push_timeline(&mut older_coalesced, ev);
+        }
+        let existing_has_zero = oracle.iter().any(|e| e.seq == 0);
+        let existing_min = oracle.iter().filter(|e| e.seq > 0).map(|e| e.seq).min();
+        let older_max = older_coalesced.iter().map(|e| e.seq).max().unwrap_or(0);
+        if fast_expected
+            && !oracle.is_empty()
+            && !existing_has_zero
+            && existing_min.is_some_and(|m| older_max < m)
+        {
+            let mut next = Vec::with_capacity(older_coalesced.len() + oracle.len());
+            for ev in older_coalesced {
+                next.push(Arc::new(ev));
+            }
+            next.append(oracle);
+            *oracle = next;
+            return;
+        }
+        let existing = std::mem::take(oracle);
+        let mut combined: Vec<TimelineEvent> =
+            Vec::with_capacity(older_coalesced.len() + existing.len());
+        combined.extend(older_coalesced);
+        combined.extend(existing.into_iter().map(Arc::unwrap_or_clone));
+        combined.sort_by_key(|e| (e.seq == 0, e.seq));
+        let mut rebuilt = Vec::with_capacity(combined.len());
+        for ev in combined {
+            coalesce_or_push_timeline_arc(&mut rebuilt, ev);
+        }
+        *oracle = rebuilt;
+    };
+
+    for step in 0..2_500usize {
+        let op = rng.range(100);
+        // Periodic structural operations: remove / retain_local / prepend_older (both fast path & overlapping rebuild)
+        if op == 0 && !oracle.is_empty() {
+            let idx = rng.range(oracle.len());
+            cached.remove(idx);
+            oracle.remove(idx);
+            assert_parity(step, &cached, &oracle);
+            continue;
+        }
+        if op == 1 {
+            let keep_even = rng.range(2) == 0;
+            cached.retain_local(|e| {
+                matches!(&e.payload, TimelinePayload::UserPrompt { message_id, .. } if message_id.len() % 2 == usize::from(keep_even))
+            });
+            oracle.retain(|e| {
+                e.seq > 0
+                    || matches!(&e.payload, TimelinePayload::UserPrompt { message_id, .. } if message_id.len() % 2 == usize::from(keep_even))
+            });
+            assert_parity(step, &cached, &oracle);
+            continue;
+        }
+        if op == 2 && next_older_seq > 5 && !oracle.is_empty() {
+            let overlapping = rng.range(2) == 0 && cached.min_seq > 0;
+            let fast_path_candidate = !overlapping && oracle.iter().all(|e| e.seq > 0);
+            let page = if overlapping {
+                overlap_prepends += 1;
+                // Overlapping / boundary-colliding prepend exercises full sort + coalesce rebuild
+                let overlap_seq = cached.min_seq;
+                vec![
+                    TimelineEvent {
+                        seq: overlap_seq.saturating_sub(1).max(1),
+                        epoch: 1,
+                        agent_id: "ag_fuzz".into(),
+                        timestamp: base_ts - chrono::Duration::seconds(step as i64 + 2),
+                        turn_id: Some("t_old_overlap".into()),
+                        payload: TimelinePayload::AssistantMessage {
+                            item_id: legacy_msg_ids[rng.range(legacy_msg_ids.len())].into(),
+                            text: format!("old-overlap-{step}"),
+                            streaming: false,
+                        },
+                    },
+                    TimelineEvent {
+                        seq: overlap_seq,
+                        epoch: 1,
+                        agent_id: "ag_fuzz".into(),
+                        timestamp: base_ts - chrono::Duration::seconds(step as i64 + 1),
+                        turn_id: Some("t_old_overlap".into()),
+                        payload: TimelinePayload::AssistantMessage {
+                            item_id: format!("msg_{}", rng.range(4)),
+                            text: format!("old-boundary-{step}"),
+                            streaming: false,
+                        },
+                    },
+                ]
+            } else {
+                if fast_path_candidate {
+                    fast_prepends += 1;
+                } else {
+                    overlap_prepends += 1;
+                }
+                // Strictly older disjoint page exercises O(K) fast prepend path + index rebuild
+                let s2 = next_older_seq;
+                let s1 = next_older_seq - 1;
+                next_older_seq -= 2;
+                vec![
+                    TimelineEvent {
+                        seq: s1,
+                        epoch: 1,
+                        agent_id: "ag_fuzz".into(),
+                        timestamp: base_ts - chrono::Duration::seconds(step as i64 + 20),
+                        turn_id: Some(format!("t_pre_{step}")),
+                        payload: TimelinePayload::UserPrompt {
+                            text: format!("older-prompt-{step}"),
+                            message_id: format!("pre_mid_{step}"),
+                            badges: Vec::new(),
+                        },
+                    },
+                    TimelineEvent {
+                        seq: s2,
+                        epoch: 1,
+                        agent_id: "ag_fuzz".into(),
+                        timestamp: base_ts - chrono::Duration::seconds(step as i64 + 19),
+                        turn_id: Some(format!("t_pre_{step}")),
+                        payload: TimelinePayload::AssistantMessage {
+                            item_id: format!("pre_msg_{step}"),
+                            text: format!("older-reply-{step}"),
+                            streaming: false,
+                        },
+                    },
+                ]
+            };
+            cached.prepend_older(page.clone());
+            apply_oracle_prepend(&mut oracle, page, fast_path_candidate);
+            assert_parity(step, &cached, &oracle);
+            continue;
+        }
+
+        // Choose seq: 80% monotonic > max_seq, 10% optimistic/local seq == 0, 10% out-of-order <= max_seq
+        let seq = if op < 12 {
+            0
+        } else if op < 22 && next_seq > 10_002 {
+            10_001 + (rng.next_u64() % (next_seq - 10_001))
+        } else {
+            let s = next_seq;
+            next_seq += 1;
+            s
+        };
+
+        let ts = base_ts + chrono::Duration::seconds(step as i64);
+        let kind = rng.range(10);
+        let payload = match kind {
+            0 | 1 => {
+                // Non-legacy AssistantMessage (including `@s` segment-scoped inputs reused across segments/turns)
+                let id_num = rng.range(12);
+                let item_id = if rng.range(3) == 0 {
+                    format!("msg_{id_num}@s{}", rng.range(5))
+                } else {
+                    format!("msg_{id_num}")
+                };
+                TimelinePayload::AssistantMessage {
+                    item_id,
+                    text: format!("chunk-{step}"),
+                    streaming: rng.range(2) == 0,
+                }
+            }
+            2 => {
+                legacy_msg_hits += 1;
+                // Real legacy shared AssistantMessage IDs (and `@s`-scoped variants)
+                TimelinePayload::AssistantMessage {
+                    item_id: legacy_msg_ids[rng.range(legacy_msg_ids.len())].into(),
+                    text: format!("legacy-{step}"),
+                    streaming: rng.range(2) == 0,
+                }
+            }
+            3 => {
+                // Non-legacy AssistantThinking (including `@s` segment-scoped inputs)
+                let id_num = rng.range(8);
+                let item_id = if rng.range(3) == 0 {
+                    format!("think_{id_num}@s{}", rng.range(5))
+                } else {
+                    format!("think_{id_num}")
+                };
+                TimelinePayload::AssistantThinking {
+                    item_id,
+                    text: format!("thought-{step}"),
+                }
+            }
+            4 => {
+                legacy_think_hits += 1;
+                // Real legacy AssistantThinking IDs (and `@s`-scoped variants)
+                TimelinePayload::AssistantThinking {
+                    item_id: legacy_think_ids[rng.range(legacy_think_ids.len())].into(),
+                    text: format!("legacy-think-{step}"),
+                }
+            }
+            5 => {
+                // ToolCall create/update
+                let cid = format!("call_{}", rng.range(6));
+                TimelinePayload::ToolCall {
+                    call_id: cid,
+                    status: if rng.range(2) == 0 {
+                        ToolCallStatus::Running
+                    } else {
+                        ToolCallStatus::Completed
+                    },
+                    detail: ToolCallDetail::Shell {
+                        command: format!("echo {step}"),
+                        cwd: None,
+                        exit_code: Some(0),
+                        output_preview: Some(format!("out-{step}")),
+                    },
+                    background_task: None,
+                }
+            }
+            6 => {
+                // UserPrompt (either optimistic seq==0, commit of pending opt, or dup message_id)
+                let mid = if seq > 0 && !pending_opt_mids.is_empty() && rng.range(2) == 0 {
+                    pending_opt_mids.remove(0)
+                } else {
+                    let m = format!("mid_{}", rng.range(20));
+                    if seq == 0 {
+                        pending_opt_mids.push(m.clone());
+                    }
+                    m
+                };
+                TimelinePayload::UserPrompt {
+                    text: format!("prompt-{mid}"),
+                    message_id: mid,
+                    badges: Vec::new(),
+                }
+            }
+            7 => TimelinePayload::Notice {
+                level: "info".into(),
+                message: format!("notice-{step}"),
+            },
+            8 => TimelinePayload::AgentMessage {
+                message_id: format!("am_{step}"),
+                kind: orbit_protocol::AgentMessageKind::FinishNotification,
+                source_agent_id: Some("ag_peer".into()),
+                source_host_id: Some("h_local".into()),
+                source_title: Some("Peer".into()),
+                event: Some("finished".into()),
+                text: format!("peer-msg-{step}"),
+                permission_context: None,
+                delivery_status: None,
+                delivery_turn_id: None,
+                blocking_turn_id: None,
+                queued_at_ms: None,
+                dispatched_at_ms: None,
+                settled_at_ms: None,
+            },
+            _ => TimelinePayload::AssistantMessage {
+                item_id: String::new(),
+                text: format!("anon-{step}"),
+                streaming: false,
+            },
+        };
+
+        let ev = TimelineEvent {
+            seq,
+            epoch: 1,
+            agent_id: "ag_fuzz".into(),
+            timestamp: ts,
+            turn_id: Some(format!("t_{}", step / 15)),
+            payload,
+        };
+        let idx_cached = cached.coalesce(ev.clone());
+        let idx_oracle = coalesce_or_push_timeline_arc(&mut oracle, ev);
+        assert_eq!(
+            idx_cached, idx_oracle,
+            "returned index mismatch at step {step}"
+        );
+        assert_parity(step, &cached, &oracle);
+    }
+
+    // Guarantee a deterministic disjoint fast-path `prepend_older` followed by monotonic streaming
+    // (even if random steps retained a seq==0 event throughout).
+    cached.retain_local(|_| false);
+    oracle.retain(|e| e.seq > 0);
+    assert_parity(2_501, &cached, &oracle);
+    let fast_page = vec![
+        TimelineEvent {
+            seq: 1,
+            epoch: 1,
+            agent_id: "ag_fuzz".into(),
+            timestamp: base_ts - chrono::Duration::seconds(9_000),
+            turn_id: Some("t_oldest".into()),
+            payload: TimelinePayload::UserPrompt {
+                text: "oldest".into(),
+                message_id: "oldest_mid".into(),
+                badges: Vec::new(),
+            },
+        },
+        TimelineEvent {
+            seq: 2,
+            epoch: 1,
+            agent_id: "ag_fuzz".into(),
+            timestamp: base_ts - chrono::Duration::seconds(8_999),
+            turn_id: Some("t_oldest".into()),
+            payload: TimelinePayload::AssistantMessage {
+                item_id: "oldest_msg".into(),
+                text: "oldest reply".into(),
+                streaming: false,
+            },
+        },
+    ];
+    cached.prepend_older(fast_page.clone());
+    apply_oracle_prepend(&mut oracle, fast_page, true);
+    fast_prepends += 1;
+    assert_parity(2_502, &cached, &oracle);
+
+    // Follow fast-path prepend with monotonic legacy + non-legacy streaming updates.
+    for (offset, item_id) in ["agy_msg_default", "msg_0", "codex_msg@s1"]
+        .into_iter()
+        .enumerate()
+    {
+        let ev = TimelineEvent {
+            seq: next_seq + offset as u64,
+            epoch: 1,
+            agent_id: "ag_fuzz".into(),
+            timestamp: base_ts + chrono::Duration::seconds(3_000 + offset as i64),
+            turn_id: Some("t_post_prepend".into()),
+            payload: TimelinePayload::AssistantMessage {
+                item_id: item_id.into(),
+                text: format!("post-prepend-{offset}"),
+                streaming: offset == 0,
+            },
+        };
+        let idx_cached = cached.coalesce(ev.clone());
+        let idx_oracle = coalesce_or_push_timeline_arc(&mut oracle, ev);
+        assert_eq!(idx_cached, idx_oracle);
+        assert_parity(2_503 + offset, &cached, &oracle);
+    }
+
+    assert!(
+        fast_prepends > 0,
+        "must exercise disjoint fast-path prepend"
+    );
+    assert!(
+        overlap_prepends > 0,
+        "must exercise overlapping rebuild prepend"
+    );
+    assert!(
+        legacy_msg_hits > 0,
+        "must exercise real legacy AssistantMessage IDs"
+    );
+    assert!(
+        legacy_think_hits > 0,
+        "must exercise real legacy AssistantThinking IDs"
+    );
+}
+
+#[test]
+fn host_memory_state_bounds_pure_caches_while_preserving_tombstones_and_active_entries() {
+    use super::state::{HostMemoryState, fail_pending_host_requests};
+
+    let mut host = HostMemoryState::new(SavedHostProfile {
+        host_id: "h_bounds".into(),
+        custom_name: None,
+        hostname: "local".into(),
+        daemon_pubkey_b64: String::new(),
+        direct_endpoints: Vec::new(),
+        custom_direct_endpoint: None,
+        relay_url: None,
+        pairing_secret: String::new(),
+        pairing_secret_updated_at_ms: 0,
+        route_mode: HostRouteMode::Auto,
+        state: HostConnectionState::OnlineDirect,
+        ssh_alias: None,
+        remote_daemon_port: 6868,
+        mesh_participate: false,
+    });
+
+    // Tombstones & anti-ABA identity epochs MUST survive cache bounding untouched.
+    host.evicted_timelines.insert("ag_evicted_keep".into());
+    host.git_cwd_identity_epoch.insert("/repo/epoch".into(), 7);
+    host.applied_workspace_scripts_request_ids
+        .insert(Uuid::new_v4());
+
+    // Overflow pure caches.
+    for i in 0..64usize {
+        let cwd = format!("/repo/cwd_{i:03}");
+        host.git_repos_by_cwd.insert(
+            cwd.clone(),
+            GitReposInspectionView {
+                path: cwd.clone(),
+                is_git_repo: true,
+                git_branch: Some("main".into()),
+                nested_git_repos: Vec::new(),
+            },
+        );
+        host.latest_git_status_by_repo_root.insert(
+            cwd.clone(),
+            (
+                i as u64,
+                GitStatusSnapshot {
+                    cwd: cwd.clone(),
+                    is_git_repo: true,
+                    branch: Some("main".into()),
+                    upstream: None,
+                    ahead: 0,
+                    behind: 0,
+                    files: Vec::new(),
+                    nested_git_repos: Vec::new(),
+                    repo_prefix: None,
+                    repo_root: Some(cwd.clone()),
+                },
+            ),
+        );
+        host.workspace_organize_status.insert(
+            cwd.clone(),
+            orbit_protocol::WorkspaceOrganizeEvent {
+                request_id: None,
+                project_root: cwd.clone(),
+                phase: if i == 0 {
+                    orbit_protocol::WorkspaceOrganizePhase::Running
+                } else if i == 1 {
+                    orbit_protocol::WorkspaceOrganizePhase::Failed
+                } else {
+                    orbit_protocol::WorkspaceOrganizePhase::Completed
+                },
+                message: format!("org-{i}"),
+                created_workspaces: 0,
+                grouped_agents: 0,
+                summarized_agents: 0,
+            },
+        );
+    }
+    for i in 0..160usize {
+        host.session_telemetry.insert(
+            format!("ag_tel_{i:03}"),
+            SessionTelemetrySnapshot::default(),
+        );
+    }
+
+    host.enforce_memory_cache_bounds("ag_tel_000");
+
+    assert!(host.git_repos_by_cwd.len() <= 32);
+    assert!(host.latest_git_status_by_repo_root.len() <= 32);
+    assert!(host.workspace_organize_status.len() <= 32);
+    assert!(
+        host.workspace_organize_status.contains_key("/repo/cwd_000"),
+        "Running organize status must never be evicted"
+    );
+    assert!(
+        host.workspace_organize_status.contains_key("/repo/cwd_001"),
+        "Failed organize status must never be evicted"
+    );
+    assert!(host.session_telemetry.len() <= 128);
+    assert!(host.session_telemetry.contains_key("ag_tel_000"));
+    assert!(
+        host.evicted_timelines.contains("ag_evicted_keep"),
+        "evicted_timelines tombstone must never be dropped"
+    );
+    assert_eq!(
+        host.git_cwd_identity_epoch.get("/repo/epoch"),
+        Some(&7),
+        "git identity epoch barrier must never be reset"
+    );
+
+    fail_pending_host_requests(&mut host, "disconnected");
+    assert!(
+        host.applied_workspace_scripts_request_ids.is_empty(),
+        "disconnect/session replacement must clear applied_workspace_scripts_request_ids"
+    );
 }

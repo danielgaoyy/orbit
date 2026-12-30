@@ -5084,3 +5084,152 @@ fn extract_control_rpc_response_preserves_jsonrpc_error_data_details() {
         Some("control rejected (-32602): Invalid params")
     );
 }
+
+#[test]
+fn stdio_and_pty_broadcast_frames_serialize_identically_to_shim_frame() {
+    use crate::pty::PtyBroadcastFrame;
+    use crate::stdio::StdioBroadcastFrame;
+
+    let stdio_cases = [
+        (
+            StdioBroadcastFrame::StdoutLine {
+                line: Arc::<str>::from("{\"hello\":\"world\"}"),
+                seq: 42,
+            },
+            ShimFrame::StdoutLine {
+                line: "{\"hello\":\"world\"}".into(),
+                seq: Some(42),
+            },
+        ),
+        (
+            StdioBroadcastFrame::StderrLine {
+                line: Arc::<str>::from("warn: line"),
+                seq: 43,
+            },
+            ShimFrame::StderrLine {
+                line: "warn: line".into(),
+                seq: Some(43),
+            },
+        ),
+        (
+            StdioBroadcastFrame::Exited { code: Some(0) },
+            ShimFrame::Exited { code: Some(0) },
+        ),
+        (
+            StdioBroadcastFrame::Exited { code: None },
+            ShimFrame::Exited { code: None },
+        ),
+    ];
+    for (bcast, expected_frame) in stdio_cases {
+        let mut buf = Vec::new();
+        assert!(bcast.write_json_line(&mut buf));
+        let mut expected = serde_json::to_vec(&expected_frame).expect("serialize expected");
+        expected.push(b'\n');
+        assert_eq!(buf, expected);
+    }
+
+    let pty_cases = [
+        (
+            PtyBroadcastFrame::PtyOutput {
+                data_b64: Arc::<str>::from("aGVsbG8="),
+            },
+            ShimFrame::PtyOutput {
+                data_b64: "aGVsbG8=".into(),
+            },
+        ),
+        (
+            PtyBroadcastFrame::Exited { code: Some(130) },
+            ShimFrame::Exited { code: Some(130) },
+        ),
+    ];
+    for (bcast, expected_frame) in pty_cases {
+        let mut buf = Vec::new();
+        assert!(bcast.write_json_line(&mut buf));
+        let mut expected = serde_json::to_vec(&expected_frame).expect("serialize expected");
+        expected.push(b'\n');
+        assert_eq!(buf, expected);
+    }
+}
+
+#[test]
+fn stdio_ring_byte_budget_bounds_memory_while_keeping_latest_contiguous() {
+    let mut out = StdioOutputState::new_with_max_bytes(STDIO_RING_CAPACITY, 1024, 16);
+    let ctrl_resp = Arc::new(Mutex::new(ControlResponseDiskLedger::new(
+        "shinst_byte_cap".into(),
+        None,
+    )));
+
+    // 10 frames of 300 bytes each => at most 3 frames (900 bytes <= 1024) remain in ring: seq 8..=10.
+    for i in 1..=10u64 {
+        let payload = format!("{i:02}:{}", "x".repeat(297));
+        assert_eq!(payload.len(), 300);
+        assert_eq!(out.publish_stdout(payload, &ctrl_resp), i);
+    }
+    assert_eq!(out.ring_len(), 3);
+    assert_eq!(out.ring_bytes(), 900);
+    assert_eq!(
+        out.recover_after(6),
+        RingRecovery::EvictedGap {
+            earliest_buffered_seq: 8
+        }
+    );
+    match out.recover_after(7) {
+        RingRecovery::Recovered { frames, exited } => {
+            assert_eq!(exited, None);
+            let seqs: Vec<u64> = frames.iter().filter_map(ShimFrame::seq).collect();
+            assert_eq!(seqs, vec![8, 9, 10]);
+        }
+        other => panic!("expected Recovered for seq 8..=10, got {other:?}"),
+    }
+
+    // Single frame exceeding max_bytes stays as the single latest frame so the ring never empties...
+    assert_eq!(out.publish_stdout("G".repeat(2048), &ctrl_resp), 11);
+    assert_eq!(out.ring_len(), 1);
+    assert_eq!(out.ring_bytes(), 2048);
+
+    // ...and the very next small frame evicts the oversized frame immediately.
+    assert_eq!(out.publish_stdout("tiny".into(), &ctrl_resp), 12);
+    assert_eq!(out.ring_len(), 1);
+    assert_eq!(out.ring_bytes(), 4);
+    assert_eq!(
+        out.recover_after(10),
+        RingRecovery::EvictedGap {
+            earliest_buffered_seq: 12
+        }
+    );
+}
+
+#[test]
+fn side_probe_cache_bounds_entries_and_evicts_expired() {
+    use crate::sandbox::{SideSandboxProbeStatus, SideSandboxTier};
+    let mut cache = HashMap::new();
+    let t0 = std::time::Instant::now();
+    let status = SideSandboxProbeStatus {
+        backend: "test",
+        tier: SideSandboxTier::KernelReadOnly,
+        kernel_enforced: true,
+    };
+    for i in 0..10usize {
+        crate::sandbox::insert_bounded_side_probe_cache(
+            &mut cache,
+            (i % 2 == 0, Some(PathBuf::from(format!("/tmp/scratch_{i}")))),
+            t0 + Duration::from_secs(i as u64),
+            status,
+            4,
+        );
+    }
+    assert_eq!(cache.len(), 4);
+    assert!(cache.contains_key(&(false, Some(PathBuf::from("/tmp/scratch_9")))));
+    assert!(!cache.contains_key(&(true, Some(PathBuf::from("/tmp/scratch_0")))));
+
+    // After TTL elapses, inserting one fresh key evicts all expired keys.
+    crate::sandbox::insert_bounded_side_probe_cache(
+        &mut cache,
+        (true, Some(PathBuf::from("/tmp/scratch_fresh"))),
+        t0 + Duration::from_secs(120),
+        status,
+        4,
+    );
+    assert_eq!(cache.len(), 1);
+    assert!(cache.contains_key(&(true, Some(PathBuf::from("/tmp/scratch_fresh")))));
+}

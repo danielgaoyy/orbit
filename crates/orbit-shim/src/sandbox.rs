@@ -603,11 +603,36 @@ pub struct SideSandboxProbeStatus {
 }
 
 const SIDE_PROBE_TTL: Duration = Duration::from_secs(60);
+const MAX_SIDE_PROBE_CACHE_ENTRIES: usize = 64;
 
 type SideProbeCacheKey = (bool, Option<PathBuf>);
 static SIDE_PROBE_CACHE: LazyLock<
     Mutex<HashMap<SideProbeCacheKey, (Instant, SideSandboxProbeStatus)>>,
 > = LazyLock::new(Default::default);
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn insert_bounded_side_probe_cache(
+    cache: &mut HashMap<SideProbeCacheKey, (Instant, SideSandboxProbeStatus)>,
+    key: SideProbeCacheKey,
+    now: Instant,
+    status: SideSandboxProbeStatus,
+    max_entries: usize,
+) {
+    cache.retain(|_, (ts, _)| now.saturating_duration_since(*ts) < SIDE_PROBE_TTL);
+    if !cache.contains_key(&key) {
+        while cache.len() >= max_entries.max(1) {
+            let Some(oldest_key) = cache
+                .iter()
+                .min_by_key(|(_, (ts, _))| *ts)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            cache.remove(&oldest_key);
+        }
+    }
+    cache.insert(key, (now, status));
+}
 
 /// Probe `/btw` OS sandbox support using the exact launch flags (`--unshare-pid`, optional
 /// `--overlay`, optional `--unshare-net` on Linux; deny-default Seatbelt on macOS).
@@ -628,7 +653,13 @@ pub fn probe_side_sandbox_support(
 
     let status = probe_side_sandbox_support_uncached(needs_unshare_net, scratch_base);
     if let Ok(mut guard) = SIDE_PROBE_CACHE.lock() {
-        guard.insert(key, (Instant::now(), status));
+        insert_bounded_side_probe_cache(
+            &mut guard,
+            key,
+            Instant::now(),
+            status,
+            MAX_SIDE_PROBE_CACHE_ENTRIES,
+        );
     }
     status
 }

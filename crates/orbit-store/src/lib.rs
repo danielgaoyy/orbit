@@ -531,45 +531,82 @@ impl OrbitStore {
     ///   reclaims up to `max_free_pages` free B-tree pages when `auto_vacuum = INCREMENTAL` is
     ///   active, and releases unused SQLite heap page-cache memory across write + read connections.
     pub fn run_idle_maintenance(&self, max_free_pages: u32) {
-        {
-            let Ok(conn) = self.write_conn() else {
+        // Fast read-only loose-index-scan pre-check BEFORE taking the write lock:
+        // O(distinct parent_agent_id * log N) via `idx_psub_events` / PK instead of scanning
+        // every row under `write_conn()`. Scope ends before `write_conn()` so in-memory stores
+        // (whose `read_conn()` shares the write mutex) never self-deadlock.
+        let has_orphan_psubs: bool = {
+            let Ok(rconn) = self.read_conn() else {
                 return;
             };
-            let has_orphan_psubs: bool = conn
+            rconn
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM agents LIMIT 1)
                         AND (
                             EXISTS(
-                                SELECT 1 FROM provider_subagent_events e
-                                WHERE NOT EXISTS (
-                                    SELECT 1 FROM agents a WHERE a.agent_id = e.parent_agent_id
+                                WITH RECURSIVE parents(pid) AS (
+                                    SELECT MIN(parent_agent_id) FROM provider_subagent_events
+                                    UNION ALL
+                                    SELECT (
+                                        SELECT MIN(parent_agent_id)
+                                        FROM provider_subagent_events
+                                        WHERE parent_agent_id > parents.pid
+                                    )
+                                    FROM parents
+                                    WHERE parents.pid IS NOT NULL
                                 )
+                                SELECT 1 FROM parents
+                                WHERE pid IS NOT NULL
+                                  AND NOT EXISTS (
+                                      SELECT 1 FROM agents a WHERE a.agent_id = parents.pid
+                                  )
                                 LIMIT 1
                             )
                             OR EXISTS(
-                                SELECT 1 FROM provider_subagents p
-                                WHERE NOT EXISTS (
-                                    SELECT 1 FROM agents a WHERE a.agent_id = p.parent_agent_id
+                                WITH RECURSIVE parents(pid) AS (
+                                    SELECT MIN(parent_agent_id) FROM provider_subagents
+                                    UNION ALL
+                                    SELECT (
+                                        SELECT MIN(parent_agent_id)
+                                        FROM provider_subagents
+                                        WHERE parent_agent_id > parents.pid
+                                    )
+                                    FROM parents
+                                    WHERE parents.pid IS NOT NULL
                                 )
+                                SELECT 1 FROM parents
+                                WHERE pid IS NOT NULL
+                                  AND NOT EXISTS (
+                                      SELECT 1 FROM agents a WHERE a.agent_id = parents.pid
+                                  )
                                 LIMIT 1
                             )
                         )",
                     [],
                     |r| r.get(0),
                 )
-                .unwrap_or(false);
+                .unwrap_or(false)
+        };
+        {
+            let Ok(conn) = self.write_conn() else {
+                return;
+            };
             if has_orphan_psubs {
+                // Re-verify `EXISTS(agents)` and `NOT EXISTS(parent)` atomically under the write lock
+                // so concurrent inserts between pre-check and write never lose live data.
                 let _ = conn.execute_batch(
                     "DELETE FROM provider_subagent_events
-                     WHERE NOT EXISTS (
-                         SELECT 1 FROM agents a
-                         WHERE a.agent_id = provider_subagent_events.parent_agent_id
-                     );
+                     WHERE EXISTS (SELECT 1 FROM agents LIMIT 1)
+                       AND NOT EXISTS (
+                           SELECT 1 FROM agents a
+                           WHERE a.agent_id = provider_subagent_events.parent_agent_id
+                       );
                      DELETE FROM provider_subagents
-                     WHERE NOT EXISTS (
-                         SELECT 1 FROM agents a
-                         WHERE a.agent_id = provider_subagents.parent_agent_id
-                     );",
+                     WHERE EXISTS (SELECT 1 FROM agents LIMIT 1)
+                       AND NOT EXISTS (
+                           SELECT 1 FROM agents a
+                           WHERE a.agent_id = provider_subagents.parent_agent_id
+                       );",
                 );
             }
             for fts_table in ["timeline_events_fts", "client_timeline_fts"] {

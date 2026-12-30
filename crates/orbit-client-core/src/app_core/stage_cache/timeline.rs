@@ -184,7 +184,7 @@ impl OrbitAppCore {
             );
             let timeline = host_state.timelines.get(agent_id);
             let events = timeline
-                .map(|timeline| timeline.events.clone())
+                .map(CachedTimeline::events_vec_clone)
                 .unwrap_or_default();
             let actual_max_seq = timeline.map_or(0, |timeline| timeline.max_seq);
             let has_rewound_flag = host_state.rewound_agents.contains(agent_id);

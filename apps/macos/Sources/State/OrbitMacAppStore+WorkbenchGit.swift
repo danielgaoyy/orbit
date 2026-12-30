@@ -162,9 +162,8 @@ extension OrbitMacAppStore {
         let (stashesResult, conflictsResult, rebaseStatus) = await (stashesTask, conflictsTask, rebaseTask)
         guard session != nil, sessionGeneration == startGen else { return }
 
-        if case let .success(stashes) = stashesResult,
-           workbench.gitStashesByWorkspaceKey[wsKey] != stashes {
-            workbench.gitStashesByWorkspaceKey[wsKey] = stashes
+        if case let .success(stashes) = stashesResult {
+            workbench.setGitStashes(stashes, forWorkspaceKey: wsKey)
         }
         if case let .success(conflicts) = conflictsResult,
            workbench.gitConflictsByWorkspaceKey[wsKey] != conflicts {
@@ -332,7 +331,7 @@ extension OrbitMacAppStore {
                 )
             }
             if session != nil, sessionGeneration == startGen {
-                workbench.gitBranchesByWorkspaceKey[wsKey] = mapped
+                workbench.setGitBranches(mapped, forWorkspaceKey: wsKey)
             }
             return mapped
         } catch {

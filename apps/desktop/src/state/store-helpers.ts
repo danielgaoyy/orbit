@@ -67,9 +67,13 @@ export const PENDING_DRAFT_CREATE_TTL_MS = 30_000;
 export const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 export const MAX_FILE_CACHE_ENTRIES = 20;
 export const MAX_FILE_CACHE_BYTES = 64 * 1024 * 1024;
+export const MAX_FILE_LOAD_SEQ_ENTRIES = 512;
 export const MAX_GIT_REVIEW_CACHE_ENTRIES = 24;
+export const MAX_GIT_REPOS_CACHE_ENTRIES = 32;
 export const MAX_WORKSPACE_FILES_CACHE_ENTRIES = 24;
 export const MAX_SESSION_TELEMETRY_ENTRIES = 96;
+export const MAX_SIDE_QUESTION_SCOPES = 48;
+export const MAX_SESSION_CREATED_PR_SCOPES = 64;
 
 /**
  * Bound a string-keyed dictionary to at most `maxEntries` entries in insertion order
@@ -105,6 +109,350 @@ export function capRecordEntries<T>(
     out[touchedKey] = rec[touchedKey];
   }
   return out;
+}
+
+export function capGitReposCache<T>(
+  cache: Record<string, T>,
+  scope: {
+    selectedHostId: string | null;
+    selectedWorkspaceCwd: string | null;
+    sidePanelTabs: readonly SidePanelTab[];
+  },
+  touchedKey?: string | null,
+  extraPinnedKeys?: ReadonlySet<string>,
+): Record<string, T> {
+  const pinned = new Set<string>(extraPinnedKeys);
+  if (touchedKey) {
+    pinned.add(touchedKey);
+  }
+  if (scope.selectedHostId && scope.selectedWorkspaceCwd) {
+    pinned.add(`${scope.selectedHostId}::${scope.selectedWorkspaceCwd}`);
+  }
+  for (const tab of scope.sidePanelTabs) {
+    const tabHost = tab.hostId ?? scope.selectedHostId;
+    const tabCwd = tab.cwd ?? scope.selectedWorkspaceCwd;
+    if (tabHost && tabCwd) {
+      pinned.add(`${tabHost}::${tabCwd}`);
+    }
+  }
+  return capRecordEntries(cache, MAX_GIT_REPOS_CACHE_ENTRIES, touchedKey, pinned);
+}
+
+export interface TimelineStreamCoalescerEntry {
+  lastDispatchedAt: number;
+  timerId: ReturnType<typeof setTimeout> | null;
+  gcTimerId: ReturnType<typeof setTimeout> | null;
+}
+
+export interface TimelineStreamCoalescerController {
+  schedule(key: string, dispatch: () => void): void;
+  cancel(key: string): void;
+  clear(): void;
+  size(): number;
+  has(key: string): boolean;
+}
+
+export function createTimelineStreamCoalescer(opts: {
+  coalesceMs: number;
+  gcMs: number;
+  now?: () => number;
+  setTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  clearTimer?: (id: ReturnType<typeof setTimeout>) => void;
+  isDisposed?: () => boolean;
+}): TimelineStreamCoalescerController {
+  const entries = new Map<string, TimelineStreamCoalescerEntry>();
+  const getNow =
+    opts.now ?? (() => (typeof performance !== "undefined" ? performance.now() : Date.now()));
+  const setTimer = opts.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
+  const clearTimer = opts.clearTimer ?? ((id) => clearTimeout(id));
+  const isDisposed = opts.isDisposed ?? (() => false);
+
+  const scheduleGc = (key: string, entry: TimelineStreamCoalescerEntry): void => {
+    if (entry.gcTimerId !== null) {
+      clearTimer(entry.gcTimerId);
+    }
+    entry.gcTimerId = setTimer(() => {
+      entry.gcTimerId = null;
+      if (entries.get(key) !== entry) return;
+      if (entry.timerId !== null) return;
+      if (getNow() - entry.lastDispatchedAt >= opts.coalesceMs) {
+        entries.delete(key);
+      }
+    }, opts.gcMs);
+  };
+
+  return {
+    schedule(key: string, dispatch: () => void): void {
+      const now = getNow();
+      let entry = entries.get(key);
+      if (!entry) {
+        entry = { lastDispatchedAt: 0, timerId: null, gcTimerId: null };
+        entries.set(key, entry);
+      }
+      const elapsed = now - entry.lastDispatchedAt;
+      if (entry.timerId === null && elapsed >= opts.coalesceMs) {
+        entry.lastDispatchedAt = now;
+        scheduleGc(key, entry);
+        dispatch();
+        return;
+      }
+      if (entry.timerId !== null) return;
+      const capturedEntry = entry;
+      const delay = Math.max(1, Math.ceil(opts.coalesceMs - elapsed));
+      capturedEntry.timerId = setTimer(() => {
+        if (entries.get(key) !== capturedEntry) return;
+        capturedEntry.timerId = null;
+        capturedEntry.lastDispatchedAt = getNow();
+        scheduleGc(key, capturedEntry);
+        if (isDisposed()) return;
+        dispatch();
+      }, delay);
+    },
+    cancel(key: string): void {
+      const entry = entries.get(key);
+      if (!entry) return;
+      if (entry.timerId !== null) clearTimer(entry.timerId);
+      if (entry.gcTimerId !== null) clearTimer(entry.gcTimerId);
+      entry.timerId = null;
+      entry.gcTimerId = null;
+      entries.delete(key);
+    },
+    clear(): void {
+      for (const entry of entries.values()) {
+        if (entry.timerId !== null) clearTimer(entry.timerId);
+        if (entry.gcTimerId !== null) clearTimer(entry.gcTimerId);
+      }
+      entries.clear();
+    },
+    size(): number {
+      return entries.size;
+    },
+    has(key: string): boolean {
+      return entries.has(key);
+    },
+  };
+}
+
+export interface FileLoadSeqTracker {
+  readonly seqByKey: Map<string, number>;
+  markActive(key: string): void;
+  unmarkActive(key: string): void;
+  bump(key: string): number;
+  get(key: string): number | undefined;
+  clear(): void;
+}
+
+export function createFileLoadSeqTracker(opts: {
+  maxEntries?: number;
+  isKeyCached: (key: string) => boolean;
+}): FileLoadSeqTracker {
+  const maxEntries = opts.maxEntries ?? MAX_FILE_LOAD_SEQ_ENTRIES;
+  const seqByKey = new Map<string, number>();
+  const activeRefCounts = new Map<string, number>();
+  let globalSeq = 0;
+
+  return {
+    seqByKey,
+    markActive(key: string): void {
+      activeRefCounts.set(key, (activeRefCounts.get(key) ?? 0) + 1);
+    },
+    unmarkActive(key: string): void {
+      const next = (activeRefCounts.get(key) ?? 0) - 1;
+      if (next <= 0) {
+        activeRefCounts.delete(key);
+      } else {
+        activeRefCounts.set(key, next);
+      }
+    },
+    bump(key: string): number {
+      globalSeq += 1;
+      const next = globalSeq;
+      seqByKey.delete(key);
+      seqByKey.set(key, next);
+      if (seqByKey.size > maxEntries) {
+        for (const existingKey of seqByKey.keys()) {
+          if (seqByKey.size <= maxEntries) break;
+          if (
+            existingKey === key ||
+            activeRefCounts.has(existingKey) ||
+            opts.isKeyCached(existingKey)
+          ) {
+            continue;
+          }
+          seqByKey.delete(existingKey);
+        }
+      }
+      return next;
+    },
+    get(key: string): number | undefined {
+      return seqByKey.get(key);
+    },
+    clear(): void {
+      seqByKey.clear();
+      activeRefCounts.clear();
+    },
+  };
+}
+
+export interface AutoGitRefreshGateRecord {
+  timerId: ReturnType<typeof setTimeout> | null;
+  timerDueAt: number;
+  trailingTimerId: ReturnType<typeof setTimeout> | null;
+  inFlight: boolean;
+  queued: boolean;
+  lastStartedAt: number;
+  lastFocusTriggerAt: number;
+  cwd: string;
+}
+
+export interface AutoGitRefreshGateController {
+  readonly gates: Map<string, AutoGitRefreshGateRecord>;
+  schedule(
+    gateKey: string,
+    cwd: string,
+    opts: {
+      delayMs: number;
+      minIntervalMs: number;
+      reason: "stream" | "settled" | "focus";
+      run: (targetCwd: string) => Promise<void>;
+    },
+  ): void;
+  pruneIdle(now?: number, keepKey?: string): void;
+  clear(): void;
+}
+
+export function createAutoGitRefreshGateController(opts: {
+  idleGcMs: number;
+  maxEntries: number;
+  now?: () => number;
+  setTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  clearTimer?: (id: ReturnType<typeof setTimeout>) => void;
+  isDisposed?: () => boolean;
+  isHidden?: () => boolean;
+  isRefreshableCwd?: (cwd: string) => boolean;
+}): AutoGitRefreshGateController {
+  const gates = new Map<string, AutoGitRefreshGateRecord>();
+  const getNow = opts.now ?? (() => Date.now());
+  const setTimer = opts.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
+  const clearTimer = opts.clearTimer ?? ((id) => clearTimeout(id));
+  const isDisposed = opts.isDisposed ?? (() => false);
+  const isHidden = opts.isHidden ?? (() => false);
+  const isRefreshableCwd = opts.isRefreshableCwd ?? (() => true);
+
+  const pruneIdle = (now = getNow(), keepKey?: string): void => {
+    if (gates.size <= opts.maxEntries) return;
+    for (const [k, gate] of gates.entries()) {
+      if (gates.size <= opts.maxEntries) break;
+      if (k === keepKey) continue;
+      if (
+        !gate.inFlight &&
+        !gate.queued &&
+        gate.timerId === null &&
+        gate.trailingTimerId === null &&
+        now - gate.lastStartedAt >= opts.idleGcMs &&
+        now - gate.lastFocusTriggerAt >= opts.idleGcMs
+      ) {
+        gates.delete(k);
+      }
+    }
+  };
+
+  const runGate = (gateKey: string, run: (targetCwd: string) => Promise<void>): void => {
+    const gate = gates.get(gateKey);
+    if (!gate || isDisposed()) return;
+    if (gate.timerId !== null) {
+      clearTimer(gate.timerId);
+      gate.timerId = null;
+      gate.timerDueAt = 0;
+    }
+    if (isHidden()) return;
+    if (gate.inFlight) {
+      gate.queued = true;
+      return;
+    }
+    const targetCwd = gate.cwd;
+    if (!isRefreshableCwd(targetCwd)) return;
+    gate.inFlight = true;
+    gate.queued = false;
+    gate.lastStartedAt = getNow();
+    const capturedGate = gate;
+    void run(targetCwd)
+      .catch(() => undefined)
+      .finally(() => {
+        capturedGate.inFlight = false;
+        if (gates.get(gateKey) !== capturedGate) return;
+        if (capturedGate.queued && !isDisposed()) {
+          capturedGate.queued = false;
+          runGate(gateKey, run);
+        } else {
+          pruneIdle(getNow(), gateKey);
+        }
+      });
+  };
+
+  return {
+    gates,
+    pruneIdle,
+    schedule(gateKey, cwd, params): void {
+      let gate = gates.get(gateKey);
+      if (!gate) {
+        gate = {
+          timerId: null,
+          timerDueAt: 0,
+          trailingTimerId: null,
+          inFlight: false,
+          queued: false,
+          lastStartedAt: 0,
+          lastFocusTriggerAt: 0,
+          cwd,
+        };
+        gates.set(gateKey, gate);
+      } else {
+        gate.cwd = cwd;
+      }
+
+      const now = getNow();
+      pruneIdle(now, gateKey);
+
+      if (params.reason === "focus") {
+        if (now - gate.lastFocusTriggerAt < 3000) return;
+        gate.lastFocusTriggerAt = now;
+      }
+
+      const cooldownRemaining =
+        params.minIntervalMs > 0 && gate.lastStartedAt > 0
+          ? Math.max(0, params.minIntervalMs - (now - gate.lastStartedAt))
+          : 0;
+      const effectiveDelay = Math.max(params.delayMs, cooldownRemaining);
+      const targetDueAt = now + effectiveDelay;
+
+      if (gate.timerId !== null) {
+        if (targetDueAt < gate.timerDueAt) {
+          clearTimer(gate.timerId);
+          gate.timerId = null;
+          gate.timerDueAt = 0;
+        } else {
+          return;
+        }
+      }
+
+      const capturedGate = gate;
+      gate.timerDueAt = targetDueAt;
+      gate.timerId = setTimer(() => {
+        if (gates.get(gateKey) !== capturedGate) return;
+        capturedGate.timerId = null;
+        capturedGate.timerDueAt = 0;
+        runGate(gateKey, params.run);
+      }, effectiveDelay);
+    },
+    clear(): void {
+      for (const gate of gates.values()) {
+        if (gate.timerId !== null) clearTimer(gate.timerId);
+        if (gate.trailingTimerId !== null) clearTimer(gate.trailingTimerId);
+      }
+      gates.clear();
+    },
+  };
 }
 
 /**

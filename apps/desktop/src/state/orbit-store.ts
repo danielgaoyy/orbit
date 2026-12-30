@@ -50,6 +50,7 @@ import {
   savePersistedSidePanelSnapshots,
 } from "./side-panel-scope";
 import {
+  MAX_FILE_LOAD_SEQ_ENTRIES,
   MAX_NOTIFIED_TERMINAL_GOALS,
   PREFS_STORAGE_KEY,
   SEEN_REPORT_DEBOUNCE_MS,
@@ -57,6 +58,9 @@ import {
   buildPersistedPrefsPayload,
   collectChangedRecordKeys,
   composerScopeKey,
+  createAutoGitRefreshGateController,
+  createFileLoadSeqTracker,
+  createTimelineStreamCoalescer,
   createDefaultInitialState,
   createTimelineSignalBus,
   detectSystemTheme,
@@ -86,7 +90,6 @@ import {
   topicsToMask,
 } from "./store-topics";
 import type {
-  AutoGitRefreshGate,
   ComposerFocusOptions,
   OrbitStoreHmrData,
   OrbitUiState,
@@ -243,12 +246,18 @@ const composerFocusListeners = new Set<(opts?: ComposerFocusOptions) => void>();
 const autoUpgradeAttempted = new Map<string, string>();
 const stagePullGates = new Map<string, StagePullGate>();
 const TIMELINE_STREAM_COALESCE_MS = 32;
-const timelineStreamCoalescers = new Map<
-  string,
-  { lastDispatchedAt: number; timerId: ReturnType<typeof setTimeout> | null }
->();
+const TIMELINE_STREAM_COALESCE_GC_MS = 128;
+const timelineStreamCoalescer = createTimelineStreamCoalescer({
+  coalesceMs: TIMELINE_STREAM_COALESCE_MS,
+  gcMs: TIMELINE_STREAM_COALESCE_GC_MS,
+  isDisposed: () => disposed,
+});
 const TELEMETRY_CACHE_SYNC_MS = 300;
 const telemetrySyncTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+function cancelTimelineStreamCoalescer(key: string): void {
+  timelineStreamCoalescer.cancel(key);
+}
 
 function scheduleCachedTelemetrySync(hostId: string, agentId: string): void {
   const key = `${hostId}::${agentId}`;
@@ -271,30 +280,9 @@ function scheduleCoalescedTimelinePull(hostId: string, agentId: string): void {
     void orbitActions.pullStageDelta(hostId, agentId);
     return;
   }
-  const key = `${hostId}::${agentId}`;
-  const now = typeof performance !== "undefined" ? performance.now() : Date.now();
-  let state = timelineStreamCoalescers.get(key);
-  if (!state) {
-    state = { lastDispatchedAt: 0, timerId: null };
-    timelineStreamCoalescers.set(key, state);
-  }
-  const elapsed = now - state.lastDispatchedAt;
-  if (state.timerId === null && elapsed >= TIMELINE_STREAM_COALESCE_MS) {
-    state.lastDispatchedAt = now;
+  timelineStreamCoalescer.schedule(`${hostId}::${agentId}`, () => {
     void orbitActions.pullStageDelta(hostId, agentId);
-    return;
-  }
-  if (state.timerId !== null) return;
-  const delay = Math.max(1, Math.ceil(TIMELINE_STREAM_COALESCE_MS - elapsed));
-  state.timerId = setTimeout(() => {
-    const cur = timelineStreamCoalescers.get(key);
-    if (cur) {
-      cur.timerId = null;
-      cur.lastDispatchedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
-    }
-    if (disposed) return;
-    void orbitActions.pullStageDelta(hostId, agentId);
-  }, delay);
+  });
 }
 const hostSyncGates = new Map<string, SimpleSyncGate>();
 const fleetSyncGate: SimpleSyncGate = { inFlight: false, queued: false, rafId: null };
@@ -304,14 +292,26 @@ const pendingSeenTimers = new Map<
   string,
   { hostId: string; agentId: string; seq: number; timerId: number }
 >();
-const autoGitRefreshGates = new Map<string, AutoGitRefreshGate>();
+const AUTO_GIT_REFRESH_GATE_IDLE_GC_MS = 30_000;
+const MAX_AUTO_GIT_REFRESH_GATES = 32;
+const autoGitRefreshController = createAutoGitRefreshGateController({
+  idleGcMs: AUTO_GIT_REFRESH_GATE_IDLE_GC_MS,
+  maxEntries: MAX_AUTO_GIT_REFRESH_GATES,
+  isDisposed: () => disposed,
+  isHidden: () => typeof document !== "undefined" && document.visibilityState === "hidden",
+  isRefreshableCwd: isAutoRefreshableCwd,
+});
 const terminalChannels = hmrData?.terminalChannels ?? new Map<string, TerminalStreamChannel>();
 const detachedTerminalIds = new Set<string>();
 const timelineSignals = createTimelineSignalBus();
 export { pushBoundedTerminalChunk };
 const notifiedApprovalAgents = new Set<string>();
 const notifiedTerminalGoals = new Set<string>();
-const fileLoadSeqByKey = new Map<string, number>();
+const fileLoadSeqTracker = createFileLoadSeqTracker({
+  maxEntries: MAX_FILE_LOAD_SEQ_ENTRIES,
+  isKeyCached: (key) => Object.prototype.hasOwnProperty.call(kernel.getState().fileViewCache, key),
+});
+const fileLoadSeqByKey = fileLoadSeqTracker.seqByKey;
 
 let stageAccessOrder: string[] = [];
 let gitChangedDebounceTimer: number | null = null;
@@ -491,10 +491,16 @@ function setState(updater: (prev: OrbitUiState) => OrbitUiState, persist = false
   }
 }
 
+function markFileLoadActive(cKey: string): void {
+  fileLoadSeqTracker.markActive(cKey);
+}
+
+function unmarkFileLoadActive(cKey: string): void {
+  fileLoadSeqTracker.unmarkActive(cKey);
+}
+
 function bumpFileLoadSeq(cKey: string): number {
-  const next = (fileLoadSeqByKey.get(cKey) ?? 0) + 1;
-  fileLoadSeqByKey.set(cKey, next);
-  return next;
+  return fileLoadSeqTracker.bump(cKey);
 }
 
 function applyStageCacheUpdate(
@@ -530,40 +536,9 @@ function applyStageCacheUpdate(
     if (gate && !gate.inFlight) {
       stagePullGates.delete(evictedKey);
     }
+    cancelTimelineStreamCoalescer(evictedKey);
   }
   return stages;
-}
-
-function runAutoRefreshGit(hostId: string, gateKey: string): void {
-  const gate = autoGitRefreshGates.get(gateKey);
-  if (!gate || disposed) return;
-  if (gate.timerId !== null && typeof window !== "undefined") {
-    window.clearTimeout(gate.timerId);
-    gate.timerId = null;
-    gate.timerDueAt = 0;
-  }
-  if (typeof document !== "undefined" && document.visibilityState === "hidden") {
-    return;
-  }
-  if (gate.inFlight) {
-    gate.queued = true;
-    return;
-  }
-  const targetCwd = gate.cwd;
-  if (!isAutoRefreshableCwd(targetCwd)) return;
-  gate.inFlight = true;
-  gate.queued = false;
-  gate.lastStartedAt = Date.now();
-  void orbitActions
-    .refreshGit(hostId, targetCwd, null, kernel.getState().diffStaged)
-    .catch(() => undefined)
-    .finally(() => {
-      gate.inFlight = false;
-      if (gate.queued && !disposed) {
-        gate.queued = false;
-        runAutoRefreshGit(hostId, gateKey);
-      }
-    });
 }
 
 const HOST_CHANGED_STREAMING_THROTTLE_MS = 350;
@@ -607,56 +582,12 @@ function scheduleAutoRefreshGit(
   const normCwd = normalizeCwdForCompare(cwd);
   if (!normCwd) return;
   const gateKey = `${hostId}::${normCwd}`;
-  let gate = autoGitRefreshGates.get(gateKey);
-  if (!gate) {
-    gate = {
-      timerId: null,
-      timerDueAt: 0,
-      trailingTimerId: null,
-      inFlight: false,
-      queued: false,
-      lastStartedAt: 0,
-      lastFocusTriggerAt: 0,
-      cwd,
-    };
-    autoGitRefreshGates.set(gateKey, gate);
-  } else {
-    gate.cwd = cwd;
-  }
-
-  const now = Date.now();
-  const reason = opts?.reason ?? "settled";
-
-  if (reason === "focus") {
-    if (now - gate.lastFocusTriggerAt < 3000) return;
-    gate.lastFocusTriggerAt = now;
-  }
-
-  const baseDelay = opts?.delayMs ?? 800;
-  const minInterval = opts?.minIntervalMs ?? 0;
-  const cooldownRemaining =
-    minInterval > 0 && gate.lastStartedAt > 0
-      ? Math.max(0, minInterval - (now - gate.lastStartedAt))
-      : 0;
-  const effectiveDelay = Math.max(baseDelay, cooldownRemaining);
-  const targetDueAt = now + effectiveDelay;
-
-  if (gate.timerId !== null) {
-    if (targetDueAt < gate.timerDueAt) {
-      window.clearTimeout(gate.timerId);
-      gate.timerId = null;
-      gate.timerDueAt = 0;
-    } else {
-      return;
-    }
-  }
-
-  gate.timerDueAt = targetDueAt;
-  gate.timerId = window.setTimeout(() => {
-    gate!.timerId = null;
-    gate!.timerDueAt = 0;
-    runAutoRefreshGit(hostId, gateKey);
-  }, effectiveDelay);
+  autoGitRefreshController.schedule(gateKey, cwd, {
+    delayMs: opts?.delayMs ?? 800,
+    minIntervalMs: opts?.minIntervalMs ?? 0,
+    reason: opts?.reason ?? "settled",
+    run: (targetCwd) => orbitActions.refreshGit(hostId, targetCwd, null, kernel.getState().diffStaged),
+  });
 }
 
 function flushPendingSeenMarks(onlyKey?: string): void {
@@ -1116,6 +1047,8 @@ const storeContext: OrbitStoreContext = {
   trackNotifiedTerminalGoal,
   fileLoadSeqByKey,
   bumpFileLoadSeq,
+  markFileLoadActive,
+  unmarkFileLoadActive,
   waitForTimelineSignal: timelineSignals.wait,
 };
 
@@ -1272,13 +1205,7 @@ if (viteHot) {
       window.clearTimeout(gitChangedDebounceTimer);
       gitChangedDebounceTimer = null;
     }
-    for (const gate of autoGitRefreshGates.values()) {
-      if (typeof window !== "undefined") {
-        if (gate.timerId !== null) window.clearTimeout(gate.timerId);
-        if (gate.trailingTimerId !== null) window.clearTimeout(gate.trailingTimerId);
-      }
-    }
-    autoGitRefreshGates.clear();
+    autoGitRefreshController.clear();
     for (const entry of hostChangedThrottles.values()) {
       if (entry.timerId !== null && typeof window !== "undefined") {
         window.clearTimeout(entry.timerId);
@@ -1293,6 +1220,8 @@ if (viteHot) {
     pendingSeenTimers.clear();
     for (const timer of telemetrySyncTimers.values()) clearTimeout(timer);
     telemetrySyncTimers.clear();
+    timelineStreamCoalescer.clear();
+    fileLoadSeqTracker.clear();
 
     const cancelGate = (gate: SimpleSyncGate) => {
       if (gate.rafId !== null && typeof window !== "undefined") {

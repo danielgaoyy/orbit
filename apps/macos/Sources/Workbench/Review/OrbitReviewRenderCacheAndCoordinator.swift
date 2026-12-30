@@ -837,7 +837,7 @@ enum OrbitScopedGitCoordinator {
             if history.count > 25 {
                 history.removeFirst(history.count - 25)
             }
-            store.workbench.commitHistoryByWorkspaceKey[wsKey] = history
+            store.workbench.setCommitHistory(history, forWorkspaceKey: wsKey)
 
             if pushAfter {
                 _ = try await OrbitCoreExecutor.shared.runThrowing(lane: .userInitiated) {
@@ -909,7 +909,7 @@ enum OrbitScopedGitCoordinator {
                     worktreePath: $0.checked_out_worktree_path
                 )
             }
-            store.workbench.gitBranchesByWorkspaceKey[wsKey] = mapped
+            store.workbench.setGitBranches(mapped, forWorkspaceKey: wsKey)
             return mapped
         } catch {
             store.lastActionError = error.localizedDescription
@@ -1040,7 +1040,7 @@ enum OrbitScopedGitCoordinator {
             }
         }()
         let (stashes, conflicts, rebase) = await (stashesTask, conflictsTask, rebaseTask)
-        store.workbench.gitStashesByWorkspaceKey[wsKey] = stashes
+        store.workbench.setGitStashes(stashes, forWorkspaceKey: wsKey)
         store.workbench.gitConflictsByWorkspaceKey[wsKey] = conflicts
         if let rebase {
             store.workbench.gitRebaseStatusByWorkspaceKey[wsKey] = rebase

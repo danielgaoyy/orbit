@@ -13,7 +13,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 
 use sha2::{Digest, Sha256};
 use tokio::process::Command;
@@ -96,8 +96,9 @@ pub struct WorktreePoolStats {
 pub struct WorktreePool {
     orbit_home: PathBuf,
     config: WorktreePoolConfig,
-    /// Per-repo async serialization lock keyed by `repo_hash`.
-    repo_locks: RwLock<HashMap<String, Arc<AsyncMutex<()>>>>,
+    /// Per-repo async serialization lock keyed by `repo_hash` (weak registry so active locks
+    /// never split while idle repos are automatically reclaimed).
+    repo_locks: RwLock<HashMap<String, Weak<AsyncMutex<()>>>>,
     /// Deduplicates concurrent background replenishment spawns per `repo_hash`.
     replenishing: RwLock<HashSet<String>>,
     /// Monotonic sequence counter for fencing stale background replenish tasks across cleanups.
@@ -170,15 +171,25 @@ impl WorktreePool {
     }
 
     async fn lock_for_repo(&self, repo_hash: &str) -> Arc<AsyncMutex<()>> {
-        if let Some(existing) = self.repo_locks.read().await.get(repo_hash) {
-            return Arc::clone(existing);
+        if let Some(existing) = self
+            .repo_locks
+            .read()
+            .await
+            .get(repo_hash)
+            .and_then(Weak::upgrade)
+        {
+            return existing;
         }
         let mut guard = self.repo_locks.write().await;
-        Arc::clone(
-            guard
-                .entry(repo_hash.to_string())
-                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
-        )
+        if let Some(existing) = guard.get(repo_hash).and_then(Weak::upgrade) {
+            return existing;
+        }
+        if guard.len() >= 32 {
+            guard.retain(|_, weak| weak.strong_count() > 0);
+        }
+        let mutex = Arc::new(AsyncMutex::new(()));
+        guard.insert(repo_hash.to_string(), Arc::downgrade(&mutex));
+        mutex
     }
 
     /// Resolve a deterministic `(repo_hash, pool_dir)` key for `source_cwd` using its canonical
@@ -1142,6 +1153,33 @@ mod tests {
         // A fresh prewarm started after cleanup succeeds normally.
         assert_eq!(pool.prewarm_repo(&repo).await.expect("fresh prewarm"), 2);
         let _ = pool.shutdown_cleanup().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn repo_locks_weak_registry_shares_active_lock_and_reclaims_idle_entries() {
+        let root = temp_root("weak_locks");
+        let pool = WorktreePool::new(root.join("home"), WorktreePoolConfig::default());
+
+        let a1 = pool.lock_for_repo("repo_same").await;
+        let a2 = pool.lock_for_repo("repo_same").await;
+        assert!(
+            Arc::ptr_eq(&a1, &a2),
+            "concurrent callers for the same repo must share the exact same Mutex instance"
+        );
+        drop(a1);
+        drop(a2);
+
+        // Allocate > 32 ephemeral locks and drop each immediately; dead Weak entries must prune.
+        for i in 0..64 {
+            let _lk = pool.lock_for_repo(&format!("ephemeral_repo_{i}")).await;
+        }
+        let _trigger = pool.lock_for_repo("trigger_prune").await;
+        let remaining = pool.repo_locks.read().await.len();
+        assert!(
+            remaining <= 2,
+            "expected dead Weak repo locks to be reclaimed, found {remaining}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -10,6 +10,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.17.3] - 2026-12-30
+
+### Changed
+- **Wave-3 Long-Running Memory, Log, Task & Client Cache Bounding (`orbit-daemon`, `orbit-relay`, `orbit-cli`, `orbit-shim`, `orbit-store`, `orbit-providers`, `orbit-client-core`, `apps/desktop`, `apps/apple`, `apps/macos`)**: ([#396](https://github.com/danielgaoyy/orbit/pull/396))
+  - **Bounded IM Dispatch & Reliable Transport Backpressure**: replaced unbounded per-message Tokio task chains in `im_channels` with bounded per-key FIFO workers (`16` per key / `1,024` global budget), per-task panic isolation, generation-fenced channel lifecycle retirement (including transitive worker handoff barriers and CAS-safe epoch allocation on channel rebuilds), and explicit overload handling across Lark, Slack, Telegram, and Discord Gateway transports without silently acknowledging or dropping messages.
+  - **Rotating Relay Logs & Bounded Shim/Sandbox Footprint**: routed foreground and background `orbit relay` logs through Orbit's `10 MiB × 6` rotating log writer (isolated from daemon OTLP wiring) with rate-limited rejection logging, compacted internal stdio/PTY broadcast frames with `Arc<str>`, enforced a `16 MiB` stdio ring byte budget with contiguous tail preservation and fail-closed `EvictedGap` recovery, and bounded `SIDE_PROBE_CACHE`.
+  - **SQLite Retention, Maintenance & Daemon Registry Scaling**: capped terminal `schedule_runs` at `200` rows per schedule inside insert and finish transactions, switched `run_idle_maintenance` orphan subagent checks to a read-only recursive CTE loose index scan, separated static $O(V)$ family memoization from live dynamic checks in `idle_cleanup` alongside batched fail-closed `any_agent_foreground_busy`, and converted per-session/worktree lock registries and `MediaStreamRegistry` entries to `Weak`/RAII cleanup.
+  - **Client Core, Desktop & Apple/macOS Long-Session Scaling**: shared `SessionInboundBus` wire payloads via `Arc`, added amortized $O(1)$ monotonic `CachedTimeline` coalescing (verified against a 2,500-step randomized differential oracle), bounded `HostMemoryState`, Desktop (`gitReposCache`, `sideQuestionsByScope`, `sessionCreatedPrs`), and macOS workbench caches with legacy/split-pane preservation and heartbeat reference stability, switched Apple stage segment totals to $O(1)$ delta accounting, and hardened Desktop stream coalescing, auto-git refresh gates, and ABA-safe file loading.
+
+### Fixed
+- **LSP Cancel-Safety, Archive Generation Races & Side-Thread Worker Continuity (`orbit-daemon`, `apps/desktop`)**: added RAII `pending` Drop guards and shared `LspFramedWriter` transport poisoning across request, notification, server-request reply, and shutdown paths so cancelled writes cannot leak entries or corrupt JSON-RPC framing; fenced `archive_agent` slot, deferred-finish, and `async_work_cache` cleanup behind the retired runtime generation; and ensured evicted/unhydrated `/btw` side threads do not spuriously force fresh worker forks on follow-up submission ([#396](https://github.com/danielgaoyy/orbit/pull/396)).
+
+---
+
 ## [0.17.2] - 2026-12-29
 
 ### Added

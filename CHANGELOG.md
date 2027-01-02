@@ -10,6 +10,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.17.4] - 2027-01-02
+
+### Added
+- **In-Orbit Session Runtime Restart (`/restart`) & Host Terminal Recovery (`orbit-protocol`, `orbit-daemon`, `orbit-client-core`, `orbit-ffi-uniffi`, `orbit-ffi-ohos`, `apps/desktop`, `apps/macos`)**: added `RestartAgentRuntime` and `/restart` to cleanly recycle wedged CLI/ACP shims (such as stalled Hermes sessions) while preserving transcript history and `persistence_ref`, plus quick **Restart Session Runtime** and **Open Host Terminal** actions in macOS toolbar `···`, Personal Agent Briefing Rail, Live Stall banner, and Desktop topbar `···` ([#398](https://github.com/danielgaoyy/orbit/pull/398)).
+- **macOS Native Composer Telemetry Bar (TTFT, tok/s, Tokens, Cache, Cost) & Display Toggles (`apps/apple`, `apps/macos`)**: mounted an off-main-thread native telemetry bar backed by strongly-typed `FfiSessionTelemetrySnapshot` beneath both Main Stage and Subagent/Peer composers (enabled by default), with click-to-toggle **Session Stats** and **Token Usage** popovers, inline quick-customize toggles, and trilingual **Settings → Appearance → Composer Stats Bar** controls (`settings.composerFooter`) ([#398](https://github.com/danielgaoyy/orbit/pull/398)).
+
+### Fixed
+- **Hermes ACP Hang After Idle Background Updates (`orbit-store`, `orbit-providers`, `orbit-daemon`)**: prevented unsolicited post-settlement `session/update` frames (`streaming: true`, e.g., background connector auth timeouts) from resurrecting already-ended turns on daemon reattach, auto-finalized idle unsolicited message chunks after 1500ms, and recycled wedged ACP shims on 10s `session/cancel` timeout instead of deferring subsequent user prompts indefinitely ([#398](https://github.com/danielgaoyy/orbit/pull/398)).
+- **Duplicate "Signed Out" Quota Cards on macOS Settings (`apps/macos`)**: aligned Settings → Live Provider Quotas with Desktop and iOS by deduplicating per `(provider, slot)`, hiding `.unauthenticated` / `.unsupportedAuth` default profiles alongside signed-in account slots, and mapping probe errors to calm localized summaries without exposing local filesystem paths ([#398](https://github.com/danielgaoyy/orbit/pull/398)).
+- **macOS Sidebar Curated Workspace Auto-Expand Regression (`apps/macos`)**: stopped `revealSessionInSidebar` from forcibly expanding curated workspaces whenever selected or on UI preference refreshes, restoring Tauri Desktop parity where clicking a curated workspace activates its primary session as a compact highlighted row and tree expansion is strictly explicit via `···` / context menu ([#398](https://github.com/danielgaoyy/orbit/pull/398)).
+
+---
+
 ## [0.17.3] - 2026-12-30
 
 ### Changed

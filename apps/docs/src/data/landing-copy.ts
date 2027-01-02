@@ -1,6 +1,6 @@
 export type LandingLang = "en" | "zh-CN";
 
-export const ORBIT_VERSION = "v0.17.3";
+export const ORBIT_VERSION = "v0.17.4";
 export const ORBIT_VERSION_SHORT = "v0.17";
 
 export interface AgentPill {

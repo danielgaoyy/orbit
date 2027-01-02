@@ -79,6 +79,7 @@ struct AcpActorState {
     user_interrupted: bool,
     cancelling_active_turn: bool,
     cancel_deadline: Option<tokio::time::Instant>,
+    unsolicited_finalize_deadline: Option<tokio::time::Instant>,
     seg_state: AcpStreamSegmentState,
     turn_usage: AcpTurnUsageAccumulator,
     pending_perms: HashMap<String, PendingAcpPerm>,
@@ -195,6 +196,8 @@ impl AcpActorState {
         cur_frame_seq: Option<u64>,
         resolve_rpc_from_registry: bool,
     ) {
+        self.unsolicited_finalize_deadline = None;
+        self.seg_state.finalize_all_messages(&self.evt_tx).await;
         self.core.seen_prompt_ids.record(u.message_id.as_deref());
         self.cancelling_active_turn = false;
         self.cancel_deadline = None;
@@ -291,6 +294,8 @@ impl AcpActorState {
         apply_boot_prefixes: bool,
     ) -> QueuedDispatchOutcome {
         self.user_interrupted = false;
+        self.unsolicited_finalize_deadline = None;
+        self.seg_state.finalize_all_messages(&self.evt_tx).await;
         let effective_prompt = if apply_boot_prefixes {
             self.prepare_effective_prompt(next_q.prompt)
         } else {
@@ -741,8 +746,7 @@ pub(crate) async fn run_acp_actor_with_readiness(
     } else {
         None
     };
-    let reattached_turn_in_flight = is_reattached
-        && (active_turn_id.is_some() || !cfg.persisted_open_assistant_segments.is_empty());
+    let reattached_turn_in_flight = is_reattached && active_turn_id.is_some();
     let active_prompt_rpc_key: Option<String> = if is_reattached {
         active_turn_id
             .as_deref()
@@ -880,6 +884,7 @@ pub(crate) async fn run_acp_actor_with_readiness(
         user_interrupted: false,
         cancelling_active_turn: false,
         cancel_deadline: None,
+        unsolicited_finalize_deadline: None,
         seg_state,
         turn_usage: AcpTurnUsageAccumulator::default(),
         pending_perms,
@@ -981,8 +986,15 @@ pub(crate) async fn run_acp_actor_with_readiness(
         );
         let settlement_retry_at = state.core.sync_settlement_retry_deadline();
         let cancel_at = state.cancel_deadline;
+        let unsolicited_finalize_at = state.unsolicited_finalize_deadline;
 
         tokio::select! {
+            _ = wait_deadline(unsolicited_finalize_at), if unsolicited_finalize_at.is_some() => {
+                state.unsolicited_finalize_deadline = None;
+                if state.active_turn_id.is_none() && !state.reattached_turn_in_flight {
+                    state.seg_state.finalize_all_messages(&state.evt_tx).await;
+                }
+            }
             _ = wait_deadline(reattach_retry_at), if reattach_retry_at.is_some() => {}
             Some(reply_line) = acp_cb_reply_rx.recv() => {
                 if state.shim.write_stdin_line(reply_line).await.is_err() {
@@ -1032,6 +1044,7 @@ pub(crate) async fn run_acp_actor_with_readiness(
             }
             _ = wait_deadline(cancel_at), if cancel_at.is_some() => {
                 state.cancel_deadline = None;
+                state.unsolicited_finalize_deadline = None;
                 state.cancelling_active_turn = false;
                 state.reattached_turn_in_flight = false;
                 state.active_prompt_rpc_key = None;
@@ -1041,14 +1054,14 @@ pub(crate) async fn run_acp_actor_with_readiness(
                 state.pending_perms.clear();
                 state.pending_perm_order.clear();
                 state.seg_state.finalize_all_messages(&state.evt_tx).await;
-                let _ = state
-                    .evt_tx
-                    .send(DriverEvent::Notice {
-                        level: "warning".into(),
-                        message: "ACP cancel timed out waiting for turn settlement; resetting active turn state.".into(),
-                    })
-                    .await;
                 if let Some(next_q) = state.core.pop_next_queued_prompt() {
+                    let _ = state
+                        .evt_tx
+                        .send(DriverEvent::Notice {
+                            level: "warning".into(),
+                            message: "ACP cancel timed out waiting for turn settlement; resetting active turn state.".into(),
+                        })
+                        .await;
                     if matches!(
                         state.dispatch_queued_prompt(next_q, false).await,
                         QueuedDispatchOutcome::FatalExit
@@ -1058,8 +1071,18 @@ pub(crate) async fn run_acp_actor_with_readiness(
                 } else {
                     let _ = state
                         .evt_tx
+                        .send(DriverEvent::Notice {
+                            level: "warning".into(),
+                            message: "ACP runtime did not respond to cancel within 10s; recycled runtime so the next message starts cleanly.".into(),
+                        })
+                        .await;
+                    let _ = state
+                        .evt_tx
                         .send(DriverEvent::StatusChanged(AgentStatus::Idle))
                         .await;
+                    let _ = state.shim.kill().await;
+                    let _ = state.evt_tx.send(DriverEvent::Exited { code: None }).await;
+                    break;
                 }
             }
             _ = wait_deadline(settlement_retry_at), if settlement_retry_at.is_some() => {
@@ -1212,6 +1235,8 @@ async fn handle_acp_driver_command(state: &mut AcpActorState, cmd: DriverCommand
             state.user_interrupted = false;
             state.cancelling_active_turn = false;
             state.cancel_deadline = None;
+            state.unsolicited_finalize_deadline = None;
+            state.seg_state.finalize_all_messages(&state.evt_tx).await;
             let effective_prompt = state.prepare_effective_prompt(prompt);
             let reused_rpc_id = message_id
                 .as_deref()
@@ -1949,6 +1974,13 @@ async fn handle_acp_stdout_line(
                 &state.evt_tx,
             )
             .await;
+            if state.active_turn_id.is_none()
+                && !state.reattached_turn_in_flight
+                && !state.seg_state.msg_accum.is_empty()
+            {
+                state.unsolicited_finalize_deadline =
+                    Some(tokio::time::Instant::now() + Duration::from_millis(1500));
+            }
         }
         return true;
     }

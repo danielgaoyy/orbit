@@ -254,6 +254,7 @@ export class OrbitHarmonyCore {
   seedUiPreferencesJson(patchJson: string): string;
   reorderPinnedAgentsJson(orderedKeysJson: string): string;
   compactAgentContextJson(hostId: string, agentId: string): Promise<void>;
+  restartAgentRuntimeJson(hostId: string, agentId: string): Promise<void>;
   getContextOccupancyJson(hostId: string, agentId: string): Promise<string>;
   previewRewindAgentJson(hostId: string, agentId: string, toSeq: number): Promise<string>;
   updateAgentJson(reqJson: string): void;

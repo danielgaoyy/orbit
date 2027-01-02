@@ -9585,6 +9585,120 @@ fn session_state_ssot_infer_reattach_ignores_streaming_before_settled_status() {
 }
 
 #[test]
+fn unsolicited_post_settlement_streaming_never_resurrects_ended_turn_on_reattach() {
+    let store = OrbitStore::open_in_memory().expect("store");
+    seed_ssot_workspace(&store, "ws_hermes_unsolicited");
+    store
+        .upsert_agent(
+            &make_ssot_test_agent("ag_hermes_1", "ws_hermes_unsolicited", AgentStatus::Idle),
+            None,
+        )
+        .expect("agent");
+
+    // 1. Turn 1 finishes cleanly with StatusChanged(Idle).
+    store
+        .append_timeline_event_deduped_with_shim_source(
+            "ag_hermes_1",
+            1,
+            Some("turn_1"),
+            TimelinePayload::UserPrompt {
+                message_id: "u_1".into(),
+                text: "connect gmail".into(),
+                badges: vec![],
+            },
+            100,
+            "sgen_h",
+        )
+        .expect("u1");
+    store
+        .append_timeline_event_deduped_with_shim_source(
+            "ag_hermes_1",
+            1,
+            Some("turn_1"),
+            TimelinePayload::AssistantMessage {
+                item_id: "acp_msg_turn_1_1".into(),
+                text: "Click link".into(),
+                streaming: false,
+            },
+            101,
+            "sgen_h",
+        )
+        .expect("a1");
+    store
+        .append_timeline_event_deduped_with_shim_source(
+            "ag_hermes_1",
+            1,
+            Some("turn_1"),
+            TimelinePayload::StatusChanged {
+                status: AgentStatus::Idle,
+            },
+            102,
+            "sgen_h",
+        )
+        .expect("idle1");
+
+    // 2. Minutes later while Idle, Hermes emits an unsolicited background timeout chunk carrying
+    //    the already-settled turn ID and leaving `streaming: true` without a closing Idle.
+    store
+        .append_timeline_event_deduped_with_shim_source(
+            "ag_hermes_1",
+            1,
+            Some("turn_1"),
+            TimelinePayload::AssistantMessage {
+                item_id: "acp_msg_turn_1_2".into(),
+                text: "Gmail auth wait timed out.".into(),
+                streaming: true,
+            },
+            103,
+            "sgen_h",
+        )
+        .expect("unsolicited");
+
+    let empty = std::collections::HashSet::new();
+    assert_eq!(
+        store.infer_reattach_active_turn_id_excluding("ag_hermes_1", &AgentStatus::Idle, &empty),
+        None,
+        "unsolicited post-settlement streaming:true carrying an ended turn_id MUST NOT resurrect an active turn on Idle reattach"
+    );
+
+    // 3. Even after newer UserPrompts are committed after the unsolicited chunk,
+    //    `finalize_all_open_streaming_assistant_messages` must still finalize the older open row.
+    store
+        .append_timeline_event_deduped_with_shim_source(
+            "ag_hermes_1",
+            1,
+            Some("turn_2"),
+            TimelinePayload::UserPrompt {
+                message_id: "u_2".into(),
+                text: "hello".into(),
+                badges: vec![],
+            },
+            104,
+            "sgen_h",
+        )
+        .expect("u2");
+    let finalized = store
+        .finalize_all_open_streaming_assistant_messages("ag_hermes_1")
+        .expect("finalize all");
+    assert_eq!(finalized.len(), 1);
+    match &finalized[0].payload {
+        TimelinePayload::AssistantMessage {
+            item_id, streaming, ..
+        } => {
+            assert_eq!(item_id, "acp_msg_turn_1_2");
+            assert!(!streaming);
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+    assert!(
+        store
+            .list_open_streaming_assistant_segments_with_source("ag_hermes_1", Some("turn_1"))
+            .is_empty(),
+        "open unsolicited segment must be finalized cleanly"
+    );
+}
+
+#[test]
 fn session_state_ssot_phantom_detector_and_healer_protects_silent_thinking() {
     let store = OrbitStore::open_in_memory().expect("store");
     seed_ssot_workspace(&store, "ws_ssot_4");

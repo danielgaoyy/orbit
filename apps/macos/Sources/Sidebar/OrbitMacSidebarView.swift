@@ -306,8 +306,22 @@ struct OrbitMacSidebarView: View {
                 .onChange(of: store.sidebarScrollToSelectedNonce, initial: true) { _, _ in
                     guard let scope = store.activeScope else { return }
                     let targetKey = OrbitMacSidebarPresentation.threadKey(hostId: scope.hostId, agentId: scope.agentId)
+                    let scrollTargetId: String = {
+                        if displayFlatRows.contains(where: { $0.id == targetKey }) {
+                            return targetKey
+                        }
+                        if let collapsedWsRow = displayFlatRows.first(where: { row in
+                            if case let .workspaceHeader(model) = row {
+                                return model.collapsedHasSelectedMember
+                            }
+                            return false
+                        }) {
+                            return collapsedWsRow.id
+                        }
+                        return targetKey
+                    }()
                     DispatchQueue.main.async {
-                        scrollProxy.scrollTo(targetKey, anchor: .center)
+                        scrollProxy.scrollTo(scrollTargetId, anchor: .center)
                     }
                 }
                 .onChange(of: store.ui.sidebarKeyboardFocusedKey) { _, focusedKey in

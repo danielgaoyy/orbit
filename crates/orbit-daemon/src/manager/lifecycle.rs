@@ -5778,6 +5778,122 @@ impl AgentOrchestrator {
         Ok(updated)
     }
 
+    /// Hard-recycle an agent's underlying CLI shim process while preserving the conversation,
+    /// history, and persisted provider session handle (`persistence_ref`) so a wedged or stalled
+    /// runtime (e.g. Hermes ACP after a hung subprocess or phantom turn) recovers cleanly to
+    /// `Idle` ready for the user's next message.
+    pub async fn restart_agent_runtime(&self, agent_id: &str) -> anyhow::Result<AgentSummary> {
+        let aid_check = agent_id.to_string();
+        let existing = self
+            .try_store(move |s| s.get_agent(&aid_check))
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("agent `{agent_id}` not found"))?;
+        let epoch = u32::try_from(existing.timeline_epoch.max(1)).unwrap_or(u32::MAX);
+
+        self.cancel_deferred_finish(agent_id);
+        self.sync_async_work_cache(agent_id, false, None);
+        self.subagent_scheduler.release_slot(agent_id);
+        let _ = self
+            .stop_and_wait_driver_with_cleanup(agent_id, PendingGateCleanup::ResolveInTimeline)
+            .await;
+
+        self.slots.with_existing_state_mut(agent_id, |st| {
+            st.suppress_auto_drain = false;
+            st.turn_hit_quota = false;
+            st.turn_last_assistant_text = None;
+            st.started_account_slot_id = None;
+            st.failed_persist_turns.clear();
+            st.gap_incomplete_turns.clear();
+            st.gap_rebuild_staging.clear();
+            st.conflict_blocked_turns.clear();
+        });
+
+        let aid = agent_id.to_string();
+        let (updated, emitted_events, settled_subs) = self
+            .try_store(move |s| -> anyhow::Result<_> {
+                let _ = s.clear_driver_deferred_prompts(&aid);
+                let _ = s.clear_unverified_pending_prompt_dispatches(&aid);
+                let mut events = s
+                    .finalize_all_open_streaming_assistant_messages(&aid)
+                    .unwrap_or_default();
+                if let Ok(stale_bg) = s.list_running_background_tool_calls(&aid)
+                    && !stale_bg.is_empty()
+                {
+                    let settlements: Vec<(String, ToolCallStatus)> = stale_bg
+                        .into_iter()
+                        .map(|(cid, _, _)| (cid, ToolCallStatus::Failed))
+                        .collect();
+                    let _ = s.settle_timeline_tool_calls_in_place(&aid, &settlements);
+                }
+                let settled_subs = s
+                    .settle_running_provider_subagents_for_agent(
+                        &aid,
+                        orbit_protocol::ProviderSubagentStatus::Failed,
+                    )
+                    .unwrap_or_default();
+                let current = s
+                    .get_agent(&aid)?
+                    .ok_or_else(|| anyhow::anyhow!("agent `{aid}` not found"))?;
+                if !matches!(current.status, AgentStatus::Idle)
+                    && let Ok(ev) = s.append_timeline_event(
+                        &aid,
+                        epoch,
+                        None,
+                        TimelinePayload::StatusChanged {
+                            status: AgentStatus::Idle,
+                        },
+                    )
+                {
+                    events.push(ev);
+                }
+                let _ = s.set_agent_attention(&aid, AttentionState::None);
+                if let Ok(notice_ev) = s.append_timeline_event(
+                    &aid,
+                    epoch,
+                    None,
+                    TimelinePayload::Notice {
+                        level: "info".into(),
+                        message: "Restarted session runtime. Ready for your next message."
+                            .to_string(),
+                    },
+                ) {
+                    events.push(notice_ev);
+                }
+                let updated = s
+                    .get_agent(&aid)?
+                    .ok_or_else(|| anyhow::anyhow!("agent `{aid}` not found"))?;
+                Ok((updated, events, settled_subs))
+            })
+            .await?;
+
+        for ev in emitted_events {
+            let _ = self
+                .broadcast_tx
+                .send(DaemonBroadcast::TimelineLive(ev.into()));
+        }
+        for sub in settled_subs {
+            let _ = self
+                .broadcast_tx
+                .send(DaemonBroadcast::ProviderSubagentUpdated(sub));
+        }
+        let parent_id = updated.parent_agent_id.clone();
+        let ws_id = updated.workspace_id.clone();
+        let _ = self
+            .broadcast_tx
+            .send(DaemonBroadcast::AgentUpdated(updated.clone()));
+        if let Some(timers) = self.conditional_timers().await {
+            if let Some(ref pid) = parent_id {
+                let all_settled = self.are_all_subagents_settled_async(pid).await;
+                timers.notify_subagent_settled(pid, all_settled).await;
+            }
+            timers.notify_workspace_peer_settled(&ws_id, agent_id).await;
+        }
+        if let Some(ref pid) = parent_id {
+            self.notify_ancestors_async_dependency_settled(pid).await;
+        }
+        Ok(updated)
+    }
+
     pub async fn kill_agent(&self, agent_id: &str) -> anyhow::Result<()> {
         self.cancel_deferred_finish(agent_id);
         self.sync_async_work_cache(agent_id, false, None);

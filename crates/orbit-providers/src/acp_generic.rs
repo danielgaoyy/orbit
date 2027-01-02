@@ -2820,4 +2820,234 @@ done
             "completed tool call must be evicted from generic ACP ToolCallCache"
         );
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unsolicited_idle_chunk_auto_finalizes_and_never_blocks_next_prompt() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("orbit_acp_unsolicited_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let fake_agent = dir.join("fake_acp_unsolicited.sh");
+        let wire_log = dir.join("wire.log");
+
+        // Simulates Hermes background connector timeout: after turn 1 completes cleanly,
+        // the process pushes an unsolicited `session/update` (`tool_call` + `agent_message_chunk`)
+        // while idle, with no corresponding `session/prompt` response, and must still handle turn 2.
+        let script = format!(
+            r#"#!/bin/sh
+set -u
+LOG="{log}"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$LOG"
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true}}}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"sess_unsol_1"}}}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*'first_turn'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"sess_unsol_1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"First reply"}}}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+      sleep 0.1
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"sess_unsol_1","update":{{"sessionUpdate":"tool_call","toolCallId":"tc_bg_1","kind":"other","title":"Manage Connections","status":"completed"}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"sess_unsol_1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Background auth timed out"}}}}}}}}\n'
+      ;;
+    *'"method":"session/prompt"'*'second_turn'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"sess_unsol_1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Second reply ok"}}}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+            log = wire_log.display(),
+        );
+        std::fs::write(&fake_agent, script).expect("write script");
+        let mut perms = std::fs::metadata(&fake_agent).expect("meta").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_agent, perms).expect("chmod");
+
+        let spec = AcpAgentSpec {
+            id: "fake_unsol".into(),
+            name: "Fake Unsolicited".into(),
+            description: String::new(),
+            command: fake_agent.to_string_lossy().into_owned(),
+            args: vec![],
+            env: HashMap::new(),
+            install_hint: None,
+            homepage: None,
+            version: None,
+            source: AcpAgentSource::Custom,
+            enabled: true,
+        };
+
+        let sock = dir.join("shim.sock");
+        let shim_sock_bg = sock.clone();
+        let shim_spec = ShimSpawnSpec {
+            sandbox: None,
+            egress_proxy_url: None,
+            shim_id: "acp_unsol_agent".into(),
+            mode: ShimMode::Stdio,
+            program: fake_agent.to_string_lossy().into_owned(),
+            args: vec![],
+            cwd: dir.clone(),
+            env: HashMap::new(),
+            cleanup_paths: Vec::new(),
+        };
+        let shim_task = tokio::spawn(async move {
+            let _ = orbit_shim::run_shim(&shim_sock_bg, shim_spec).await;
+        });
+        let mut shim_client = None;
+        for _ in 0..40 {
+            if let Some(c) = orbit_shim::connect_existing_shim_after(&sock, None).await {
+                shim_client = Some(c);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let shim_client = shim_client.expect("shim connected");
+
+        let cfg = SessionLaunchConfig {
+            sandbox: None,
+            egress_proxy_url: None,
+            agent_id: "ag_unsol".into(),
+            provider: orbit_protocol::ProviderKind::Acp,
+            executable: fake_agent.clone(),
+            orbit_exe: PathBuf::from("orbit"),
+            shim_socket: sock.clone(),
+            runtime_dir: dir.clone(),
+            cwd: dir.clone(),
+            extra_dirs: vec![],
+            attachments_dir: None,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: SessionMode::Default,
+            resume_session_id: None,
+            fork_from_session_id: None,
+            native_fork_only: false,
+            mcp_spec: None,
+            system_prompt_append: None,
+            extra_env: HashMap::new(),
+            reattach_existing_shim: false,
+            shim_after_seq: None,
+            shim_seq_tracker: Arc::new(AtomicU64::new(0)),
+            persisted_active_turn_id: None,
+            persisted_turn_step_seq: 0,
+            persisted_open_assistant_segments: vec![],
+            persisted_deferred_prompts: vec![],
+            persisted_settled_turn_ids: Default::default(),
+            persisted_reattach_state: Default::default(),
+            fallback_handoff_context: None,
+            persisted_running_bg_tasks: vec![],
+            persisted_bg_wait: false,
+            persisted_initializing: false,
+            acp_agent_id: Some("fake_unsol".into()),
+            acp_spec: Some(spec.clone()),
+        };
+
+        let (cmd_tx, cmd_rx) = mpsc::channel(32);
+        let (evt_tx, mut evt_rx) = mpsc::channel(128);
+        let actor = tokio::spawn(run_acp_actor(cfg, spec, shim_client, false, cmd_rx, evt_tx));
+
+        // Wait for SessionInitialized + Idle
+        let init_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < init_deadline {
+            if let Ok(Some(DriverEvent::StatusChanged(AgentStatus::Idle))) =
+                tokio::time::timeout(Duration::from_secs(2), evt_rx.recv()).await
+            {
+                break;
+            }
+        }
+
+        // Turn 1
+        cmd_tx
+            .send(DriverCommand::SendPrompt {
+                turn_id: "turn_1".into(),
+                prompt: "first_turn".into(),
+                behavior: ActiveTurnBehavior::Queue,
+                origin: PromptOrigin::Human,
+                message_ids: Vec::new(),
+                message_id: None,
+                delivery_receipt: None,
+            })
+            .await
+            .expect("send turn 1");
+
+        let mut saw_first_reply = false;
+        let mut saw_unsolicited_finalized = false;
+        let deadline1 = tokio::time::Instant::now() + Duration::from_secs(6);
+        while tokio::time::Instant::now() < deadline1 {
+            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(3), evt_rx.recv()).await
+            {
+                match ev {
+                    DriverEvent::AssistantText {
+                        text,
+                        streaming: false,
+                        ..
+                    } if text == "First reply" => {
+                        saw_first_reply = true;
+                    }
+                    DriverEvent::AssistantText {
+                        text,
+                        streaming: false,
+                        ..
+                    } if text == "Background auth timed out" => {
+                        saw_unsolicited_finalized = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_first_reply, "expected Turn 1 reply to finalize");
+        assert!(
+            saw_unsolicited_finalized,
+            "expected unsolicited idle chunk to auto-finalize instead of lingering streaming:true"
+        );
+
+        // Turn 2 must dispatch immediately without hanging or being deferred!
+        cmd_tx
+            .send(DriverCommand::SendPrompt {
+                turn_id: "turn_2".into(),
+                prompt: "second_turn".into(),
+                behavior: ActiveTurnBehavior::Queue,
+                origin: PromptOrigin::Human,
+                message_ids: Vec::new(),
+                message_id: None,
+                delivery_receipt: None,
+            })
+            .await
+            .expect("send turn 2");
+
+        let mut saw_second_reply = false;
+        let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline2 {
+            if let Ok(Some(DriverEvent::AssistantText {
+                text,
+                streaming: false,
+                ..
+            })) = tokio::time::timeout(Duration::from_secs(2), evt_rx.recv()).await
+                && text == "Second reply ok"
+            {
+                saw_second_reply = true;
+                break;
+            }
+        }
+        assert!(
+            saw_second_reply,
+            "Turn 2 must succeed immediately after unsolicited idle update"
+        );
+
+        let _ = cmd_tx.send(DriverCommand::Shutdown).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), actor).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), shim_task).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

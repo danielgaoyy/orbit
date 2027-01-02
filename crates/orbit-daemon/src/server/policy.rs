@@ -123,6 +123,10 @@ pub(crate) fn classify_wire_rpc(req: &WireMessage) -> RpcAccessPolicy<'_> {
             agent_id,
             ..
         }
+        | WireMessage::RestartAgentRuntime {
+            request_id,
+            agent_id,
+        }
         | WireMessage::SetSessionMode {
             request_id,
             agent_id,

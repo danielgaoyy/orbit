@@ -453,6 +453,8 @@ core_async! {
         focus: Option<String>,
         follow_up_prompt: Option<String>
     ) -> () => |c| c.compact_agent_context_with_options(&host_id, &agent_id, focus, follow_up_prompt);
+    restart_agent_runtime(host_id: String, agent_id: String) -> () =>
+        |c| c.restart_agent_runtime(&host_id, &agent_id);
     get_session_telemetry(host_id: String, agent_id: String) -> SessionTelemetrySnapshot
         => |c| c.get_session_telemetry_on_host(&host_id, &agent_id);
     warm_side_session(

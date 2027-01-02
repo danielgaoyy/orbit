@@ -411,6 +411,8 @@ export const orbitIpc = {
       focus: options?.focus ?? null,
       followUpPrompt: options?.followUpPrompt ?? null,
     }),
+  restartAgentRuntime: (hostId: string, agentId: string): Promise<void> =>
+    invokeVoid("restart_agent_runtime", { hostId, agentId }),
   async composePrompt(req: T.ComposePromptRequest): Promise<T.ComposedPromptView> {
     if (transport()) return invoke("compose_prompt", { req });
     const text = req.raw_text.trim();

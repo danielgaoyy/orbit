@@ -381,6 +381,7 @@ struct OrbitMacStageLiveStallBanner: View {
     @Environment(\.orbitPalette) private var palette
     @State private var activeStall: OrbitLiveStallState?
     @State private var isInterrupting: Bool = false
+    @State private var isRestarting: Bool = false
 
     private var isForegroundRunning: Bool {
         stageStore?.agentCard?.isForegroundRunning ?? false
@@ -505,14 +506,27 @@ struct OrbitMacStageLiveStallBanner: View {
                 }
             }
             .buttonStyle(OrbitMacProminentCapsuleButtonStyle(tint: palette.warning))
-            .disabled(isInterrupting)
+            .disabled(isInterrupting || isRestarting)
+
+            Button {
+                triggerRestartRuntime()
+            } label: {
+                if isRestarting {
+                    OrbitMacActivitySpinner(.inline)
+                } else {
+                    Text(OrbitL10n.tr("Restart Runtime"))
+                }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(isInterrupting || isRestarting)
 
             Button(OrbitL10n.tr("Stop")) {
                 stopScopedAgent()
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .disabled(isInterrupting)
+            .disabled(isInterrupting || isRestarting)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
@@ -524,7 +538,7 @@ struct OrbitMacStageLiveStallBanner: View {
     }
 
     private func triggerInterruptAndContinue() {
-        guard !isInterrupting else { return }
+        guard !isInterrupting, !isRestarting else { return }
         isInterrupting = true
         Task { @MainActor in
             await store.interruptAgentAndContinue(
@@ -533,6 +547,15 @@ struct OrbitMacStageLiveStallBanner: View {
                 followUpPrompt: nil
             )
             isInterrupting = false
+        }
+    }
+
+    private func triggerRestartRuntime() {
+        guard !isRestarting, !isInterrupting else { return }
+        isRestarting = true
+        Task { @MainActor in
+            await store.restartAgentRuntime(hostId: scope.hostId, agentId: scope.agentId)
+            isRestarting = false
         }
     }
 

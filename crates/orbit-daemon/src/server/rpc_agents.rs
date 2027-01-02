@@ -888,6 +888,17 @@ pub(crate) async fn handle_wire_rpc_agents_and_prompts(
                 Err(e) => Some(rpc_err(request_id, "interrupt_failed", e)),
             }
         }
+        WireMessage::RestartAgentRuntime {
+            request_id,
+            agent_id,
+        } => match orch.restart_agent_runtime(&agent_id).await {
+            Ok(_) => {
+                runtime.goals.on_agent_interrupted(&agent_id).await;
+                orch.restore_slash_plan_mode_if_active(&agent_id).await;
+                Some(WireMessage::Ack { request_id })
+            }
+            Err(e) => Some(rpc_err(request_id, "restart_agent_runtime_failed", e)),
+        },
         WireMessage::ArchiveAgent {
             request_id,
             agent_id,

@@ -92,8 +92,11 @@ extension OrbitMacAppStore {
         syncDerivedActiveState()
     }
 
-    /// Ensures the containing project and curated/legacy workspace in `fleet.sidebar` are expanded
-    /// so the selected conversation is visible in the sidebar, and bumps `sidebarScrollToSelectedNonce`.
+    /// Ensures the containing project (and any legacy non-curated workspace) in `fleet.sidebar`
+    /// is expanded so the selected conversation or its curated workspace row is visible in the
+    /// sidebar, and bumps `sidebarScrollToSelectedNonce`.
+    /// Curated workspaces stay collapsed to a compact single row matching Tauri Desktop — they
+    /// only expand when the user explicitly chooses "Expand in Sidebar".
     public func revealSessionInSidebar(
         hostId: String,
         agentId: String,
@@ -120,11 +123,8 @@ extension OrbitMacAppStore {
             for workspace in project.workspaces {
                 if workspace.conversations.contains(where: { $0.agent.agentId == agentId }) {
                     foundInProject = true
-                    if workspace.isCurated,
-                       !sidebarPrefs.expandedWorkspaceIds.contains(workspace.workspaceId) {
-                        sidebarPrefs.expandedWorkspaceIds.insert(workspace.workspaceId)
-                    }
-                    if collapsedWorkspaceIds.contains(workspace.workspaceId) {
+                    if !workspace.isCurated,
+                       collapsedWorkspaceIds.contains(workspace.workspaceId) {
                         collapsedWorkspaceIds.remove(workspace.workspaceId)
                         workspaceIdsToExpand[workspace.workspaceId] = false
                     }

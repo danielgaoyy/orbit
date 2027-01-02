@@ -15,6 +15,38 @@ extension OrbitMacAppStore {
         }
     }
 
+    /// Starts (or focuses) a native host terminal explicitly scoped to `(hostId, cwd)` and opens
+    /// the Inspector Terminal pane so users can operate directly on local or remote hosts (e.g.
+    /// running `hermes` commands on `devbox`) without leaving Orbit.
+    public func openHostTerminal(hostId: String? = nil, cwd: String? = nil, slot: UInt8 = 1) {
+        let trimmedHost = hostId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let targetHost = trimmedHost.isEmpty ? resolvedWorkbenchHostId() : trimmedHost
+        guard let resolvedHost = targetHost else {
+            showToast(OrbitL10n.tr("Connect a host first"), style: .warning)
+            return
+        }
+        let resolvedCwd: String = {
+            if let explicit = cwd, !explicit.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return explicit
+            }
+            if resolvedHost == activeScope?.hostId,
+               !activeCwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return activeCwd
+            }
+            if let detail = fleet.hostDetailsById[resolvedHost],
+               let pa = detail.agents.first(where: { $0.isPersonalRouter && $0.archivedAtRfc3339 == nil }),
+               !pa.cwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return pa.cwd
+            }
+            return activeCwd
+        }()
+        ui.activeTerminalIdByHost[resolvedHost] = "slot-\(slot)"
+        openInspectorTab(.terminal, title: OrbitL10n.tr("Terminal"))
+        Task { @MainActor [weak self] in
+            _ = await self?.ensureTerminalForSlot(hostId: resolvedHost, cwd: resolvedCwd, slot: slot)
+        }
+    }
+
     public func reconcileTerminalPlaceholders(forHostId hostId: String) async {
         guard !hostId.isEmpty,
               let hostDetail = fleet.hostDetailsById[hostId],

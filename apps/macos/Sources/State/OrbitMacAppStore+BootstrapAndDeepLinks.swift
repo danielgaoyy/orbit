@@ -468,6 +468,14 @@ extension OrbitMacAppStore {
         if lastCheckedApprovalSeqByScope.keys.contains(where: { !belongsToLiveHostScoped($0) }) {
             lastCheckedApprovalSeqByScope = lastCheckedApprovalSeqByScope.filter { belongsToLiveHostScoped($0.key) }
         }
+        if sessionTelemetryByScopeKey.keys.contains(where: { !belongsToLiveHostScoped($0) }) {
+            sessionTelemetryByScopeKey = sessionTelemetryByScopeKey.filter { belongsToLiveHostScoped($0.key) }
+            sessionTelemetryOrder.removeAll { !belongsToLiveHostScoped($0) }
+        }
+        for (scopeKey, task) in Array(sessionTelemetryRefreshTaskByScopeKey) where !belongsToLiveHostScoped(scopeKey) {
+            task.cancel()
+            sessionTelemetryRefreshTaskByScopeKey.removeValue(forKey: scopeKey)
+        }
         for (wireKey, task) in Array(composerDraftSyncTaskByWireKey) where !belongsToLiveHostScoped(wireKey) {
             task.cancel()
             composerDraftSyncTaskByWireKey.removeValue(forKey: wireKey)

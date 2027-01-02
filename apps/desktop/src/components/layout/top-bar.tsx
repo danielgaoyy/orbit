@@ -28,6 +28,7 @@ import {
   isGenericHarnessHandle,
   isMacDesktop,
   isSubagentCard,
+  orbitIpc,
 } from "@/lib/orbit-ipc";
 import { useI18n } from "@/lib/i18n";
 import { useImeCompositionGuard } from "@/lib/ime";
@@ -1157,6 +1158,19 @@ export const TopBar = memo(function TopBar() {
                     <span className="flex items-center gap-2 whitespace-nowrap">
                       <Download className="text-ink-muted size-[13.5px] stroke-[1.75]" />
                       <span>{t("topbar.export")}</span>
+                    </span>
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    onSelect={() => {
+                      void orbitIpc
+                        .restartAgentRuntime(selectedHostId, selectedAgentId)
+                        .then(() => orbitActions.showToast(t("composer.toastRuntimeRestarted")))
+                        .catch((err: unknown) => orbitActions.showToast(String(err)));
+                    }}
+                  >
+                    <span className="flex items-center gap-2 whitespace-nowrap">
+                      <RotateCcw className="text-ink-muted size-[13.5px] stroke-[1.75]" />
+                      <span>{t("topbar.restartRuntime")}</span>
                     </span>
                   </DropdownMenuItem>
                 </DropdownMenuGroup>

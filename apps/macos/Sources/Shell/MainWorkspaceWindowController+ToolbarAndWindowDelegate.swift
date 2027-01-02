@@ -218,6 +218,20 @@ extension MainWorkspaceWindowController {
         menu.addItem(.separator())
 
         addActionItem(
+            title: OrbitL10n.tr("Open Host Terminal"),
+            symbolName: "terminal",
+            action: #selector(handleToolbarOpenHostTerminal(_:)),
+            enabled: hasConversation || hasCwd
+        )
+        addActionItem(
+            title: OrbitL10n.tr("Restart Session Runtime"),
+            symbolName: "arrow.clockwise.circle",
+            action: #selector(handleToolbarRestartSessionRuntime(_:)),
+            enabled: hasConversation
+        )
+        menu.addItem(.separator())
+
+        addActionItem(
             title: OrbitL10n.tr("Open in External Editor"),
             symbolName: "arrow.up.forward.app",
             action: #selector(handleToolbarOpenExternalEditor(_:)),
@@ -298,6 +312,17 @@ extension MainWorkspaceWindowController {
 
     @objc private func handleToolbarPairingQr(_ sender: Any?) {
         store.openPairingQrSheet()
+    }
+
+    @objc private func handleToolbarOpenHostTerminal(_ sender: Any?) {
+        store.openHostTerminal(hostId: store.activeScope?.hostId, cwd: store.activeCwd)
+    }
+
+    @objc private func handleToolbarRestartSessionRuntime(_ sender: Any?) {
+        guard let scope = store.activeScope else { return }
+        Task { @MainActor [weak self] in
+            await self?.store.restartAgentRuntime(hostId: scope.hostId, agentId: scope.agentId)
+        }
     }
 
     @objc private func handleToolbarOpenExternalEditor(_ sender: Any?) {

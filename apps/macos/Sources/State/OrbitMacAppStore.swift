@@ -73,6 +73,7 @@ public final class OrbitMacAppStore {
     public internal(set) var cachedTotalArchivedCount: Int = 0
     public internal(set) var cachedOrganizeStatusByProjectKey: [String: FfiWorkspaceOrganizeStatus] = [:]
     public internal(set) var latestCompactionSeqByScopeKey: [String: UInt64] = [:]
+    public internal(set) var sessionTelemetryByScopeKey: [String: FfiSessionTelemetrySnapshot] = [:]
     public internal(set) var cachedHiddenOverviewIndicatorTone: OrbitOverviewIndicatorTone = .none
     public internal(set) var bootState: BootState = .idle
     public internal(set) var localDaemonSyncResult: FfiLocalDaemonSyncResult?
@@ -258,6 +259,27 @@ public final class OrbitMacAppStore {
     /// read-clearing when leaving the thread until the user re-selects it or a newer seq arrives.
     @ObservationIgnored
     var manualUnreadSuppressedAutoReadScopes: [OrbitSessionScopeKey: UInt64] = [:]
+    @ObservationIgnored
+    var sessionTelemetryOrder: [String] = []
+    @ObservationIgnored
+    var sessionTelemetryRefreshTaskByScopeKey: [String: Task<Void, Never>] = [:]
+
+    func storeSessionTelemetry(_ snapshot: FfiSessionTelemetrySnapshot, forScopeKey scopeKey: String) {
+        if sessionTelemetryByScopeKey[scopeKey] == snapshot {
+            return
+        }
+        sessionTelemetryByScopeKey[scopeKey] = snapshot
+        sessionTelemetryOrder.removeAll(where: { $0 == scopeKey })
+        sessionTelemetryOrder.append(scopeKey)
+        if sessionTelemetryOrder.count > 48 {
+            let overflow = sessionTelemetryOrder.count - 48
+            let evicted = Array(sessionTelemetryOrder.prefix(overflow))
+            sessionTelemetryOrder.removeFirst(overflow)
+            for oldKey in evicted where oldKey != scopeKey {
+                sessionTelemetryByScopeKey.removeValue(forKey: oldKey)
+            }
+        }
+    }
     @ObservationIgnored
     var lastCheckedApprovalSeqByScope: [String: UInt64] = [:]
     @ObservationIgnored

@@ -945,6 +945,7 @@ const MOCK_TAURI_INIT_SCRIPT = `(() => {
         case "export_diagnostic_bundle":
           return { ok: true, host_id: args.hostId ?? "host_smoke_1", redacted: true };
         case "compact_agent_context":
+        case "restart_agent_runtime":
           return null;
         case "resolve_slash_input": {
           const raw = String(args.req?.raw_text ?? "").trim();

@@ -567,6 +567,12 @@ impl OrbitAppCore {
                 follow_up_prompt,
             }
             => Ack {} => ();
+        pub async fn restart_agent_runtime(&self, host_id: &str, agent_id: &str) -> ()
+            [host_id, 30, "restart_agent_runtime"] => |request_id| WireMessage::RestartAgentRuntime {
+                request_id,
+                agent_id: agent_id.to_string(),
+            }
+            => Ack {} => ();
         pub async fn inspect_external_ide_migration(&self, host_id: &str, source: Option<String>, cwd: Option<String>, conflict: MigrationConflict) -> serde_json::Value
             [host_id, 30, "inspect_external_ide_migration"] => |request_id| WireMessage::InspectExternalIdeMigration { request_id, from: source, cwd, conflict }
             => ExternalIdeMigrationResult { items } => items;

@@ -943,10 +943,12 @@ final class OrbitSharedParityLogicTests: XCTestCase {
         ])
         XCTAssertEqual(recHost?.hostId, "remote")
 
-        // Settings 4-group 16-destination map + trilingual search + no ComposerFooterBar
+        // Settings 4-group 16-destination map + trilingual search + ComposerFooterBar telemetry toggle
         XCTAssertEqual(OrbitSettingsNavGroupId.allCases.count, 4)
         XCTAssertEqual(OrbitSettingsSearchCatalog.destinations.count, 16)
-        XCTAssertFalse(OrbitSettingsSearchCatalog.entries.contains(where: { $0.id == "settings.composerFooter" }))
+        XCTAssertTrue(OrbitSettingsSearchCatalog.entries.contains(where: { $0.id == "settings.composerFooter" }))
+        XCTAssertTrue(OrbitSettingsSearchCatalog.search("TTFT").contains(where: { $0.entry.id == "settings.composerFooter" }))
+        XCTAssertTrue(OrbitSettingsSearchCatalog.search("首字延迟").contains(where: { $0.entry.id == "settings.composerFooter" }))
 
         let ipv6Route = OrbitSettingsSearchCatalog.parseHostSettingsSection("host:[::1]:6868:guardian")
         XCTAssertEqual(ipv6Route?.hostId, "[::1]:6868")

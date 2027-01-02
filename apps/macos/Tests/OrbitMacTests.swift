@@ -5169,6 +5169,7 @@ final class OrbitMacTests: XCTestCase {
                 mode: .default,
                 statusLabel: "idle",
                 isRunning: false,
+                hasBackgroundTasks: false,
                 hasArmedTimers: false,
                 hasRunningSubagents: false,
                 hasPendingAsyncWork: false,

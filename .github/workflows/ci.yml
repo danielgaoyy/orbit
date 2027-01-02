@@ -128,7 +128,7 @@ jobs:
         if: needs.detect-changes.outputs.rust_core == 'true'
         run: |
           start_ts=$(date +%s)
-          TMPDIR=/tmp cargo nextest run --workspace --lib --bins --features orbit-ffi-uniffi/desktop-ffi --test pr6_real_daemon_paths --test-threads=8
+          TMPDIR=/tmp cargo nextest run --workspace --lib --bins --features orbit-ffi-uniffi/desktop-ffi --test pr6_real_daemon_paths --test-threads=4
           end_ts=$(date +%s)
           echo "Rust unit + pr6_real_daemon_paths finished in $((end_ts - start_ts))s" >> "$GITHUB_STEP_SUMMARY"
       - name: Verify UniFFI Swift & Kotlin bindings stay synchronized
@@ -242,9 +242,9 @@ jobs:
     name: Apple macOS CI (Native & Tauri)
     needs: detect-changes
     if: (needs.detect-changes.outputs.tauri_rust == 'true' || needs.detect-changes.outputs.macos_native == 'true') && needs.detect-changes.outputs.release_bump_push != 'true'
-    # Pin `macos-15` (mature arm64 Sequoia fleet with preinstalled Xcode 26.3 + macOS 26 / iOS 26 SDKs)
-    # to avoid `macos-latest` (`macos-26`) runner pool queue starvation & 15m unacquired-runner drops.
-    runs-on: macos-15
+    # Use `macos-latest` (`macos-26` primary arm64 pool with instant ~3s runner acquisition and Xcode 26)
+    # rather than the congested legacy `macos-15` pool.
+    runs-on: macos-latest
     timeout-minutes: 45
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
@@ -344,7 +344,7 @@ jobs:
     name: Apple iOS CI (Simulator & Release Guard)
     needs: detect-changes
     if: needs.detect-changes.outputs.ios == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 45
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
@@ -597,8 +597,8 @@ jobs:
           mkdir -p apps/desktop/dist
           cargo clippy --workspace --lib --bins -- -D warnings
           cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --lib --bins -- -D warnings
-          cargo nextest run -p orbit-shim -p orbit-cli --lib -E 'not test(live_devbox_ssh_one_click_e2e)' --test-threads=8
-          cargo nextest run --manifest-path apps/desktop/src-tauri/Cargo.toml --lib --test-threads=8
+          cargo nextest run -p orbit-shim -p orbit-cli --lib -E 'not test(live_devbox_ssh_one_click_e2e)' --test-threads=4
+          cargo nextest run --manifest-path apps/desktop/src-tauri/Cargo.toml --lib --test-threads=4
       - name: Cargo clippy (--workspace --all-targets) & cross-platform tests on Windows
         if: needs.detect-changes.outputs.windows_packaging == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
         shell: bash
@@ -606,7 +606,7 @@ jobs:
           CARGO_INCREMENTAL: "0"
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
-          cargo nextest run --workspace --lib --bins -E 'not test(live_devbox_ssh_one_click_e2e)' --test-threads=8
+          cargo nextest run --workspace --lib --bins -E 'not test(live_devbox_ssh_one_click_e2e)' --test-threads=4
           cargo nextest run -p orbit-cli --test e2e_pitfall_regressions --test-threads=4
       - name: Clippy (--all-targets) & unit tests for Tauri Windows crate (updater, notifications, window state)
         if: needs.detect-changes.outputs.windows_packaging == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
@@ -616,7 +616,7 @@ jobs:
         run: |
           mkdir -p apps/desktop/dist
           cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
-          cargo nextest run --manifest-path apps/desktop/src-tauri/Cargo.toml --test-threads=8
+          cargo nextest run --manifest-path apps/desktop/src-tauri/Cargo.toml --test-threads=4
       - name: Desktop frontend unit tests on native Windows Node (paths, shortcuts, xterm)
         if: needs.detect-changes.outputs.windows_frontend == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
         shell: bash

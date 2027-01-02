@@ -111,7 +111,7 @@ jobs:
       - name: Unit tests & HarmonyOS daemon path tests (cargo-nextest)
         run: |
           start_ts=$(date +%s)
-          TMPDIR=/tmp cargo nextest run --workspace --lib --bins --features orbit-ffi-uniffi/desktop-ffi --test pr6_real_daemon_paths --test-threads=8
+          TMPDIR=/tmp cargo nextest run --workspace --lib --bins --features orbit-ffi-uniffi/desktop-ffi --test pr6_real_daemon_paths --test-threads=4
           end_ts=$(date +%s)
           echo "Rust unit + pr6_real_daemon_paths finished in $((end_ts - start_ts))s" >> "$GITHUB_STEP_SUMMARY"
 
@@ -292,9 +292,9 @@ jobs:
 
   build-macos-native:
     name: Build, Bundle & Sign Native macOS App + CLI
-    # Pin `macos-15` (mature arm64 Sequoia fleet with preinstalled Xcode 26.3+ and fast runner acquisition)
-    # and fan out Apple Native / Tauri / iOS across 3 parallel jobs instead of one 55-minute serial job.
-    runs-on: macos-15
+    # Use `macos-latest` (`macos-26` primary arm64 pool with instant runner acquisition and Xcode 26)
+    # and fan out Apple Native / Tauri / iOS across 3 parallel jobs instead of one 60-minute serial job.
+    runs-on: macos-latest
     timeout-minutes: 45
     outputs:
       native_notarized: ${{ steps.macos-native-signing.outputs.notarized }}
@@ -468,7 +468,7 @@ jobs:
 
   build-macos-tauri:
     name: Build, Bundle & Sign Tauri v2 macOS App & DMG
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 45
     outputs:
       notarized: ${{ steps.macos-signing.outputs.notarized }}
@@ -685,7 +685,7 @@ jobs:
 
   build-ios-release:
     name: Build Native iOS Release IPA & Optional TestFlight
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 45
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target

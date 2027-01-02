@@ -87,24 +87,12 @@ def find_verified_code_commit(
     return None, f"exceeded {max_hops} consecutive chore(release): commits"
 
 
-def check_ci_run_green(
+def _verify_workflow_run_jobs(
     *,
     repo: str,
-    sha: str,
+    run_id: int,
     api_fn=gh_api_json,
 ) -> tuple[bool, str]:
-    runs_data = api_fn(
-        f"repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&event=push&branch=main&per_page=10"
-    )
-    runs = runs_data.get("workflow_runs", [])
-    green_run = next(
-        (r for r in runs if r.get("status") == "completed" and r.get("conclusion") == "success"),
-        None,
-    )
-    if green_run is None:
-        return False, f"no completed green ci.yml push run on main for {sha[:8]}"
-
-    run_id = green_run["id"]
     jobs_data = api_fn(f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100")
     jobs = jobs_data.get("jobs", [])
     by_name = {j.get("name"): j for j in jobs}
@@ -126,8 +114,90 @@ def check_ci_run_green(
             bad.append(f"{name}=short-circuited")
     if bad:
         return False, f"ci.yml run {run_id} did not execute full required checks: {bad}"
+    return True, f"ci.yml run {run_id}"
 
-    return True, f"verified via green main ci.yml run {run_id} on {sha[:8]}"
+
+def check_ci_run_green(
+    *,
+    repo: str,
+    sha: str,
+    api_fn=gh_api_json,
+    git_fn=git_output,
+) -> tuple[bool, str]:
+    runs_data = api_fn(
+        f"repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&event=push&branch=main&per_page=10"
+    )
+    runs = runs_data.get("workflow_runs", [])
+    green_run = next(
+        (r for r in runs if r.get("status") == "completed" and r.get("conclusion") == "success"),
+        None,
+    )
+    if green_run is not None:
+        ok, detail = _verify_workflow_run_jobs(repo=repo, run_id=green_run["id"], api_fn=api_fn)
+        if ok:
+            return True, f"verified via green main {detail} on {sha[:8]}"
+        return False, detail
+
+    # Fail-closed fast path for immediate post-merge releases: if `main`'s push CI run has not
+    # finished yet, check whether `sha` is the exact merged commit of a PR targeting `main` whose
+    # PR head commit has an identical Git tree SHA (bit-for-bit identical code) AND passed all 6
+    # required CI checks without short-circuiting.
+    try:
+        target_tree = git_fn(["rev-parse", f"{sha}^{{tree}}"]).strip()
+    except Exception:
+        target_tree = ""
+    if not target_tree:
+        return False, f"no completed green ci.yml push run on main for {sha[:8]}"
+
+    try:
+        pulls = api_fn(f"repos/{repo}/commits/{sha}/pulls")
+    except Exception:
+        pulls = []
+    if not isinstance(pulls, list):
+        pulls = []
+
+    for pr in pulls:
+        if not pr.get("merged_at"):
+            continue
+        if (pr.get("base") or {}).get("ref") != "main":
+            continue
+        if pr.get("merge_commit_sha") != sha:
+            continue
+        pr_head_sha = (pr.get("head") or {}).get("sha", "")
+        pr_number = pr.get("number")
+        if not pr_head_sha:
+            continue
+        try:
+            head_commit = api_fn(f"repos/{repo}/commits/{pr_head_sha}")
+            pr_head_tree = ((head_commit.get("commit") or {}).get("tree") or {}).get("sha", "")
+        except Exception:
+            continue
+        if not pr_head_tree or pr_head_tree != target_tree:
+            continue
+        try:
+            pr_runs_data = api_fn(
+                f"repos/{repo}/actions/workflows/ci.yml/runs?head_sha={pr_head_sha}&event=pull_request&per_page=10"
+            )
+        except Exception:
+            continue
+        pr_green = next(
+            (
+                r
+                for r in pr_runs_data.get("workflow_runs", [])
+                if r.get("status") == "completed" and r.get("conclusion") == "success"
+            ),
+            None,
+        )
+        if pr_green is None:
+            continue
+        ok, detail = _verify_workflow_run_jobs(repo=repo, run_id=pr_green["id"], api_fn=api_fn)
+        if ok:
+            return (
+                True,
+                f"verified via green merged PR #{pr_number} {detail} (matching tree {target_tree[:8]} on {sha[:8]})",
+            )
+
+    return False, f"no completed green ci.yml push run on main (or identical-tree merged PR run) for {sha[:8]}"
 
 
 def write_outputs(outputs: dict[str, str], reason: str) -> None:

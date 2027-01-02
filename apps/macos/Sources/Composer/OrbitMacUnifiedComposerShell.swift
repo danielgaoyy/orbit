@@ -56,7 +56,8 @@ struct OrbitMacComposerPillShell<
     RecordingStrip: View,
     ToolbarLeft: View,
     ToolbarRight: View,
-    AutocompleteOverlay: View
+    AutocompleteOverlay: View,
+    BottomFooter: View
 >: View {
     static var pillCornerRadius: CGFloat { 20 }
 
@@ -72,10 +73,12 @@ struct OrbitMacComposerPillShell<
     @ViewBuilder let toolbarLeft: () -> ToolbarLeft
     @ViewBuilder let toolbarRight: () -> ToolbarRight
     @ViewBuilder let autocompleteOverlay: () -> AutocompleteOverlay
+    @ViewBuilder let bottomFooter: (OrbitFooterDensityTier) -> BottomFooter
 
     @Environment(\.orbitPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isCompactControls: Bool = false
+    @State private var footerDensityTier: OrbitFooterDensityTier = .full
 
     private static var compactControlsEnterWidth: CGFloat { 360 }
     private static var compactControlsExitWidth: CGFloat { 376 }
@@ -88,6 +91,10 @@ struct OrbitMacComposerPillShell<
             }
         } else if width < Self.compactControlsEnterWidth {
             isCompactControls = true
+        }
+        let nextTier = OrbitComposerTelemetryLogic.resolveDensityTier(forWidth: Double(width))
+        if footerDensityTier != nextTier {
+            footerDensityTier = nextTier
         }
     }
 
@@ -174,10 +181,45 @@ struct OrbitMacComposerPillShell<
             .onDrop(of: dropTypes, isTargeted: $isDropTargeted) { providers in
                 onDropProviders(providers)
             }
+
+            bottomFooter(footerDensityTier)
         }
         // Keep the Composer pill 100% stationary at the bottom (never animate outer VStack layout
         // across shelves + pill inside AppKit bottom-anchored hosting views).
         .animation(OrbitMotion.resolve(OrbitMotion.fast, reduceMotion: reduceMotion), value: isDropTargeted)
+    }
+}
+
+extension OrbitMacComposerPillShell where BottomFooter == EmptyView {
+    init(
+        isEditorFocused: Bool,
+        isPlanTint: Bool = false,
+        isDropTargeted: Binding<Bool>,
+        dropTypes: [UTType] = [.fileURL],
+        onDropProviders: @escaping ([NSItemProvider]) -> Bool,
+        @ViewBuilder topShelves: @escaping () -> TopShelves,
+        @ViewBuilder contextTray: @escaping () -> ContextTray,
+        @ViewBuilder editorRow: @escaping () -> EditorRow,
+        @ViewBuilder recordingStrip: @escaping () -> RecordingStrip,
+        @ViewBuilder toolbarLeft: @escaping () -> ToolbarLeft,
+        @ViewBuilder toolbarRight: @escaping () -> ToolbarRight,
+        @ViewBuilder autocompleteOverlay: @escaping () -> AutocompleteOverlay
+    ) {
+        self.init(
+            isEditorFocused: isEditorFocused,
+            isPlanTint: isPlanTint,
+            isDropTargeted: isDropTargeted,
+            dropTypes: dropTypes,
+            onDropProviders: onDropProviders,
+            topShelves: topShelves,
+            contextTray: contextTray,
+            editorRow: editorRow,
+            recordingStrip: recordingStrip,
+            toolbarLeft: toolbarLeft,
+            toolbarRight: toolbarRight,
+            autocompleteOverlay: autocompleteOverlay,
+            bottomFooter: { _ in EmptyView() }
+        )
     }
 }
 

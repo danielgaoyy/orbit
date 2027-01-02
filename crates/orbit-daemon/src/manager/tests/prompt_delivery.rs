@@ -565,3 +565,160 @@ async fn mid_turn_steer_delivery_update_winning_ack_race_buffers_behind_user_pro
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn restart_agent_runtime_recovers_wedged_session_preserving_history_and_persistence_ref() {
+    use orbit_protocol::TimelinePayload;
+
+    let (dir, store, orch) = test_orchestrator("restart_runtime_recovery").await;
+    let now = Utc::now();
+    store
+        .upsert_workspace(&WorkspaceSummary {
+            workspace_id: "ws_restart".into(),
+            title: "Restart Test".into(),
+            cwd: dir.to_string_lossy().to_string(),
+            git_branch: None,
+            is_worktree: false,
+            updated_at: now,
+            source_cwd: None,
+            base_ref: None,
+            parent_workspace_id: None,
+            archived_at: None,
+            background: false,
+            setup_status: WorkspaceSetupStatus::Idle,
+            mission_goal: None,
+            project_root: None,
+            board_revision: 0,
+            title_locked: false,
+            auto_clustered: false,
+            is_curated: false,
+        })
+        .expect("upsert workspace");
+    let aid = "ag_hermes_stuck";
+    store
+        .upsert_agent(
+            &AgentSummary {
+                agent_id: aid.into(),
+                workspace_id: "ws_restart".into(),
+                cwd: dir.to_string_lossy().to_string(),
+                title: "Personal Agent".into(),
+                provider: ProviderKind::Acp,
+                model: Some("google-ai-ultra:gemini-4-neon".into()),
+                effort: None,
+                fast_mode: false,
+                mode: SessionMode::FullAccess,
+                status: AgentStatus::Running {
+                    turn_id: "turn_wedged".into(),
+                },
+                parent_agent_id: None,
+                parent_host_id: None,
+                latest_seq: 0,
+                timeline_epoch: 1,
+                created_at: now,
+                updated_at: now,
+                archived_at: None,
+                background: false,
+                auto_archive: false,
+                profile_id: None,
+                labels: HashMap::new(),
+                attention: orbit_protocol::AttentionState::None,
+                queued_prompts: Vec::new(),
+                last_activity_at: Some(now),
+                last_human_prompt_at: Some(now),
+                read_seq: 0,
+                is_pinned: true,
+                pinned_order: 0,
+                handle: Some("router".into()),
+                cluster_suggestion: None,
+                task_summary: None,
+                forked_from_agent_id: None,
+                forked_at_seq: None,
+                acp_agent_id: Some("hermes".into()),
+                has_pending_async_work: false,
+                waiting_on: None,
+                foreground_started_at_ms: None,
+                foreground_phase: None,
+            },
+            Some("hermes_sess_keep_123"),
+        )
+        .expect("upsert agent");
+
+    // Seed an open streaming assistant message + subsequent user prompt + deferred driver prompt.
+    store
+        .append_timeline_event(
+            aid,
+            1,
+            Some("turn_prev"),
+            TimelinePayload::AssistantMessage {
+                item_id: "acp_msg_stale".into(),
+                text: "Timed out waiting for gmail auth".into(),
+                streaming: true,
+            },
+        )
+        .expect("stale open msg");
+    store
+        .append_timeline_event(
+            aid,
+            1,
+            Some("turn_wedged"),
+            TimelinePayload::UserPrompt {
+                message_id: "u_stuck".into(),
+                text: "hello?".into(),
+                badges: vec![],
+            },
+        )
+        .expect("stuck prompt");
+    store
+        .mark_pending_prompt_dispatch_delivered_atomic(
+            aid,
+            "u_stuck",
+            Some(&orbit_store::StoredDriverDeferredPrompt {
+                agent_id: aid.into(),
+                message_id: "u_stuck".into(),
+                turn_id: "turn_wedged".into(),
+                priority_kind: "human_steer".into(),
+                prompt_text: "hello?".into(),
+                origin_json: "\"human\"".into(),
+                behavior_json: "\"steer\"".into(),
+                message_ids: vec![],
+                seq_order: 1,
+                created_at: now.to_rfc3339(),
+            }),
+        )
+        .expect("seed deferred");
+
+    let updated = orch
+        .restart_agent_runtime(aid)
+        .await
+        .expect("restart_agent_runtime succeeds");
+    assert_eq!(updated.status, AgentStatus::Idle);
+    assert_eq!(
+        store.get_persistence_ref(aid).expect("pref").as_deref(),
+        Some("hermes_sess_keep_123"),
+        "restart_agent_runtime must preserve persistence_ref for session resume"
+    );
+    assert!(
+        store
+            .list_driver_deferred_prompts(aid)
+            .expect("list deferred")
+            .is_empty(),
+        "restart_agent_runtime must clear wedged driver_deferred_prompts"
+    );
+    assert!(
+        store
+            .list_open_streaming_assistant_segments_with_source(aid, Some("turn_prev"))
+            .is_empty(),
+        "restart_agent_runtime must finalize orphaned open streaming segments across turns"
+    );
+    let (events, _) = store
+        .fetch_timeline_since(aid, 0, 50)
+        .expect("fetch timeline");
+    assert!(
+        events.iter().any(|e| matches!(
+            &e.payload,
+            TimelinePayload::Notice { message, .. } if message.contains("Restarted session runtime")
+        )),
+        "restart_agent_runtime must emit a calm info notice"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}

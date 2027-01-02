@@ -183,6 +183,7 @@ const fn default_true() -> bool {
 /// - `"set_fast_mode"`
 /// - `"ask_btw"`
 /// - `"compact"`
+/// - `"restart_runtime"`
 /// - `"fork"`
 /// - `"rewind"`
 /// - `"new_session"`
@@ -579,6 +580,26 @@ fn builtin_catalog(q: &CommandCatalogQuery) -> Vec<SlashCommandDescriptorView> {
             "compact",
             None,
             &["compact-and", "compress", "continue", "chain"],
+            &[],
+            false,
+            false,
+            false,
+        ),
+        mk(
+            "restart",
+            "/restart",
+            "/restart",
+            "Restart Session Runtime".to_string(),
+            "Recycle a stuck or stale CLI runtime while preserving conversation history",
+            None,
+            "session",
+            "secondary",
+            "immediate_action",
+            "refresh",
+            None,
+            &[
+                "restart", "recover", "stuck", "hung", "recycle", "hermes", "runtime",
+            ],
             &[],
             false,
             false,
@@ -1570,6 +1591,16 @@ pub(crate) fn resolve_slash_input_with_diff<'a>(
                 leading_command: Some("/compact-and".to_string()),
                 focus: None,
                 follow_up_prompt: Some(rest.to_string()),
+                ..Default::default()
+            };
+        }
+        "restart" => {
+            if let Some(err) = draft_guard("/restart") {
+                return err;
+            }
+            return ResolvedSlashPlanView {
+                kind: "restart_runtime".to_string(),
+                leading_command: Some("/restart".to_string()),
                 ..Default::default()
             };
         }
@@ -3110,6 +3141,22 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(mcp_legacy.kind, "error");
+
+        // `/restart` resolves to `restart_runtime` on active sessions and rejects drafts.
+        let restart_active = resolve_slash_input(&ResolveSlashInputRequest {
+            raw_text: "/restart".to_string(),
+            is_draft_session: false,
+            ..Default::default()
+        });
+        assert_eq!(restart_active.kind, "restart_runtime");
+        assert_eq!(restart_active.leading_command.as_deref(), Some("/restart"));
+
+        let restart_draft = resolve_slash_input(&ResolveSlashInputRequest {
+            raw_text: "/restart".to_string(),
+            is_draft_session: true,
+            ..Default::default()
+        });
+        assert_eq!(restart_draft.kind, "error");
 
         // Inert workspace verify-command suggestion from file list
         assert_eq!(

@@ -91,7 +91,59 @@ impl OrbitStore {
             .into_iter()
             .map(|d| d.turn_id)
             .collect();
+        let ended_lifecycle_turns: std::collections::HashSet<String> = self
+            .read_conn()
+            .ok()
+            .and_then(|conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT turn_id FROM turn_lifecycle
+                         WHERE agent_id = ?1 AND state = 'ended'",
+                    )
+                    .ok()?;
+                let rows = stmt
+                    .query_map(params![agent_id], |r| r.get::<_, String>(0))
+                    .ok()?;
+                Some(
+                    rows.flatten()
+                        .filter(|t| !t.trim().is_empty())
+                        .collect::<std::collections::HashSet<String>>(),
+                )
+            })
+            .unwrap_or_default();
         let recent = self.fetch_recent_timeline(agent_id, 40).ok()?;
+        // Track turns that already observed a settled status in `recent` (e.g., an unsolicited
+        // background ACP `agent_message_chunk` arriving minutes after `StatusChanged(Idle)`
+        // carrying the already-ended turn's ID MUST NOT resurrect that turn on cold reattach!).
+        let mut settled_turns_in_recent: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        {
+            let mut last_seen_tid: Option<String> = None;
+            for ev in &recent {
+                if let Some(ref tid) = ev.turn_id
+                    && !tid.is_empty()
+                {
+                    last_seen_tid = Some(tid.clone());
+                }
+                if matches!(
+                    ev.payload,
+                    TimelinePayload::StatusChanged {
+                        status: AgentStatus::Idle
+                            | AgentStatus::Closed
+                            | AgentStatus::Error { .. }
+                            | AgentStatus::Waiting { .. }
+                    }
+                ) {
+                    if let Some(ref tid) = ev.turn_id
+                        && !tid.is_empty()
+                    {
+                        settled_turns_in_recent.insert(tid.clone());
+                    } else if let Some(ref tid) = last_seen_tid {
+                        settled_turns_in_recent.insert(tid.clone());
+                    }
+                }
+            }
+        }
         let mut saw_settled_status = false;
         for ev in recent.iter().rev() {
             match &ev.payload {
@@ -112,6 +164,8 @@ impl OrbitStore {
                         && !tid.is_empty()
                         && !deferred_turn_ids.contains(tid)
                         && !excluded_turn_ids.contains(tid)
+                        && !ended_lifecycle_turns.contains(tid)
+                        && !settled_turns_in_recent.contains(tid)
                     {
                         return Some(tid.clone());
                     }
@@ -125,6 +179,11 @@ impl OrbitStore {
                         // dispatched strictly after `confirmed_shim_cursor` (`excluded_turn_ids`).
                         if deferred_turn_ids.contains(tid) || excluded_turn_ids.contains(tid) {
                             continue;
+                        }
+                        if ended_lifecycle_turns.contains(tid)
+                            || settled_turns_in_recent.contains(tid)
+                        {
+                            break;
                         }
                         return Some(tid.clone());
                     }
@@ -1190,6 +1249,26 @@ impl OrbitStore {
         agent_id: &str,
         active_turn_id: Option<&str>,
     ) -> Result<Vec<TimelineEvent>, StoreError> {
+        self.finalize_open_streaming_assistant_messages_inner(agent_id, active_turn_id, false)
+    }
+
+    /// Atomically finalizes EVERY lingering `streaming == true` assistant message row for
+    /// `agent_id` across all turns (including unsolicited post-settlement updates predating a
+    /// subsequent `UserPrompt`), while still preserving ambiguous legacy segments and unrecovered
+    /// frame-gap turns.
+    pub fn finalize_all_open_streaming_assistant_messages(
+        &self,
+        agent_id: &str,
+    ) -> Result<Vec<TimelineEvent>, StoreError> {
+        self.finalize_open_streaming_assistant_messages_inner(agent_id, None, true)
+    }
+
+    fn finalize_open_streaming_assistant_messages_inner(
+        &self,
+        agent_id: &str,
+        active_turn_id: Option<&str>,
+        include_all_turns: bool,
+    ) -> Result<Vec<TimelineEvent>, StoreError> {
         let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let latest_prompt: Option<(i64, Option<String>)> = tx
@@ -1210,7 +1289,35 @@ impl OrbitStore {
 
         let open_rows: Vec<(i64, u32, Option<String>, String, String, String)> = {
             let mut rows_out = Vec::new();
-            if let Some(tid) = target_tid {
+            if include_all_turns {
+                let mut stmt = tx.prepare(
+                    "SELECT seq, epoch, turn_id, timestamp, payload_json
+                     FROM timeline_events
+                     WHERE agent_id = ?1
+                       AND event_type = 'assistant_message'
+                     ORDER BY seq ASC",
+                )?;
+                let mapped = stmt.query_map(params![agent_id], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)? as u32,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                })?;
+                for row in mapped {
+                    let (seq, epoch, row_tid, ts_str, payload_json) = row?;
+                    if let Ok(TimelinePayload::AssistantMessage {
+                        item_id,
+                        text,
+                        streaming: true,
+                    }) = serde_json::from_str::<TimelinePayload>(&payload_json)
+                    {
+                        rows_out.push((seq, epoch, row_tid, ts_str, item_id, text));
+                    }
+                }
+            } else if let Some(tid) = target_tid {
                 let mut stmt = tx.prepare(
                     "SELECT seq, epoch, turn_id, timestamp, payload_json
                      FROM timeline_events

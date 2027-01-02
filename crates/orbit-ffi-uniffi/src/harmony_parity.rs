@@ -949,6 +949,16 @@ impl OrbitMobileCore {
         ))
     }
 
+    pub fn restart_agent_runtime(
+        &self,
+        host_id: String,
+        agent_id: String,
+    ) -> Result<(), FfiOrbitError> {
+        let host_id = normalize_required_id(&host_id, "host_id")?;
+        let agent_id = normalize_required_id(&agent_id, "agent_id")?;
+        self.rpc(self.inner.restart_agent_runtime(&host_id, &agent_id))
+    }
+
     pub fn send_prompt_with_behavior(
         &self,
         req: FfiSendPromptWithBehaviorRequest,

@@ -361,10 +361,63 @@ impl AgentOrchestrator {
                             .filter(|t| !t.is_empty())
                             .map(ToOwned::to_owned)
                             .collect();
+                    let mut excluded_reattach_tids = future_dispatched_tids;
+                    // When an agent is `Idle` on cold reattach and the surviving shim has full
+                    // non-truncated prompt tracking with zero unread frames, any recent
+                    // `UserPrompt` that was never dispatched to this shim (and has no pending
+                    // dispatch / in-flight write) cannot be an active turn on the shim — excluding
+                    // it prevents already-contaminated idle sessions from re-deadlocking.
+                    if matches!(status_boot, AgentStatus::Idle)
+                        && shim_reattach_boot.prompt_tracking
+                        && !shim_reattach_boot.tracking_truncated
+                        && shim_reattach_boot
+                            .latest_seq
+                            .is_some_and(|latest| latest <= confirmed_cur)
+                    {
+                        let shim_known_tids: std::collections::HashSet<String> = extra_queried_boot
+                            .iter()
+                            .chain(shim_reattach_boot.dispatched_prompts.iter())
+                            .filter_map(|r| r.turn_id.as_deref())
+                            .map(str::trim)
+                            .filter(|t| !t.is_empty())
+                            .map(ToOwned::to_owned)
+                            .chain(
+                                delivered_with_tails
+                                    .iter()
+                                    .map(|(d, _)| d.turn_id.clone()),
+                            )
+                            .chain(in_flight_prompts.iter().map(|u| u.turn_id.clone()))
+                            .collect();
+                        if let Ok(recent) = s.fetch_recent_timeline(&aid_boot, 40) {
+                            let mut saw_settled = false;
+                            for ev in recent.iter().rev() {
+                                match &ev.payload {
+                                    TimelinePayload::StatusChanged {
+                                        status:
+                                            AgentStatus::Idle
+                                            | AgentStatus::Closed
+                                            | AgentStatus::Error { .. }
+                                            | AgentStatus::Waiting { .. },
+                                    } => {
+                                        saw_settled = true;
+                                    }
+                                    TimelinePayload::UserPrompt { .. } if !saw_settled => {
+                                        if let Some(ref tid) = ev.turn_id
+                                            && !tid.is_empty()
+                                            && !shim_known_tids.contains(tid)
+                                        {
+                                            excluded_reattach_tids.insert(tid.clone());
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
                     let raw_active_tid = s.infer_reattach_active_turn_id_excluding(
                         &aid_boot,
                         &status_boot,
-                        &future_dispatched_tids,
+                        &excluded_reattach_tids,
                     );
                     // R29-06: When `status_boot` is idle/non-busy, NEVER mistake an older
                     // physical shim generation's permanently-open gap turn (`unrecovered_turn_frame_gaps`
@@ -389,7 +442,7 @@ impl AgentOrchestrator {
                         other => other,
                     };
                     let prior_settled_tid = if active_tid.is_none() {
-                        s.latest_committed_turn_id_excluding(&aid_boot, &future_dispatched_tids)
+                        s.latest_committed_turn_id_excluding(&aid_boot, &excluded_reattach_tids)
                     } else {
                         None
                     };
@@ -397,10 +450,24 @@ impl AgentOrchestrator {
                         .as_deref()
                         .and_then(|tid| turn_step_seqs.get(tid).copied())
                         .unwrap_or(0);
-                    let open_segs = s.list_open_streaming_assistant_segments_with_source(
-                        &aid_boot,
-                        active_tid.as_deref(),
-                    );
+                    // When cold-reattaching a foreground-settled (`Idle`/`Waiting`/`Error`/`Closed`)
+                    // session with no active turn and zero unread shim frames, self-heal any
+                    // orphaned `streaming == true` rows left by unsolicited idle provider updates
+                    // rather than feeding them back into the reattached driver as active segments.
+                    let open_segs = if active_tid.is_none() && !status_boot.is_foreground_busy() {
+                        if shim_reattach_boot
+                            .latest_seq
+                            .is_some_and(|latest| latest <= confirmed_cur)
+                        {
+                            let _ = s.finalize_all_open_streaming_assistant_messages(&aid_boot);
+                        }
+                        Vec::new()
+                    } else {
+                        s.list_open_streaming_assistant_segments_with_source(
+                            &aid_boot,
+                            active_tid.as_deref(),
+                        )
+                    };
                     // R21-01: Load still-open (`streaming == true`) segments across ALL turns so
                     // historical recovery turns interrupted mid-message resume their exact
                     // original `item_id` and accumulated prefix instead of truncating or splitting

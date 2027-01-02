@@ -483,6 +483,18 @@ impl OrbitHarmonyCore {
     }
 
     #[napi]
+    pub fn restart_agent_runtime_json(
+        &self,
+        env: Env,
+        host_id: String,
+        agent_id: String,
+    ) -> Result<PromiseRaw<'_, ()>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
+            facade.restart_agent_runtime_json(&host_id, &agent_id)
+        })
+    }
+
+    #[napi]
     pub fn get_context_occupancy_json(
         &self,
         env: Env,

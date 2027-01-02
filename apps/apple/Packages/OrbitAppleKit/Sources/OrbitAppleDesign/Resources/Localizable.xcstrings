@@ -111,6 +111,28 @@
         }
       }
     },
+    "%@ (est.)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ (est.)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@（推定）"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@（估算）"
+          }
+        }
+      }
+    },
     "%@ (failed)": {
       "localizations": {
         "en": {
@@ -3040,6 +3062,28 @@
         }
       }
     },
+    "%d%% cache": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%d%% cache"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%d%% キャッシュ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%d%% 缓存"
+          }
+        }
+      }
+    },
     "%d%% left": {
       "localizations": {
         "en": {
@@ -3278,6 +3322,50 @@
           "stringUnit": {
             "state": "translated",
             "value": "%d 分钟前"
+          }
+        }
+      }
+    },
+    "%lld steps": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld steps"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld ステップ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 步"
+          }
+        }
+      }
+    },
+    "%lld turns": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld turns"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld ターン"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 轮"
           }
         }
       }
@@ -4445,6 +4533,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "1 个定时器等待中"
+          }
+        }
+      }
+    },
+    "1 turn": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1 turn"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1 ターン"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1 轮"
           }
         }
       }
@@ -14641,6 +14751,28 @@
         }
       }
     },
+    "Avg TTFT": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Avg TTFT"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "平均 TTFT"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "平均首字延迟 (TTFT)"
+          }
+        }
+      }
+    },
     "Awaiting approval": {
       "localizations": {
         "en": {
@@ -16644,6 +16776,94 @@
         }
       }
     },
+    "Cache": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cache"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "キャッシュ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "缓存"
+          }
+        }
+      }
+    },
+    "Cache Hit Rate": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cache Hit Rate"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "キャッシュヒット率"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "缓存命中率"
+          }
+        }
+      }
+    },
+    "Cache Read": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cache Read"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "キャッシュ読み込み"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "缓存读取"
+          }
+        }
+      }
+    },
+    "Cache Resets": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cache Resets"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "キャッシュリセット"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "缓存重置次数"
+          }
+        }
+      }
+    },
     "Cache Savings": {
       "localizations": {
         "en": {
@@ -16662,6 +16882,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "缓存节省"
+          }
+        }
+      }
+    },
+    "Cache Write": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cache Write"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "キャッシュ書き込み"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "缓存写入"
           }
         }
       }
@@ -21284,6 +21526,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "发送快捷键"
+          }
+        }
+      }
+    },
+    "Composer Stats Bar": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Composer Stats Bar"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "入力欄の統計バー"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "输入框统计栏"
           }
         }
       }
@@ -26569,6 +26833,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "复制到剪贴板"
+          }
+        }
+      }
+    },
+    "Cost": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cost"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コスト"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "费用"
           }
         }
       }
@@ -34169,6 +34455,28 @@
         }
       }
     },
+    "Display session telemetry (TTFT, output speed, tokens, cache hit rate, and estimated cost) below the composer.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Display session telemetry (TTFT, output speed, tokens, cache hit rate, and estimated cost) below the composer."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "入力欄の下にセッション統計（TTFT、出力速度、トークン数、キャッシュヒット率、推定コスト）を表示します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在输入框下方显示会话统计数据（首字延迟 TTFT、输出速度、Token 用量、缓存命中率和估算费用）。"
+          }
+        }
+      }
+    },
     "Dissolve \"%@\"?": {
       "localizations": {
         "en": {
@@ -37940,6 +38248,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "Est. cost"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "推定コスト"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "估算费用"
+          }
+        }
+      }
+    },
+    "Estimated Cost": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Estimated Cost"
           }
         },
         "ja": {
@@ -42467,6 +42797,28 @@
         }
       }
     },
+    "Footer Display": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Footer Display"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "フッター表示項目"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "底部栏显示项"
+          }
+        }
+      }
+    },
     "Force Overwrite": {
       "localizations": {
         "en": {
@@ -45566,6 +45918,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "隐藏 ."
+          }
+        }
+      }
+    },
+    "Hide Bar": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hide Bar"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "バーを非表示"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "隐藏统计栏"
           }
         }
       }
@@ -51090,6 +51464,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "最新"
+          }
+        }
+      }
+    },
+    "Latest Call Cache Hit": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Latest Call Cache Hit"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "直近のキャッシュヒット"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最近一次缓存命中"
           }
         }
       }
@@ -56748,6 +57144,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "模型覆盖（留空则使用提供商默认）"
+          }
+        }
+      }
+    },
+    "Model Time": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Model Time"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "モデル処理時間"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "模型耗时"
           }
         }
       }
@@ -65421,6 +65839,28 @@
         }
       }
     },
+    "Official Cost": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Official Cost"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "公式コスト"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "官方计费"
+          }
+        }
+      }
+    },
     "Offline": {
       "localizations": {
         "en": {
@@ -66121,6 +66561,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "打开文件夹"
+          }
+        }
+      }
+    },
+    "Open Host Terminal": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open Host Terminal"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ホストターミナルを開く"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开主机终端"
           }
         }
       }
@@ -68632,6 +69094,72 @@
           "stringUnit": {
             "state": "translated",
             "value": "同项目其他工作区"
+          }
+        }
+      }
+    },
+    "Output Speed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Output Speed"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "出力速度"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "输出速度"
+          }
+        }
+      }
+    },
+    "Output Speed (tok/s)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Output Speed (tok/s)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "出力速度 (tok/s)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "输出速度 (tok/s)"
+          }
+        }
+      }
+    },
+    "Output Tokens": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Output Tokens"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "出力トークン"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "输出 Token"
           }
         }
       }
@@ -82136,6 +82664,28 @@
         }
       }
     },
+    "Reset Stats Bar Defaults": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reset Stats Bar Defaults"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "統計バーをデフォルトに戻す"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "恢复统计栏默认设置"
+          }
+        }
+      }
+    },
     "Reset Thread": {
       "localizations": {
         "en": {
@@ -82862,6 +83412,28 @@
         }
       }
     },
+    "Restart Runtime": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Restart Runtime"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ランタイムを再起動"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重启运行时"
+          }
+        }
+      }
+    },
     "Restart Script": {
       "localizations": {
         "en": {
@@ -82880,6 +83452,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "重启脚本"
+          }
+        }
+      }
+    },
+    "Restart Session Runtime": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Restart Session Runtime"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "セッションランタイムを再起動"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重启会话运行时"
           }
         }
       }
@@ -89266,6 +89860,28 @@
         }
       }
     },
+    "Select an active conversation before running /restart": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Select an active conversation before running /restart"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "/restart を実行する前にアクティブな会話を選択してください"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请先选择一个活动对话再运行 /restart"
+          }
+        }
+      }
+    },
     "Select an active session to inspect context window usage.": {
       "localizations": {
         "en": {
@@ -90630,6 +91246,28 @@
         }
       }
     },
+    "Session Stats": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Session Stats"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "セッション統計"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会话统计"
+          }
+        }
+      }
+    },
     "Session Turns": {
       "localizations": {
         "en": {
@@ -90736,6 +91374,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "会话已恢复"
+          }
+        }
+      }
+    },
+    "Session runtime restarted — ready for your next message": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Session runtime restarted — ready for your next message"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "セッションランタイムを再起動しました — 次のメッセージを送信できます"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会话运行时已重启，可继续发送消息"
           }
         }
       }
@@ -91682,6 +92342,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "显示简报栏"
+          }
+        }
+      }
+    },
+    "Show Composer Stats Bar": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show Composer Stats Bar"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "入力欄の統計バーを表示"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "显示输入框统计栏"
           }
         }
       }
@@ -101091,6 +101773,28 @@
         }
       }
     },
+    "Time to First Token (TTFT)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Time to First Token (TTFT)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "初回トークン時間 (TTFT)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "首字延迟 (TTFT)"
+          }
+        }
+      }
+    },
     "Timed out checking quota.": {
       "localizations": {
         "en": {
@@ -101950,6 +102654,50 @@
         }
       }
     },
+    "Token Usage": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Token Usage"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "トークン使用量"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Token 用量"
+          }
+        }
+      }
+    },
+    "Tokens": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tokens"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "トークン"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Token"
+          }
+        }
+      }
+    },
     "Tokens & Turns": {
       "localizations": {
         "en": {
@@ -102034,6 +102782,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "工具名称"
+          }
+        }
+      }
+    },
+    "Tool Time": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tool Time"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ツール処理時間"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "工具耗时"
           }
         }
       }
@@ -103619,6 +104389,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "未签名开发构建中不可用"
+          }
+        }
+      }
+    },
+    "Uncached Input": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Uncached Input"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "キャッシュ外入力"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未缓存输入"
           }
         }
       }

@@ -79,8 +79,8 @@ public struct OrbitMacSettingsUsageAndAccountsView: View {
         return store.fleet.detail(forHostId: hid)
     }
 
-    private var keyedQuotas: [OrbitKeyedProviderQuota] {
-        OrbitKeyedProviderQuota.build(from: hostDetail?.quotas ?? [])
+    private var visibleLiveQuotas: (items: [OrbitKeyedProviderQuota], inactiveCount: Int) {
+        OrbitKeyedProviderQuota.buildVisibleLiveQuotas(from: hostDetail?.quotas ?? [])
     }
 
     private var domainQuotas: [OrbitQuotaSnapshotRecord] {
@@ -119,8 +119,10 @@ public struct OrbitMacSettingsUsageAndAccountsView: View {
                         Form {
                             switch activeTab {
                             case .quotasAndSpend:
+                                let liveQuotas = visibleLiveQuotas
                                 OrbitQuotasAndSpendSectionContent(
-                                    items: keyedQuotas,
+                                    items: liveQuotas.items,
+                                    inactiveCount: liveQuotas.inactiveCount,
                                     usageInsights: usageInsights,
                                     selectedDays: $selectedDays,
                                     breakdownDimension: $breakdownDimension,
@@ -128,6 +130,9 @@ public struct OrbitMacSettingsUsageAndAccountsView: View {
                                     highlightedSettingId: highlightedSettingId,
                                     onRefreshQuotas: {
                                         Task { @MainActor in await refreshQuotasNow(hostId: hid) }
+                                    },
+                                    onOpenAccountsTab: {
+                                        activeTab = .providerAccounts
                                     }
                                 )
                             case .providerAccounts:

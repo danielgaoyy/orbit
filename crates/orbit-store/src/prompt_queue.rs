@@ -1355,6 +1355,22 @@ impl OrbitStore {
         )?;
         Ok(n)
     }
+
+    /// Removes unverified (`state != 'delivered' AND state != 'sent'`) rows from
+    /// `pending_prompt_dispatches` for `agent_id` when the user explicitly restarts/recycles a
+    /// wedged session runtime and its old shim has already been terminated.
+    pub fn clear_unverified_pending_prompt_dispatches(
+        &self,
+        agent_id: &str,
+    ) -> Result<usize, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let n = conn.execute(
+            "DELETE FROM pending_prompt_dispatches
+             WHERE agent_id = ?1 AND state NOT IN ('delivered', 'sent')",
+            params![agent_id],
+        )?;
+        Ok(n)
+    }
     /// Phase C3a (R10-03 / R10-04 / R11-03 / R15-01 / R15-05): atomically removes the queued
     /// prompt row (when `queue_id` is provided) and `pending_prompt_dispatches` in ONE SQLite
     /// transaction strictly AFTER Phase C1 (`UserPrompt`) and Phase C2 (strict full replay + exit

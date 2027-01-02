@@ -621,6 +621,16 @@ extension OrbitMacAppStore {
                     )
                     return
 
+                case "restart_runtime":
+                    guard let scope = existingScope else {
+                        rollbackDraftIfNeeded()
+                        showToast(OrbitL10n.tr("Select an active conversation before running /restart"), style: .warning)
+                        return
+                    }
+                    restoreDraftAttachmentsOnly()
+                    await restartAgentRuntime(hostId: scope.hostId, agentId: scope.agentId)
+                    return
+
                 case "fork":
                     guard let scope = existingScope else {
                         rollbackDraftIfNeeded()
@@ -1423,6 +1433,20 @@ extension OrbitMacAppStore {
                 return nil
             }
             return prepareCompactCommand(target: target, core: core)
+
+        case "restart":
+            if !arguments.isEmpty {
+                return nil
+            }
+            guard let scope = existingScope else {
+                showToast(OrbitL10n.tr("Select an active conversation before running /restart"), style: .warning)
+                return .done
+            }
+            clearSubmittedDraftTextOnly(draftKey: draftKey, core: core)
+            Task { @MainActor [weak self] in
+                await self?.restartAgentRuntime(hostId: scope.hostId, agentId: scope.agentId)
+            }
+            return .done
 
         case "plan":
             if arguments.isEmpty && richAttachments(forDraftKey: draftKey).isEmpty {

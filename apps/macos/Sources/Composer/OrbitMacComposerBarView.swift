@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-// MARK: - Raycast-Inspired Floating Liquid Glass OmniComposer Bar (Zero External Bottom Footer!)
+// MARK: - Raycast-Inspired Floating Liquid Glass OmniComposer Bar & Optional Telemetry Footer
 
 struct OrbitMacComposerBarView: View {
     @Bindable var store: OrbitMacAppStore
@@ -421,6 +421,20 @@ struct OrbitMacComposerBarView: View {
                     acceptCompletion(item, replacing: token)
                 }
             )
+        } bottomFooter: { densityTier in
+            if !store.isDraftNewSession, let activeScope {
+                OrbitMacComposerTelemetryFooterView(
+                    store: store,
+                    preferences: preferences,
+                    hostId: activeScope.hostId,
+                    agentId: activeScope.agentId,
+                    model: activeAgent?.model,
+                    latestSeq: activeAgent?.latestSeq ?? 0,
+                    isForegroundRunning: isForegroundRunning,
+                    isAwaitingPermission: isAwaitingPermission,
+                    densityTier: densityTier
+                )
+            }
         }
         .onChange(of: shelfScopeKey, initial: true) { _, nextScope in
             lastShelfScopeKey = nextScope

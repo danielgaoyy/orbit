@@ -416,6 +416,36 @@ extension OrbitMacAppStore {
         }
     }
 
+    /// Hard-recycles a session's underlying CLI shim runtime (e.g. Hermes ACP after a hang or
+    /// stale process state) while preserving conversation history and restoring `Idle` readiness.
+    public func restartAgentRuntime(hostId: String, agentId: String) async {
+        let cleanHost = hostId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanAgent = agentId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanHost.isEmpty, !cleanAgent.isEmpty, !cleanAgent.hasPrefix("opt_"),
+              let core = session?.core else {
+            return
+        }
+        do {
+            try await OrbitCoreExecutor.shared.runThrowing(lane: .userInteractive) {
+                try core.restartAgentRuntime(hostId: cleanHost, agentId: cleanAgent)
+            }
+            guard session != nil else { return }
+            let scope = OrbitSessionScopeKey(hostId: cleanHost, agentId: cleanAgent)
+            await refreshAndReconcileHostDetail(hostId: cleanHost, core: core)
+            if let stage = stagePool.existingStore(for: scope) {
+                await stage.refreshDelta(core: core)
+            }
+            syncDerivedActiveState()
+            showToast(
+                OrbitL10n.tr("Session runtime restarted — ready for your next message"),
+                style: .success
+            )
+        } catch {
+            lastActionError = error.localizedDescription
+            showToast(error.localizedDescription, style: .error)
+        }
+    }
+
     // MARK: 6 & 7. Rich Media Timestamp & PDF Page Citations into Composer
 
     public func citeMediaTimestampInComposer(path: String, timestampSeconds: Double) {
@@ -848,5 +878,71 @@ extension OrbitMacAppStore {
             )
         }
         return delta.pendingPermissions
+    }
+
+    /// Reads the in-memory cached telemetry snapshot from `orbit-client-core` strictly off the main
+    /// thread so live streaming TTFT and `~tok/s` updates never trigger redundant network RPCs.
+    public func refreshCachedSessionTelemetry(hostId: String, agentId: String) async {
+        guard !hostId.isEmpty,
+              !agentId.isEmpty,
+              !agentId.hasPrefix("opt_"),
+              let desktop = session?.desktop else {
+            return
+        }
+        let capturedGen = sessionGeneration
+        let cached: FfiSessionTelemetrySnapshot? = await OrbitCoreExecutor.shared.run(lane: .utility) {
+            desktop.getCachedSessionTelemetry(hostId: hostId, agentId: agentId)
+        }
+        guard session != nil, sessionGeneration == capturedGen, let cached else { return }
+        storeSessionTelemetry(cached, forScopeKey: "\(hostId)::\(agentId)")
+    }
+
+    /// Fetches the authoritative session telemetry snapshot (`SessionStats` + `LastTurn` + `SessionUsage`)
+    /// from the host daemon off the main thread, deduplicating concurrent refreshes per scope.
+    public func refreshSessionTelemetry(hostId: String, agentId: String) async {
+        guard !hostId.isEmpty,
+              !agentId.isEmpty,
+              !agentId.hasPrefix("opt_"),
+              let desktop = session?.desktop else {
+            return
+        }
+        let scopeKey = "\(hostId)::\(agentId)"
+        if let existingTask = sessionTelemetryRefreshTaskByScopeKey[scopeKey] {
+            await existingTask.value
+            return
+        }
+        let capturedGen = sessionGeneration
+        let task = Task<Void, Never> { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.sessionTelemetryRefreshTaskByScopeKey[scopeKey] != nil {
+                    self.sessionTelemetryRefreshTaskByScopeKey.removeValue(forKey: scopeKey)
+                }
+            }
+            if self.sessionTelemetryByScopeKey[scopeKey] == nil {
+                let cached: FfiSessionTelemetrySnapshot? = await OrbitCoreExecutor.shared.run(lane: .utility) {
+                    desktop.getCachedSessionTelemetry(hostId: hostId, agentId: agentId)
+                }
+                guard !Task.isCancelled, self.session != nil, self.sessionGeneration == capturedGen else { return }
+                if let cached {
+                    self.storeSessionTelemetry(cached, forScopeKey: scopeKey)
+                }
+            }
+            do {
+                let fetched: FfiSessionTelemetrySnapshot = try await OrbitCoreExecutor.shared.runThrowing(lane: .utility) {
+                    try desktop.getSessionTelemetry(hostId: hostId, agentId: agentId)
+                }
+                guard !Task.isCancelled, self.session != nil, self.sessionGeneration == capturedGen else { return }
+                self.storeSessionTelemetry(fetched, forScopeKey: scopeKey)
+            } catch {
+                OrbitMacLogger.shared.log(
+                    category: "telemetry",
+                    level: .debug,
+                    message: "getSessionTelemetry failed for \(scopeKey): \(error)"
+                )
+            }
+        }
+        sessionTelemetryRefreshTaskByScopeKey[scopeKey] = task
+        await task.value
     }
 }

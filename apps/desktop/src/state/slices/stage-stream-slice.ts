@@ -2978,6 +2978,21 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
             return;
           }
 
+          if (plan.kind === "restart_runtime") {
+            if (submitTarget.isDraftNewSession || !submitTarget.agentId) {
+              notifyToast(translateGlobal("composer.toastSessionRequiredRestart"));
+              return;
+            }
+            clearScopeDraft(submitTarget.scopeKey, true);
+            try {
+              await orbitIpc.restartAgentRuntime(submitTarget.hostId, submitTarget.agentId);
+              notifyToast(translateGlobal("composer.toastRuntimeRestarted"));
+            } catch (err) {
+              notifyToast(formatSubmitErrorToast(err));
+            }
+            return;
+          }
+
           if (plan.kind === "send_prompt") {
             resolvedCommandInvocation = supportsCommandKernelV2
               ? (plan.command_invocation ?? null)

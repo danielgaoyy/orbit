@@ -70,6 +70,8 @@ struct OrbitSettingsUsageKpiTile: View {
 struct OrbitSettingsQuotaProviderCard: View {
     let quota: FfiProviderQuota
     let forecasts: [FfiQuotaDepletionForecast]
+    var showSlotBadge: Bool = false
+    var slotBadgeText: String? = nil
     let onRetry: () -> Void
 
     @Environment(\.orbitPalette) private var palette
@@ -102,10 +104,15 @@ struct OrbitSettingsQuotaProviderCard: View {
                 HStack(spacing: 8) {
                     OrbitProviderIcon(provider: quota.provider, size: 16)
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(quota.providerLabel)
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(palette.fgPrimary)
-                            .lineLimit(1)
+                        HStack(spacing: 6) {
+                            Text(quota.providerLabel)
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(palette.fgPrimary)
+                                .lineLimit(1)
+                            if showSlotBadge, let badge = slotBadgeText, !badge.isEmpty {
+                                OrbitSettingsStatusBadge(text: badge, tone: .neutral)
+                            }
+                        }
                         if let label = quota.accountLabel, !label.isEmpty {
                             Text(label)
                                 .font(.system(size: 11))
@@ -119,10 +126,11 @@ struct OrbitSettingsQuotaProviderCard: View {
 
                 if let err = quota.error, !err.isEmpty {
                     HStack(spacing: 8) {
-                        Text(err)
+                        Text(localizedErrorSummary(for: err))
                             .font(.system(size: 11))
                             .foregroundStyle(palette.danger)
                             .lineLimit(2)
+                            .help(err)
                         Spacer()
                         Button(OrbitL10n.tr("Retry"), action: onRetry)
                             .controlSize(.mini)
@@ -262,6 +270,23 @@ struct OrbitSettingsQuotaProviderCard: View {
         case .ready: return .success
         case .unauthenticated, .unsupportedAuth: return .neutral
         case .error: return .danger
+        }
+    }
+
+    private func localizedErrorSummary(for rawError: String) -> String {
+        switch OrbitUsageQuotasLogic.resolveErrorCategory(rawError) {
+        case .authExpired:
+            return OrbitL10n.tr("Authentication expired — sign in again on this host.")
+        case .rateLimited:
+            return OrbitL10n.tr("Rate limited while checking quota.")
+        case .timeout:
+            return OrbitL10n.tr("Timed out checking quota.")
+        case .busy:
+            return OrbitL10n.tr("Another quota check is already running.")
+        case .unavailable:
+            return OrbitL10n.tr("Quota service temporarily unavailable.")
+        case .generic:
+            return OrbitL10n.tr("Unable to check quota right now.")
         }
     }
 }

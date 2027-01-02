@@ -206,6 +206,28 @@ public struct OrbitMacPersonalAgentBriefingRail: View {
 
                 Spacer(minLength: 4)
 
+                if let paRef = store.resolvedPersonalAgentRef {
+                    OrbitOverviewIconButton(
+                        symbol: "terminal",
+                        tooltip: OrbitL10n.tr("Open Host Terminal"),
+                        isCircular: true,
+                        action: {
+                            store.openHostTerminal(hostId: paRef.hostId)
+                        }
+                    )
+
+                    OrbitOverviewIconButton(
+                        symbol: "arrow.clockwise",
+                        tooltip: OrbitL10n.tr("Restart Session Runtime"),
+                        isCircular: true,
+                        action: {
+                            Task { @MainActor in
+                                await store.restartAgentRuntime(hostId: paRef.hostId, agentId: paRef.agentId)
+                            }
+                        }
+                    )
+                }
+
                 if let onOpenSettings {
                     OrbitOverviewIconButton(
                         symbol: "gearshape",

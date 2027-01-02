@@ -520,7 +520,8 @@ public final class OrbitMacShortcutStore {
 @Observable
 public final class OrbitMacSidebarExtraPrefs {
     private enum Keys {
-        static let expandedWorkspaceIds = "orbit.macos.expandedCuratedWorkspaceIds.v1"
+        static let legacyExpandedWorkspaceIds = "orbit.macos.expandedCuratedWorkspaceIds.v1"
+        static let expandedWorkspaceIds = "orbit.macos.expandedCuratedWorkspaceIds.v2"
     }
 
     @ObservationIgnored
@@ -532,7 +533,7 @@ public final class OrbitMacSidebarExtraPrefs {
     /// (`"<hostId>::<normalizedCwd>::<providerSlug>" -> slotId`).
     public var projectAccountSlotsByKey: [String: String] = [:]
     /// Curated workspaces default to COLLAPSED unless explicitly expanded in this set,
-    /// persisted locally in `UserDefaults` so expansion survives app restarts.
+    /// persisted locally in `UserDefaults` so explicit expansion survives app restarts.
     public var expandedWorkspaceIds: Set<String> {
         didSet {
             if oldValue != expandedWorkspaceIds {
@@ -548,6 +549,9 @@ public final class OrbitMacSidebarExtraPrefs {
 
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        if defaults.object(forKey: Keys.legacyExpandedWorkspaceIds) != nil {
+            defaults.removeObject(forKey: Keys.legacyExpandedWorkspaceIds)
+        }
         if let stored = defaults.stringArray(forKey: Keys.expandedWorkspaceIds) {
             self.expandedWorkspaceIds = Set(stored.filter { !$0.isEmpty })
         } else {

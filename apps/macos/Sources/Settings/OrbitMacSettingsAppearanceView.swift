@@ -252,6 +252,69 @@ struct OrbitMacSettingsAppearanceView: View {
                     }
                     .orbitSettingsScrollAnchor("settings.stepDisplay", highlightedId: highlightedSettingId)
                 }
+
+                Section(OrbitL10n.tr("Composer Stats Bar")) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Toggle(
+                            OrbitL10n.tr("Show Composer Stats Bar"),
+                            isOn: Binding(
+                                get: { preferences.composerFooterMetrics.enabled },
+                                set: { preferences.composerFooterMetrics.enabled = $0 }
+                            )
+                        )
+                        Text(OrbitL10n.tr("Display session telemetry (TTFT, output speed, tokens, cache hit rate, and estimated cost) below the composer."))
+                            .font(.caption)
+                            .foregroundStyle(palette.fgMuted)
+                    }
+                    .orbitSettingsScrollAnchor("settings.composerFooter", highlightedId: highlightedSettingId)
+
+                    if preferences.composerFooterMetrics.enabled {
+                        Toggle(
+                            OrbitL10n.tr("Output Speed (tok/s)"),
+                            isOn: Binding(
+                                get: { preferences.composerFooterMetrics.tps },
+                                set: { preferences.composerFooterMetrics.tps = $0 }
+                            )
+                        )
+                        Toggle(
+                            OrbitL10n.tr("Time to First Token (TTFT)"),
+                            isOn: Binding(
+                                get: { preferences.composerFooterMetrics.ttft },
+                                set: { preferences.composerFooterMetrics.ttft = $0 }
+                            )
+                        )
+                        Toggle(
+                            OrbitL10n.tr("Total Tokens"),
+                            isOn: Binding(
+                                get: { preferences.composerFooterMetrics.tokens },
+                                set: { preferences.composerFooterMetrics.tokens = $0 }
+                            )
+                        )
+                        Toggle(
+                            OrbitL10n.tr("Cache Hit Rate"),
+                            isOn: Binding(
+                                get: { preferences.composerFooterMetrics.cache },
+                                set: { preferences.composerFooterMetrics.cache = $0 }
+                            )
+                        )
+                        Toggle(
+                            OrbitL10n.tr("Estimated Cost"),
+                            isOn: Binding(
+                                get: { preferences.composerFooterMetrics.cost },
+                                set: { preferences.composerFooterMetrics.cost = $0 }
+                            )
+                        )
+                        if preferences.composerFooterMetrics.isCustomized {
+                            HStack {
+                                Spacer()
+                                Button(OrbitL10n.tr("Reset Stats Bar Defaults")) {
+                                    preferences.resetComposerFooterMetrics()
+                                }
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+                }
             }
             .formStyle(.grouped)
         }

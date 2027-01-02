@@ -388,6 +388,7 @@ pub fn run() {
             stage::suggest_workspace_verify_command,
             stage::compose_prompt,
             stage::compact_agent_context,
+            stage::restart_agent_runtime,
             stage::rank_mention_candidates,
             stage::build_side_question_context,
             stage::summarize_stage_activity_wave,

@@ -33,6 +33,7 @@ public final class OrbitMacWindowPreferences {
         static let terminalFontSizeDelta = "orbit.macos.terminalFontSizeDelta"
         static let editorWordWrap = "orbit.macos.editorWordWrap"
         static let showHiddenWorkspaceFiles = "orbit.macos.showHiddenWorkspaceFiles"
+        static let composerFooterMetrics = "orbit.macos.composerFooterMetrics"
         static let lastSelectedHostId = "orbit.macos.lastSelectedHostId"
         static let lastSelectedAgentId = "orbit.macos.lastSelectedAgentId"
     }
@@ -179,6 +180,18 @@ public final class OrbitMacWindowPreferences {
         didSet { defaults.set(showHiddenWorkspaceFiles, forKey: Keys.showHiddenWorkspaceFiles) }
     }
 
+    public var composerFooterMetrics: OrbitComposerFooterMetricsPrefs {
+        didSet {
+            if let data = try? JSONEncoder().encode(composerFooterMetrics) {
+                defaults.set(data, forKey: Keys.composerFooterMetrics)
+            }
+        }
+    }
+
+    public func resetComposerFooterMetrics() {
+        composerFooterMetrics = .defaults
+    }
+
     private static func clampDetachedTerminalSize(_ size: CGSize) -> CGSize {
         let width = size.width.isFinite ? size.width : 860
         let height = size.height.isFinite ? size.height : 540
@@ -311,6 +324,12 @@ public final class OrbitMacWindowPreferences {
         self.terminalFontSizeDelta = min(max(CGFloat(storedTermDelta.isFinite ? storedTermDelta : 0), -4), 10)
         self.editorWordWrap = defaults.object(forKey: Keys.editorWordWrap) as? Bool ?? false
         self.showHiddenWorkspaceFiles = defaults.object(forKey: Keys.showHiddenWorkspaceFiles) as? Bool ?? false
+        if let rawMetrics = defaults.data(forKey: Keys.composerFooterMetrics),
+           let decoded = try? JSONDecoder().decode(OrbitComposerFooterMetricsPrefs.self, from: rawMetrics) {
+            self.composerFooterMetrics = decoded
+        } else {
+            self.composerFooterMetrics = .defaults
+        }
     }
 
     public var density: OrbitPlatformDensity {

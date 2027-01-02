@@ -3746,6 +3746,8 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     
     func requestWorkspaceScripts(hostId: String, workspaceId: String) throws 
     
+    func restartAgentRuntime(hostId: String, agentId: String) throws 
+    
     func sendPromptWithBehavior(req: FfiSendPromptWithBehaviorRequest) throws 
     
     func setComposerDraft(draftKey: String, draftJson: String) throws 
@@ -6809,6 +6811,16 @@ open func requestWorkspaceScripts(hostId: String, workspaceId: String)throws   {
             self.uniffiCloneHandle(),
         FfiConverterString.lower(hostId),
         FfiConverterString.lower(workspaceId),uniffiCallStatus
+    )
+}
+}
+    
+open func restartAgentRuntime(hostId: String, agentId: String)throws   {try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_restart_agent_runtime(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(agentId),uniffiCallStatus
     )
 }
 }
@@ -48285,6 +48297,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_request_workspace_scripts() != 1123) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_restart_agent_runtime() != 65073) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_send_prompt_with_behavior() != 15260) {

@@ -1192,6 +1192,10 @@ pub enum WireMessage {
         #[serde(default, skip_serializing_if = "wire_is_false")]
         preserve_queue: bool,
     },
+    RestartAgentRuntime {
+        request_id: Uuid,
+        agent_id: String,
+    },
     SetSessionMode {
         request_id: Uuid,
         agent_id: String,
@@ -3842,6 +3846,7 @@ impl WireMessage {
             | Self::ReorderQueuedPrompts { .. }
             | Self::UpgradeDaemon { .. }
             | Self::InterruptTurn { .. }
+            | Self::RestartAgentRuntime { .. }
             | Self::SetSessionMode { .. }
             | Self::SetAgentConfig { .. }
             | Self::SetAgentModel { .. }

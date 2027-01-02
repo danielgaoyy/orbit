@@ -421,6 +421,13 @@ extension OrbitMacAppStore {
         if let seq = lastCheckedApprovalSeqByScope.removeValue(forKey: optScopeKey) {
             lastCheckedApprovalSeqByScope[realScopeKey] = max(lastCheckedApprovalSeqByScope[realScopeKey] ?? 0, seq)
         }
+        if let telemetry = sessionTelemetryByScopeKey.removeValue(forKey: optScopeKey) {
+            sessionTelemetryOrder.removeAll(where: { $0 == optScopeKey })
+            if sessionTelemetryByScopeKey[realScopeKey] == nil {
+                storeSessionTelemetry(telemetry, forScopeKey: realScopeKey)
+            }
+        }
+        sessionTelemetryRefreshTaskByScopeKey.removeValue(forKey: optScopeKey)?.cancel()
         notifications.remapScope(from: optScopeKey, to: realScopeKey)
         for (manualScopeKey, orderedIds) in sidebarPrefs.threadManualOrder
         where manualScopeKey.hasPrefix(wsHostPrefix) && orderedIds.contains(optId) {
@@ -690,6 +697,9 @@ extension OrbitMacAppStore {
         composerParity.goalShelfCache.save(scope: scopeKey, preference: nil)
         ui.rewoundToZeroScopes.remove(scopeKey)
         lastCheckedApprovalSeqByScope.removeValue(forKey: scopeKey)
+        sessionTelemetryByScopeKey.removeValue(forKey: scopeKey)
+        sessionTelemetryOrder.removeAll(where: { $0 == scopeKey })
+        sessionTelemetryRefreshTaskByScopeKey.removeValue(forKey: scopeKey)?.cancel()
         notifications.removeScope(scopeKey)
 
         ui.sessionCreatedPrsByScope.removeValue(forKey: scopeKey)
@@ -791,6 +801,26 @@ extension OrbitMacAppStore {
             guard !Task.isCancelled, session != nil else { return }
             for key in timelines.keys {
                 recordLatestCompactionSeq(for: OrbitSessionScopeKey(hostId: key.hostId, agentId: key.agentId))
+            }
+            if windowPreferences?.composerFooterMetrics.enabled != false,
+               let desktop = session?.desktop {
+                let scopesToRefresh = timelines.keys.filter {
+                    !$0.hostId.isEmpty && !$0.agentId.isEmpty && !$0.agentId.hasPrefix("opt_")
+                }
+                if !scopesToRefresh.isEmpty {
+                    let snapshots: [(String, FfiSessionTelemetrySnapshot)] = await OrbitCoreExecutor.shared.run(lane: .utility) {
+                        scopesToRefresh.compactMap { key in
+                            guard let snap = desktop.getCachedSessionTelemetry(hostId: key.hostId, agentId: key.agentId) else {
+                                return nil
+                            }
+                            return ("\(key.hostId)::\(key.agentId)", snap)
+                        }
+                    }
+                    guard !Task.isCancelled, session != nil else { return }
+                    for (scopeKey, snap) in snapshots {
+                        storeSessionTelemetry(snap, forScopeKey: scopeKey)
+                    }
+                }
             }
             syncActiveStageScalarsOnly()
             markActiveVisibleSessionReadIfNeeded()

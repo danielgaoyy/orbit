@@ -359,6 +359,18 @@ struct OrbitScopedAgentComposerDock: View {
                     acceptCompletion(item, replacing: token)
                 }
             )
+        } bottomFooter: { densityTier in
+            OrbitMacComposerTelemetryFooterView(
+                store: store,
+                preferences: preferences,
+                hostId: scope.hostId,
+                agentId: scope.agentId,
+                model: scopedAgent?.model,
+                latestSeq: scopedAgent?.latestSeq ?? 0,
+                isForegroundRunning: isForegroundRunning,
+                isAwaitingPermission: isAwaitingPermission,
+                densityTier: densityTier
+            )
         }
         .onChange(of: scope.storageKey, initial: true) { _, nextKey in
             lastShelfScopeKey = nextKey

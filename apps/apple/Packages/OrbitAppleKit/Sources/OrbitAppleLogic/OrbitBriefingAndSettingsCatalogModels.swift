@@ -838,7 +838,7 @@ public enum OrbitSettingsSearchCatalog {
             row("general", "securityOps.migrationSourceTitle", "External source", "外部来源", "インポート元", "migration source external ide 迁移来源 移行元"),
             row("general", "securityOps.migrationConflictTitle", "Conflict strategy", "冲突处理策略", "競合時の動作", "migration conflict strategy 冲突策略 競合"),
 
-            // Appearance (note: intentionally omits ComposerFooterBar setting)
+            // Appearance
             row("appearance", "settings.groupTheme", "Theme", "主题", "テーマ", "system light dark color scheme 主题 暗色 ダーク ライト テーマ"),
             row("appearance", "settings.windowZoom", "Window zoom", "窗口缩放", "ウィンドウズーム", "zoom scale window actual size 缩放 放大 缩小 窗口缩放 ズーム 拡大 縮小"),
             row("appearance", "settings.conversationTextSize", "Conversation text size", "对话文字大小", "会話の文字サイズ", "font size text size conversation reading prose 字号 对话文字 字体大小 文字サイズ フォントサイズ"),
@@ -848,6 +848,7 @@ public enum OrbitSettingsSearchCatalog {
             row("appearance", "settings.codeFont", "Code font", "代码字体", "コードフォント", "code font monospace typeface terminal editor 代码字体 等宽 字体 コードフォント 等幅 フォント"),
             row("appearance", "settings.diffLayout", "Diff layout", "Diff 布局", "Diff レイアウト", "git code review diff layout unified split 统一 分栏 差分 並列"),
             row("appearance", "settings.stepDisplay", "Step display", "步骤展示方式", "ステップの表示", "step display coalesce exploration thinking tool steps collapse expand active 折叠步骤 展开折叠步骤 思考 工具 仅展开当前 ステップ 折りたたみ 展開"),
+            row("appearance", "settings.composerFooter", "Composer stats bar", "输入框统计栏", "入力欄の統計バー", "composer footer bar telemetry stats ttft time to first token tps speed tokens cache cost 首字延迟 统计 速度 费用 缓存 开关 初回トークン 統計 速度 コスト"),
 
             // Workspace & LSP
             row("workspace", "settings.isolateWorktrees", "Isolate conversations in Worktrees", "在 Worktree 中隔离对话", "会話を Worktree で分離", "git isolate worktree 隔离 工作树 分離 作業ツリー"),

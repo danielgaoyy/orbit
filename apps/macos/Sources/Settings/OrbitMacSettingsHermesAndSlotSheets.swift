@@ -4,6 +4,20 @@ import SwiftUI
 struct OrbitKeyedProviderQuota: Identifiable {
     let id: String
     let quota: FfiProviderQuota
+    let showSlotBadge: Bool
+    let slotBadgeText: String?
+
+    init(
+        id: String,
+        quota: FfiProviderQuota,
+        showSlotBadge: Bool = false,
+        slotBadgeText: String? = nil
+    ) {
+        self.id = id
+        self.quota = quota
+        self.showSlotBadge = showSlotBadge
+        self.slotBadgeText = slotBadgeText
+    }
 
     static func build(from quotas: [FfiProviderQuota]) -> [OrbitKeyedProviderQuota] {
         var seenCounts: [String: Int] = [:]
@@ -14,6 +28,146 @@ struct OrbitKeyedProviderQuota: Identifiable {
             let key = count == 1 ? baseKey : "\(baseKey)#\(count)"
             return OrbitKeyedProviderQuota(id: key, quota: quota)
         }
+    }
+
+    private static func mapProbeStatus(_ status: FfiQuotaProbeStatus) -> OrbitQuotaProbeStatusKind {
+        switch status {
+        case .ready: return .ready
+        case .unauthenticated: return .unauthenticated
+        case .unsupportedAuth: return .unsupportedAuth
+        case .error: return .error
+        }
+    }
+
+    private static func slotSortTuple(_ normalizedSlotId: String) -> (Int, UInt64, String) {
+        if normalizedSlotId.isEmpty {
+            return (0, 0, "")
+        }
+        if normalizedSlotId.hasPrefix("slot_"),
+           let num = UInt64(normalizedSlotId.dropFirst(5)) {
+            return (1, num, normalizedSlotId)
+        }
+        return (2, 0, normalizedSlotId)
+    }
+
+    private static func compareCanonical(_ lhs: FfiProviderQuota, _ rhs: FfiProviderQuota) -> Bool {
+        let lSlug = OrbitSettingsProviderCatalog.providerSlug(lhs.provider)
+        let rSlug = OrbitSettingsProviderCatalog.providerSlug(rhs.provider)
+        let lr = OrbitUsageQuotasLogic.providerRank(lSlug)
+        let rr = OrbitUsageQuotasLogic.providerRank(rSlug)
+        if lr != rr { return lr < rr }
+        if lSlug != rSlug { return lSlug < rSlug }
+        let ls = slotSortTuple(OrbitUsageQuotasLogic.normalizeSlotId(lhs.accountSlotId))
+        let rs = slotSortTuple(OrbitUsageQuotasLogic.normalizeSlotId(rhs.accountSlotId))
+        if ls.0 != rs.0 { return ls.0 < rs.0 }
+        if ls.1 != rs.1 { return ls.1 < rs.1 }
+        if ls.2 != rs.2 { return ls.2 < rs.2 }
+        let ll = (lhs.accountLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let rl = (rhs.accountLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ll < rl
+    }
+
+    /// Partitions and orders host quota snapshots for Settings -> Live Provider Quotas,
+    /// matching Desktop (`partitionAndSortQuotas`) and iOS (`OrbitUsageQuotasLogic.projectQuotas`):
+    /// - Deduplicates by `(provider, normalizedSlotId)`
+    /// - Keeps `.ready` snapshots with live windows/credits first, followed by genuine `.error` snapshots
+    /// - Omits `.unauthenticated` and `.unsupportedAuth` siblings (e.g., unsigned-out default profiles
+    ///   alongside signed-in `slot_1` accounts) and returns their count in `inactiveCount`.
+    static func buildVisibleLiveQuotas(
+        from quotas: [FfiProviderQuota]
+    ) -> (items: [OrbitKeyedProviderQuota], inactiveCount: Int) {
+        var deduped: [FfiProviderQuota] = []
+        var indexByKey: [String: Int] = [:]
+        for quota in quotas {
+            let slug = OrbitSettingsProviderCatalog.providerSlug(quota.provider)
+            let normSlot = OrbitUsageQuotasLogic.normalizeSlotId(quota.accountSlotId)
+            let key = "\(slug)::\(normSlot)"
+            if let existingIdx = indexByKey[key] {
+                deduped[existingIdx] = quota
+            } else {
+                indexByKey[key] = deduped.count
+                deduped.append(quota)
+            }
+        }
+
+        var activeRaw: [FfiProviderQuota] = []
+        var errorRaw: [FfiProviderQuota] = []
+        var inactiveCount = 0
+
+        for quota in deduped {
+            let slug = OrbitSettingsProviderCatalog.providerSlug(quota.provider)
+            let input = OrbitQuotaSnapshotInput(
+                providerSlug: slug,
+                providerLabel: quota.providerLabel,
+                status: mapProbeStatus(quota.status),
+                accountSlotId: quota.accountSlotId,
+                accountLabel: quota.accountLabel,
+                windows: quota.windows.map { w in
+                    OrbitQuotaWindowInput(
+                        label: w.label,
+                        usedPercent: Double(w.usedPercent),
+                        resetsAtRfc3339: w.resetsAtRfc3339,
+                        unknown: w.unknown
+                    )
+                },
+                creditsRemaining: quota.creditsRemaining,
+                error: quota.error
+            )
+            switch OrbitUsageQuotasLogic.resolveStatus(input) {
+            case .ready:
+                if !quota.windows.isEmpty || quota.creditsRemaining != nil {
+                    activeRaw.append(quota)
+                } else {
+                    inactiveCount += 1
+                }
+            case .error:
+                // Also hide legacy/misclassified unauthenticated errors if an older daemon sent `.error`.
+                let inferred = OrbitUsageQuotasLogic.resolveStatus(
+                    OrbitQuotaSnapshotInput(
+                        providerSlug: slug,
+                        providerLabel: quota.providerLabel,
+                        status: nil,
+                        accountSlotId: quota.accountSlotId,
+                        accountLabel: quota.accountLabel,
+                        windows: input.windows,
+                        creditsRemaining: quota.creditsRemaining,
+                        error: quota.error
+                    )
+                )
+                if inferred == .unauthenticated || inferred == .unsupportedAuth {
+                    inactiveCount += 1
+                } else {
+                    errorRaw.append(quota)
+                }
+            case .unauthenticated, .unsupportedAuth:
+                inactiveCount += 1
+            }
+        }
+
+        activeRaw.sort(by: compareCanonical)
+        errorRaw.sort(by: compareCanonical)
+
+        let combined = activeRaw + errorRaw
+        var visibleCountByProvider: [String: Int] = [:]
+        for quota in combined {
+            let slug = OrbitSettingsProviderCatalog.providerSlug(quota.provider)
+            visibleCountByProvider[slug, default: 0] += 1
+        }
+
+        let items: [OrbitKeyedProviderQuota] = combined.map { quota in
+            let slug = OrbitSettingsProviderCatalog.providerSlug(quota.provider)
+            let normSlot = OrbitUsageQuotasLogic.normalizeSlotId(quota.accountSlotId)
+            let slotKey = normSlot.isEmpty ? "default" : normSlot
+            let showSlot = (visibleCountByProvider[slug] ?? 0) >= 2
+            let badgeText = normSlot.isEmpty ? OrbitL10n.tr("Default") : normSlot
+            return OrbitKeyedProviderQuota(
+                id: "\(slug)::\(slotKey)",
+                quota: quota,
+                showSlotBadge: showSlot,
+                slotBadgeText: showSlot ? badgeText : nil
+            )
+        }
+        return (items: items, inactiveCount: inactiveCount)
     }
 
     static func buildDomainQuotas(from quotas: [FfiProviderQuota]) -> [OrbitQuotaSnapshotRecord] {
@@ -96,12 +250,14 @@ enum OrbitAccountSlotAuthFormatting {
 
 struct OrbitQuotasAndSpendSectionContent: View {
     let items: [OrbitKeyedProviderQuota]
+    var inactiveCount: Int = 0
     let usageInsights: FfiUsageInsightsSnapshot?
     @Binding var selectedDays: Int
     @Binding var breakdownDimension: OrbitSettingsUsageBreakdownDimension.Kind
     @Binding var showAllBreakdownRows: Bool
     let highlightedSettingId: String?
     let onRefreshQuotas: () -> Void
+    var onOpenAccountsTab: (() -> Void)? = nil
 
     private let l10n = OrbitLocalizationState.shared
 
@@ -122,6 +278,10 @@ struct OrbitQuotasAndSpendSectionContent: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
+                    if let onOpenAccountsTab {
+                        Button(OrbitL10n.tr("Provider Accounts"), action: onOpenAccountsTab)
+                            .controlSize(.small)
+                    }
                     Button(OrbitL10n.tr("Probe Now"), action: onRefreshQuotas)
                         .controlSize(.small)
                 }
@@ -137,6 +297,8 @@ struct OrbitQuotasAndSpendSectionContent: View {
                         OrbitSettingsQuotaProviderCard(
                             quota: item.quota,
                             forecasts: usageInsights?.forecasts ?? [],
+                            showSlotBadge: item.showSlotBadge,
+                            slotBadgeText: item.slotBadgeText,
                             onRetry: onRefreshQuotas
                         )
                     }

@@ -162,6 +162,8 @@ impl OhosCoreFacade {
             self.inner.prewarm_provider_subagent_timeline(&host_id, &parent_agent_id, &subagent_id, only_if_empty);
         pub fn compact_agent_context_json(&self, host_id: &str, agent_id: &str) -> Result<(), String> =>
             self.inner.run_mobile_rpc(self.inner.compact_agent_context(host_id, agent_id));
+        pub fn restart_agent_runtime_json(&self, host_id: &str, agent_id: &str) -> Result<(), String> =>
+            self.inner.run_mobile_rpc(self.inner.restart_agent_runtime(host_id, agent_id));
     }
 
     pub fn agent_stage_turns_slice_json(

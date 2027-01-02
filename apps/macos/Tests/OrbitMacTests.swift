@@ -934,6 +934,127 @@ final class OrbitMacTests: XCTestCase {
         XCTAssertFalse(reloaded.showMenuBarItem)
     }
 
+    @MainActor
+    func testComposerFooterMetricsTogglePersistenceAndReset() throws {
+        let suiteName = "dev.orbit.tests.composerFooter.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let prefs = OrbitMacWindowPreferences(defaults: defaults)
+        XCTAssertTrue(prefs.composerFooterMetrics.enabled)
+        XCTAssertTrue(prefs.composerFooterMetrics.ttft)
+        XCTAssertTrue(prefs.composerFooterMetrics.tps)
+        XCTAssertFalse(prefs.composerFooterMetrics.isCustomized)
+
+        prefs.composerFooterMetrics.ttft = false
+        prefs.composerFooterMetrics.enabled = false
+        XCTAssertTrue(prefs.composerFooterMetrics.isCustomized)
+
+        let reloaded = OrbitMacWindowPreferences(defaults: defaults)
+        XCTAssertFalse(reloaded.composerFooterMetrics.enabled)
+        XCTAssertFalse(reloaded.composerFooterMetrics.ttft)
+        XCTAssertTrue(reloaded.composerFooterMetrics.tps)
+
+        reloaded.resetComposerFooterMetrics()
+        XCTAssertTrue(reloaded.composerFooterMetrics.enabled)
+        XCTAssertTrue(reloaded.composerFooterMetrics.ttft)
+        XCTAssertFalse(reloaded.composerFooterMetrics.isCustomized)
+    }
+
+    func testVisibleLiveQuotasHidesSignedOutDefaultsAlongsideSignedInSlots() {
+        let rawQuotas: [FfiProviderQuota] = [
+            // Signed-out default Antigravity profile alongside signed-in slot_1
+            FfiProviderQuota(
+                provider: .antigravity,
+                providerLabel: "Antigravity",
+                status: .unauthenticated,
+                accountSlotId: nil,
+                accountLabel: nil,
+                windows: [],
+                creditsRemaining: nil,
+                error: "Error: not signed in; run 'agy login' to sign in"
+            ),
+            FfiProviderQuota(
+                provider: .antigravity,
+                providerLabel: "Antigravity",
+                status: .ready,
+                accountSlotId: "slot_1",
+                accountLabel: "daniel.gaoyy@gmail.com",
+                windows: [FfiQuotaWindow(label: "Gemini Models · Weekly", usedPercent: 2, resetsAtRfc3339: nil, unknown: false)],
+                creditsRemaining: nil,
+                error: nil
+            ),
+            // Signed-out default Codex profile alongside signed-in slot_1
+            FfiProviderQuota(
+                provider: .codex,
+                providerLabel: "Codex",
+                status: .unauthenticated,
+                accountSlotId: "default",
+                accountLabel: nil,
+                windows: [],
+                creditsRemaining: nil,
+                error: "~/.codex/auth.json not found"
+            ),
+            FfiProviderQuota(
+                provider: .codex,
+                providerLabel: "Codex",
+                status: .ready,
+                accountSlotId: "slot_1",
+                accountLabel: "daniel.gaoyy@gmail.com (PRO)",
+                windows: [FfiQuotaWindow(label: "Weekly", usedPercent: 1, resetsAtRfc3339: nil, unknown: false)],
+                creditsRemaining: nil,
+                error: nil
+            ),
+            // API-key unsupported auth should also be hidden from live subscription quotas
+            FfiProviderQuota(
+                provider: .claudeCode,
+                providerLabel: "Claude Code",
+                status: .unsupportedAuth,
+                accountSlotId: nil,
+                accountLabel: nil,
+                windows: [],
+                creditsRemaining: nil,
+                error: "API key mode has no subscription quota"
+            ),
+        ]
+
+        let result = OrbitKeyedProviderQuota.buildVisibleLiveQuotas(from: rawQuotas)
+        XCTAssertEqual(result.inactiveCount, 3)
+        XCTAssertEqual(result.items.count, 2)
+        XCTAssertEqual(result.items.map(\.quota.provider), [.antigravity, .codex])
+        XCTAssertEqual(result.items.map(\.quota.accountSlotId), ["slot_1", "slot_1"])
+        XCTAssertEqual(result.items.map(\.showSlotBadge), [false, false])
+
+        // Multi-account for same provider shows slot badges + canonical ordering, with real errors after ready cards
+        let multi: [FfiProviderQuota] = [
+            FfiProviderQuota(
+                provider: .codex,
+                providerLabel: "Codex",
+                status: .error,
+                accountSlotId: "slot_2",
+                accountLabel: "backup@example.com",
+                windows: [],
+                creditsRemaining: nil,
+                error: "HTTP 503 service unavailable"
+            ),
+            FfiProviderQuota(
+                provider: .codex,
+                providerLabel: "Codex",
+                status: .ready,
+                accountSlotId: "slot_1",
+                accountLabel: "primary@example.com",
+                windows: [FfiQuotaWindow(label: "Weekly", usedPercent: 10, resetsAtRfc3339: nil, unknown: false)],
+                creditsRemaining: nil,
+                error: nil
+            ),
+        ]
+        let multiResult = OrbitKeyedProviderQuota.buildVisibleLiveQuotas(from: multi)
+        XCTAssertEqual(multiResult.inactiveCount, 0)
+        XCTAssertEqual(multiResult.items.map(\.quota.accountSlotId), ["slot_1", "slot_2"])
+        XCTAssertEqual(multiResult.items.map(\.showSlotBadge), [true, true])
+        XCTAssertEqual(multiResult.items.map(\.slotBadgeText), ["slot_1", "slot_2"])
+    }
+
     func testLegacyTauriLaunchAgentMigrationPreservesDaemonPlist() throws {
         let fm = FileManager.default
         let tempDir = fm.temporaryDirectory.appendingPathComponent("orbit-launch-agents-\(UUID().uuidString)", isDirectory: true)
@@ -5014,6 +5135,171 @@ final class OrbitMacTests: XCTestCase {
             agentHandlesProvider: { [] }
         )
         XCTAssertFalse(acState.items.isEmpty, "Dismissed @ token at {0,1} must not block / token at {0,1}")
+    }
+
+    @MainActor
+    func testRevealSessionInSidebarDoesNotAutoExpandCuratedWorkspace() throws {
+        let suiteName = "dev.orbit.tests.sidebarWs.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // Polluted legacy v1 key from prior auto-expand bug must be purged on init so curated workspaces
+        // recover to Tauri's compact single-row default.
+        defaults.set(["ws_curated_1"], forKey: "orbit.macos.expandedCuratedWorkspaceIds.v1")
+        let extraPrefs = OrbitMacSidebarExtraPrefs(defaults: defaults)
+        XCTAssertTrue(extraPrefs.expandedWorkspaceIds.isEmpty)
+        XCTAssertNil(defaults.object(forKey: "orbit.macos.expandedCuratedWorkspaceIds.v1"))
+
+        let store = OrbitMacAppStore()
+        store.sidebarPrefs.expandedWorkspaceIds.removeAll()
+        store.collapsedProjectIds = ["h1::/repo"]
+        store.collapsedWorkspaceIds = ["ws_legacy_1"]
+
+        func makeAgent(_ id: String, wsId: String) -> FfiAgentCard {
+            FfiAgentCard(
+                agentId: id,
+                workspaceId: wsId,
+                cwd: "/repo",
+                title: "Agent \(id)",
+                provider: .codex,
+                providerLabel: "Codex",
+                model: nil,
+                effort: nil,
+                fastMode: false,
+                mode: .default,
+                statusLabel: "idle",
+                isRunning: false,
+                hasBackgroundTasks: false,
+                hasArmedTimers: false,
+                hasRunningSubagents: false,
+                hasPendingAsyncWork: false,
+                isAwaitingPermission: false,
+                parentAgentId: nil,
+                parentHostId: nil,
+                archivedAtRfc3339: nil,
+                handle: nil,
+                clusterSuggestion: nil,
+                worktreeBranch: nil,
+                taskSummary: nil,
+                forkedFromAgentId: nil,
+                forkedAtSeq: nil,
+                acpAgentId: nil,
+                attentionLabel: nil,
+                latestSeq: 1,
+                createdAtRfc3339: "2026-12-19T00:00:00Z",
+                lastHumanPromptAtRfc3339: "2026-12-19T00:00:00Z",
+                updatedAtRfc3339: "2026-12-19T00:00:00Z",
+                isPinned: false,
+                seenSeq: 1,
+                isUnread: false,
+                queuedPrompts: [],
+                labels: [:],
+                isPersonalRouter: false,
+                isForegroundRunning: false
+            )
+        }
+
+        let curatedConv = FfiSidebarConversation(
+            hostId: "h1",
+            agent: makeAgent("ag_curated", wsId: "ws_curated_1"),
+            isWorktree: false,
+            isPinned: false,
+            isUnread: false,
+            seenSeq: 1
+        )
+        let curatedWs = FfiSidebarWorkspaceGroup(
+            workspaceId: "ws_curated_1",
+            title: "Launchpad Mission",
+            missionGoal: "",
+            cwd: "/repo",
+            gitBranch: "main",
+            isWorktree: false,
+            boardRevision: 1,
+            hasConflict: false,
+            peerCount: 1,
+            runningCount: 0,
+            unreadCount: 0,
+            isMultiAgent: false,
+            isCurated: true,
+            conversations: [curatedConv],
+            scopeKey: "ws:h1::ws_curated_1",
+            isCollapsed: true
+        )
+        let legacyConv = FfiSidebarConversation(
+            hostId: "h1",
+            agent: makeAgent("ag_legacy", wsId: "ws_legacy_1"),
+            isWorktree: false,
+            isPinned: false,
+            isUnread: false,
+            seenSeq: 1
+        )
+        let legacyWs = FfiSidebarWorkspaceGroup(
+            workspaceId: "ws_legacy_1",
+            title: "Legacy Group",
+            missionGoal: "",
+            cwd: "/repo",
+            gitBranch: "main",
+            isWorktree: false,
+            boardRevision: 0,
+            hasConflict: false,
+            peerCount: 1,
+            runningCount: 0,
+            unreadCount: 0,
+            isMultiAgent: false,
+            isCurated: false,
+            conversations: [legacyConv],
+            scopeKey: "ws:h1::ws_legacy_1",
+            isCollapsed: true
+        )
+        let project = FfiSidebarProjectGroup(
+            id: "h1::/repo",
+            hostId: "h1",
+            name: "repo",
+            primaryCwd: "/repo",
+            directories: ["/repo"],
+            gitBranch: "main",
+            isGitRepo: true,
+            nestedGitRepos: [],
+            pinnedProjectId: nil,
+            isHomeWorkspace: false,
+            sortWeightMs: 10,
+            sortOrderKey: "a",
+            conversations: [curatedConv, legacyConv],
+            workspaces: [curatedWs, legacyWs],
+            unclassifiedConversations: []
+        )
+        store.fleet.applySidebar(
+            FfiFleetSidebar(
+                revision: 1,
+                projects: [project],
+                launchpadProjects: [],
+                needsAttention: [],
+                pinnedConversations: [],
+                sort: .recent,
+                filter: .all
+            )
+        )
+
+        // 1. Clicking/revealing a session inside a curated workspace expands its parent project,
+        //    but NEVER auto-expands the curated workspace itself (matching Tauri Desktop).
+        XCTAssertFalse(store.isWorkspaceExpandedInSidebar(curatedWs))
+        store.revealSessionInSidebar(hostId: "h1", agentId: "ag_curated", persistExpansion: false)
+        XCTAssertFalse(store.collapsedProjectIds.contains("h1::/repo"))
+        XCTAssertFalse(store.isWorkspaceExpandedInSidebar(curatedWs))
+        XCTAssertFalse(store.sidebarPrefs.expandedWorkspaceIds.contains("ws_curated_1"))
+
+        // 2. Explicit user toggle expands and collapses cleanly, and subsequent reveals keep it collapsed.
+        store.toggleCuratedOrLegacyWorkspaceExpanded(curatedWs)
+        XCTAssertTrue(store.isWorkspaceExpandedInSidebar(curatedWs))
+        store.toggleCuratedOrLegacyWorkspaceExpanded(curatedWs)
+        XCTAssertFalse(store.isWorkspaceExpandedInSidebar(curatedWs))
+        store.revealSessionInSidebar(hostId: "h1", agentId: "ag_curated", persistExpansion: false)
+        XCTAssertFalse(store.isWorkspaceExpandedInSidebar(curatedWs))
+
+        // 3. Legacy non-curated workspaces still reveal cleanly when collapsed.
+        XCTAssertFalse(store.isWorkspaceExpandedInSidebar(legacyWs))
+        store.revealSessionInSidebar(hostId: "h1", agentId: "ag_legacy", persistExpansion: false)
+        XCTAssertTrue(store.isWorkspaceExpandedInSidebar(legacyWs))
     }
 
     @MainActor

@@ -145,7 +145,7 @@ public enum OrbitMacSettingsSection: String, CaseIterable, Identifiable, Sendabl
         case .general:
             return "startup login tray updates language locale cli path worktree editor lsp notifications quiet hours sound 通用 语言 通知 免打扰 勿扰 工作区 编辑器 提示音 一般 言語 通知 おやすみ時間 ワークスペース"
         case .appearance:
-            return "theme dark light obsidian graphite font family typeface code zoom scale diff layout step display 外观 主题 字体 缩放 布局 外観 テーマ フォント ズーム レイアウト"
+            return "theme dark light obsidian graphite font family typeface code zoom scale diff layout step display ttft telemetry stats composer footer bar 外观 主题 字体 缩放 布局 统计栏 首字延迟 外観 テーマ フォント ズーム レイアウト 統計バー"
         case .shortcuts:
             return "hotkey keybindings recorder 快捷键 键位 录制 ショートカット キーバインド"
         case .voice:

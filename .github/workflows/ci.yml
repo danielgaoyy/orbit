@@ -550,11 +550,19 @@ jobs:
         if: needs.detect-changes.outputs.windows_packaging == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
         run: pwsh -NoProfile -NonInteractive -File scripts/windows-release-smoke.ps1 -SelfTest
       - uses: actions/setup-node@v4
-        if: needs.detect-changes.outputs.windows_frontend == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
+        if: (needs.detect-changes.outputs.windows_frontend == 'true' || needs.detect-changes.outputs.windows_packaging == 'true') && needs.detect-changes.outputs.release_bump_push != 'true'
         with:
           node-version: "22"
-      - name: Restore & save npm cache (Windows)
-        if: needs.detect-changes.outputs.windows_frontend == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
+      - name: Restore npm cache (Windows, read-only on PRs)
+        if: (needs.detect-changes.outputs.windows_frontend == 'true' || needs.detect-changes.outputs.windows_packaging == 'true') && needs.detect-changes.outputs.release_bump_push != 'true' && github.ref != 'refs/heads/main'
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/AppData/Local/npm-cache
+          key: npm-Windows-${{ hashFiles('apps/desktop/package-lock.json') }}
+          restore-keys: |
+            npm-Windows-
+      - name: Restore & save npm cache (Windows, main only)
+        if: (needs.detect-changes.outputs.windows_frontend == 'true' || needs.detect-changes.outputs.windows_packaging == 'true') && needs.detect-changes.outputs.release_bump_push != 'true' && github.ref == 'refs/heads/main'
         uses: actions/cache@v4
         with:
           path: ~/AppData/Local/npm-cache
@@ -644,6 +652,9 @@ jobs:
           cp target/debug/orbit.exe apps/desktop/src-tauri/binaries/orbit-x86_64-pc-windows-msvc.exe
           (
             cd apps/desktop
+            if [ ! -d node_modules/@tauri-apps/cli ]; then
+              npm ci --prefer-offline
+            fi
             npx tauri bundle --debug --bundles nsis,msi --config '{"bundle":{"externalBin":["binaries/orbit"]}}'
           )
           NSIS_FILE="$(find "$CARGO_TARGET_DIR/debug/bundle/nsis" -maxdepth 2 -type f -name '*.exe' | head -n 1)"

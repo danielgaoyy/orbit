@@ -220,6 +220,78 @@ class VerifyReleaseGateTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertIn("run 100", reason)
 
+    def test_check_ci_run_green_accepts_identical_tree_merged_pr_when_main_push_pending(self) -> None:
+        def fake_git(args: list[str]) -> str:
+            if args == ["rev-parse", "deadbeef^{tree}"]:
+                return "tree_identical_12345"
+            raise AssertionError(args)
+
+        def fake_api(path: str):
+            if "event=push" in path:
+                return {"workflow_runs": [{"id": 101, "status": "in_progress", "conclusion": None}]}
+            if path == "repos/o/r/commits/deadbeef/pulls":
+                return [
+                    {
+                        "number": 398,
+                        "merged_at": "2027-01-02T12:00:00Z",
+                        "merge_commit_sha": "deadbeef",
+                        "base": {"ref": "main"},
+                        "head": {"sha": "prhead99"},
+                    }
+                ]
+            if path == "repos/o/r/commits/prhead99":
+                return {"commit": {"tree": {"sha": "tree_identical_12345"}}}
+            if "head_sha=prhead99&event=pull_request" in path:
+                return {"workflow_runs": [{"id": 202, "status": "completed", "conclusion": "success"}]}
+            if "runs/202/jobs" in path:
+                return {
+                    "jobs": [
+                        {
+                            "name": name,
+                            "conclusion": "success",
+                            "steps": [{"name": "Run checks", "conclusion": "success"}],
+                        }
+                        for name in gate.REQUIRED_CHECK_NAMES
+                    ]
+                }
+            raise AssertionError(path)
+
+        ok, reason = gate.check_ci_run_green(
+            repo="o/r", sha="deadbeef", api_fn=fake_api, git_fn=fake_git
+        )
+        self.assertTrue(ok)
+        self.assertIn("PR #398", reason)
+        self.assertIn("run 202", reason)
+
+    def test_check_ci_run_green_rejects_merged_pr_when_tree_sha_differs(self) -> None:
+        def fake_git(args: list[str]) -> str:
+            if args == ["rev-parse", "deadbeef^{tree}"]:
+                return "tree_on_main_aaa"
+            raise AssertionError(args)
+
+        def fake_api(path: str):
+            if "event=push" in path:
+                return {"workflow_runs": []}
+            if path == "repos/o/r/commits/deadbeef/pulls":
+                return [
+                    {
+                        "number": 398,
+                        "merged_at": "2027-01-02T12:00:00Z",
+                        "merge_commit_sha": "deadbeef",
+                        "base": {"ref": "main"},
+                        "head": {"sha": "prhead99"},
+                    }
+                ]
+            if path == "repos/o/r/commits/prhead99":
+                return {"commit": {"tree": {"sha": "tree_stale_pr_bbb"}}}
+            raise AssertionError(path)
+
+        ok, reason = gate.check_ci_run_green(
+            repo="o/r", sha="deadbeef", api_fn=fake_api, git_fn=fake_git
+        )
+        self.assertFalse(ok)
+        self.assertIn("no completed green", reason)
+
 
 if __name__ == "__main__":
     unittest.main()

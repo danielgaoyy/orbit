@@ -119,7 +119,7 @@ unwrap_used = "warn"
 [profile.release]
 opt-level = "s"
 lto = "thin"
-codegen-units = 1
+codegen-units = 16
 strip = "symbols"
 panic = "abort"
 

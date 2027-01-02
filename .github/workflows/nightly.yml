@@ -14,8 +14,8 @@ permissions:
   contents: read
 
 env:
-  CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
-  CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
   CARGO_TERM_COLOR: always
 
 jobs:
@@ -45,6 +45,8 @@ jobs:
     name: Nightly Windows Workspace & Tauri Desktop Tests
     runs-on: windows-latest
     timeout-minutes: 60
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
       - name: Exclude build paths from Windows Defender real-time scanning
         shell: pwsh
@@ -57,6 +59,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
       - name: Configure lld-link on Windows if preinstalled
         shell: pwsh
         run: |
@@ -70,13 +75,13 @@ jobs:
           shared-key: "orbit-rust-windows-desktop"
           workspaces: |
             . -> target
-            apps/desktop/src-tauri -> target
+            apps/desktop/src-tauri -> ../../../target
           save-if: false
       - name: Full workspace tests on Windows (unit + integration + all cross-platform E2E)
         shell: bash
         env:
           CARGO_INCREMENTAL: "0"
-        run: cargo test --workspace -- --test-threads=4 --skip live_devbox_ssh_one_click_e2e
+        run: cargo nextest run --workspace -E 'not test(live_devbox_ssh_one_click_e2e)' --test-threads=4
       - name: Tauri Windows crate clippy & tests
         shell: bash
         env:
@@ -84,7 +89,7 @@ jobs:
         run: |
           mkdir -p apps/desktop/dist
           cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
-          cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+          cargo nextest run --manifest-path apps/desktop/src-tauri/Cargo.toml --test-threads=4
       - name: Desktop frontend tests & Windows static guards on native Windows Node
         shell: bash
         run: |
@@ -118,22 +123,32 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 30
     env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      CARGO_PROFILE_CI_SIM_OPT_LEVEL: "0"
       HOMEBREW_NO_AUTO_UPDATE: "1"
       HOMEBREW_NO_INSTALL_CLEANUP: "1"
     steps:
       - uses: actions/checkout@v4
+      - name: Select preinstalled Xcode 26 toolchain
+        run: |
+          XCODE_26_APP="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "$XCODE_26_APP" ]; then
+            sudo xcode-select -s "$XCODE_26_APP"
+            echo "DEVELOPER_DIR=$XCODE_26_APP/Contents/Developer" >> "$GITHUB_ENV"
+          fi
+          xcodebuild -version
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios-sim
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "orbit-rust-ios-sim"
+          shared-key: "orbit-ci-apple-ios"
           save-if: false
       - name: Build Simulator XCFramework & Generate Xcode Project
         run: |
           set -euo pipefail
           brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
-          ./apps/ios/scripts/build-rust-xcframework.sh --sim-only --profile ci-sim
+          ./apps/ios/scripts/build-rust-xcframework.sh --sim-only --profile ci-sim --skip-bindgen
           cd apps/ios && xcodegen generate
       - name: Boot Simulator & Run OrbitMobileChaosUITests with strict latency/hang gates
         env:
@@ -152,7 +167,21 @@ jobs:
                       sys.exit(0)
           sys.exit(1)
           ')"
-          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl boot "$SIM_UDID" >/dev/null 2>&1 &
+          SIM_BOOT_PID=$!
+          xcodebuild \
+            -project apps/ios/OrbitMobile.xcodeproj \
+            -scheme OrbitMobileChaosUITests \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=$SIM_UDID" \
+            -derivedDataPath apps/ios/build/ChaosDerivedData \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=YES \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            SWIFT_ENABLE_EXPLICIT_MODULES=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            build-for-testing
+          wait "$SIM_BOOT_PID" || true
           xcrun simctl bootstatus "$SIM_UDID" -b
           xcodebuild \
             -project apps/ios/OrbitMobile.xcodeproj \
@@ -160,11 +189,28 @@ jobs:
             -configuration Debug \
             -destination "platform=iOS Simulator,id=$SIM_UDID" \
             -derivedDataPath apps/ios/build/ChaosDerivedData \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=YES \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            SWIFT_ENABLE_EXPLICIT_MODULES=NO \
             CODE_SIGNING_ALLOWED=NO \
-            test
+            test-without-building
+
+  warm-release-caches:
+    name: Refresh Main-Branch Release Rust Caches (7 Targets)
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: read
+    uses: ./.github/workflows/release.yml
+    with:
+      warm_caches_only: true
 
   cache-hygiene:
     name: Prune Stale PR & Oversized GitHub Actions Caches
+    needs: [warm-release-caches]
+    if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -172,7 +218,7 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
-      - name: Prune stale PR caches and keep cache usage under 8.5 GiB
+      - name: Prune stale PR caches and keep cache usage under 9.0 GiB
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/prune-gh-caches.py --budget-gib 8.5
+        run: python3 scripts/prune-gh-caches.py --budget-gib 9.0
